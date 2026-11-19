@@ -1,0 +1,382 @@
+[
+  {
+    "id": "sop-base-01",
+    "name": "职业形象与飞行装具检查",
+    "sopStage": "协作确认",
+    "itemCategory": "协作确认",
+    "ruleType": "base",
+    "slot": "强制必讲",
+    "riskLevel": "中",
+    "coverageMode": "all",
+    "recognitionPoints": [
+      {
+        "name": "职业形象检查",
+        "description": "确认组员仪容仪表符合出勤标准。"
+      },
+      {
+        "name": "飞行装具检查",
+        "description": "确认手表等飞行装具符合要求，并提出航班全程保持要求。"
+      }
+    ],
+    "recognitionPrompt": "识别是否完成职业形象和飞行装具检查。允许口语化、概括性确认和同义表达，不要求逐项照读；仅做开场问候或泛泛要求注意形象，不算覆盖。",
+    "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+    "schemaVersion": "sop-v3",
+    "enabled": true
+  },
+  {
+    "id": "sop-base-02",
+    "name": "签到、酒测及异常处置",
+    "sopStage": "协作确认",
+    "itemCategory": "协作确认",
+    "ruleType": "base",
+    "slot": "强制必讲",
+    "riskLevel": "中",
+    "coverageMode": "all",
+    "recognitionPoints": [
+      {
+        "name": "预先准备确认",
+        "description": "确认组员已完成预先准备或签到。"
+      },
+      {
+        "name": "酒测确认",
+        "description": "确认组员已完成酒测并关注异常信息。"
+      },
+      {
+        "name": "异常处置",
+        "description": "说明未完成或异常时的补测、记录或报告要求。"
+      }
+    ],
+    "recognitionPrompt": "识别预先准备、酒测确认及异常处置。允许口语化和同义表达；只询问是否签到而未涉及酒测，不算完整覆盖。",
+    "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+    "schemaVersion": "sop-v3",
+    "enabled": true
+  },
+  {
+    "id": "sop-base-03",
+    "name": "证照、手册、登机牌及物品确认",
+    "sopStage": "协作确认",
+    "itemCategory": "协作确认",
+    "ruleType": "base",
+    "slot": "强制必讲",
+    "riskLevel": "中",
+    "coverageMode": "all",
+    "recognitionPoints": [
+      {
+        "name": "证照和手册",
+        "description": "确认电子证照有效、手册可通过规定应用正常打开。"
+      },
+      {
+        "name": "登机牌和任务资料",
+        "description": "确认有效登机牌以及护照、通行证、总申报单等适用资料。"
+      },
+      {
+        "name": "移动终端和飞行物品",
+        "description": "确认移动终端电量、矫正及备用眼镜、手电筒等适用物品符合要求。"
+      }
+    ],
+    "recognitionPrompt": "识别是否完成证照、手册、登机牌、适用资料及飞行物品检查。具体机型交叉检查分工和物品名称可概括表达，不要求逐字照读。",
+    "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+    "schemaVersion": "sop-v3",
+    "enabled": true
+  },
+  {
+    "id": "sop-base-04",
+    "name": "资料箱和个人准备确认",
+    "sopStage": "协作确认",
+    "itemCategory": "协作确认",
+    "ruleType": "base",
+    "slot": "强制必讲",
+    "riskLevel": "中",
+    "coverageMode": "all",
+    "recognitionPoints": [
+      {
+        "name": "个人准备",
+        "description": "确认组员个人预先准备已完成。"
+      },
+      {
+        "name": "资料箱责任",
+        "description": "明确资料箱负责人。"
+      },
+      {
+        "name": "资料箱检查",
+        "description": "确认物品、单据齐全及计数器等适用功能正常。"
+      }
+    ],
+    "recognitionPrompt": "识别个人准备和资料箱责任、内容检查是否完成。允许合并表达；只说“资料箱带了”但未体现责任或检查，不算完整覆盖。",
+    "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+    "schemaVersion": "sop-v3",
+    "enabled": true
+  },
+  {
+    "id": "sop-base-05",
+    "name": "身心健康确认",
+    "sopStage": "协作确认",
+    "itemCategory": "协作确认",
+    "ruleType": "base",
+    "slot": "强制必讲",
+    "riskLevel": "中",
+    "coverageMode": "all",
+    "recognitionPoints": [
+      {
+        "name": "健康状态询问",
+        "description": "询问组员身心健康是否能够执行本次航班任务。"
+      },
+      {
+        "name": "异常报告",
+        "description": "说明身体不适或无法执行任务时的报备、联系签派或值班经理要求。"
+      }
+    ],
+    "recognitionPrompt": "识别是否进行了可执行航班任务的身心健康确认，并说明异常报告要求。只说“大家注意身体”不算覆盖。",
+    "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+    "schemaVersion": "sop-v3",
+    "enabled": true
+  },
+  {
+    "id": "sop-base-06",
+    "name": "党员亮身份",
+    "sopStage": "协作确认",
+    "itemCategory": "党员亮身份",
+    "ruleType": "base",
+    "slot": "条件必讲",
+    "riskLevel": "低",
+    "coverageMode": "all",
+    "recognitionPoints": [
+      {
+        "name": "党员身份确认",
+        "description": "有党员时组织党员亮身份。"
+      },
+      {
+        "name": "作用要求",
+        "description": "提出模范带头和接受组员监督的要求。"
+      }
+    ],
+    "recognitionPrompt": "识别党员亮身份及模范带头、监督要求。允许口语化表达；本规则仅在存在党员时适用。",
+    "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+    "schemaVersion": "sop-v3",
+    "enabled": true
+  },
+  {
+    "id": "sop-base-07",
+    "name": "航班信息与重点风险识别",
+    "sopStage": "航班信息",
+    "itemCategory": "航班信息",
+    "ruleType": "base",
+    "slot": "强制必讲",
+    "riskLevel": "中",
+    "coverageMode": "all",
+    "recognitionPoints": [
+      {
+        "name": "人的因素",
+        "description": "结合机组配置、人员资质、特殊旅客等人员信息识别风险。"
+      },
+      {
+        "name": "航空器因素",
+        "description": "结合机型、电子故障记录或设备状态等航空器信息识别风险。"
+      },
+      {
+        "name": "环境因素",
+        "description": "结合天气预警、延误预警、远机位等环境信息识别风险。"
+      },
+      {
+        "name": "管理因素",
+        "description": "结合一刻登机、快速过站、军民合用机场等运行管理信息识别风险。"
+      },
+      {
+        "name": "重点风险判断",
+        "description": "明确本航班突出的安全重点风险，并说明后续将进行工作布置或HPT分析。"
+      }
+    ],
+    "recognitionPrompt": "按照“人、机、环、管”维度识别航班信息和风险。允许使用本航班实际信息，不要求复述样例；具体风险名称可变化，但应体现基于航班实际信息作出重点风险判断。",
+    "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+    "schemaVersion": "sop-v3",
+    "enabled": true
+  },
+  {
+    "id": "sop-base-08",
+    "name": "号位职责与应急处置抽查",
+    "sopStage": "号位职责",
+    "itemCategory": "号位职责",
+    "ruleType": "base",
+    "slot": "强制必讲",
+    "riskLevel": "高",
+    "coverageMode": "all",
+    "recognitionPoints": [
+      {
+        "name": "岗位职责抽查",
+        "description": "从应急撤离区域划分、撤离携带物品等岗位职责中抽查提问。"
+      },
+      {
+        "name": "应急处置抽查",
+        "description": "从设备位置、检查标准、使用方法、撤离口令等应急处置中抽查提问。"
+      },
+      {
+        "name": "抽查对象与人数",
+        "description": "两类问题分别提问，抽查对象覆盖相应岗位或区域。"
+      },
+      {
+        "name": "现场督导帮扶",
+        "description": "对未掌握知识点的组员进行现场督导帮扶。"
+      }
+    ],
+    "recognitionPrompt": "重点识别乘务长是否实际提出岗位职责和应急处置问题，两类问题不能互相替代。问题内容可使用话术外的同类有效题目，不要求与样例完全一致。",
+    "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+    "schemaVersion": "sop-v3",
+    "enabled": true
+  },
+  {
+    "id": "sop-base-09",
+    "name": "舱门风险防控",
+    "sopStage": "安全必讲",
+    "itemCategory": "风险雷达",
+    "ruleType": "base",
+    "slot": "强制必讲",
+    "riskLevel": "高",
+    "coverageMode": "all",
+    "recognitionPoints": [
+      {
+        "name": "舱门责任确认",
+        "description": "确认机型舱门操作卡、各舱门操作和检查责任，以及适用的应急出口或复核责任。"
+      },
+      {
+        "name": "威胁与差错识别",
+        "description": "结合本航班情况、风险案例或危险感知内容识别舱门操作威胁与差错。"
+      },
+      {
+        "name": "TEM防控措施",
+        "description": "提出双人制、检查单、排除干扰、二次开门等针对性防控措施。"
+      },
+      {
+        "name": "补充与确认",
+        "description": "补充本班落实要求并确认组员清楚。"
+      }
+    ],
+    "recognitionPrompt": "识别是否围绕舱门风险完成责任确认、威胁差错分析和针对性措施布置。案例和措施示例不是固定答案，可根据本航班实际情况采用等效表达；仅说“注意舱门安全”不算覆盖。",
+    "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+    "schemaVersion": "sop-v3",
+    "enabled": true
+  },
+  {
+    "id": "sop-base-10",
+    "name": "颠簸风险防控",
+    "sopStage": "安全必讲",
+    "itemCategory": "风险雷达",
+    "ruleType": "base",
+    "slot": "强制必讲",
+    "riskLevel": "高",
+    "coverageMode": "all",
+    "recognitionPoints": [
+      {
+        "name": "颠簸信息与服务决策",
+        "description": "结合颠簸指数、EDR预报、可用服务时间、客座率和人员配置决定调整或维持服务流程。"
+      },
+      {
+        "name": "威胁与差错识别",
+        "description": "结合本航班旅客和运行情况识别颠簸威胁与差错。"
+      },
+      {
+        "name": "TEM防控措施",
+        "description": "提出旅客安全带、洗手间管控、巡舱、特殊旅客关注或就近就座等针对性措施。"
+      },
+      {
+        "name": "补充与确认",
+        "description": "补充本班落实要求并确认组员清楚。"
+      }
+    ],
+    "recognitionPrompt": "识别是否结合本航班颠簸信息作出服务决策，并完成威胁差错分析和措施布置。措施可根据实际航班变化，不要求逐项照读样例。",
+    "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+    "schemaVersion": "sop-v3",
+    "enabled": true
+  },
+  {
+    "id": "sop-base-11",
+    "name": "锂电池风险管控",
+    "sopStage": "安全必讲",
+    "itemCategory": "风险雷达",
+    "ruleType": "base",
+    "slot": "强制必讲",
+    "riskLevel": "高",
+    "coverageMode": "all",
+    "recognitionPoints": [
+      {
+        "name": "基础应急要求",
+        "description": "明确起火或冒烟时三人灭火小组、动态角色、向飞行机组报告和消防水准备等要求。"
+      },
+      {
+        "name": "威胁与差错识别",
+        "description": "结合机型、旅客设备或案例识别锂电池风险威胁与差错。"
+      },
+      {
+        "name": "TEM防控措施",
+        "description": "提出旅客提醒、设备掉落处置、监控、报告或其他针对性措施。"
+      },
+      {
+        "name": "补充与确认",
+        "description": "补充本班落实要求并确认组员清楚。"
+      }
+    ],
+    "recognitionPrompt": "识别是否围绕锂电池风险进行了实质性分析和管控布置。案例、设备类型和措施不是固定枚举，可使用本航班实际风险及等效措施；仅提到“注意锂电池”不算覆盖。",
+    "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+    "schemaVersion": "sop-v3",
+    "enabled": true
+  },
+  {
+    "id": "sop-base-12",
+    "name": "服务地图与近期高频投诉风险",
+    "sopStage": "服务必讲",
+    "itemCategory": "服务雷达",
+    "ruleType": "base",
+    "slot": "强制必讲",
+    "riskLevel": "中",
+    "coverageMode": "any",
+    "recognitionPoints": [
+      {
+        "name": "周服务风险提醒",
+        "description": "讲明本周或当期某项具体服务风险，例如航延合规、残疾旅客服务、无陪儿童、宠物进客舱、呼叫铃响应等。"
+      },
+      {
+        "name": "高频投诉或问题提醒",
+        "description": "讲明近期高频投诉、服务问题或具体案例。"
+      },
+      {
+        "name": "服务威胁与差错",
+        "description": "结合本航班情况说明该服务风险可能造成的威胁或差错。"
+      },
+      {
+        "name": "服务防控措施",
+        "description": "提出与该风险对应的服务预案、分工或防控措施。"
+      }
+    ],
+    "recognitionPrompt": "判断是否讲到了当期具体服务风险提醒。话术中的航延合规、残疾旅客、无陪儿童、宠物进客舱等仅为示例，不是封闭枚举；如乘务长说“呼叫铃响应问题最近频发，大家要注意”等其他明确、具体的服务风险，也应识别为命中“周服务风险提醒”。仅说“提升服务质量”不算具体风险提醒。",
+    "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+    "schemaVersion": "sop-v3",
+    "enabled": true
+  },
+  {
+    "id": "sop-base-13",
+    "name": "目标关门时间与特情报告",
+    "sopStage": "运行必讲",
+    "itemCategory": "风险雷达",
+    "ruleType": "base",
+    "slot": "强制必讲",
+    "riskLevel": "中",
+    "coverageMode": "all",
+    "recognitionPoints": [
+      {
+        "name": "目标关门时间",
+        "description": "明确本次航班的目标关门时间。"
+      },
+      {
+        "name": "特情报告",
+        "description": "要求发现可能影响关门时间或正在处置的特殊情况时及时报告。"
+      },
+      {
+        "name": "联动配合",
+        "description": "要求加强联动配合，共同保障按时关门。"
+      }
+    ],
+    "recognitionPrompt": "识别是否明确目标关门时间，并布置影响关门的特情报告和联动要求。允许口语化表达，未说出具体时间但明确引用系统目标关门时间可视为时间已确认。",
+    "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+    "schemaVersion": "sop-v3",
+    "enabled": true
+  }
+]

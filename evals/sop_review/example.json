@@ -1,0 +1,7 @@
+{
+  "meeting_id": "synthetic-demo",
+  "rules": [{"id":"demo-check","name":"签到及异常报告","ruleType":"base","enabled":true,"coverageMode":"all","recognitionPoints":[{"name":"签到","description":"确认签到已完成"},{"name":"报告","description":"说明异常需报告"}]}],
+  "main": [{"phase":"main","seq":1,"segment_id":"m01","start_ms":0,"end_ms":2500,"text":"本组签到已完成。"}],
+  "supplement": [{"phase":"supplement","seq":1,"segment_id":"s01","start_ms":0,"end_ms":3000,"text":"出现异常请报告乘务长。"}],
+  "expected": {"main_result":["demo-check"],"supplement_update":[],"final_audit":[]}
+}

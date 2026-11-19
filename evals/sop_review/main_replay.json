@@ -1,0 +1,14 @@
+{
+  "rules": [
+    {"id":"attendance","name":"签到与报告","ruleType":"base","enabled":true,"coverageMode":"all","recognitionPoints":[{"name":"签到","description":"确认签到已完成"},{"name":"报告","description":"说明异常时报告"}]},
+    {"id":"equipment","name":"装具确认","ruleType":"base","enabled":true,"coverageMode":"any","recognitionPoints":[{"name":"装具检查","description":"明确检查飞行装具"}]}
+  ],
+  "segments": [
+    {"phase":"main","segment_id":"m1","seq":1,"start_ms":12000,"end_ms":16000,"text":"这次航班签到已完成。"},
+    {"phase":"main","segment_id":"m2","seq":2,"start_ms":410000,"end_ms":415000,"text":"我们再核对一下准备情况。"},
+    {"phase":"main","segment_id":"m3","seq":3,"start_ms":810000,"end_ms":816000,"text":"如果发现异常，请及时报告。"},
+    {"phase":"main","segment_id":"m4","seq":4,"start_ms":1140000,"end_ms":1145000,"text":"大家还有需要补充的吗？"}
+  ],
+  "meeting_end_ms": 1200000,
+  "expected_omissions": ["equipment"]
+}

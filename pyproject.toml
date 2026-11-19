@@ -1,0 +1,19 @@
+[project]
+name = "nanhang-preflight-ai"
+version = "0.1.0"
+requires-python = ">=3.11,<3.15"
+dependencies = ["fastapi>=0.115,<1", "pydantic-settings>=2.5,<3", "uvicorn>=0.30,<1", "sqlalchemy>=2.0,<3", "psycopg[binary]>=3.2,<4", "httpx>=0.27,<1"]
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/preflight_ai"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
