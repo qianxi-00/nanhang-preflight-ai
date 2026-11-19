@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.db*
+~$*
+recordings/
+transcripts/
+runtime/
+*.wav
+*.mp3
+*.m4a
