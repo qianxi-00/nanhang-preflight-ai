@@ -1,6 +1,6 @@
 # 静态 SOP 覆盖率批量评测（43 场）
 
-日期：2026-11-23。状态：离线实现与测试完成，真实模型与 43 场转写尚未运行。
+日期：2026-11-23。状态：离线实现与测试完成；已在 `音频/0919-剪辑版（按会议）/1` 的真实转写和真实模型上跑通全流程；43 场转写尚未齐。
 
 ## 目标与边界
 
@@ -11,7 +11,7 @@
 
 ## 判定流程
 
-每场会议最多 28–29 次模型调用，5 路并发：
+每场会议最多 28–29 次模型调用；并发按模型能力设置（`--concurrency` 或 `SOP_COVERAGE_CONCURRENCY`），不设固定上限。
 
 | 阶段 | 次数 | 作用 |
 | --- | --- | --- |
@@ -49,29 +49,37 @@
 
 ## 运行方式
 
+- 转写来源：`音频/{0910,0911,0917,0919}-剪辑版（按会议）/<场次>/transcript.txt`。每场目录还含同场 MP3、`asr_result.json`、`task.json`；`transcript.txt` 头部是元数据，正文分“转写全文”和“分句”两段，分句行形如 `[00:00:09.24-00:00:10.10] Speaker0: 文本`。
+- 场次 ID：通用文件名（`transcript.txt` 等）用父目录名；`0919/1` → `0919-1`，`0910-1` 保持原名。不同批次目录重复出现同名场次时，运行前直接报错。
+- 头部“分句数量”与解析出的段数不一致时拒绝该文件，避免截断转写被当成完整会议。
+
 ```bash
 # 1. 离线校验 SOP、hints、术语表
 uv run python -m tools.sop_coverage.cli validate-sop
 
 # 2. 打印某场某规则的完整提示词（不调用模型）
 uv run python -m tools.sop_coverage.cli preview \
-  --transcript transcripts/9-19_13m55s-36m35s.txt --stage a --rule sop-base-02
+  --transcript "音频/0919-剪辑版（按会议）/1/transcript.txt" --stage a --rule sop-base-02
 
-# 3. 在仓库根 .env 配置 MODEL_BASE_URL / MODEL_NAME / MODEL_API_KEY 后先小批试跑
+# 3. 先跑一场真实会议
 uv run python -m tools.sop_coverage.cli run \
-  --transcripts transcripts --out runtime/sop_coverage/20261123_pilot --limit 2
+  --transcripts "音频/0919-剪辑版（按会议）/1" --out runtime/sop_coverage/pilot --limit 1
 
-# 4. 与 9-19 人工结论对照
-uv run python -m tools.sop_coverage.cli compare \
-  --run runtime/sop_coverage/20261123_pilot
+# 4. 与 9-19 人工结论对照（仅适用于同一段切分转写，0919 批次剪辑不含该切分）
+uv run python -m tools.sop_coverage.cli compare --run runtime/sop_coverage/pilot
 
-# 5. 全量 43 场
+# 5. 全量：默认递归扫描仓库下 `音频/`；跳过 5 场稀疏会议
 uv run python -m tools.sop_coverage.cli run \
-  --transcripts transcripts --out runtime/sop_coverage/20261123_full
+  --out runtime/sop_coverage/full_20261123 \
+  --exclude "0919-4,0919-6,0919-37" \
+  --exclude "0919-27（疑似无）,0919-29（疑似无）" \
+  --concurrency 100
 ```
 
 - 断点续跑按 (stage, system prompt, payload, model) 指纹缓存；同输入重跑不再调用模型。
 - 单规则失败不影响整场：失败规则标 `judge_failed` 并进入“异常”表，其余规则照常合并。
+- 每场结果同时写回该场转写目录：`sop_coverage.json`（完整判定）与 `sop_coverage.md`（规则/要点/证据），聚合报告仍放在 `--out` 目录；用 `--no-meeting-artifacts` 关闭。
+- 5 场内容稀疏的会议（0919/4、0919/6、0919/27（疑似无）、0919/29（疑似无）、0919/37）用 `--exclude` 跳过，不纳入分母。
 
 ## 验证记录
 

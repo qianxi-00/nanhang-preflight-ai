@@ -22,6 +22,7 @@ DEFAULT_SOP = ROOT / "docs" / "静态SOP.json"
 DEFAULT_HINTS = ROOT / "tools" / "sop_coverage" / "hints.json"
 DEFAULT_GLOSSARY = ROOT / "tools" / "sop_coverage" / "glossary.json"
 DEFAULT_MANUAL = ROOT / "tools" / "sop_coverage" / "fixtures" / "9-19_manual.json"
+AUDIO_DIR = ROOT / "音频"
 
 
 def _now() -> str:
@@ -163,18 +164,24 @@ def cmd_run(args: argparse.Namespace) -> int:
         cfg = replace(cfg, concurrency=max(1, args.concurrency))
     rules, hints, glossary = _load_context(args)
 
-    files = discover_transcripts(Path(args.transcripts))
+    targets = [Path(item) for item in args.transcripts] if args.transcripts else []
+    if not targets:
+        if not AUDIO_DIR.exists():
+            raise ValueError("未指定 --transcripts，且默认目录不存在：音频")
+        targets = [AUDIO_DIR]
+    files = discover_transcripts(targets)
     if args.limit:
         files = files[: args.limit]
     transcripts = []
     load_failures: list[dict[str, Any]] = []
+    seen_ids: dict[str, Path] = {}
     for path in files:
         try:
-            transcripts.append(load_transcript(path))
+            transcript = load_transcript(path)
         except TranscriptError as exc:
             load_failures.append(
                 {
-                    "meeting_id": path.stem,
+                    "meeting_id": path.parent.name or path.name,
                     "stage": "load",
                     "rule_id": "",
                     "error": str(exc),
@@ -182,10 +189,30 @@ def cmd_run(args: argparse.Namespace) -> int:
                 }
             )
             print(f"跳过无法解析的转写：{path}（{exc}）")
+            continue
+        previous = seen_ids.get(transcript.meeting_id)
+        if previous is not None:
+            raise ValueError(
+                f"会议 ID 重复：{transcript.meeting_id}（{previous} 与 {path}）"
+            )
+        seen_ids[transcript.meeting_id] = path
+        transcripts.append(transcript)
+    exclude: set[str] = set()
+    for item in args.exclude:
+        exclude.update(part.strip() for part in item.split(",") if part.strip())
+    if exclude:
+        skipped = [item.meeting_id for item in transcripts if item.meeting_id in exclude]
+        missing = exclude - set(skipped)
+        print(f"按 --exclude 跳过 {len(skipped)} 场：{skipped}")
+        if missing:
+            print(f"警告：--exclude 中的场次未找到：{sorted(missing)}")
+        transcripts = [item for item in transcripts if item.meeting_id not in exclude]
     if not transcripts:
         raise ValueError("没有可用的转写")
 
-    out_dir = Path(args.out)
+    out_dir = Path(args.out) if args.out else (
+        ROOT / "runtime" / "sop_coverage" / datetime.now().strftime("%Y%m%d_%H%M%S")
+    )
     paths = RunPaths(root=out_dir)
     paths.ensure()
     client = HttpChatClient(cfg)
@@ -206,6 +233,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             json.dumps(run, ensure_ascii=False, indent=2), encoding="utf-8"
         )
     report_path, summary_path = report.write_report(run, paths.root)
+    if not args.no_meeting_artifacts:
+        report.write_meeting_artifacts(run)
     metrics = merge.compute_metrics(run["meetings"], rules)
     print(
         f"\n完成：{metrics['meetings']} 场；"
@@ -226,6 +255,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         raise ValueError(f"run.json 不存在：{run_path}")
     run = json.loads(run_path.read_text(encoding="utf-8"))
     report_path, summary_path = report.write_report(run, run_dir)
+    if not args.no_meeting_artifacts:
+        report.write_meeting_artifacts(run)
     print(f"报告：{report_path}")
     print(f"摘要：{summary_path}")
     return 0
@@ -303,19 +334,33 @@ def build_parser() -> argparse.ArgumentParser:
     preview.set_defaults(func=cmd_preview)
 
     run = sub.add_parser("run", help="批量运行")
-    run.add_argument("--transcripts", required=True, help="转写文件或目录")
-    run.add_argument("--out", required=True, help="产物目录")
+    run.add_argument(
+        "--transcripts",
+        nargs="+",
+        default=None,
+        help="转写文件或目录，可多个；默认递归扫描仓库下的 音频 目录",
+    )
+    run.add_argument("--out", default="", help="产物目录，默认 runtime/sop_coverage/<时间戳>")
     run.add_argument("--sop", default=str(DEFAULT_SOP))
     run.add_argument("--hints", default=str(DEFAULT_HINTS))
     run.add_argument("--glossary", default=str(DEFAULT_GLOSSARY))
     run.add_argument("--concurrency", type=int, default=0)
     run.add_argument("--limit", type=int, default=0)
+    run.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="ID[,ID]",
+        help="跳过指定场次（可重复，逗号分隔）",
+    )
+    run.add_argument("--no-meeting-artifacts", action="store_true")
     run.add_argument("--no-json-mode", action="store_true")
     run.add_argument("--no-resume", action="store_true")
     run.set_defaults(func=cmd_run)
 
     rebuild = sub.add_parser("report", help="从 run.json 重新生成报告")
     rebuild.add_argument("--run", required=True)
+    rebuild.add_argument("--no-meeting-artifacts", action="store_true")
     rebuild.set_defaults(func=cmd_report)
 
     compare = sub.add_parser("compare", help="与手工结论对照")

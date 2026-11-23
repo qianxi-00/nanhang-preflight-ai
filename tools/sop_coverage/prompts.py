@@ -106,7 +106,9 @@ SYSTEM_D = """你是终裁员。下面这条规则的部分要点存在分歧：
 4. 两种解读都成立时，按“未覆盖”处理，并说明歧义。
 5. 不适用必须有明确原文依据。
 
-输出与初审相同的 JSON，只包含分歧要点；points 的 name 必须与输入一致。"""
+输出：
+{"results":[{"rule_id":"...","points":[{"name":"...","hit":false,"not_applicable":false,"reason":"...","confidence":0.8,"evidence":[{"seq":1,"quote":"..."}]}]}]}
+只包含分歧要点，points 的 name 必须与输入一致。只输出 JSON。"""
 
 
 STAGE_SYSTEMS = {

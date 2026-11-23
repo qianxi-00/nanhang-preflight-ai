@@ -39,7 +39,7 @@ class ModelConfig:
     api_key: str = ""
     timeout_seconds: float = 120.0
     concurrency: int = 5
-    max_tokens: int = 4096
+    max_tokens: int = 16384
     json_mode: bool = True
 
     @classmethod
@@ -60,9 +60,9 @@ class ModelConfig:
         except ValueError:
             concurrency = 5
         try:
-            max_tokens = int(os.getenv("SOP_COVERAGE_MAX_TOKENS", "4096") or 4096)
+            max_tokens = int(os.getenv("SOP_COVERAGE_MAX_TOKENS", "16384") or 16384)
         except ValueError:
-            max_tokens = 4096
+            max_tokens = 16384
         return cls(
             base_url=base_url,
             model=model,

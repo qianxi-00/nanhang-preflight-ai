@@ -330,6 +330,46 @@ def validate_stage0_result(
     return {"asr_quality": quality, "notes": notes[:60]}
 
 
+def normalize_result_blocks(raw: Any) -> list[dict[str, Any]]:
+    """把模型常见的几种结果形态归一成 [{rule_id, points}]。
+
+    兼容：
+    - {"results": [...]}
+    - {"rule_id": ..., "points": [...]}
+    - {"<rule_id>": {"points": [...]}} / {"<rule_id>": [...]}
+    - 上述形态组成的数组
+
+    无法识别的形态原样保留，由各阶段校验给出明确错误。
+    """
+    if isinstance(raw, dict):
+        if isinstance(raw.get("results"), list):
+            return normalize_result_blocks(raw["results"])
+        if isinstance(raw.get("points"), list):
+            return [raw]
+        blocks: list[dict[str, Any]] = []
+        for key, value in raw.items():
+            if key in {"results", "points", "rule_id"}:
+                continue
+            if isinstance(value, list):
+                blocks.append({"rule_id": key, "points": value})
+            elif isinstance(value, dict) and isinstance(value.get("points"), list):
+                blocks.append(
+                    {"rule_id": value.get("rule_id", key), "points": value["points"]}
+                )
+        return blocks or [raw]
+    if not isinstance(raw, list):
+        return []
+    blocks = []
+    for block in raw:
+        if isinstance(block, dict) and isinstance(block.get("points"), list):
+            blocks.append(block)
+        elif isinstance(block, dict):
+            blocks.extend(normalize_result_blocks(block))
+        else:
+            blocks.append(block)
+    return blocks
+
+
 def validate_c_result(
     data: dict[str, Any],
     expected: list[tuple[str, str]],
@@ -338,7 +378,7 @@ def validate_c_result(
     texts = segment_text_map(segments)
     expected_set = set(expected)
     found: dict[tuple[str, str], dict[str, Any]] = {}
-    raw_results = data.get("results")
+    raw_results = normalize_result_blocks(data)
     if not isinstance(raw_results, list):
         raise ValidationError("results 必须是数组")
     for block in raw_results:
@@ -396,7 +436,7 @@ def validate_d_result(
     texts = segment_text_map(segments)
     expected_set = set(expected)
     found: dict[tuple[str, str], dict[str, Any]] = {}
-    raw_results = data.get("results")
+    raw_results = normalize_result_blocks(data)
     if not isinstance(raw_results, list):
         raise ValidationError("results 必须是数组")
     for block in raw_results:
@@ -449,6 +489,7 @@ class Judge:
         system: str,
         payload: dict[str, Any],
         validator: Callable[[dict[str, Any]], Any],
+        max_tokens: int | None = None,
     ) -> CallOutcome:
         prompt_hash = prompts.fingerprint(stage, system, payload, self.cfg.model)
         cache_path = self.cache_dir / f"{prompt_hash}.json" if self.cache_dir else None
@@ -470,11 +511,17 @@ class Judge:
         last_error = ""
         last_raw = ""
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            completion = self.client.complete(
-                messages,
-                json_mode=self.cfg.json_mode,
-                max_tokens=self.cfg.max_tokens,
-            )
+            try:
+                completion = self.client.complete(
+                    messages,
+                    json_mode=self.cfg.json_mode,
+                    max_tokens=max_tokens or self.cfg.max_tokens,
+                )
+            except ChatError as exc:
+                last_error = str(exc)
+                if attempt < MAX_ATTEMPTS:
+                    time.sleep(2)
+                continue
             for key in usage:
                 usage[key] += int(completion.usage.get(key, 0) or 0)
             last_raw = completion.text
@@ -534,6 +581,7 @@ class Judge:
             prompts.SYSTEM_STAGE0,
             payload,
             lambda data: validate_stage0_result(data, segments),
+            max_tokens=max(self.cfg.max_tokens, 32768),
         )
 
     def judge_rule(

@@ -428,6 +428,7 @@ class Pipeline:
                     "path": str(transcript.path),
                     "sha256": transcript.sha256,
                     "segment_count": len(transcript.segments),
+                    "meta": dict(transcript.meta),
                     "asr_quality": self.stage0[transcript.meeting_id].get("asr_quality", "unknown"),
                     "asr_notes_count": len(self.stage0[transcript.meeting_id].get("notes", [])),
                 }

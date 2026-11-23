@@ -198,3 +198,27 @@ def test_d_result_valid_and_missing() -> None:
 
     with pytest.raises(ValidationError, match="漏掉"):
         validate_d_result({"results": []}, expected, SEGMENTS)
+
+
+def test_result_blocks_accept_nested_rule_shapes() -> None:
+    name = RULE.points[2].name
+    expected = [(RULE.id, name)]
+    nested_dict = {"results": [{RULE.id: {"points": [point(name)]}}]}
+    nested_list = {"results": [{RULE.id: [point(name)]}]}
+    for data in (nested_dict, nested_list):
+        result = validate_d_result(data, expected, SEGMENTS)
+        assert result[0]["rule_id"] == RULE.id
+        assert result[0]["name"] == name
+
+
+def test_result_blocks_accept_unwrapped_rule_mappings() -> None:
+    name = RULE.points[2].name
+    expected = [(RULE.id, name)]
+    shapes = [
+        {"results": [{"rule_id": RULE.id, "points": [point(name)]}]},
+        {RULE.id: {"points": [point(name)]}},
+        {"rule_id": RULE.id, "points": [point(name)]},
+    ]
+    for data in shapes:
+        result = validate_d_result(data, expected, SEGMENTS)
+        assert result[0]["name"] == name

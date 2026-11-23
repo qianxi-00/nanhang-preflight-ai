@@ -490,3 +490,82 @@ def _summary_markdown(run: dict[str, Any], metrics: dict[str, Any]) -> str:
             lines.append(f"- 其余 {len(failures) - 20} 条见 report.xlsx 的“异常”。")
     lines.append("")
     return "\n".join(lines)
+
+
+def _meeting_markdown(
+    run: dict[str, Any],
+    meeting: dict[str, Any],
+    rule_names: dict[str, str],
+) -> str:
+    meta = meeting.get("meta") or {}
+    lines = [
+        f"# 静态 SOP 覆盖率 — {meeting.get('meeting_id', '')}",
+        "",
+        f"- 模型：`{(run.get('model') or {}).get('model', '')}`",
+        f"- 转写：`{meeting.get('path', '')}`",
+        f"- 分句：{meeting.get('segment_count', 0)} 段；音频时长：{meta.get('音频时长', '?')}",
+        f"- ASR 质量：{meeting.get('asr_quality', 'unknown')}；术语疑点：{meeting.get('asr_notes_count', 0)} 条",
+        f"- 生成时间：{run.get('finished_at', '')}",
+        "",
+        "| 规则 | 状态 | 命中/适用要点 |",
+        "| --- | --- | --- |",
+    ]
+    for rule in meeting.get("rules", []):
+        points = rule.get("points", [])
+        applicable = [point for point in points if not point.get("not_applicable")]
+        hits = [point for point in applicable if point.get("hit")]
+        lines.append(
+            f"| {rule.get('rule_id', '')} {rule_names.get(rule.get('rule_id', ''), '')} "
+            f"| {RULE_LABEL.get(rule.get('status', ''), rule.get('status', ''))} "
+            f"| {len(hits)}/{len(applicable)} |"
+        )
+    lines.append("")
+    for rule in meeting.get("rules", []):
+        rule_id = rule.get("rule_id", "")
+        lines.append(f"## {rule_id} {rule_names.get(rule_id, '')} — {RULE_LABEL.get(rule.get('status', ''), rule.get('status', ''))}")
+        if not rule.get("applicable", True) and rule.get("not_applicable_reason"):
+            lines.append("")
+            lines.append(f"不适用依据：{rule['not_applicable_reason']}")
+        for point in rule.get("points", []):
+            mark = POINT_LABEL.get(point_status(point), point_status(point))
+            lines.append(f"- **{mark}** {point.get('name', '')}：{point.get('reason', '')}")
+            for evidence in point.get("evidence", []):
+                lines.append(f"  - seq={evidence.get('seq')}「{evidence.get('quote', '')}」")
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def write_meeting_artifacts(
+    run: dict[str, Any],
+    log: Callable[[str], None] = print,
+) -> list[Path]:
+    """把每场会议的判定结果写回该场转写所在的会议目录。"""
+    import json
+
+    rule_names = {
+        str(rule.get("id", "")): str(rule.get("name", ""))
+        for rule in run.get("rules", [])
+    }
+    written: list[Path] = []
+    for meeting in run.get("meetings", []):
+        source = meeting.get("path")
+        if not source:
+            continue
+        target = Path(source).parent
+        payload = {
+            "meeting_id": meeting.get("meeting_id", ""),
+            "model": run.get("model"),
+            "generated_at": run.get("finished_at", ""),
+            "result": meeting,
+        }
+        (target / "sop_coverage.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        (target / "sop_coverage.md").write_text(
+            _meeting_markdown(run, meeting, rule_names),
+            encoding="utf-8",
+        )
+        written.append(target / "sop_coverage.md")
+    log(f"已写入 {len(written)} 场会议目录的 sop_coverage.json / .md")
+    return written

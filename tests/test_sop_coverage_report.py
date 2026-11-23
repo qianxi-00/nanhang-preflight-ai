@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -116,3 +117,22 @@ def test_report_handles_failed_rule(tmp_path) -> None:
     text = summary.read_text(encoding="utf-8")
     assert "失败" in text
     assert "模拟失败" in text
+
+
+def test_write_meeting_artifacts_beside_transcript(tmp_path) -> None:
+    run = build_run()
+    meeting_dir = tmp_path / "0919-1"
+    meeting_dir.mkdir()
+    (meeting_dir / "transcript.txt").write_text("占位", encoding="utf-8")
+    run["meetings"][0]["path"] = str(meeting_dir / "transcript.txt")
+
+    written = report.write_meeting_artifacts(run, log=lambda message: None)
+
+    assert len(written) == 1
+    md = (meeting_dir / "sop_coverage.md").read_text(encoding="utf-8")
+    assert "静态 SOP 覆盖率" in md
+    assert "sop-base-01" in md
+    assert "命中" in md
+    payload = json.loads((meeting_dir / "sop_coverage.json").read_text(encoding="utf-8"))
+    assert payload["meeting_id"] == "m1"
+    assert payload["result"]["path"] == str(meeting_dir / "transcript.txt")
