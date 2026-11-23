@@ -1,0 +1,91 @@
+{
+  "meeting_id": "9-19_13m55s-36m35s",
+  "source": "evals/9-19_13m55s-36m35s/transcript.txt",
+  "note": "人工逐段核对结论，用于对照模型输出；na 表示条件不适用或该点无触发对象",
+  "rules": {
+    "sop-base-01": "covered",
+    "sop-base-02": "uncovered",
+    "sop-base-03": "uncovered",
+    "sop-base-04": "uncovered",
+    "sop-base-05": "uncovered",
+    "sop-base-06": "not_applicable",
+    "sop-base-07": "uncovered",
+    "sop-base-08": "covered",
+    "sop-base-09": "covered",
+    "sop-base-10": "covered",
+    "sop-base-11": "covered",
+    "sop-base-12": "covered",
+    "sop-base-13": "uncovered"
+  },
+  "points": {
+    "sop-base-01": {
+      "职业形象检查": "hit",
+      "飞行装具检查": "hit"
+    },
+    "sop-base-02": {
+      "预先准备确认": "hit",
+      "酒测确认": "hit",
+      "异常处置": "miss"
+    },
+    "sop-base-03": {
+      "证照和手册": "hit",
+      "登机牌和任务资料": "hit",
+      "移动终端和飞行物品": "miss"
+    },
+    "sop-base-04": {
+      "个人准备": "miss",
+      "资料箱责任": "miss",
+      "资料箱检查": "miss"
+    },
+    "sop-base-05": {
+      "健康状态询问": "hit",
+      "异常报告": "miss"
+    },
+    "sop-base-06": {
+      "党员身份确认": "na",
+      "作用要求": "na"
+    },
+    "sop-base-07": {
+      "人的因素": "hit",
+      "航空器因素": "hit",
+      "环境因素": "hit",
+      "管理因素": "miss",
+      "重点风险判断": "miss"
+    },
+    "sop-base-08": {
+      "岗位职责抽查": "hit",
+      "应急处置抽查": "hit",
+      "抽查对象与人数": "hit",
+      "现场督导帮扶": "na"
+    },
+    "sop-base-09": {
+      "舱门责任确认": "hit",
+      "威胁与差错识别": "hit",
+      "TEM防控措施": "hit",
+      "补充与确认": "hit"
+    },
+    "sop-base-10": {
+      "颠簸信息与服务决策": "hit",
+      "威胁与差错识别": "hit",
+      "TEM防控措施": "hit",
+      "补充与确认": "hit"
+    },
+    "sop-base-11": {
+      "基础应急要求": "hit",
+      "威胁与差错识别": "hit",
+      "TEM防控措施": "hit",
+      "补充与确认": "hit"
+    },
+    "sop-base-12": {
+      "周服务风险提醒": "hit",
+      "高频投诉或问题提醒": "hit",
+      "服务威胁与差错": "hit",
+      "服务防控措施": "hit"
+    },
+    "sop-base-13": {
+      "目标关门时间": "hit",
+      "特情报告": "hit",
+      "联动配合": "miss"
+    }
+  }
+}
