@@ -7,7 +7,7 @@
     "ruleType": "base",
     "slot": "强制必讲",
     "riskLevel": "中",
-    "coverageMode": "all",
+    "coverageMode": "any",
     "recognitionPoints": [
       {
         "name": "职业形象检查",
@@ -31,7 +31,7 @@
     "ruleType": "base",
     "slot": "强制必讲",
     "riskLevel": "中",
-    "coverageMode": "all",
+    "coverageMode": "any",
     "recognitionPoints": [
       {
         "name": "预先准备确认",
@@ -59,7 +59,7 @@
     "ruleType": "base",
     "slot": "强制必讲",
     "riskLevel": "中",
-    "coverageMode": "all",
+    "coverageMode": "any",
     "recognitionPoints": [
       {
         "name": "证照和手册",
@@ -87,7 +87,7 @@
     "ruleType": "base",
     "slot": "强制必讲",
     "riskLevel": "中",
-    "coverageMode": "all",
+    "coverageMode": "any",
     "recognitionPoints": [
       {
         "name": "个人准备",
@@ -115,7 +115,7 @@
     "ruleType": "base",
     "slot": "强制必讲",
     "riskLevel": "中",
-    "coverageMode": "all",
+    "coverageMode": "any",
     "recognitionPoints": [
       {
         "name": "健康状态询问",
@@ -139,7 +139,7 @@
     "ruleType": "base",
     "slot": "条件必讲",
     "riskLevel": "低",
-    "coverageMode": "all",
+    "coverageMode": "any",
     "recognitionPoints": [
       {
         "name": "党员身份确认",
@@ -163,7 +163,7 @@
     "ruleType": "base",
     "slot": "强制必讲",
     "riskLevel": "中",
-    "coverageMode": "all",
+    "coverageMode": "any",
     "recognitionPoints": [
       {
         "name": "人的因素",
@@ -199,7 +199,7 @@
     "ruleType": "base",
     "slot": "强制必讲",
     "riskLevel": "高",
-    "coverageMode": "all",
+    "coverageMode": "any",
     "recognitionPoints": [
       {
         "name": "岗位职责抽查",
@@ -231,7 +231,7 @@
     "ruleType": "base",
     "slot": "强制必讲",
     "riskLevel": "高",
-    "coverageMode": "all",
+    "coverageMode": "any",
     "recognitionPoints": [
       {
         "name": "舱门责任确认",
@@ -263,7 +263,7 @@
     "ruleType": "base",
     "slot": "强制必讲",
     "riskLevel": "高",
-    "coverageMode": "all",
+    "coverageMode": "any",
     "recognitionPoints": [
       {
         "name": "颠簸信息与服务决策",
@@ -295,7 +295,7 @@
     "ruleType": "base",
     "slot": "强制必讲",
     "riskLevel": "高",
-    "coverageMode": "all",
+    "coverageMode": "any",
     "recognitionPoints": [
       {
         "name": "基础应急要求",
@@ -359,7 +359,7 @@
     "ruleType": "base",
     "slot": "强制必讲",
     "riskLevel": "中",
-    "coverageMode": "all",
+    "coverageMode": "any",
     "recognitionPoints": [
       {
         "name": "目标关门时间",

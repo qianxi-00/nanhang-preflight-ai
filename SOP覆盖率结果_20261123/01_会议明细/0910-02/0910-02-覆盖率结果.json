@@ -1,0 +1,1042 @@
+{
+  "meeting_id": "0910-2",
+  "model": {
+    "base_url": "http://127.0.0.1:3425/v1",
+    "model": "deepseek/deepseek-flash"
+  },
+  "generated_at": "2026-11-23T15:38:20+08:00",
+  "result": {
+    "meeting_id": "0910-2",
+    "rules": [
+      {
+        "rule_id": "sop-base-01",
+        "applicable": true,
+        "not_applicable_reason": "",
+        "na_disputed": false,
+        "points": [
+          {
+            "name": "职业形象检查",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "seq 4 原文连续、逐字引用，乘务长明确说“制服箱包我看……职业形象都是很好”，这是对组员仪容仪表作出的出勤确认，不是泛泛提醒；其中“大虾”按语义为“大家”，不影响语义成立。",
+            "confidence": 0.9,
+            "evidence": [
+              {
+                "seq": 4,
+                "quote": "然后嗯制服箱包我看大虾职业形象都是很好嘛。希望呢呃我们在呃航程中我们这个航班呃去程回程的这个整个期间，我们请大家保持好咱们自己的职业形象。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "飞行装具检查",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "seq 3 仅确认“手电都是OK的”，手电可算装具类，但未涉及手表等其他飞行装具；且全文没有对装具提出航班全程佩戴或保持的明确要求。seq 4 的“整个期间保持职业形象”只落在职业形象上，不能延伸到装具；按两种解读都成立时从严判未覆盖处理。",
+            "confidence": 0.72,
+            "evidence": [],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          }
+        ],
+        "status": "uncovered"
+      },
+      {
+        "rule_id": "sop-base-02",
+        "applicable": true,
+        "not_applicable_reason": "",
+        "na_disputed": false,
+        "points": [
+          {
+            "name": "预先准备确认",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "全文只要求核对资料、证件、登机牌和手电，并要求核对“该签的单据”（seq 3）。这里签的是单据，并不表示组员已完成签到或预先准备；seq 43 的“驻外打卡”属于驻外管理，也不属于航前签到或预先准备确认；seq 49 的“写作”按 ASR 注应理解为“协作”，不能算作签到覆盖。因此没有出现“组员已完成预先准备或签到”的确认语。",
+            "confidence": 0.9,
+            "evidence": [
+              {
+                "seq": 3,
+                "quote": "然后你现在要配合到我们的专职姐把我们该签的单据啊、该核对的不超都核对好，好吧？那么一下呢，把我们的资料证件都刚刚看过了啊。那么证件登记牌是自己的号码牌，对吧？"
+              },
+              {
+                "seq": 43,
+                "quote": "做好每一天的驻外打卡。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "酒测确认",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "我通读全文后，没有发现“酒测、测酒、酒精测试、酒测数”及其 ASR 变体（登录数、久测、酒策）；也没有任何涉及饮酒检测、酒精数值的语句。seq 4 到 seq 5 的“身心健康都OK了吗”“注意自己的身体的健康”是在提醒身体状况和驻外卫生，语境与酒测无关，不能当作酒测确认或酒测异常信息关注。",
+            "confidence": 0.96,
+            "evidence": [
+              {
+                "seq": 4,
+                "quote": "那么大家的身心健康都OK了吗？啊，请大家也是呃注意自己的身体的健康。"
+              },
+              {
+                "seq": 5,
+                "quote": "因为我们现在是住外，可能要休息一段时间。那我们在外面用餐啦，注意个人的卫生好不好？不要拉肚子。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "异常处置",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "没有说明签到或酒测未完成、异常时如何补测、复测、记录或报告。seq 5 的“如果需要协助的话，及时跟我跟机长讲”出现在健康与驻外照应的语境中；seq 46 的“及时报告给我让我来处理”出现在清舱和外来物品的语境中。两者都不属于签到或酒测异常的补测、记录或报告要求。",
+            "confidence": 0.92,
+            "evidence": [
+              {
+                "seq": 5,
+                "quote": "那么如果需要协助的话，及时跟我跟机长讲好不好？在整个驻外期间我们互相照应、互相帮忙。"
+              },
+              {
+                "seq": 46,
+                "quote": "如果大家上面清仓发现就说任何你不能确定它到底是不是飞机上的物品的话都放在原位不要动，然后及时报告给我让我来处理就可以了。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          }
+        ],
+        "status": "uncovered"
+      },
+      {
+        "rule_id": "sop-base-03",
+        "applicable": true,
+        "not_applicable_reason": "",
+        "na_disputed": false,
+        "points": [
+          {
+            "name": "证照和手册",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "全篇只有“资料、证件刚刚看过了”这类概括说法，以及“操作卡/操作证书卡”的携带提醒；没有出现对电子证照有效性的确认，也没有说明手册可以通过规定应用正常打开。操作卡不是手册，且“证件都看过了”属于审查提示中明确排除的泛泛说法。",
+            "confidence": 0.9,
+            "evidence": [],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "登机牌和任务资料",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "“登记牌”结合上下文应还原为登机牌，乘务长在协作会上对证件、登机牌逐项确认；随后问“资料箱是谁领的”“东西都齐全吗”，组员回答“齐全的”，这是对任务资料的检查确认；日本航班入境卡“有的”，按语义对适用资料做了确认。引文均为原文连续片段。",
+            "confidence": 0.72,
+            "evidence": [
+              {
+                "seq": 3,
+                "quote": "证件登记牌是自己的号码牌，对吧？"
+              },
+              {
+                "seq": 11,
+                "quote": "资料箱是谁领的呢？好，请问那个东西都齐全吗？嗯，齐全的谢谢。"
+              },
+              {
+                "seq": 11,
+                "quote": "日本航班可能会有入境卡。嗯有的。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "移动终端和飞行物品",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "“电子设备的电量要在80%以上”给出了可核查的明确标准，不是泛泛提醒；“我们的手电都是 OK 的”直接确认了手电的状态。矫正及备用眼镜没有单独提到，但移动终端电量与手电等主要飞行物品已覆盖，没有出现“只提物品名称、未确认状态”的排除情形。",
+            "confidence": 0.78,
+            "evidence": [
+              {
+                "seq": 6,
+                "quote": "乘务长电子设备的电量要在80%以上好吗啊 OK"
+              },
+              {
+                "seq": 3,
+                "quote": "然后我们的手电都是 OK 的"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          }
+        ],
+        "status": "uncovered"
+      },
+      {
+        "rule_id": "sop-base-04",
+        "applicable": true,
+        "not_applicable_reason": "",
+        "na_disputed": false,
+        "points": [
+          {
+            "name": "个人准备",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "该要点要求确认组员个人准备是否完成。原文先交代号位已分配、组员的资料证件此前已在协作会上给乘务长看过，会上再逐一确认登机牌号码牌、手电状态、随身操作卡，并询问“身心健康都OK了吗”，这应视为对组员个人准备完成情况的确认。原文中的“登记牌”只是“登机牌”的 ASR 近音错写，不影响语义。",
+            "confidence": 0.85,
+            "evidence": [
+              {
+                "seq": 3,
+                "quote": "那么一下呢，把我们的资料证件都刚刚看过了啊。那么证件登记牌是自己的号码牌，对吧？然后我们的手电都是 OK 的，对。"
+              },
+              {
+                "seq": 4,
+                "quote": "那么大家的身心健康都OK了吗？"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "资料箱责任",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "该要点要求明确资料箱负责人。乘务长直接发问“资料箱是谁领的呢”，是面向全组确认领取人即责任人，紧接着又确认箱内物品齐全并得到答复，体现责任归属已当场明确，不是只泛泛说明“资料箱带了”。不过转写中没有出现领取人姓名；从问答情境看，可以认为已明确。",
+            "confidence": 0.65,
+            "evidence": [
+              {
+                "seq": 11,
+                "quote": "那么我们今天的资料箱是谁领的呢？好，请问那个东西都齐全吗？嗯，齐全的谢谢。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "资料箱检查",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "该要点要求检查资料箱内的物品、单据及计数器等适用功能。原文就资料箱“那个东西都齐全吗”发问，并得到“齐全的”答复，属于对资料箱内容完整性的概括确认，可以涵盖物品、单据齐全；“计数器等适用功能正常”在全场转写中没有任何单独表述，本项只能算概括覆盖，不算完整细化确认。",
+            "confidence": 0.7,
+            "evidence": [
+              {
+                "seq": 11,
+                "quote": "请问那个东西都齐全吗？嗯，齐全的谢谢。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          }
+        ],
+        "status": "covered"
+      },
+      {
+        "rule_id": "sop-base-05",
+        "applicable": true,
+        "not_applicable_reason": "",
+        "na_disputed": false,
+        "points": [
+          {
+            "name": "健康状态询问",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "乘务长在航前协作中直接以问句确认“大家的身心健康都OK了吗”，是对组员身心健康状态的当场询问；结合后文“保持好职业形象、饱满精神状态飞行”，语境指向能否执行本次航班任务。该问句不是单纯的“注意身体”式泛泛提醒，故应认定已覆盖。",
+            "confidence": 0.95,
+            "evidence": [
+              {
+                "seq": 4,
+                "quote": "那么大家的身心健康都OK了吗？"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "异常报告",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "原文在身心健康话题后确有“需要协助及时跟我跟机长讲”，但上下文是驻外用餐卫生、互相照应，未明确身体或心理异常、或无法执行航班任务时的报备要求，也未明确签派或值班经理；两种解读均成立时按未覆盖处理。",
+            "confidence": 0.7,
+            "evidence": [
+              {
+                "seq": 5,
+                "quote": "那么如果需要协助的话，及时跟我跟机长讲好不好？"
+              }
+            ],
+            "stage": "d",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          }
+        ],
+        "status": "uncovered"
+      },
+      {
+        "rule_id": "sop-base-06",
+        "applicable": true,
+        "not_applicable_reason": "",
+        "na_disputed": false,
+        "points": [
+          {
+            "name": "党员身份确认",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "全文未检索到“党员”“党员同志”“亮身份”“亮相”或可近似还原的同音错写（挡员/党元）；会议中出现的“档杆”（行李架扶手）为飞机部件，与党员无关。全文没有任何组织党员亮身份的动作或表述。按口径，未明确说“本班无党员”时不判不适用，而判未覆盖。",
+            "confidence": 0.95,
+            "evidence": [],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "作用要求",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "未出现模范带头、表率、接受组员监督等针对党员的要求。第4—5段的“互相照应、互相帮忙”、第40段的“互相提醒”属一般协作提醒，不含党员身份前提，不能算作作用要求覆盖。",
+            "confidence": 0.95,
+            "evidence": [],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          }
+        ],
+        "status": "uncovered"
+      },
+      {
+        "rule_id": "sop-base-07",
+        "applicable": true,
+        "not_applicable_reason": "",
+        "na_disputed": false,
+        "points": [
+          {
+            "name": "人的因素",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "结合本班客座人数和1名26H轮椅旅客，提示服务监控、托运行李/陪同/服务属性沟通，属于基于特殊旅客和人员信息识别服务风险。",
+            "confidence": 0.82,
+            "evidence": [
+              {
+                "seq": 10,
+                "quote": "去程公务舱呢有7位了经济舱有145位，那么没有高端经济舱，那么后面的旅客压力状况应该啊没有那么厉害"
+              },
+              {
+                "seq": 15,
+                "quote": "还有1个轮椅的旅客坐在二十六排 H，它是1个阿轮，那么到时候服务的环节我会再提点一下"
+              },
+              {
+                "seq": 42,
+                "quote": "有没有1个轮椅旅客？到时候派乘务员过来去监控的时候，旅客他有没有托运行李、有没有陪同？那么他的服务属性怎么样？我们要跟旅客沟通好。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "航空器因素",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "提到本班32R机型、机龄0.57年、新飞机紧急设备/行李架差异并要求上机核查，属于航空器设备状态风险识别。",
+            "confidence": 0.95,
+            "evidence": [
+              {
+                "seq": 8,
+                "quote": "飞了零点五七年还好也不算是个老飞机所以上面的有些设备呀可能会比较新一点包括现在有一些新的紧急设备防风箱啊阻燃袋子还有那个防火手套可能位置呢都会不一样"
+              },
+              {
+                "seq": 9,
+                "quote": "这个飞机比较新嘛，那么可能它一些档杆、行李架不是咱们有凹槽吗？在颠簸发生的时候不是会扶好嘛？有些他没有，所以我们上去的时候看看啊这边是怎么样的。"
+              },
+              {
+                "seq": 20,
+                "quote": "本架今天执飞的是32R型的飞机，有4个灭火瓶分别位于左一门应急储物柜内有1个"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "环境因素",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "结合风险雷达运行/延误案例、本班EDR图绿色黄色区域及颠簸处置要求，识别延误与颠簸环境风险。",
+            "confidence": 0.9,
+            "evidence": [
+              {
+                "seq": 28,
+                "quote": "第1个案例是运行跟延误风险的"
+              },
+              {
+                "seq": 31,
+                "quote": "我看一下整个 E D R 图上面呢都是有一些绿色跟哎怎么看不清"
+              },
+              {
+                "seq": 34,
+                "quote": "颠簸发生的时候中度或以上颠簸你们都停止客舱服务"
+              },
+              {
+                "seq": 36,
+                "quote": "如果出现颠簸赶紧规劝一下旅客，在空座都可以坐好"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "管理因素",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "围绕本班登机/关门时间、廊桥、运行延误案例和地面人员离机时停止工作提醒，识别运行管理/关门风险。",
+            "confidence": 0.78,
+            "evidence": [
+              {
+                "seq": 7,
+                "quote": "乘务组登机的时间是3:20啊我们这个自己要知道。那么我们今天靠的地方呃是哪个停机位是不是廊桥？那么我们会牵扯到几点关门？"
+              },
+              {
+                "seq": 28,
+                "quote": "第1个案例是运行跟延误风险的"
+              },
+              {
+                "seq": 29,
+                "quote": "请大家马上停止自己的工作，看看周遭有没有地服的人员在或者需不需要我赶紧提醒他啊我们门要关了啊到点了。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "重点风险判断",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "原文逐项讲解舱门/延误、颠簸、锂电池并布置操作要求，但未明确点出“本航班突出安全重点风险”或作出本航班重点风险判断；可视为安全模块讲解，按从严口径和歧义按未覆盖处理。",
+            "confidence": 0.72,
+            "evidence": [
+              {
+                "seq": 23,
+                "quote": "那么我们现在开始讲安全方面吧。我们可以结合我们的风险雷达去讲。那么先讲舱门吧。"
+              },
+              {
+                "seq": 40,
+                "quote": "然后这个是3人灭火小组的组成，那么安全方面都讲到这些吧好不好？"
+              }
+            ],
+            "stage": "d",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          }
+        ],
+        "status": "uncovered"
+      },
+      {
+        "rule_id": "sop-base-08",
+        "applicable": true,
+        "not_applicable_reason": "",
+        "na_disputed": false,
+        "points": [
+          {
+            "name": "岗位职责抽查",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "乘务长在实际抽查环节要求组员说明自身安全检查区域、撤离区域及紧急情况下应携带物品；5号随后回答具体检查区域、撤离区域和携带手电/婴儿救生衣等，属于岗位职责抽查。",
+            "confidence": 0.95,
+            "evidence": [
+              {
+                "seq": 16,
+                "quote": "你帮我讲一下你自己的区域今天的安全检查区域嗯撤离区域，那么我在紧急情况下应该要携带物品好不好"
+              },
+              {
+                "seq": 18,
+                "quote": "我是今天的5号，我今天负责翼上出口。我的安全检查区域在二十五排到五十五排和 LD 的洗手间。我的撤离区域是七十五排到八十一排，携带手电、应急手电筒；水上无准备迫降时需要携带婴儿救生衣。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "应急处置抽查",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "乘务长要求4号心仪讲灭火瓶使用方法及洗手间灭火设备检查注意，属于设备使用方法、检查标准类应急处置抽查；组员随后回答灭火瓶位置、供氧时间、灭火瓶时限及洗手间检查要点。",
+            "confidence": 0.95,
+            "evidence": [
+              {
+                "seq": 16,
+                "quote": "你等一下帮我讲一下咱们今天的灭火瓶怎么去使用。然后我们的今天洗手间啊我要检查这个洗手间的灭火设备，那么我应该要注意哪一些？"
+              },
+              {
+                "seq": 20,
+                "quote": "有4个灭火瓶分别位于左一门应急储物柜内有1个、右三门乘务员座椅下方有1个、左四右四乘务员座椅下方各1个。我飞机的化学氧气发生器供氧时间是22分钟啊！如果我们是呃C型的灭火瓶是九到10秒，D型的灭火瓶是八到10秒。然后洗手间的检查的话首先要看下面的那个呃灭火瓶垃圾箱灭火瓶压力指针处于绿色区域，垃圾盖板可以回弹"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "抽查对象与人数",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "两类问题分别指向4号心怡和静文：4号心怡被问灭火瓶/洗手间应急题，静文先回答区域和携带物品类岗位职责题，心怡再回答应急题，抽查对象覆盖不同号位/区域。",
+            "confidence": 0.85,
+            "evidence": [
+              {
+                "seq": 16,
+                "quote": "现在我们请呃4号心仪啊，你等一下帮我讲一下咱们今天的灭火瓶怎么去使用。"
+              },
+              {
+                "seq": 17,
+                "quote": "让静文先讲吧，因为静文你那个比较简单一点，好不好？那么心怡，你等一下，你再组织一下语言，然后你回答一下好吗？"
+              },
+              {
+                "seq": 22,
+                "quote": "那么刚刚静雯讲到了呢咱们的区域啊应该要携带的物品不只是他1个人了啊"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "现场督导帮扶",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "乘务长仅以“大家讲的很详细”作肯定后，进行全员提醒并要求各自记录区域和携带物品；未针对某个未掌握知识点的组员进行个别纠正、示范或帮扶，属于泛泛提醒，不能认定为现场督导帮扶。",
+            "confidence": 0.7,
+            "evidence": [
+              {
+                "seq": 22,
+                "quote": "大家讲的很详细。那么刚刚静雯讲到了呢咱们的区域啊应该要携带的物品不只是他1个人了啊我们每1个乘务员都要对自己的呃紧急情况下应该要携带的东西我们的区域在哪都要心中有数，请大家拿个小纸条记一下自己各自的号位啊我们的区域撤离情况要携带的物品。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          }
+        ],
+        "status": "uncovered"
+      },
+      {
+        "rule_id": "sop-base-09",
+        "applicable": true,
+        "not_applicable_reason": "",
+        "na_disputed": false,
+        "points": [
+          {
+            "name": "舱门责任确认",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "复核确认原文真实且连续：乘务长明确本班已按“舱门操作卡”执行，并逐个舱门分配“我操作、我检查”的操作与复核责任；五号在抽查环节确认自己负责翼上出口（应急出口）及撤离区域，属适用的应急出口责任。引文中“左翼门”“右翼门”“左右3个门”按上下文为左一门、右一门、左三门的ASR错写，引文仍保持逐字原文。",
+            "confidence": 0.93,
+            "evidence": [
+              {
+                "seq": 23,
+                "quote": "大家也是按照我们的舱门操作卡啊来去呃执飞了"
+              },
+              {
+                "seq": 24,
+                "quote": "我们对我们各自的舱门来做1个啊左翼门我操作，我检查右翼门我操作。"
+              },
+              {
+                "seq": 25,
+                "quote": "左右3个门，我操作，我检查。"
+              },
+              {
+                "seq": 18,
+                "quote": "我是今天的5号，我今天负责翼上出口。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "威胁与差错识别",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "有具体案例与差错点，非泛泛提醒：引用风险雷达中“关了门之后才发现多了一名旅客”的运行延误案例并与舱门关联；又点出旅客越过警示带进入服务台、舱门卡阻、地面点数/地服未离机等操作威胁。案例虽以“可以跟他们讲一讲”引述，但随后紧接本班关门把控要求，属风险案例引用而非仅计划。",
+            "confidence": 0.9,
+            "evidence": [
+              {
+                "seq": 28,
+                "quote": "这个旅客也是关了门之后才发现有1个多了1个旅客之类的"
+              },
+              {
+                "seq": 29,
+                "quote": "自己点数有问题"
+              },
+              {
+                "seq": 30,
+                "quote": "可能有些旅客呢初次乘机比较多，那么有可能呢他会越过我们的袋子去后面的服务台"
+              },
+              {
+                "seq": 30,
+                "quote": "舱门如果有卡阻的话有问题？"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "TEM防控措施",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "措施针对舱门差错且可执行：舱门双人制操作、拉好警示带并打开插关板降低旅客越界风险、舱门卡阻时先停止操作并致电前舱确认后再操作。均为原文连续片段，未被改写。",
+            "confidence": 0.94,
+            "evidence": [
+              {
+                "seq": 30,
+                "quote": "我们按照舱门来双人制操作哈"
+              },
+              {
+                "seq": 30,
+                "quote": "把那个警示带把它拉好，然后呢把这个插关板打开"
+              },
+              {
+                "seq": 31,
+                "quote": "先停止操作。打电话到我们前面来，我们确认过了 OK 了，然后我们再去进行操作好不好？"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "补充与确认",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "乘务长在本班层面补充了双人制、警示带、卡阻停操等落实要求，并以“好不好”“都是可以的”征询；组员此前明确回应“我们确认关门前向您报告”，构成对要求的理解确认闭环。该点确认方式偏软性口头征询，故从严给中等置信度。",
+            "confidence": 0.8,
+            "evidence": [
+              {
+                "seq": 27,
+                "quote": "我们确认关门前向您报告。"
+              },
+              {
+                "seq": 30,
+                "quote": "我们按照舱门来双人制操作哈"
+              },
+              {
+                "seq": 31,
+                "quote": "确认过了 OK 了，然后我们再去进行操作好不好？"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          }
+        ],
+        "status": "covered"
+      },
+      {
+        "rule_id": "sop-base-10",
+        "applicable": true,
+        "not_applicable_reason": "",
+        "na_disputed": false,
+        "points": [
+          {
+            "name": "颠簸信息与服务决策",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "原文先查看本航班EDR图上的绿色/黄色区域，并明确中度或以上颠簸停止客舱服务，属于结合本班颠簸信息作出服务流程调整决策。",
+            "confidence": 0.85,
+            "evidence": [
+              {
+                "seq": 31,
+                "quote": "我看一下整个 E D R 图上面呢都是有一些绿色跟哎怎么看不清。"
+              },
+              {
+                "seq": 34,
+                "quote": "那么我们首先就是呃先明确颠簸发生的时候中度或以上颠簸你们都停止客舱服务。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "威胁与差错识别",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "原文结合本班新飞机行李架/档杆可能无凹槽的情况，指出颠簸时固定困难，并提示EDR图仅作参考、旅客可能在颠簸时未就近坐好，已识别相关威胁。",
+            "confidence": 0.78,
+            "evidence": [
+              {
+                "seq": 9,
+                "quote": "在颠簸发生的时候不是会扶好嘛？有些他没有，所以我们上去的时候看看啊这边是怎么样的。"
+              },
+              {
+                "seq": 34,
+                "quote": "我一般是建议大家在颠簸发生的时候也不要完全去相信 A P R 图这个只是作为1个参考吧。"
+              },
+              {
+                "seq": 36,
+                "quote": "如果出现颠簸赶紧规劝一下旅客，在空座都可以坐好"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "TEM防控措施",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "原文提出中度以上或个人感觉不适合工作时暂停客舱服务、提醒系好安全带，并规劝旅客就近空座坐好，属于针对颠簸的防控措施。",
+            "confidence": 0.9,
+            "evidence": [
+              {
+                "seq": 35,
+                "quote": "我们就暂停客舱服务提醒旅客做好系好安全带"
+              },
+              {
+                "seq": 36,
+                "quote": "如果出现颠簸赶紧规劝一下旅客，在空座都可以坐好"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "补充与确认",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "颠簸风险讲完后直接转入锂电池环节，未见针对本班颠簸落实要求补充后明确询问或确认组员清楚；相关“好不好/对吗”属泛化提醒，不足以认定为确认环节。",
+            "confidence": 0.82,
+            "evidence": [],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          }
+        ],
+        "status": "uncovered"
+      },
+      {
+        "rule_id": "sop-base-11",
+        "applicable": true,
+        "not_applicable_reason": "",
+        "na_disputed": false,
+        "points": [
+          {
+            "name": "基础应急要求",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "第39段提到电子设备冒烟案例，第40段只出现“3人灭火小组的组成”这个标题，没有说明起火或冒烟时三人小组的动态角色、向飞行机组报告及消防水准备等要求；第40段“不可燃的液体在哪里自己咱们要知道”只是残缺转写，没有说明是消防水，也没涉及准备或使用动作。因此本要点未覆盖。",
+            "confidence": 0.85,
+            "evidence": [
+              {
+                "seq": 40,
+                "quote": "然后这个是3人灭火小组的组成，那么安全方面都讲到这些吧"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "威胁与差错识别",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "引用风险雷达的电子设备冒烟案例，并具体指出旅客携带充电宝、锂电池电子行李箱等本航班威胁来源，属于结合案例和旅客设备识别锂电池风险。",
+            "confidence": 0.9,
+            "evidence": [
+              {
+                "seq": 39,
+                "quote": "风险雷达上面有1个案例，是1个航巡航的航班电子设备突发冒烟了。"
+              },
+              {
+                "seq": 40,
+                "quote": "如果有锂电池的电子行李箱的话呢？到时候我们要做好那个位置的记录，那么通报我们全组的成员"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "TEM防控措施",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "提出在迎客阶段管控锂电池设备、查看旅客是否携带充电宝，并对电子行李箱做位置记录、通报全组，还提到配备防控箱和阻燃带，属于针对性监控与报告措施。",
+            "confidence": 0.9,
+            "evidence": [
+              {
+                "seq": 39,
+                "quote": "在迎客的阶段希望大家呃对这个锂电池的设备管控好，看看那个有没有旅客带着自己的充电宝"
+              },
+              {
+                "seq": 40,
+                "quote": "到时候我们要做好那个位置的记录，那么通报我们全组的成员"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "补充与确认",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "提出了迎客管控、位置记录、全组通报等本班落实要求，但结尾只有“安全方面都讲到这些吧好不好”这类泛化收束，没有向组员确认是否清楚、请组员复述等确认动作，因此缺少确认环节。",
+            "confidence": 0.78,
+            "evidence": [],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          }
+        ],
+        "status": "uncovered"
+      },
+      {
+        "rule_id": "sop-base-12",
+        "applicable": true,
+        "not_applicable_reason": "",
+        "na_disputed": false,
+        "points": [
+          {
+            "name": "周服务风险提醒",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "原文提到日本航线旅行团较多，但核心要求仍是“注意服务语言态度”的泛化提醒；“旅行团较多”只是背景，未讲明本期具体服务风险或高频投诉风险，按未覆盖处理。",
+            "confidence": 0.75,
+            "evidence": [
+              {
+                "seq": 43,
+                "quote": "还是要注意自己的服务的语言态度，因为毕竟还有很多旅行团上去。"
+              }
+            ],
+            "stage": "d",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "高频投诉或问题提醒",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "整场转写中没有出现投诉、舆情、服务问题案例或“最近频发”这类近期高频问题提醒。风险雷达中的两个案例分别是：关舱门后多出一名旅客（运行延误风险）和电子设备冒烟（锂电池安全风险），都不是投诉或服务问题案例。",
+            "confidence": 0.85,
+            "evidence": [
+              {
+                "seq": 28,
+                "quote": "看到里面有第1个案例是运行跟延误风险的"
+              },
+              {
+                "seq": 39,
+                "quote": "风险雷达上面有1个案例，是1个航巡航的航班电子设备突发冒烟了。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "服务威胁与差错",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "会议没有结合本航班旅客构成说明某项服务风险会造成什么后果。提到轮椅旅客时，只讲了服务要点和分工，没有提该服务不到位可能引发的投诉、差错等威胁或后果；“注意服务语言态度”也没有任何后果描述。",
+            "confidence": 0.78,
+            "evidence": [
+              {
+                "seq": 42,
+                "quote": "那么有没有1个轮椅旅客？到时候派乘务员过来去监控的时候，旅客他有没有托运行李、有没有陪同？"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "服务防控措施",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "本航班确有1位轮椅旅客（26排H），乘务长据此安排了具体分工和服务要点：由乘务员监控该旅客、确认其托运行李与陪同情况、明确服务属性并与旅客沟通。这属于针对特殊旅客服务风险提出的分工或预案，符合识别提示中把残疾旅客列为例示的口径。其中“服务属性怎么样？我们要跟旅客沟通好”是落实要求，不是空泛的“做好服务”。",
+            "confidence": 0.72,
+            "evidence": [
+              {
+                "seq": 42,
+                "quote": "有没有1个轮椅旅客？到时候派乘务员过来去监控的时候，旅客他有没有托运行李、有没有陪同？那么他的服务属性怎么样？我们要跟旅客沟通好。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          }
+        ],
+        "status": "covered"
+      },
+      {
+        "rule_id": "sop-base-13",
+        "applicable": true,
+        "not_applicable_reason": "",
+        "na_disputed": false,
+        "points": [
+          {
+            "name": "目标关门时间",
+            "hit": false,
+            "not_applicable": false,
+            "reason": "会议中仅询问/提醒去看“几点关门”，未给出或确认具体目标关门时间，也未明确引用系统目标关门时间。",
+            "confidence": 0.95,
+            "evidence": [],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "特情报告",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "原文在舱门操作部分明确：舱门有卡阻时先停止操作，并打电话到前面确认后再操作；舱门卡阻可能影响关门，属于发现可能影响关门的特殊情况时及时报告/联系确认。",
+            "confidence": 0.7,
+            "evidence": [
+              {
+                "seq": 30,
+                "quote": "舱门如果有卡阻的话有问题？"
+              },
+              {
+                "seq": 31,
+                "quote": "呃，先停止操作。打电话到我们前面来，我们确认过了 OK 了，然后我们再去进行操作好不好？"
+              }
+            ],
+            "stage": "d",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          },
+          {
+            "name": "联动配合",
+            "hit": true,
+            "not_applicable": false,
+            "reason": "会议要求在地面工作人员离机广播时停止工作、查看并提醒地服人员“门要关了、到点了”，实质是共同保障按时关门的联动配合要求。",
+            "confidence": 0.7,
+            "evidence": [
+              {
+                "seq": 29,
+                "quote": "请大家马上停止自己的工作，看看周遭有没有地服的人员在或者需不需要我赶紧提醒他啊我们门要关了啊到点了。"
+              }
+            ],
+            "stage": "ab",
+            "failed": false,
+            "disputed": false,
+            "unverified": false,
+            "second_chance": false
+          }
+        ],
+        "status": "uncovered"
+      }
+    ],
+    "path": "C:\\Users\\15146\\Job Coding\\NanHang\\音频\\0910-剪辑版（按会议）\\0910-2\\transcript.txt",
+    "sha256": "36f1432f06b4bc0df8a3b02745d7bc99b4110c1f9466259d487142b91fe6f249",
+    "segment_count": 51,
+    "meta": {
+      "音频文件": "0910-2.MP3",
+      "来源文件": "音频/录音/录音/0910-剪辑版（按会议）/0910-2.MP3",
+      "会议日期": "0910",
+      "音频时长": "984.0588125s",
+      "ASR TaskId": "2422",
+      "识别状态": "succeeded",
+      "分句数量": "51",
+      "转写字数": "5276",
+      "说话人数": "4",
+      "生成时间": "2026-11-23 13:52:43"
+    },
+    "asr_quality": "medium",
+    "asr_notes_count": 30
+  }
+}
