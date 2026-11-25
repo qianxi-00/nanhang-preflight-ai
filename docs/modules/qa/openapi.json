@@ -1,0 +1,1265 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "航前协作 AI 智能问答",
+    "version": "0.7.0-draft",
+    "description": "基于 V0.7 和原型的服务间联调评审契约。业务流程和时序见同目录接口说明。"
+  },
+  "servers": [
+    {
+      "url": "https://algorithm.example.com",
+      "description": "算法服务示例地址"
+    }
+  ],
+  "security": [
+    {
+      "ServiceBearer": []
+    }
+  ],
+  "paths": {
+    "/api/v1/qa/faq/questions": {
+      "parameters": [
+        {"$ref":"#/components/parameters/User"},
+        {"$ref":"#/components/parameters/Trace"},
+        {"$ref":"#/components/parameters/Query"},
+        {"$ref":"#/components/parameters/SuggestionLimit"}
+      ],
+      "get": {
+        "operationId": "listFaqQuestions",
+        "summary": "获取快捷问句或输入联想",
+        "description": "业务后端代账号查询算法侧有效标准 QA，查询响应的条目版本随点击提交。",
+        "responses": {
+          "200": {
+            "description": "快捷问题或输入联想列表",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/FaqSuggestions"},
+                "examples": {
+                  "matched": {
+                    "summary": "有候选",
+                    "value": {"snapshot_version":"faq-20261124-03","items":[{"faq_id":"faq-101","faq_version":"faq-101-v3","question":"如何打开演示资料？","category":"操作指导类"}]}
+                  },
+                  "empty": {
+                    "summary": "暂无候选",
+                    "value": {"snapshot_version":"faq-20261124-03","items":[]}
+                  }
+                }
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "422": {"$ref":"#/components/responses/Invalid"},
+          "503": {"$ref":"#/components/responses/SnapshotUnavailable"}
+        }
+      }
+    },
+    "/api/v1/qa/faq/snapshot": {
+      "parameters": [
+        {"$ref":"#/components/parameters/User"},
+        {"$ref":"#/components/parameters/Trace"},
+        {"$ref":"#/components/parameters/IfNoneMatch"}
+      ],
+      "get": {
+        "operationId": "getDeviceFaqSnapshot",
+        "summary": "下载供 iPad 离线使用的 FAQ 快照",
+        "description": "业务后端完成账号鉴权后代取快照，转交 iPad 原子更新其本地副本。",
+        "responses": {
+          "200": {
+            "description": "当前有效标准 QA 的完整快照",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/FaqSnapshot"},
+                "examples": {
+                  "active": {
+                    "summary": "当前有效问答",
+                    "value": {"snapshot_version":"faq-20261124-03","published_at":"2026-11-24T06:00:00Z","entries":[{"faq_id":"faq-101","faq_version":"faq-101-v3","question":"如何打开演示资料？","category":"操作指导类","answer":"进入演示资料页。\n选择「查看示例」。","aliases":["演示资料怎么打开？"],"keywords":["演示资料","查看"]}]}
+                  },
+                  "empty": {
+                    "summary": "业务已发布空集合",
+                    "value": {"snapshot_version":"faq-20261124-04","published_at":"2026-11-24T06:00:00Z","entries":[]}
+                  }
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "已成功发布的有效快照版本标识，带双引号，可原样用于 If-None-Match",
+                "schema": {"type":"string","description":"完整 ETag 头值","example":"\"faq-20261124-03\""},
+                "example": "\"faq-20261124-03\""
+              }
+            }
+          },
+          "304": {
+            "description": "调用方快照版本等于当前版本，沿用本地快照，响应体为空",
+            "headers": {
+              "ETag": {
+                "description": "已成功发布的有效快照版本标识，带双引号，可原样用于 If-None-Match",
+                "schema": {"type":"string","description":"完整 ETag 头值","example":"\"faq-20261124-03\""},
+                "example": "\"faq-20261124-03\""
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "422": {"$ref":"#/components/responses/Invalid"},
+          "503": {"$ref":"#/components/responses/SnapshotUnavailable"}
+        }
+      }
+    },
+    "/api/v1/qa/conversations": {
+      "parameters": [
+        {"$ref":"#/components/parameters/User"},
+        {"$ref":"#/components/parameters/Trace"}
+      ],
+      "get": {
+        "operationId": "listQaConversations",
+        "summary": "读取账号的历史会话",
+        "description": "按最近变更倒序分页，供恢复问答弹窗和历史浏览。",
+        "responses": {
+          "200": {
+            "description": "会话分页",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/ConversationPage"},
+                "examples": {
+                  "latest": {
+                    "summary": "最近会话",
+                    "value": {"items":[{"conversation_id":"conv-101","created_at":"2026-11-24T06:00:00Z","updated_at":"2026-11-24T06:00:00Z"}],"next_cursor":null}
+                  }
+                }
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "422": {"$ref":"#/components/responses/Invalid"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        },
+        "parameters": [
+          {"$ref":"#/components/parameters/Cursor"},
+          {"$ref":"#/components/parameters/PageLimit"}
+        ]
+      },
+      "post": {
+        "operationId": "createQaConversation",
+        "summary": "创建问答会话",
+        "description": "按账号和 request_id 幂等创建，iPad 重开弹窗可继续用原会话。",
+        "responses": {
+          "200": {
+            "description": "重复请求返回原会话",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/Conversation"},
+                "examples": {
+                  "replayed": {
+                    "summary": "已存在会话",
+                    "value": {"conversation_id":"conv-101","created_at":"2026-11-24T06:00:00Z","updated_at":"2026-11-24T06:00:00Z"}
+                  }
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "首次建会成功",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/Conversation"},
+                "examples": {
+                  "created": {
+                    "summary": "新建会话",
+                    "value": {"conversation_id":"conv-101","created_at":"2026-11-24T06:00:00Z","updated_at":"2026-11-24T06:00:00Z"}
+                  }
+                }
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "422": {"$ref":"#/components/responses/Invalid"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        },
+        "requestBody": {
+          "required": true,
+          "description": "客户端生成的建会幂等标识",
+          "content": {
+            "application/json": {
+              "schema": {"$ref":"#/components/schemas/ConversationCreate"},
+              "examples": {
+                "new": {
+                  "summary": "首次创建或原样重发",
+                  "value": {"request_id":"create-101"}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/qa/conversations/{conversation_id}/messages": {
+      "parameters": [
+        {"$ref":"#/components/parameters/User"},
+        {"$ref":"#/components/parameters/Trace"},
+        {"$ref":"#/components/parameters/Conversation"}
+      ],
+      "get": {
+        "operationId": "listQaMessages",
+        "summary": "读取会话里的问答历史",
+        "description": "一条记录含问题、处理状态、答案与出处。账号权限变化时按当前可见范围输出。",
+        "responses": {
+          "200": {
+            "description": "会话轮次分页",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/TurnPage"},
+                "examples": {
+                  "latest": {
+                    "summary": "已完成的问答",
+                    "value": {"items":[{"turn_id":"turn-101","seq":1,"request_id":"send-101","question":"如何查看演示签到记录和导出权限？","network_mode":"online","execution":"server","state":"completed","created_at":"2026-11-24T06:00:00Z","completed_at":"2026-11-24T06:00:00Z","result_hidden":false,"result":{"status":"partially_supported","answer":"进入演示记录页，选择「查看签到」。\n当前资料未说明导出权限。","sources":[{"kind":"document","source_id":"s1","document_id":"doc-201","document_version":"rev-4","fragment_id":"section-8","title":"联调演示手册.pdf","section_path":["演示记录","查看签到"],"clause":"2.1","page":8,"quote":"进入演示记录页，选择「查看签到」。"}],"uncovered":["导出权限"],"retryable":false}}],"next_cursor":null}
+                  },
+                  "hidden": {
+                    "summary": "文档结果当前不可展示",
+                    "value": {"items":[{"turn_id":"turn-101","seq":1,"request_id":"send-101","question":"如何查看演示签到记录和导出权限？","network_mode":"online","execution":"server","state":"completed","created_at":"2026-11-24T06:00:00Z","completed_at":"2026-11-24T06:00:00Z","result_hidden":true,"result":null}],"next_cursor":null}
+                  }
+                }
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "422": {"$ref":"#/components/responses/Invalid"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        },
+        "parameters": [
+          {"$ref":"#/components/parameters/Cursor"},
+          {"$ref":"#/components/parameters/PageLimit"}
+        ]
+      },
+      "post": {
+        "operationId": "sendQaMessage",
+        "summary": "提交问题并接收 SSE",
+        "description": "先匹配本地标准 QA，再按本轮网络模式分支。重复请求复用本轮运行和事件。",
+        "responses": {
+          "200": {
+            "description": "受理或重放问答，done 表示业务终态",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "UTF-8 SSE 字节流，每帧的逻辑结构见 StreamEvent"
+                },
+                "examples": {
+                  "faq": {
+                    "summary": "在线或离线命中标准 QA，此例对应离线快捷问题",
+                    "value": "id: 1\nevent: accepted\ndata: {\"turn_id\":\"turn-102\",\"request_id\":\"send-102\",\"seq\":2}\n\nid: 2\nevent: progress\ndata: {\"stage\":\"faq_match\"}\n\nid: 3\nevent: source\ndata: {\"kind\":\"faq\",\"source_id\":\"s1\",\"faq_id\":\"faq-101\",\"faq_version\":\"faq-101-v3\",\"snapshot_version\":\"faq-20261124-03\",\"question\":\"如何打开演示资料？\"}\n\nid: 4\nevent: answer_delta\ndata: {\"text\":\"进入演示资料页。\\n选择「查看示例」。\",\"source_ids\":[\"s1\"]}\n\nid: 5\nevent: done\ndata: {\"status\":\"faq_answered\",\"answer\":\"进入演示资料页。\\n选择「查看示例」。\",\"sources\":[{\"kind\":\"faq\",\"source_id\":\"s1\",\"faq_id\":\"faq-101\",\"faq_version\":\"faq-101-v3\",\"snapshot_version\":\"faq-20261124-03\",\"question\":\"如何打开演示资料？\"}],\"uncovered\":[],\"retryable\":false}\n\n"
+                  },
+                  "offlineMiss": {
+                    "summary": "算法可达且离线，标准 QA 未命中",
+                    "value": "id: 1\nevent: accepted\ndata: {\"turn_id\":\"turn-104\",\"request_id\":\"send-104\",\"seq\":4}\n\nid: 2\nevent: progress\ndata: {\"stage\":\"faq_match\"}\n\nid: 3\nevent: answer_delta\ndata: {\"text\":\"对不起，您当前处于离线状态，知识问答暂不可用。\",\"source_ids\":[]}\n\nid: 4\nevent: done\ndata: {\"status\":\"offline_faq_miss\",\"answer\":\"对不起，您当前处于离线状态，知识问答暂不可用。\",\"sources\":[],\"uncovered\":[],\"retryable\":false}\n\n"
+                  },
+                  "supported": {
+                    "summary": "在线知识文档完整支持",
+                    "value": "id: 1\nevent: accepted\ndata: {\"turn_id\":\"turn-105\",\"request_id\":\"send-105\",\"seq\":5}\n\nid: 2\nevent: progress\ndata: {\"stage\":\"faq_match\"}\n\nid: 3\nevent: progress\ndata: {\"stage\":\"document_search\"}\n\nid: 4\nevent: progress\ndata: {\"stage\":\"answer_generation\"}\n\nid: 5\nevent: source\ndata: {\"kind\":\"document\",\"source_id\":\"s1\",\"document_id\":\"doc-201\",\"document_version\":\"rev-4\",\"fragment_id\":\"section-8\",\"title\":\"联调演示手册.pdf\",\"section_path\":[\"演示记录\",\"查看签到\"],\"clause\":\"2.1\",\"page\":8,\"quote\":\"进入演示记录页，选择「查看签到」。\"}\n\nid: 6\nevent: answer_delta\ndata: {\"text\":\"进入演示记录页，选择「查看签到」。\",\"source_ids\":[\"s1\"]}\n\nid: 7\nevent: done\ndata: {\"status\":\"supported\",\"answer\":\"进入演示记录页，选择「查看签到」。\",\"sources\":[{\"kind\":\"document\",\"source_id\":\"s1\",\"document_id\":\"doc-201\",\"document_version\":\"rev-4\",\"fragment_id\":\"section-8\",\"title\":\"联调演示手册.pdf\",\"section_path\":[\"演示记录\",\"查看签到\"],\"clause\":\"2.1\",\"page\":8,\"quote\":\"进入演示记录页，选择「查看签到」。\"}],\"uncovered\":[],\"retryable\":false}\n\n"
+                  },
+                  "partial": {
+                    "summary": "在线知识文档部分支持",
+                    "value": "id: 1\nevent: accepted\ndata: {\"turn_id\":\"turn-101\",\"request_id\":\"send-101\",\"seq\":1}\n\nid: 2\nevent: progress\ndata: {\"stage\":\"faq_match\"}\n\nid: 3\nevent: progress\ndata: {\"stage\":\"document_search\"}\n\nid: 4\nevent: progress\ndata: {\"stage\":\"answer_generation\"}\n\nid: 5\nevent: source\ndata: {\"kind\":\"document\",\"source_id\":\"s1\",\"document_id\":\"doc-201\",\"document_version\":\"rev-4\",\"fragment_id\":\"section-8\",\"title\":\"联调演示手册.pdf\",\"section_path\":[\"演示记录\",\"查看签到\"],\"clause\":\"2.1\",\"page\":8,\"quote\":\"进入演示记录页，选择「查看签到」。\"}\n\nid: 6\nevent: answer_delta\ndata: {\"text\":\"进入演示记录页，选择「查看签到」。\",\"source_ids\":[\"s1\"]}\n\nid: 7\nevent: answer_delta\ndata: {\"text\":\"\\n当前资料未说明导出权限。\",\"source_ids\":[]}\n\nid: 8\nevent: done\ndata: {\"status\":\"partially_supported\",\"answer\":\"进入演示记录页，选择「查看签到」。\\n当前资料未说明导出权限。\",\"sources\":[{\"kind\":\"document\",\"source_id\":\"s1\",\"document_id\":\"doc-201\",\"document_version\":\"rev-4\",\"fragment_id\":\"section-8\",\"title\":\"联调演示手册.pdf\",\"section_path\":[\"演示记录\",\"查看签到\"],\"clause\":\"2.1\",\"page\":8,\"quote\":\"进入演示记录页，选择「查看签到」。\"}],\"uncovered\":[\"导出权限\"],\"retryable\":false}\n\n"
+                  },
+                  "unsupported": {
+                    "summary": "在线知识库可用，授权范围内没有依据",
+                    "value": "id: 1\nevent: accepted\ndata: {\"turn_id\":\"turn-106\",\"request_id\":\"send-106\",\"seq\":6}\n\nid: 2\nevent: progress\ndata: {\"stage\":\"faq_match\"}\n\nid: 3\nevent: progress\ndata: {\"stage\":\"document_search\"}\n\nid: 4\nevent: answer_delta\ndata: {\"text\":\"不好意思，无法回复您的问题\",\"source_ids\":[]}\n\nid: 5\nevent: done\ndata: {\"status\":\"unsupported\",\"answer\":\"不好意思，无法回复您的问题\",\"sources\":[],\"uncovered\":[],\"retryable\":false}\n\n"
+                  },
+                  "retrievalError": {
+                    "summary": "在线检索失败",
+                    "value": "id: 1\nevent: accepted\ndata: {\"turn_id\":\"turn-107\",\"request_id\":\"send-107\",\"seq\":7}\n\nid: 2\nevent: progress\ndata: {\"stage\":\"faq_match\"}\n\nid: 3\nevent: progress\ndata: {\"stage\":\"document_search\"}\n\nid: 4\nevent: done\ndata: {\"status\":\"retrieval_error\",\"answer\":\"知识库检索失败，请重试。\",\"sources\":[],\"uncovered\":[],\"retryable\":true}\n\n"
+                  },
+                  "generationError": {
+                    "summary": "在线答案生成失败",
+                    "value": "id: 1\nevent: accepted\ndata: {\"turn_id\":\"turn-108\",\"request_id\":\"send-108\",\"seq\":8}\n\nid: 2\nevent: progress\ndata: {\"stage\":\"faq_match\"}\n\nid: 3\nevent: progress\ndata: {\"stage\":\"document_search\"}\n\nid: 4\nevent: progress\ndata: {\"stage\":\"answer_generation\"}\n\nid: 5\nevent: done\ndata: {\"status\":\"generation_error\",\"answer\":\"答案生成失败，请重试。\",\"sources\":[],\"uncovered\":[],\"retryable\":true}\n\n"
+                  },
+                  "faqUnavailable": {
+                    "summary": "本地尚未取得有效标准 QA 数据",
+                    "value": "id: 1\nevent: accepted\ndata: {\"turn_id\":\"turn-109\",\"request_id\":\"send-109\",\"seq\":9}\n\nid: 2\nevent: progress\ndata: {\"stage\":\"faq_match\"}\n\nid: 3\nevent: done\ndata: {\"status\":\"faq_unavailable\",\"answer\":\"标准问答暂不可用，请稍后重试。\",\"sources\":[],\"uncovered\":[],\"retryable\":true}\n\n"
+                  },
+                  "executionError": {
+                    "summary": "轮次运行中断，终态可重试",
+                    "value": "id: 1\nevent: accepted\ndata: {\"turn_id\":\"turn-110\",\"request_id\":\"send-110\",\"seq\":10}\n\nid: 2\nevent: progress\ndata: {\"stage\":\"faq_match\"}\n\nid: 3\nevent: done\ndata: {\"status\":\"execution_error\",\"answer\":\"问答处理未完成，请重试。\",\"sources\":[],\"uncovered\":[],\"retryable\":true}\n\n"
+                  }
+                },
+                "x-sse-event-schema": {"$ref":"#/components/schemas/StreamEvent"}
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {
+            "description": "幂等标识冲突、会话忙或所选版本失效",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/Error"},
+                "examples": {
+                  "idConflict": {
+                    "summary": "相同标识不同请求",
+                    "value": {"code":"REQUEST_ID_CONFLICT","message":"同一幂等标识已用于不同内容。","request_id":"trace-101","retryable":false}
+                  },
+                  "busy": {
+                    "summary": "会话仍在生成",
+                    "value": {"code":"CONVERSATION_BUSY","message":"当前会话仍在处理上一条问题。","request_id":"trace-101","retryable":true}
+                  },
+                  "stale": {
+                    "summary": "点击的标准 QA 已变更",
+                    "value": {"code":"FAQ_SELECTION_STALE","message":"标准问题已更新，请刷新后重试。","request_id":"trace-101","retryable":false}
+                  }
+                }
+              }
+            }
+          },
+          "410": {"$ref":"#/components/responses/EventExpired"},
+          "422": {"$ref":"#/components/responses/Invalid"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        },
+        "requestBody": {
+          "required": true,
+          "description": "文本问题和网络模式",
+          "content": {
+            "application/json": {
+              "schema": {"$ref":"#/components/schemas/QuestionRequest"},
+              "examples": {
+                "online": {
+                  "summary": "在线输入问题",
+                  "value": {"request_id":"send-101","question":"如何查看演示签到记录和导出权限？","network_mode":"online"}
+                },
+                "offlineFaq": {
+                  "summary": "离线点击标准问题",
+                  "value": {"request_id":"send-102","network_mode":"offline","question":"如何打开演示资料？","selected_faq_id":"faq-101","selected_faq_version":"faq-101-v3"}
+                },
+                "offlineMiss": {
+                  "summary": "离线提交未命中的自由问题",
+                  "value": {"request_id":"send-104","question":"演示资料支持导出吗？","network_mode":"offline"}
+                },
+                "supported": {
+                  "summary": "在线查询可完整回答的问题",
+                  "value": {"request_id":"send-105","question":"如何查看演示签到记录？","network_mode":"online"}
+                },
+                "unsupported": {
+                  "summary": "在线查询资料未覆盖的问题",
+                  "value": {"request_id":"send-106","question":"如何查看演示系统的外部审批记录？","network_mode":"online"}
+                },
+                "retrievalError": {
+                  "summary": "演示检索依赖故障的在线请求",
+                  "value": {"request_id":"send-107","question":"如何查看演示签到记录和导出权限？","network_mode":"online"}
+                },
+                "generationError": {
+                  "summary": "演示生成依赖故障的在线请求",
+                  "value": {"request_id":"send-108","question":"如何查看演示签到记录和导出权限？","network_mode":"online"}
+                },
+                "faqUnavailable": {
+                  "summary": "演示本地 FAQ 尚未同步时提交在线问题",
+                  "value": {"request_id":"send-109","question":"如何打开演示资料？","network_mode":"online"}
+                },
+                "executionError": {
+                  "summary": "演示轮次运行中断时的请求",
+                  "value": {"request_id":"send-110","question":"如何查看演示签到记录和导出权限？","network_mode":"online"}
+                },
+                "retry": {
+                  "summary": "依赖恢复后对同一问题显式重试",
+                  "value": {"request_id":"send-111","question":"如何查看演示签到记录和导出权限？","network_mode":"online","retry_of_turn_id":"turn-107"}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/qa/conversations/{conversation_id}/messages/{turn_id}/events": {
+      "parameters": [
+        {"$ref":"#/components/parameters/User"},
+        {"$ref":"#/components/parameters/Trace"},
+        {"$ref":"#/components/parameters/Conversation"},
+        {"$ref":"#/components/parameters/Turn"},
+        {"$ref":"#/components/parameters/LastEvent"}
+      ],
+      "get": {
+        "operationId": "resumeQaEvents",
+        "summary": "重连并续收指定轮次的 SSE",
+        "description": "从 Last-Event-ID 之后继续发送。弹窗关闭或网络断开后可以恢复。",
+        "responses": {
+          "200": {
+            "description": "已记录的后续事件与尚未到达的事件",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "UTF-8 SSE 字节流，每帧的逻辑结构见 StreamEvent"
+                },
+                "examples": {
+                  "resume": {
+                    "summary": "已经收到第 3 帧后重连",
+                    "value": "id: 4\nevent: progress\ndata: {\"stage\":\"answer_generation\"}\n\nid: 5\nevent: source\ndata: {\"kind\":\"document\",\"source_id\":\"s1\",\"document_id\":\"doc-201\",\"document_version\":\"rev-4\",\"fragment_id\":\"section-8\",\"title\":\"联调演示手册.pdf\",\"section_path\":[\"演示记录\",\"查看签到\"],\"clause\":\"2.1\",\"page\":8,\"quote\":\"进入演示记录页，选择「查看签到」。\"}\n\nid: 6\nevent: answer_delta\ndata: {\"text\":\"进入演示记录页，选择「查看签到」。\",\"source_ids\":[\"s1\"]}\n\nid: 7\nevent: answer_delta\ndata: {\"text\":\"\\n当前资料未说明导出权限。\",\"source_ids\":[]}\n\nid: 8\nevent: done\ndata: {\"status\":\"partially_supported\",\"answer\":\"进入演示记录页，选择「查看签到」。\\n当前资料未说明导出权限。\",\"sources\":[{\"kind\":\"document\",\"source_id\":\"s1\",\"document_id\":\"doc-201\",\"document_version\":\"rev-4\",\"fragment_id\":\"section-8\",\"title\":\"联调演示手册.pdf\",\"section_path\":[\"演示记录\",\"查看签到\"],\"clause\":\"2.1\",\"page\":8,\"quote\":\"进入演示记录页，选择「查看签到」。\"}],\"uncovered\":[\"导出权限\"],\"retryable\":false}\n\n"
+                  }
+                },
+                "x-sse-event-schema": {"$ref":"#/components/schemas/StreamEvent"}
+              }
+            }
+          },
+          "204": {
+            "description": "客户端已收到该轮终态帧，响应体为空"
+          },
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "410": {"$ref":"#/components/responses/EventExpired"},
+          "422": {"$ref":"#/components/responses/Invalid"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/qa/conversations/{conversation_id}/offline-messages": {
+      "parameters": [
+        {"$ref":"#/components/parameters/User"},
+        {"$ref":"#/components/parameters/Trace"},
+        {"$ref":"#/components/parameters/Conversation"}
+      ],
+      "post": {
+        "operationId": "recordOfflineQaMessages",
+        "summary": "联网后补记终端已经回答的离线轮次",
+        "description": "按上报的原快照重建离线答案并写入账号历史。端上答案正文由原快照推导。",
+        "responses": {
+          "200": {
+            "description": "相同补记重传，返回原结果",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/Turn"},
+                "examples": {
+                  "replayed": {
+                    "summary": "重传已补记的轮次",
+                    "value": {"turn_id":"turn-103","seq":3,"request_id":"send-103","question":"如何打开演示资料？","network_mode":"offline","execution":"device_cache","state":"completed","created_at":"2026-11-24T06:00:00Z","completed_at":"2026-11-24T06:00:00Z","result_hidden":false,"result":{"status":"faq_answered","answer":"进入演示资料页。\n选择「查看示例」。","sources":[{"kind":"faq","source_id":"s1","faq_id":"faq-101","faq_version":"faq-101-v3","snapshot_version":"faq-20261124-03","question":"如何打开演示资料？"}],"uncovered":[],"retryable":false},"occurred_at":"2026-11-24T06:00:00Z"}
+                  }
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "补记成功，返回持久化结果",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/Turn"},
+                "examples": {
+                  "created": {
+                    "summary": "终端离线命中已存档",
+                    "value": {"turn_id":"turn-103","seq":3,"request_id":"send-103","question":"如何打开演示资料？","network_mode":"offline","execution":"device_cache","state":"completed","created_at":"2026-11-24T06:00:00Z","completed_at":"2026-11-24T06:00:00Z","result_hidden":false,"result":{"status":"faq_answered","answer":"进入演示资料页。\n选择「查看示例」。","sources":[{"kind":"faq","source_id":"s1","faq_id":"faq-101","faq_version":"faq-101-v3","snapshot_version":"faq-20261124-03","question":"如何打开演示资料？"}],"uncovered":[],"retryable":false},"occurred_at":"2026-11-24T06:00:00Z"}
+                  },
+                  "noSnapshot": {
+                    "summary": "无离线快照时的离线未命中已存档",
+                    "value": {"turn_id":"turn-112","seq":12,"request_id":"send-112","question":"如何打开演示资料？","network_mode":"offline","execution":"device_cache","state":"completed","created_at":"2026-11-24T06:00:00Z","completed_at":"2026-11-24T06:00:00Z","result_hidden":false,"result":{"status":"offline_faq_miss","answer":"对不起，您当前处于离线状态，知识问答暂不可用。","sources":[],"uncovered":[],"retryable":false},"occurred_at":"2026-11-24T06:00:00Z"}
+                  }
+                }
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/NotFound"},
+          "409": {
+            "description": "标识冲突、会话忙或点击项与快照不一致",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/Error"},
+                "examples": {
+                  "alreadySubmitted": {
+                    "summary": "在线提交已被受理",
+                    "value": {"code":"REQUEST_ID_CONFLICT","message":"该发问已受理，请从会话历史读取原结果。","request_id":"trace-101","retryable":false}
+                  },
+                  "busy": {
+                    "summary": "会话有活跃问答",
+                    "value": {"code":"CONVERSATION_BUSY","message":"当前会话仍在处理上一条问题。","request_id":"trace-101","retryable":true}
+                  },
+                  "stale": {
+                    "summary": "快照与选择项不一致",
+                    "value": {"code":"FAQ_SELECTION_STALE","message":"原快照中没有该版本的标准问题。","request_id":"trace-101","retryable":false}
+                  }
+                }
+              }
+            }
+          },
+          "410": {"$ref":"#/components/responses/SnapshotExpired"},
+          "422": {"$ref":"#/components/responses/Invalid"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        },
+        "requestBody": {
+          "required": true,
+          "description": "原发问标识、问题、端上快照版本与发生时间",
+          "content": {
+            "application/json": {
+              "schema": {"$ref":"#/components/schemas/OfflineTurnRequest"},
+              "examples": {
+                "original": {
+                  "summary": "补记断网期间的标准 QA 命中",
+                  "value": {"request_id":"send-103","question":"如何打开演示资料？","snapshot_version":"faq-20261124-03","occurred_at":"2026-11-24T06:00:00Z","selected_faq_id":"faq-101","selected_faq_version":"faq-101-v3"}
+                },
+                "noSnapshot": {
+                  "summary": "设备没有有效快照时补记离线未命中",
+                  "value": {"request_id":"send-112","question":"如何打开演示资料？","snapshot_version":null,"occurred_at":"2026-11-24T06:00:00Z"}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/qa-provider/faq/snapshot": {
+      "servers": [
+        {
+          "url": "https://business.example.com",
+          "description": "业务后端服务间接口示例地址"
+        }
+      ],
+      "parameters": [
+        {"$ref":"#/components/parameters/Trace"},
+        {"$ref":"#/components/parameters/IfNoneMatch"}
+      ],
+      "get": {
+        "operationId": "pullPublishedFaqSnapshot",
+        "summary": "算法周期拉取业务已发布的 FAQ 快照",
+        "description": "仅允许同步服务凭证，返回已保存、启用且可分发到问答终端的有效标准 QA。",
+        "responses": {
+          "200": {
+            "description": "当前有效标准 QA 的完整快照",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/FaqSnapshot"},
+                "examples": {
+                  "active": {
+                    "summary": "当前有效问答",
+                    "value": {"snapshot_version":"faq-20261124-03","published_at":"2026-11-24T06:00:00Z","entries":[{"faq_id":"faq-101","faq_version":"faq-101-v3","question":"如何打开演示资料？","category":"操作指导类","answer":"进入演示资料页。\n选择「查看示例」。","aliases":["演示资料怎么打开？"],"keywords":["演示资料","查看"]}]}
+                  },
+                  "empty": {
+                    "summary": "业务已发布空集合",
+                    "value": {"snapshot_version":"faq-20261124-04","published_at":"2026-11-24T06:00:00Z","entries":[]}
+                  }
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "已成功发布的有效快照版本标识，带双引号，可原样用于 If-None-Match",
+                "schema": {"type":"string","description":"完整 ETag 头值","example":"\"faq-20261124-03\""},
+                "example": "\"faq-20261124-03\""
+              }
+            }
+          },
+          "304": {
+            "description": "调用方快照版本等于当前版本，沿用本地快照，响应体为空",
+            "headers": {
+              "ETag": {
+                "description": "已成功发布的有效快照版本标识，带双引号，可原样用于 If-None-Match",
+                "schema": {"type":"string","description":"完整 ETag 头值","example":"\"faq-20261124-03\""},
+                "example": "\"faq-20261124-03\""
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "422": {"$ref":"#/components/responses/Invalid"},
+          "503": {"$ref":"#/components/responses/SnapshotUnavailable"}
+        }
+      }
+    },
+    "/api/v1/qa-provider/documents/search": {
+      "servers": [
+        {
+          "url": "https://business.example.com",
+          "description": "业务后端服务间接口示例地址"
+        }
+      ],
+      "parameters": [
+        {"$ref":"#/components/parameters/User"},
+        {"$ref":"#/components/parameters/Trace"}
+      ],
+      "post": {
+        "operationId": "searchAuthorizedQaDocuments",
+        "summary": "搜索当前账号有权访问的已发布文档",
+        "description": "业务知识服务先校验账号、航班作用域与文档发布状态，再返回候选片段位置。",
+        "responses": {
+          "200": {
+            "description": "有权文档的片段候选",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/DocumentSearchResult"},
+                "examples": {
+                  "matched": {
+                    "summary": "命中演示手册",
+                    "value": {"items":[{"document_id":"doc-201","document_version":"rev-4","fragment_id":"section-8","title":"联调演示手册.pdf","section_path":["演示记录","查看签到"],"clause":"2.1","page":8}]}
+                  },
+                  "empty": {
+                    "summary": "成功检索但没有候选",
+                    "value": {"items":[]}
+                  }
+                }
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "422": {"$ref":"#/components/responses/Invalid"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        },
+        "requestBody": {
+          "required": true,
+          "description": "关键词和当前航班上下文",
+          "content": {
+            "application/json": {
+              "schema": {"$ref":"#/components/schemas/DocumentSearchRequest"},
+              "examples": {
+                "keyword": {
+                  "summary": "按演示签到检索",
+                  "value": {"query":"演示 签到 导出权限","limit":10}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/qa-provider/documents/read": {
+      "servers": [
+        {
+          "url": "https://business.example.com",
+          "description": "业务后端服务间接口示例地址"
+        }
+      ],
+      "parameters": [
+        {"$ref":"#/components/parameters/User"},
+        {"$ref":"#/components/parameters/Trace"}
+      ],
+      "post": {
+        "operationId": "readAuthorizedQaDocument",
+        "summary": "读取已发布文档的原文片段",
+        "description": "业务知识服务按当前权限和精确文档版本提供原文，用于取证及出处复核。",
+        "responses": {
+          "200": {
+            "description": "原文及其可核对的位置",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/DocumentReadResult"},
+                "examples": {
+                  "excerpt": {
+                    "summary": "演示签到原文",
+                    "value": {"location":{"document_id":"doc-201","document_version":"rev-4","fragment_id":"section-8","title":"联调演示手册.pdf","section_path":["演示记录","查看签到"],"clause":"2.1","page":8},"text":"进入演示记录页，选择「查看签到」。"}
+                  }
+                }
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Unauthorized"},
+          "403": {"$ref":"#/components/responses/Forbidden"},
+          "404": {"$ref":"#/components/responses/FragmentUnavailable"},
+          "422": {"$ref":"#/components/responses/Invalid"},
+          "503": {"$ref":"#/components/responses/Unavailable"}
+        },
+        "requestBody": {
+          "required": true,
+          "description": "搜索结果返回的文档版本和片段标识",
+          "content": {
+            "application/json": {
+              "schema": {"$ref":"#/components/schemas/DocumentReadRequest"},
+              "examples": {
+                "citation": {
+                  "summary": "读取演示手册片段",
+                  "value": {"document_id":"doc-201","document_version":"rev-4","fragment_id":"section-8"}
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "ServiceBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "服务间 Bearer 凭证，示例为 Bearer demo-service-token。业务后端和算法同步方使用各自的授权凭证"
+      }
+    },
+    "parameters": {
+      "User": {
+        "name": "X-User-ID",
+        "in": "header",
+        "required": true,
+        "description": "认证服务代传的业务账号稳定标识",
+        "schema": {"type":"string","description":"业务用户账号标识","example":"user-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+        "example": "user-101"
+      },
+      "Trace": {
+        "name": "X-Request-ID",
+        "in": "header",
+        "required": false,
+        "description": "服务间链路跟踪标识，可省略，与发问幂等标识独立",
+        "schema": {"type":"string","description":"服务分配或沿用的链路跟踪标识","example":"trace-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+        "example": "trace-101"
+      },
+      "IfNoneMatch": {
+        "name": "If-None-Match",
+        "in": "header",
+        "required": false,
+        "description": "最近成功接收的快照 ETag，原样带双引号",
+        "schema": {"type":"string","description":"服务返回的快照 ETag","example":"\"faq-20261124-03\""},
+        "example": "\"faq-20261124-03\""
+      },
+      "Conversation": {
+        "name": "conversation_id",
+        "in": "path",
+        "required": true,
+        "description": "已认证账号下的问答会话标识",
+        "schema": {"type":"string","description":"算法侧生成且归属认证账号的问答会话标识","example":"conv-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+        "example": "conv-101"
+      },
+      "Turn": {
+        "name": "turn_id",
+        "in": "path",
+        "required": true,
+        "description": "要重连的会话轮次标识",
+        "schema": {"type":"string","description":"算法生成的轮次标识，供历史、续流和重试引用","example":"turn-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+        "example": "turn-101"
+      },
+      "LastEvent": {
+        "name": "Last-Event-ID",
+        "in": "header",
+        "required": false,
+        "description": "已成功应用的最后一个 SSE 帧编号，省略时从首帧重放",
+        "schema": {"type":"string","description":"SSE 帧序号，轮次内从 1 递增，作为 Last-Event-ID 的值","example":"1","pattern":"^[1-9][0-9]*$"},
+        "example": "3"
+      },
+      "Cursor": {
+        "name": "cursor",
+        "in": "query",
+        "required": false,
+        "description": "上一页的 next_cursor，首次读取省略",
+        "schema": {"type":"string","description":"由服务签发的分页游标","example":"cur-101"},
+        "example": "cur-101"
+      },
+      "PageLimit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "description": "分页最大返回条数，默认 20",
+        "schema": {"type":"integer","description":"每页记录数","example":20,"minimum":1,"maximum":100,"default":20},
+        "example": 20
+      },
+      "Query": {
+        "name": "query",
+        "in": "query",
+        "required": false,
+        "description": "输入联想文本。省略或去除首尾空白后为空时返回快捷问题",
+        "schema": {"type":"string","description":"问题输入框当前文字","example":"演示资料","maxLength":200},
+        "example": "演示资料"
+      },
+      "SuggestionLimit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "description": "最多返回的快捷或联想问题数，默认 10",
+        "schema": {"type":"integer","description":"候选条数","example":10,"minimum":1,"maximum":20,"default":10},
+        "example": 10
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "服务凭证无效或缺失",
+        "content": {
+          "application/json": {
+            "schema": {"$ref":"#/components/schemas/Error"},
+            "examples": {
+              "error": {
+                "summary": "服务凭证无效或缺失",
+                "value": {"code":"UNAUTHORIZED","message":"服务凭证无效。","request_id":"trace-101","retryable":false}
+              }
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "当前服务调用权限或账号授权不足",
+        "content": {
+          "application/json": {
+            "schema": {"$ref":"#/components/schemas/Error"},
+            "examples": {
+              "error": {
+                "summary": "当前服务调用权限或账号授权不足",
+                "value": {"code":"FORBIDDEN","message":"当前账号没有访问权限。","request_id":"trace-101","retryable":false}
+              }
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "当前账号下的会话或轮次不存在",
+        "content": {
+          "application/json": {
+            "schema": {"$ref":"#/components/schemas/Error"},
+            "examples": {
+              "error": {
+                "summary": "当前账号下的会话或轮次不存在",
+                "value": {"code":"NOT_FOUND","message":"未找到指定问答记录。","request_id":"trace-101","retryable":false}
+              }
+            }
+          }
+        }
+      },
+      "Invalid": {
+        "description": "请求字段、游标或组合约束有误",
+        "content": {
+          "application/json": {
+            "schema": {"$ref":"#/components/schemas/Error"},
+            "examples": {
+              "error": {
+                "summary": "请求字段、游标或组合约束有误",
+                "value": {"code":"INVALID_REQUEST","message":"问题不能为空或所选标准 QA 版本缺失。","request_id":"trace-101","retryable":false}
+              }
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "服务或依赖暂不可用",
+        "content": {
+          "application/json": {
+            "schema": {"$ref":"#/components/schemas/Error"},
+            "examples": {
+              "error": {
+                "summary": "服务或依赖暂不可用",
+                "value": {"code":"SERVICE_UNAVAILABLE","message":"服务暂不可用，请重试。","request_id":"trace-101","retryable":true}
+              }
+            }
+          }
+        }
+      },
+      "SnapshotUnavailable": {
+        "description": "尚无可用的标准 QA 快照",
+        "content": {
+          "application/json": {
+            "schema": {"$ref":"#/components/schemas/Error"},
+            "examples": {
+              "error": {
+                "summary": "尚无可用的标准 QA 快照",
+                "value": {"code":"FAQ_SNAPSHOT_UNAVAILABLE","message":"标准问答快照尚不可用。","request_id":"trace-101","retryable":true}
+              }
+            }
+          }
+        }
+      },
+      "SnapshotExpired": {
+        "description": "设备使用的快照版本已超出补记窗口",
+        "content": {
+          "application/json": {
+            "schema": {"$ref":"#/components/schemas/Error"},
+            "examples": {
+              "error": {
+                "summary": "设备使用的快照版本已超出补记窗口",
+                "value": {"code":"FAQ_SNAPSHOT_EXPIRED","message":"离线快照版本已超过可补记期限。","request_id":"trace-101","retryable":false}
+              }
+            }
+          }
+        }
+      },
+      "EventExpired": {
+        "description": "流式事件超出重放期限，可从历史接口查询最终结果",
+        "content": {
+          "application/json": {
+            "schema": {"$ref":"#/components/schemas/Error"},
+            "examples": {
+              "error": {
+                "summary": "流式事件超出重放期限，可从历史接口查询最终结果",
+                "value": {"code":"EVENTS_EXPIRED","message":"流事件已过期，请查询会话历史。","request_id":"trace-101","retryable":false}
+              }
+            }
+          }
+        }
+      },
+      "FragmentUnavailable": {
+        "description": "文档修订或片段当前不可读取",
+        "content": {
+          "application/json": {
+            "schema": {"$ref":"#/components/schemas/Error"},
+            "examples": {
+              "error": {
+                "summary": "文档修订或片段当前不可读取",
+                "value": {"code":"FRAGMENT_UNAVAILABLE","message":"当前版本的文档片段不可读取。","request_id":"trace-101","retryable":false}
+              }
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "FaqEntry": {
+        "type": "object",
+        "description": "有效标准 QA 的发布条目",
+        "required": ["faq_id","faq_version","question","category","answer","aliases","keywords"],
+        "additionalProperties": false,
+        "properties": {
+          "faq_id": {"type":"string","description":"业务后台分配的标准 QA 稳定标识","example":"faq-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "faq_version": {"type":"string","description":"该条标准 QA 的不可变内容版本，编辑后生成新版本","example":"faq-101-v3","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "question": {"type":"string","description":"标准问题正文，用于快捷词条、联想及标准匹配","example":"如何打开演示资料？","minLength":1,"maxLength":2000},
+          "category": {"type":"string","description":"后台配置的问答分类名称，支持后续增加分类","example":"操作指导类","minLength":1,"maxLength":100},
+          "answer": {"type":"string","description":"后台维护的标准答案原文，保留段落、步骤和已有引用说明","example":"进入演示资料页。\n选择「查看示例」。","minLength":1,"maxLength":20000},
+          "aliases": {"type":"array","description":"经业务确认的完整同义问法，用于明确匹配","example":["演示资料怎么打开？"],"items":{"type":"string","description":"一条有同等适用条件的同义问法","example":"演示资料怎么打开？","minLength":1,"maxLength":2000}},
+          "keywords": {"type":"array","description":"用于输入联想的关键词，关键词单独命中时仅产生候选","example":["演示资料","查看"],"items":{"type":"string","description":"单个关键词标签","example":"演示资料","minLength":1,"maxLength":100}}
+        }
+      },
+      "FaqSnapshot": {
+        "type": "object",
+        "description": "完整有效标准 QA 快照",
+        "required": ["snapshot_version","published_at","entries"],
+        "additionalProperties": false,
+        "properties": {
+          "snapshot_version": {"type":"string","description":"一批有效标准 QA 的不可变快照版本","example":"faq-20261124-03","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "published_at": {"type":"string","description":"业务后端发布该快照的 UTC 时间","example":"2026-11-24T06:00:00Z","format":"date-time"},
+          "entries": {"type":"array","description":"快照内全部有效条目，空数组表示当前有效集合为空","example":[{"faq_id":"faq-101","faq_version":"faq-101-v3","question":"如何打开演示资料？","category":"操作指导类","answer":"进入演示资料页。\n选择「查看示例」。","aliases":["演示资料怎么打开？"],"keywords":["演示资料","查看"]}],"items":{"$ref":"#/components/schemas/FaqEntry"}}
+        }
+      },
+      "FaqSuggestion": {
+        "type": "object",
+        "description": "可点击的标准问题，不含答案正文",
+        "required": ["faq_id","faq_version","question","category"],
+        "additionalProperties": false,
+        "properties": {
+          "faq_id": {"type":"string","description":"业务后台分配的标准 QA 稳定标识","example":"faq-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "faq_version": {"type":"string","description":"该条标准 QA 的不可变内容版本，编辑后生成新版本","example":"faq-101-v3","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "question": {"type":"string","description":"标准问题正文，用于快捷词条、联想及标准匹配","example":"如何打开演示资料？","minLength":1,"maxLength":2000},
+          "category": {"type":"string","description":"后台配置的问答分类名称，支持后续增加分类","example":"操作指导类","minLength":1,"maxLength":100}
+        }
+      },
+      "FaqSuggestions": {
+        "type": "object",
+        "description": "快捷问题或输入联想的查询结果",
+        "required": ["snapshot_version","items"],
+        "additionalProperties": false,
+        "properties": {
+          "snapshot_version": {"type":"string","description":"一批有效标准 QA 的不可变快照版本","example":"faq-20261124-03","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "items": {"type":"array","description":"按服务端顺序排列的标准问题候选","example":[{"faq_id":"faq-101","faq_version":"faq-101-v3","question":"如何打开演示资料？","category":"操作指导类"}],"items":{"$ref":"#/components/schemas/FaqSuggestion"}}
+        }
+      },
+      "ConversationCreate": {
+        "type": "object",
+        "description": "创建账号问答会话的请求",
+        "required": ["request_id"],
+        "additionalProperties": false,
+        "properties": {
+          "request_id": {"type":"string","description":"账号内建会幂等标识。重复建会时复用该值","example":"create-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"}
+        }
+      },
+      "Conversation": {
+        "type": "object",
+        "description": "持久化问答会话的摘要",
+        "required": ["conversation_id","created_at","updated_at"],
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {"type":"string","description":"算法侧生成且归属认证账号的问答会话标识","example":"conv-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "created_at": {"type":"string","description":"算法侧创建会话的 UTC 时间","example":"2026-11-24T06:00:00Z","format":"date-time"},
+          "updated_at": {"type":"string","description":"会话最后一次持久化变更的 UTC 时间","example":"2026-11-24T06:00:00Z","format":"date-time"}
+        }
+      },
+      "ConversationPage": {
+        "type": "object",
+        "description": "按最近变更时间倒序排列的账号会话分页",
+        "required": ["items","next_cursor"],
+        "additionalProperties": false,
+        "properties": {
+          "items": {"type":"array","description":"当前页会话摘要列表","example":[{"conversation_id":"conv-101","created_at":"2026-11-24T06:00:00Z","updated_at":"2026-11-24T06:00:00Z"}],"items":{"$ref":"#/components/schemas/Conversation"}},
+          "next_cursor": {"type":["string","null"],"description":"下一页不透明游标，末页为 null","example":null}
+        }
+      },
+      "QuestionRequest": {
+        "type": "object",
+        "description": "通过算法服务提问的请求",
+        "required": ["request_id","question","network_mode"],
+        "additionalProperties": false,
+        "properties": {
+          "request_id": {"type":"string","description":"会话内的发问幂等标识，同一次发送的所有传输重试复用该值","example":"send-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "question": {"type":"string","description":"用户提交的非空文字。语音提问传业务端获得的确认文本","example":"如何打开演示资料？","minLength":1,"maxLength":2000},
+          "selected_faq_id": {"type":"string","description":"点击快捷问题或联想项时提交的标准 QA 标识","example":"faq-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "selected_faq_version": {"type":"string","description":"点击项展示时携带的条目版本，与 selected_faq_id 成对提交","example":"faq-101-v3","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "network_mode": {"type":"string","description":"本轮在线知识可用模式。online 允许标准 QA 未命中后在线查文档，offline 仅查本地标准 QA","example":"offline","enum":["online","offline"]},
+          "flight_context_id": {"type":"string","description":"经业务确认的本班航班上下文标识，用于在线检索限定范围","example":"flight-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "retry_of_turn_id": {"type":"string","description":"显式重试时关联的旧轮次标识，使用新的 request_id","example":"turn-099","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"}
+        },
+        "dependentRequired": {
+          "selected_faq_id": ["selected_faq_version"],
+          "selected_faq_version": ["selected_faq_id"]
+        }
+      },
+      "OfflineTurnRequest": {
+        "type": "object",
+        "description": "设备断连期间已展示的一轮标准 QA 结果所对应的补记输入",
+        "required": ["request_id","question","snapshot_version","occurred_at"],
+        "additionalProperties": false,
+        "properties": {
+          "request_id": {"type":"string","description":"会话内的发问幂等标识，同一次发送的所有传输重试复用该值","example":"send-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "question": {"type":"string","description":"用户提交的非空文字。语音提问传业务端获得的确认文本","example":"如何打开演示资料？","minLength":1,"maxLength":2000},
+          "selected_faq_id": {"type":"string","description":"点击快捷问题或联想项时提交的标准 QA 标识","example":"faq-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "selected_faq_version": {"type":"string","description":"点击项展示时携带的条目版本，与 selected_faq_id 成对提交","example":"faq-101-v3","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "snapshot_version": {"type":["string","null"],"description":"设备实际使用的不可变快照版本。没有有效快照时传 null，记录固定的离线未命中结果","example":"faq-20261124-03","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "occurred_at": {"type":"string","description":"设备展示本地回答的 UTC 时间，仅用于展示和审计","example":"2026-11-24T06:00:00Z","format":"date-time"}
+        },
+        "if": {"properties":{"snapshot_version":{"type":"null"}}},
+        "then": {"not":{"required":["selected_faq_id"]}},
+        "dependentRequired": {
+          "selected_faq_id": ["selected_faq_version"],
+          "selected_faq_version": ["selected_faq_id"]
+        }
+      },
+      "FaqSource": {
+        "type": "object",
+        "description": "本轮实际采用的标准 QA 版本",
+        "required": ["kind","source_id","faq_id","faq_version","snapshot_version","question"],
+        "additionalProperties": false,
+        "properties": {
+          "kind": {"type":"string","description":"来源类型，faq 表示标准 QA","example":"faq","const":"faq"},
+          "source_id": {"type":"string","description":"本轮或本次回答内的引用标识","example":"s1","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "faq_id": {"type":"string","description":"业务后台分配的标准 QA 稳定标识","example":"faq-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "faq_version": {"type":"string","description":"该条标准 QA 的不可变内容版本，编辑后生成新版本","example":"faq-101-v3","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "snapshot_version": {"type":"string","description":"一批有效标准 QA 的不可变快照版本","example":"faq-20261124-03","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "question": {"type":"string","description":"标准问题正文，用于快捷词条、联想及标准匹配","example":"如何打开演示资料？","minLength":1,"maxLength":2000}
+        }
+      },
+      "DocumentLocation": {
+        "type": "object",
+        "description": "已发布知识文档的版本与片段定位",
+        "required": ["document_id","document_version","fragment_id","title","section_path","clause","page"],
+        "additionalProperties": false,
+        "properties": {
+          "document_id": {"type":"string","description":"业务后端的稳定知识文档标识","example":"doc-201","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "document_version": {"type":"string","description":"业务后端分配的不可变已发布修订版本","example":"rev-4","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "fragment_id": {"type":"string","description":"在该文档修订版本内唯一的原文片段定位标识","example":"section-8","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "title": {"type":"string","description":"知识文档的完整展示名称","example":"联调演示手册.pdf","minLength":1,"maxLength":300},
+          "section_path": {"type":"array","description":"从上级到下级的章节标题，缺少章节定位时传空数组","example":["演示记录","查看签到"],"items":{"type":"string","description":"一级章节标题","example":"演示记录","minLength":1,"maxLength":300}},
+          "clause": {"type":["string","null"],"description":"来源条款号，原文无可用条款号时为 null","example":"2.1","maxLength":100},
+          "page": {"type":["integer","null"],"description":"原文页码，从 1 开始。源文件无可靠页码时为 null","example":8,"minimum":1}
+        }
+      },
+      "DocumentSource": {
+        "type": "object",
+        "description": "用于支撑本轮回答的实际原文引文",
+        "required": ["kind","source_id","document_id","document_version","fragment_id","title","section_path","clause","page","quote"],
+        "additionalProperties": false,
+        "properties": {
+          "kind": {"type":"string","description":"来源类型，document 表示文档依据","example":"document","const":"document"},
+          "source_id": {"type":"string","description":"本轮或本次回答内的引用标识","example":"s1","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "document_id": {"type":"string","description":"业务后端的稳定知识文档标识","example":"doc-201","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "document_version": {"type":"string","description":"业务后端分配的不可变已发布修订版本","example":"rev-4","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "fragment_id": {"type":"string","description":"在该文档修订版本内唯一的原文片段定位标识","example":"section-8","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "title": {"type":"string","description":"知识文档的完整展示名称","example":"联调演示手册.pdf","minLength":1,"maxLength":300},
+          "section_path": {"type":"array","description":"从上级到下级的章节标题，缺少章节定位时传空数组","example":["演示记录","查看签到"],"items":{"type":"string","description":"一级章节标题","example":"演示记录","minLength":1,"maxLength":300}},
+          "clause": {"type":["string","null"],"description":"来源条款号，原文无可用条款号时为 null","example":"2.1","maxLength":100},
+          "page": {"type":["integer","null"],"description":"原文页码，从 1 开始。源文件无可靠页码时为 null","example":8,"minimum":1},
+          "quote": {"type":"string","description":"读取后由算法按原文定位保留的逐字引文","example":"进入演示记录页，选择「查看签到」。","minLength":1,"maxLength":12000}
+        }
+      },
+      "Source": {
+        "description": "标准 QA 来源或文档出处，按 kind 区分",
+        "oneOf": [
+          {"$ref":"#/components/schemas/FaqSource"},
+          {"$ref":"#/components/schemas/DocumentSource"}
+        ]
+      },
+      "AnswerResult": {
+        "type": "object",
+        "description": "一次问答的最终结果",
+        "required": ["status","answer","sources","uncovered","retryable"],
+        "additionalProperties": false,
+        "properties": {
+          "status": {"type":"string","description":"业务结果，包括 FAQ 命中、离线未命中、完整支持、部分支持、无依据、检索失败、生成失败、FAQ 数据不可用、执行中断","example":"partially_supported","enum":["faq_answered","offline_faq_miss","supported","partially_supported","unsupported","retrieval_error","generation_error","faq_unavailable","execution_error"]},
+          "answer": {"type":"string","description":"最终展示全文。失败与拒答返回对应提示文案","example":"进入演示记录页，选择「查看签到」。\n当前资料未说明导出权限。","minLength":1,"maxLength":30000},
+          "sources": {"type":"array","description":"本轮正文实际使用的出处。拒答和失败时为空","example":[{"kind":"document","source_id":"s1","document_id":"doc-201","document_version":"rev-4","fragment_id":"section-8","title":"联调演示手册.pdf","section_path":["演示记录","查看签到"],"clause":"2.1","page":8,"quote":"进入演示记录页，选择「查看签到」。"}],"items":{"$ref":"#/components/schemas/Source"}},
+          "uncovered": {"type":"array","description":"部分支持时列出无法确认的子问题，其他结果为空","example":["导出权限"],"items":{"type":"string","description":"未被资料支持的一项子问题","example":"导出权限","minLength":1,"maxLength":2000}},
+          "retryable": {"type":"boolean","description":"前台是否显示重试操作。失败重试使用新的 request_id","example":false}
+        }
+      },
+      "Turn": {
+        "type": "object",
+        "description": "算法记录的一轮提问及其最终结果",
+        "required": ["turn_id","seq","request_id","question","network_mode","execution","state","created_at","completed_at","result_hidden","result"],
+        "additionalProperties": false,
+        "properties": {
+          "turn_id": {"type":"string","description":"算法生成的轮次标识，供历史、续流和重试引用","example":"turn-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "seq": {"type":"integer","description":"会话内按服务端首次受理递增的轮次序号","example":1,"minimum":1},
+          "request_id": {"type":"string","description":"会话内的发问幂等标识，同一次发送的所有传输重试复用该值","example":"send-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "question": {"type":"string","description":"用户提交的非空文字。语音提问传业务端获得的确认文本","example":"如何打开演示资料？","minLength":1,"maxLength":2000},
+          "network_mode": {"type":"string","description":"本轮在线知识可用模式。online 允许标准 QA 未命中后在线查文档，offline 仅查本地标准 QA","example":"online","enum":["online","offline"]},
+          "execution": {"type":"string","description":"实际执行位置，server 为算法服务，device_cache 为终端离线快照","example":"server","enum":["server","device_cache"]},
+          "state": {"type":"string","description":"执行生命周期，processing 为处理中，completed 为已有业务终态","example":"completed","enum":["processing","completed"]},
+          "created_at": {"type":"string","description":"算法受理该轮的 UTC 时间","example":"2026-11-24T06:00:00Z","format":"date-time"},
+          "occurred_at": {"type":"string","description":"设备展示本地回答的 UTC 时间，仅用于展示和审计","example":"2026-11-24T06:00:00Z","format":"date-time"},
+          "completed_at": {"type":["string","null"],"description":"算法提交终态的 UTC 时间，处理中为 null","example":"2026-11-24T06:00:00Z","format":"date-time"},
+          "retry_of_turn_id": {"type":"string","description":"显式重试时关联的旧轮次标识，使用新的 request_id","example":"turn-099","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "result_hidden": {"type":"boolean","description":"已完成的文档结果因当前授权不可展示时为 true","example":false},
+          "result": {"description":"结果正文与出处，处理中或结果不可展示时为 null","anyOf":[{"$ref":"#/components/schemas/AnswerResult"},{"type":"null"}],"example":{"status":"partially_supported","answer":"进入演示记录页，选择「查看签到」。\n当前资料未说明导出权限。","sources":[{"kind":"document","source_id":"s1","document_id":"doc-201","document_version":"rev-4","fragment_id":"section-8","title":"联调演示手册.pdf","section_path":["演示记录","查看签到"],"clause":"2.1","page":8,"quote":"进入演示记录页，选择「查看签到」。"}],"uncovered":["导出权限"],"retryable":false}}
+        }
+      },
+      "TurnPage": {
+        "type": "object",
+        "description": "按轮次序号从大到小返回的历史记录",
+        "required": ["items","next_cursor"],
+        "additionalProperties": false,
+        "properties": {
+          "items": {"type":"array","description":"当前页问答轮次，显示时可按 seq 正序排列","example":[{"turn_id":"turn-101","seq":1,"request_id":"send-101","question":"如何查看演示签到记录和导出权限？","network_mode":"online","execution":"server","state":"completed","created_at":"2026-11-24T06:00:00Z","completed_at":"2026-11-24T06:00:00Z","result_hidden":false,"result":{"status":"partially_supported","answer":"进入演示记录页，选择「查看签到」。\n当前资料未说明导出权限。","sources":[{"kind":"document","source_id":"s1","document_id":"doc-201","document_version":"rev-4","fragment_id":"section-8","title":"联调演示手册.pdf","section_path":["演示记录","查看签到"],"clause":"2.1","page":8,"quote":"进入演示记录页，选择「查看签到」。"}],"uncovered":["导出权限"],"retryable":false}}],"items":{"$ref":"#/components/schemas/Turn"}},
+          "next_cursor": {"type":["string","null"],"description":"下一页不透明游标，末页为 null","example":null}
+        }
+      },
+      "Error": {
+        "type": "object",
+        "description": "流建立前或 JSON 接口失败时的错误体",
+        "required": ["code","message","request_id","retryable"],
+        "additionalProperties": false,
+        "properties": {
+          "code": {"type":"string","description":"供调用方处理的稳定错误码","example":"FAQ_SELECTION_STALE"},
+          "message": {"type":"string","description":"可记录或显示的简短中文说明","example":"标准问题已更新，请刷新后重试。","minLength":1,"maxLength":2000},
+          "request_id": {"type":"string","description":"服务分配或沿用的链路跟踪标识","example":"trace-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "retryable": {"type":"boolean","description":"原操作是否适合在满足条件后重试","example":false}
+        }
+      },
+      "AcceptedEvent": {
+        "type": "object",
+        "description": "逻辑 SSE 帧，event 值为 accepted。线上按 id、event、data 逐行编码",
+        "required": ["id","event","data"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type":"string","description":"SSE 帧序号，轮次内从 1 递增，作为 Last-Event-ID 的值","example":"1","pattern":"^[1-9][0-9]*$"},
+          "event": {"type":"string","description":"轮次已持久化的事件类型","example":"accepted","const":"accepted"},
+          "data": {
+            "type": "object",
+            "description": "首次受理事件载荷",
+            "example": {"turn_id":"turn-101","request_id":"send-101","seq":1},
+            "required": ["turn_id","request_id","seq"],
+            "additionalProperties": false,
+            "properties": {
+              "turn_id": {"type":"string","description":"算法生成的轮次标识，供历史、续流和重试引用","example":"turn-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+              "request_id": {"type":"string","description":"会话内的发问幂等标识，同一次发送的所有传输重试复用该值","example":"send-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+              "seq": {"type":"integer","description":"会话内按服务端首次受理递增的轮次序号","example":1,"minimum":1}
+            }
+          }
+        }
+      },
+      "ProgressEvent": {
+        "type": "object",
+        "description": "逻辑 SSE 帧，event 值为 progress。线上按 id、event、data 逐行编码",
+        "required": ["id","event","data"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type":"string","description":"SSE 帧序号，轮次内从 1 递增，作为 Last-Event-ID 的值","example":"1","pattern":"^[1-9][0-9]*$"},
+          "event": {"type":"string","description":"处理进度事件类型","example":"progress","const":"progress"},
+          "data": {
+            "type": "object",
+            "description": "处理进度事件载荷",
+            "example": {"stage":"document_search"},
+            "required": ["stage"],
+            "additionalProperties": false,
+            "properties": {
+              "stage": {"type":"string","description":"当前阶段，faq_match 为标准 QA 匹配，document_search 为文档检索，answer_generation 为整理有证据的答案","example":"document_search","enum":["faq_match","document_search","answer_generation"]}
+            }
+          }
+        }
+      },
+      "SourceEvent": {
+        "type": "object",
+        "description": "逻辑 SSE 帧，event 值为 source。线上按 id、event、data 逐行编码",
+        "required": ["id","event","data"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type":"string","description":"SSE 帧序号，轮次内从 1 递增，作为 Last-Event-ID 的值","example":"1","pattern":"^[1-9][0-9]*$"},
+          "event": {"type":"string","description":"本轮实际使用出处的事件类型","example":"source","const":"source"},
+          "data": {"description":"已校验且即将被增量引用的出处","$ref":"#/components/schemas/Source","example":{"kind":"document","source_id":"s1","document_id":"doc-201","document_version":"rev-4","fragment_id":"section-8","title":"联调演示手册.pdf","section_path":["演示记录","查看签到"],"clause":"2.1","page":8,"quote":"进入演示记录页，选择「查看签到」。"}}
+        }
+      },
+      "AnswerDeltaEvent": {
+        "type": "object",
+        "description": "逻辑 SSE 帧，event 值为 answer_delta。线上按 id、event、data 逐行编码",
+        "required": ["id","event","data"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type":"string","description":"SSE 帧序号，轮次内从 1 递增，作为 Last-Event-ID 的值","example":"1","pattern":"^[1-9][0-9]*$"},
+          "event": {"type":"string","description":"答案增量事件类型","example":"answer_delta","const":"answer_delta"},
+          "data": {
+            "type": "object",
+            "description": "已通过本轮出处校验的答案增量",
+            "example": {"text":"进入演示记录页，选择「查看签到」。","source_ids":["s1"]},
+            "required": ["text","source_ids"],
+            "additionalProperties": false,
+            "properties": {
+              "text": {"type":"string","description":"按顺序拼接的正文片段，空白和换行按原样保留","example":"进入演示记录页，选择「查看签到」。","minLength":1,"maxLength":30000},
+              "source_ids": {"type":"array","description":"支撑这一段内容的本轮已发布出处标识，无出处的固定提示传空数组","example":["s1"],"items":{"type":"string","description":"本轮或本次回答内的引用标识","example":"s1","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"}}
+            }
+          }
+        }
+      },
+      "DoneEvent": {
+        "type": "object",
+        "description": "逻辑 SSE 帧，event 值为 done。线上按 id、event、data 逐行编码",
+        "required": ["id","event","data"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type":"string","description":"SSE 帧序号，轮次内从 1 递增，作为 Last-Event-ID 的值","example":"1","pattern":"^[1-9][0-9]*$"},
+          "event": {"type":"string","description":"已持久化的最终结果事件类型","example":"done","const":"done"},
+          "data": {"description":"本轮完整最终结果","$ref":"#/components/schemas/AnswerResult","example":{"status":"partially_supported","answer":"进入演示记录页，选择「查看签到」。\n当前资料未说明导出权限。","sources":[{"kind":"document","source_id":"s1","document_id":"doc-201","document_version":"rev-4","fragment_id":"section-8","title":"联调演示手册.pdf","section_path":["演示记录","查看签到"],"clause":"2.1","page":8,"quote":"进入演示记录页，选择「查看签到」。"}],"uncovered":["导出权限"],"retryable":false}}
+        }
+      },
+      "StreamEvent": {
+        "description": "一个 SSE 逻辑帧。id 和 event 是 SSE 行字段，data 行编码为对应的 JSON 值",
+        "oneOf": [
+          {"$ref":"#/components/schemas/AcceptedEvent"},
+          {"$ref":"#/components/schemas/ProgressEvent"},
+          {"$ref":"#/components/schemas/SourceEvent"},
+          {"$ref":"#/components/schemas/AnswerDeltaEvent"},
+          {"$ref":"#/components/schemas/DoneEvent"}
+        ]
+      },
+      "DocumentSearchRequest": {
+        "type": "object",
+        "description": "有权知识文档的词法/目录检索请求",
+        "required": ["query","limit"],
+        "additionalProperties": false,
+        "properties": {
+          "query": {"type":"string","description":"根据原问题或证据缺口生成的检索词","example":"演示 签到 导出权限","minLength":1,"maxLength":1000},
+          "limit": {"type":"integer","description":"最多返回的候选片段数","example":10,"minimum":1,"maximum":20},
+          "flight_context_id": {"type":"string","description":"经业务确认的本班航班上下文标识，用于在线检索限定范围","example":"flight-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"}
+        }
+      },
+      "DocumentSearchResult": {
+        "type": "object",
+        "description": "文档检索候选结果",
+        "required": ["items"],
+        "additionalProperties": false,
+        "properties": {
+          "items": {"type":"array","description":"授权范围内的可读片段定位。成功但无候选返回空数组","example":[{"document_id":"doc-201","document_version":"rev-4","fragment_id":"section-8","title":"联调演示手册.pdf","section_path":["演示记录","查看签到"],"clause":"2.1","page":8}],"items":{"$ref":"#/components/schemas/DocumentLocation"}}
+        }
+      },
+      "DocumentReadRequest": {
+        "type": "object",
+        "description": "按已发布版本读取确定原文片段的请求",
+        "required": ["document_id","document_version","fragment_id"],
+        "additionalProperties": false,
+        "properties": {
+          "document_id": {"type":"string","description":"业务后端的稳定知识文档标识","example":"doc-201","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "document_version": {"type":"string","description":"业务后端分配的不可变已发布修订版本","example":"rev-4","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "fragment_id": {"type":"string","description":"在该文档修订版本内唯一的原文片段定位标识","example":"section-8","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+          "flight_context_id": {"type":"string","description":"经业务确认的本班航班上下文标识，用于在线检索限定范围","example":"flight-101","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"}
+        }
+      },
+      "DocumentReadResult": {
+        "type": "object",
+        "description": "业务知识服务返回的原文和版本定位",
+        "required": ["location","text"],
+        "additionalProperties": false,
+        "properties": {
+          "location": {"description":"经当前账号权限核验的原文定位","$ref":"#/components/schemas/DocumentLocation","example":{"document_id":"doc-201","document_version":"rev-4","fragment_id":"section-8","title":"联调演示手册.pdf","section_path":["演示记录","查看签到"],"clause":"2.1","page":8}},
+          "text": {"type":"string","description":"可供定位和引用的完整片段原文","example":"进入演示记录页，选择「查看签到」。","minLength":1,"maxLength":12000}
+        }
+      }
+    }
+  }
+}
