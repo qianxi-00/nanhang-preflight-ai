@@ -56,6 +56,19 @@ runtime=/data/caoke/.nanhang-sop-v07
 )
 ```
 
-使用 [VAD 回放脚本](../../../evals/sop_review/v07_vad_replay.py) 可以按转写分句的结束时间发送本地脱敏样本。回放参数 `--speed 24 --batch-size 5` 表示按原始音频时间的 24 倍速发送，每批最多 5 段。脚本为该次回放加一条合成核验规则，证据放在合成补录，验证主会遗漏及补录覆盖。历史抽样规则的遗漏单独输出。通过 `SOP_V07_TEST_POSTGRES` 指定允许创建临时 schema 的 PostgreSQL 连接后，可单独运行 `uv run --locked pytest -q tests/test_sop_v07_postgres.py`。
+VAD 回放按转写分句的结束时间发送已脱敏样本。`--speed 24 --batch-size 5` 表示按原始音频时间的 24 倍速发送，每批最多 5 段。脚本加入一条合成核验规则，证据位于合成补录，历史抽样规则的遗漏单独输出。受限运行目录保存本次脱敏样本。执行路径见 [VAD 回放脚本](../../../evals/sop_review/v07_vad_replay.py)。
+
+```bash
+(
+  set -a
+  . "$runtime/api.env"
+  set +a
+  export NO_PROXY=192.168.16.69
+  python3 evals/sop_review/v07_vad_replay.py --fixture "$runtime/v07_vad_fixture.json" \
+    --url https://192.168.16.69:18117 --ca "$runtime/tls/ca.crt" --speed 24 --batch-size 5
+)
+```
+
+通过 `SOP_V07_TEST_POSTGRES` 指定允许创建临时 schema 的 PostgreSQL 连接后，可单独运行 `uv run --locked pytest -q tests/test_sop_v07_postgres.py`。
 
 本地运行 `uv sync --locked` 和 `uv run --locked pytest -q`。旧版回放仍可用原入口。真实会议盲标、长会并发性能及业务页面归档按验收表执行。[验收表](acceptance.md) · [实施与验证记录](../../ai-work/tasks/static-sop-v07-demo.md)
