@@ -176,7 +176,7 @@ def replay_model(key, prompt, payload, schema, **limits):
     if 'coverage_evidence' in payload:
         return schema.model_validate({'blocks': [
             {'phase': ref['phase'], 'kind': 'paragraph', 'text': ref['quote'],
-             'evidence': [{k: ref[k] for k in ('phase', 'seq', 'segment_id', 'quote')}]}
+             'evidence': [{k: ref[k] for k in ('phase', 'seq', 'segment_id')}]}
             for ref in payload['coverage_evidence']
         ]})
     raise AssertionError('Unexpected model request')

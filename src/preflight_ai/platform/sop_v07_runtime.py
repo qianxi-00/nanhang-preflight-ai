@@ -80,7 +80,7 @@ class TaskRuntime:
         return remaining
 
     def fits(self, prompt, payload, schema):
-        return fit_input(prompt, payload, schema) + self.limits['output'] <= self.limits['context']
+        return fit_input(prompt, payload, schema) <= self.limits['context']
 
     def memo(self, key, compute):
         key = sha256(key.encode()).hexdigest()
@@ -91,9 +91,10 @@ class TaskRuntime:
         return self.store.save_artifact(self.claim, key, compute())
 
     def call(self, key, prompt, payload, schema):
-        cost = fit_input(prompt, payload, schema) + self.limits['output']
-        if cost > self.limits['context']:
+        input_cost = fit_input(prompt, payload, schema)
+        if input_cost > self.limits['context']:
             raise ExecutionError('INPUT_BUDGET_EXCEEDED')
+        cost = input_cost + self.limits['output']
         for attempt in range(self.limits['retries'] + 1):
             try:
                 with self.slots.take(self.claim['meeting_id'], self.remaining):

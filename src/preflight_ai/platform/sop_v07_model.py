@@ -5,7 +5,7 @@ from typing import Literal
 import httpx
 from langchain_openai import ChatOpenAI
 from langsmith import tracing_context
-from openai import APIConnectionError, APIStatusError, APITimeoutError
+from openai import APIConnectionError, APIStatusError, APITimeoutError, LengthFinishReasonError
 from pydantic import BaseModel
 
 
@@ -63,19 +63,24 @@ class StructuredModel:
         if not self.settings.model_base_url or not self.settings.model_name:
             raise ExecutionError('MODEL_NOT_CONFIGURED')
         try:
+            extra_body = {'thinking': {'type': self.settings.v07_model_thinking}} if self.settings.v07_model_thinking else None
             model = ChatOpenAI(
                 model=self.settings.model_name, base_url=self.settings.model_base_url.rstrip('/'), api_key=self.key,
                 temperature=0, max_tokens=output_tokens, timeout=timeout, max_retries=0, http_client=self.http,
-                use_responses_api=False,
+                use_responses_api=False, extra_body=extra_body,
             )
             options = {'strict': False} if method != 'json_mode' else {}
             with tracing_context(enabled=False):
                 result = model.with_structured_output(schema, method=method, include_raw=True, **options).invoke(
                     self.messages(prompt, payload, schema, method),
                 )
+            if result['raw'].response_metadata.get('finish_reason') == 'length':
+                raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True)
             if result['parsing_error'] or not isinstance(result['parsed'], schema):
                 raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
             return result['parsed']
+        except LengthFinishReasonError:
+            raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True) from None
         except (APITimeoutError, httpx.TimeoutException):
             raise TransportError('MODEL_TIMEOUT') from None
         except (APIConnectionError, httpx.TransportError):

@@ -27,8 +27,8 @@ class Settings(BaseSettings):
     v07_final_deadline_seconds: int = Field(300, ge=1)
     v07_minutes_deadline_seconds: int = Field(600, ge=1)
     v07_max_recoveries: int = Field(2, ge=0)
-    v07_model_context_tokens: int = Field(32_768, ge=2048)
-    v07_model_output_tokens: int = Field(4096, ge=256)
+    v07_model_context_tokens: int = Field(500_000, ge=2048)
+    v07_model_output_tokens: int = Field(64_000, ge=256)
     v07_model_max_calls: int = Field(160, ge=1)
     v07_model_max_tokens: int = Field(1_200_000, ge=1024)
     v07_model_retries: int = Field(2, ge=0, le=5)
@@ -36,3 +36,4 @@ class Settings(BaseSettings):
     v07_model_global: int = Field(6, ge=1, le=64)
     v07_model_unix_socket: str = ''
     v07_model_structure: Literal['auto', 'json_schema', 'function_calling', 'json_mode'] = 'auto'
+    v07_model_thinking: Literal['enabled', 'disabled'] | None = None

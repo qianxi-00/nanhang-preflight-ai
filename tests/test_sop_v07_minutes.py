@@ -46,11 +46,20 @@ def source(phase, seq, text, speaker='anonymous-replay-id', **audio):
     return dict(phase=phase, segment_id=f'{phase}-{seq}', seq=seq, text=text, speaker_id=speaker, **audio)
 
 
+def source_ref(segment):
+    return {'phase': segment['phase'], 'segment_id': segment['segment_id'], 'seq': segment['seq']}
+
+
 def ref(segment, quote=None):
-    return {
-        'phase': segment['phase'], 'segment_id': segment['segment_id'], 'seq': segment['seq'],
-        'quote': quote if quote is not None else segment['text'],
-    }
+    return {**source_ref(segment), 'quote': quote if quote is not None else segment['text']}
+
+
+def rendered_paragraph(segment, text=None):
+    return dict(kind='paragraph', text=text or segment['text'], evidence=[ref(segment)])
+
+
+def rendered_turn(role, segment, text=None):
+    return dict(role=role, text=text or segment['text'], evidence=[ref(segment)])
 
 
 def coverage(rules, through, *, scope, claims, origins):
@@ -93,11 +102,11 @@ def candidate(ident, kind, segment):
 
 
 def paragraph(segment, text=None):
-    return dict(phase=segment['phase'], kind='paragraph', text=text or segment['text'], evidence=[ref(segment)])
+    return dict(phase=segment['phase'], kind='paragraph', text=text or segment['text'], evidence=[source_ref(segment)])
 
 
 def turn(role, segment, text=None):
-    return dict(role=role, text=text or segment['text'], evidence=[ref(segment)])
+    return dict(role=role, text=text or segment['text'], evidence=[source_ref(segment)])
 
 
 def qa(title, turns, *, mode='dialogue'):
@@ -188,12 +197,12 @@ def test_cross_window_draft_rereads_distant_turns_and_retains_unanswered_questio
         assert [c['evidence'][0]['seq'] for c in payload['candidates']] == [1, 3, 6, 9, 10, 11]
         return {'blocks': [
             dict(phase='main', kind='case', title='旧箱案例', turns=[turn('answer', mention)],
-                 evidence=[ref(mention)]),
+                 evidence=[source_ref(mention)]),
             qa('谁负责核对', [turn('question', question), turn('answer', correction), turn('answer', answer)]),
             qa('安排', [turn('question', correction, '本次如何分工？'), turn('answer', correction)],
                mode='summarized'),
             qa('汇报时间', [turn('question', standalone)]),
-            dict(phase='main', kind='case', title='标签混用', text=case['text'], evidence=[ref(case)]),
+            dict(phase='main', kind='case', title='标签混用', text=case['text'], evidence=[source_ref(case)]),
         ]}
 
     replay = Replay(respond, window_parts=4)
@@ -217,9 +226,9 @@ def test_repair_replaces_invalid_evidence_and_keeps_the_valid_fact():
     handover = source('supplement', 1, '确认装备已完成交接。')
     work = data([current], [check, handover], used=True,
                 claims={('duty', '确认'): [handover]}, origins={'duty': 'supplement'})
-    forged = dict(paragraph(handover), evidence=[ref(handover, '伪造句子不能进入暂存。')])
+    forged = dict(paragraph(handover), evidence=[{**source_ref(handover), 'seq': 99}])
     optional = dict(phase='main', kind='case', title='虚构案例', text='伪造句子不能进入暂存。',
-                    evidence=[ref(check, '伪造句子不能进入暂存。')])
+                    evidence=[{**source_ref(check), 'seq': 99}])
 
     def respond(key, payload):
         if '/scan/' in key:
@@ -231,8 +240,7 @@ def test_repair_replaces_invalid_evidence_and_keeps_the_valid_fact():
 
     replay = Replay(respond)
     result = generate(runtime=replay, **work)
-    assert topic(result['sections'], 'duty')['blocks'] == [
-        dict(kind='paragraph', text=check['text'], evidence=[ref(check)])]
+    assert topic(result['sections'], 'duty')['blocks'] == [rendered_paragraph(check)]
     assert topic(result['supplement_sections'], 'duty')['blocks'][0]['evidence'] == [ref(handover)]
     assert '伪造句子不能进入暂存。' not in repr(replay.work)
     assert len([key for key, _ in replay.calls if '/repair/' in key]) == 1
@@ -331,7 +339,7 @@ def test_repair_rereads_one_distant_missing_answer_and_preserves_other_turns():
             for block in topic(result['sections'], 'duty')['blocks']] == [[1, 4, 11]]
 
 
-def test_a_bad_scan_quote_with_a_valid_address_is_reread_in_repair():
+def test_scan_cannot_inject_a_fabricated_quote_into_published_minutes():
     from preflight_ai.modules.meeting_minutes.v07 import generate
 
     segment = source('main', 1, '本次请按既定安排复查。')
@@ -341,14 +349,15 @@ def test_a_bad_scan_quote_with_a_valid_address_is_reread_in_repair():
         if '/scan/' in key:
             wrong = dict(candidate('duty', 'statement', segment), evidence=[ref(segment, '会议从未说过的话')])
             return {'candidates': [wrong]}
-        assert '/repair/' in key
-        assert payload['locations'] == [{key: ref(segment)[key] for key in ('phase', 'segment_id', 'seq')}]
-        return {'blocks': [paragraph(segment)]}
+        if '/repair/' in key:
+            return {'blocks': [paragraph(segment)]}
+        return {'blocks': []}
 
     replay = Replay(respond)
     result = generate(runtime=replay, **work)
-    assert topic(result['sections'], 'duty')['blocks'][0]['evidence'] == [ref(segment)]
+    assert topic(result['sections'], 'duty')['blocks'] == [rendered_paragraph(segment)]
     assert '会议从未说过的话' not in repr(replay.work)
+    assert any('/repair/' in key for key, _ in replay.calls)
 
 
 def test_a_main_question_can_have_a_supplement_answer_without_cross_phase_public_evidence():
@@ -369,8 +378,8 @@ def test_a_main_question_can_have_a_supplement_answer_without_cross_phase_public
     result = generate(runtime=Replay(respond), **work)
     main, = topic(result['sections'], 'duty')['blocks']
     supplement, = topic(result['supplement_sections'], 'duty')['blocks']
-    assert main['turns'] == [turn('question', q)] and main['evidence'] == [ref(q)]
-    assert supplement == {k: v for k, v in paragraph(a).items() if k != 'phase'}
+    assert main['turns'] == [rendered_turn('question', q)] and main['evidence'] == [ref(q)]
+    assert supplement == rendered_paragraph(a)
 
 
 def test_graph_resume_reuses_completed_repairs_and_counts_previous_locations():
@@ -422,7 +431,7 @@ def test_unsupported_dialogue_question_is_repaired_as_a_paragraph():
 
     replay = Replay(respond)
     result = generate(runtime=replay, **work)
-    assert topic(result['sections'], 'duty')['blocks'] == [dict(kind='paragraph', text=s['text'], evidence=[ref(s)])]
+    assert topic(result['sections'], 'duty')['blocks'] == [rendered_paragraph(s)]
     assert '有人询问材料了吗？' not in repr(replay.work)
 
 
@@ -439,12 +448,12 @@ def test_unanswered_question_does_not_satisfy_a_required_fact_via_block_evidence
         if '/repair/' in key:
             assert [loc['seq'] for loc in payload['locations']] == [2]
             return {'blocks': [paragraph(f)]}
-        return {'blocks': [dict(qa('复核分工', [turn('question', q)]), evidence=[ref(q), ref(f)])]}
+        return {'blocks': [dict(qa('复核分工', [turn('question', q)]), evidence=[source_ref(q), source_ref(f)])]}
 
     result = generate(runtime=Replay(respond), **work)
     question, fact = topic(result['sections'], 'duty')['blocks']
-    assert question['turns'] == [turn('question', q)]
-    assert fact == {k: v for k, v in paragraph(f).items() if k != 'phase'}
+    assert question['turns'] == [rendered_turn('question', q)]
+    assert fact == rendered_paragraph(f)
 
 
 def test_malformed_draft_structure_is_repaired_without_memoizing_model_output():
@@ -464,3 +473,21 @@ def test_malformed_draft_structure_is_repaired_without_memoizing_model_output():
     result = generate(runtime=replay, **work)
     assert topic(result['sections'], 'duty')['blocks'][0]['evidence'] == [ref(s)]
     assert '非法原始响应' not in repr(replay.work)
+
+
+def test_minutes_model_returns_source_addresses_not_quotes_and_runtime_attaches_exact_text():
+    from pydantic import ValidationError
+    from preflight_ai.modules.meeting_minutes._v07_content import Block, Presented, public_block
+
+    s = source('main', 1, '先复核设备状态。')
+    shown = Presented([s], {('main', s['segment_id'], 1): s})
+    draft = dict(phase='main', kind='paragraph', text=s['text'], evidence=[source_ref(s)])
+    assert public_block(Block.model_validate(draft), shown) == rendered_paragraph(s)
+    with pytest.raises(ValidationError):
+        Block.model_validate({**draft, 'evidence': [ref(s)]})
+    with pytest.raises(ValueError) as error:
+        public_block(Block.model_validate({**draft, 'evidence': [{**source_ref(s), 'seq': 2}]}), shown)
+    assert error.value.code == 'INVALID_EVIDENCE'
+    with pytest.raises(ValueError) as error:
+        public_block(Block.model_validate({**draft, 'turns': [turn('question', s)]}), shown)
+    assert error.value.code == 'MODEL_INVALID_OUTPUT'
