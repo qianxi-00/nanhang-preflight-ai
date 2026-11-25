@@ -1,8 +1,8 @@
 # AI 智能问答 Agentic RAG 方案
 
-日期：2026-11-24。状态：实现前方案记录，待评审。当前不实现接口、迁移或模型流程。
+2026-11-24 的早期方案与评审记录。问答运行实现仍在开发。
 
-V0.7 的接口字段、FAQ 同步与匹配规则、两种离线路径和流状态以 [QA 接口说明](../../modules/qa/api.md)及 [OpenAPI IDL](../../modules/qa/openapi.json)评审稿为准。下文保留早期架构讨论及阶段划分。
+当前在线问答、FAQ 同步、文档入库和流式状态以模块评审稿为准。下文保留早期架构讨论及阶段划分。 [QA 接口](../../modules/qa/api.md) · [OpenAPI IDL](../../modules/qa/openapi.json) · [问答设计](../../modules/qa/design.md) · [集成记录](sop-qa-integration.md)
 
 ## V0.7 接口设计计划（2026-11-24）
 

@@ -1,133 +1,315 @@
-# AI 智能问答接口契约
+# AI 智能问答接口说明（V0.7 评审稿）
 
-**V0.7 联调评审稿 · 2026-11-24**
+本说明面向业务后端，适用于在线调用。所有系统使用者共用一套由算法侧维护的文档知识库。算法服务负责标准 QA 匹配、语义联想、文档问答及会话上下文。业务侧负责页面交互、快捷词条和对话展示，点击快捷词条或联想候选时按所选 FAQ 展示对应标准答案。以下示例使用合成数据。 [OpenAPI 3.1 文件](openapi.json) · [Apifox 导入说明](https://docs.apifox.com/import-openapi-swagger)
 
-业务后端维护标准 QA 和知识文档，算法服务定期拉取 QA、维护账号会话、处理提问并流式返回结果。机器可读的 OpenAPI 3.1 IDL 为 [openapi.json](openapi.json)，覆盖路径、头、查询参数、请求与响应字段、SSE 数据结构及示例。文中的标识、内容和地址用于联调演示。
+## 调用顺序
 
-## 1. 需求和原型的对应关系
+| 场景 | 方向 | 方法与路径 | 响应 |
+|---|---|---|---|
+| 定期同步标准 QA | 算法定时 → 业务 | `GET /api/v1/qa-provider/snapshot` | `200` 标准 QA 快照或 `304` |
+| 后台上传文件成功 | 业务 → 算法 | `PUT /api/v1/qa/documents/{document_id}/versions/{version}` | `202` 处理中或 `200` 已有终态 |
+| 文件入库完成或失败 | 算法 → 业务 | `POST /api/v1/qa-provider/document-status` | `204` 状态已接收 |
+| 后台禁用或删除文件 | 业务 → 算法 | `DELETE /api/v1/qa/documents/{document_id}/versions/{version}` | `204` 已停止检索 |
+| 在线输入时获取标准问题联想 | 业务 → 算法 | `POST /api/v1/qa/suggestions` | `200` 标准问题候选列表 |
+| 在线提交自由提问或接回中断的流 | 业务 → 算法 | `POST /api/v1/qa/ask` | `200` SSE |
 
-V0.2 的问答助手章节已提出推荐、联想和引用，后台管理和正式问答接口留待后续展开。V0.7 明确了后台标准 QA 与知识文档的维护流程、离线标准 QA 优先、账号历史、关闭弹窗继续运行，以及文档依据的充分、部分和无依据分支。[V0.2 问答助手章节](../../需求文档/航前协作需求规格说明书V0.2.docx)
+双向调用各用独立的 Bearer 服务凭证，使用 HTTPS 与 UTF-8。文档检索自动使用本轮开始时已启用且索引就绪的共享知识。iPad 断网时由业务侧处理已同步快捷问答及提示。在线问答与 SOP、录音、计时和纪要任务独立。
 
-| 来源与操作 | 原型及需求口径 | 接口数据流 |
-|---|---|---|
-| 后台「问答知识」 | V6 展示问题、问题分类、标准答案和启用状态，以及筛选、编辑、删除、批量导入。XLSX 模板列为「问题分类 / 问题 / 标准答案」。V0.7 还规定启停、批量维护、标准问重名校验，并提及关键词、关联 SOP 和案例 | 后台保留管理权限、草稿校验和发布职责。成功发布后，后台将 `name`、`category`、`answer` 映射为快照字段。仅有效且可分发的条目进入快照。关键词和完整同义问分别映射为 `keywords` 和 `aliases`，可为空数组。关联 SOP 和案例留在后台维护 |
-| 后台「知识文档」 | V6 提供文档名、分类、状态筛选和上传、禁用、删除。文件格式为 PDF、Word、TXT、Markdown。原型将文件写入 IndexedDB、将列表写入浏览器本地存储 | 业务后端承接上传、解析、发布和权限。算法按账号搜索可读的已发布版本，并按片段读取原文。上传成功与正文可检索各自有独立条件 |
-| iPad 问答弹窗 | V3 提供悬浮入口、快捷问题、输入联想和对话区，命中逻辑基于内置数组、题目包含匹配及延时展示。V0.7 要求任意会议阶段可打开，关闭后可以恢复同一会话，交互不影响会议录音、计时和 SOP 流程 | iPad 通过业务后端获取快捷项和会话历史，使用 ID 与版本发问。发送语音时由业务端取得转写文本后走同一个接口 |
-| V0.7 问答流程图与正文 | 标准 QA 优先，未命中再按网络状态分支。在线文档回答分充分、部分、无依据，系统故障单独提示 | 算法输出统一 SSE 终态及真实出处。设备断连时使用本地 FAQ 副本，恢复连接后补记离线轮次 |
+## 1. 在线提问与重连
 
-核对材料为 V0.7 §2.5「AI知识问答」流程图及正文、§3.3「AI问答助手」、「AI知识库-问答管理」，以及后台原型的 QA 与文档分页、iPad 悬浮组件和本地问答处理函数。[V0.7 需求书](../../航前协作需求规格说明书V0.7.docx) · [后台 V6](<../../原型/后台V6(1).html#L1927>) · [iPad V3](<../../原型/ipad端V3(1).html#L56932>)
+`POST /api/v1/qa/ask` · `Content-Type: application/json` · `Accept: text/event-stream`
 
-## 2. 调用方与接口
+| 请求字段 | 类型 | 必填 | 中文说明 |
+|---|---|---|---|
+| `session_id` | string | 是 | 业务后端在首次提问前生成的小写 UUID v4。继续当前会话时复用，开启新会话时重新生成 |
+| `request_id` | string | 是 | 会话内唯一的一次发送 ID。传输重连复用 |
+| `question` | string | 是 | 用户实际提交的文字，包括经业务侧确认后的语音转写。去掉首尾空白后须有内容，最长 2,000 字符 |
 
-所有下列调用走 HTTPS。JSON 与 SSE 使用 UTF-8，时间使用 UTC RFC 3339。业务后端按当前登录会话校验账号，再传 `Authorization: Bearer <服务凭证>` 和 `X-User-ID`。同步专用调用使用独立权限，按发布快照取数。业务后端仅将应由终端消费的结果转发给 iPad，服务间凭证由服务端保管。`X-Request-ID` 是可选链路跟踪标识，业务幂等以对应 JSON 中的 `request_id` 为准。
-
-| 提供方 | 方法与路径 | 作用 |
-|---|---|---|
-| 业务后端 | `GET /api/v1/qa-provider/faq/snapshot` | 算法定期拉取后台有效 QA |
-| 业务后端 | `POST /api/v1/qa-provider/documents/search` | 搜索账号当前有权读取的已发布文档片段 |
-| 业务后端 | `POST /api/v1/qa-provider/documents/read` | 读取精确版本的原文片段，供算法取证及业务端出处核对 |
-| 算法 | `GET /api/v1/qa/faq/questions` | 获取快捷词条或输入联想 |
-| 算法 | `GET /api/v1/qa/faq/snapshot` | 经业务后端向 iPad 分发离线快照 |
-| 算法 | `POST /api/v1/qa/conversations` | 幂等创建账号问答会话 |
-| 算法 | `GET /api/v1/qa/conversations` | 分页查询账号历史会话 |
-| 算法 | `POST /api/v1/qa/conversations/{conversation_id}/messages` | 提问并以 SSE 获取回答 |
-| 算法 | `GET /api/v1/qa/conversations/{conversation_id}/messages` | 分页读取会话问题及结果 |
-| 算法 | `GET /api/v1/qa/conversations/{conversation_id}/messages/{turn_id}/events` | 恢复 SSE，或重连后补取未见事件 |
-| 算法 | `POST /api/v1/qa/conversations/{conversation_id}/offline-messages` | 连接恢复后补记设备在断连期间的回合 |
-
-带路径参数的联调示例使用 `conversation_id=conv-101`、`turn_id=turn-101`。
-
-| 场景 | 请求示例 | 预期响应 |
-|---|---|---|
-| 首次同步后台 QA | `GET /api/v1/qa-provider/faq/snapshot` | `200` 完整快照，`ETag: "faq-20261124-03"` |
-| 更新 iPad 副本 | `GET /api/v1/qa/faq/snapshot`，头 `If-None-Match: "faq-20261124-03"` | `304` 继续使用本地副本，或 `200` 全量换版 |
-| 快捷问题、输入联想 | `GET /api/v1/qa/faq/questions?limit=10`。联想时追加 `query=演示资料` 并进行 URL 编码 | `200` 带快照版本的候选项 |
-| 创建及恢复账号会话 | `POST /api/v1/qa/conversations`，体 `{"request_id":"create-101"}`。恢复时 `GET /api/v1/qa/conversations?limit=20` | `201` 新建，`200` 重发或查询 |
-| 发问与查询历史 | `POST /api/v1/qa/conversations/conv-101/messages`，体 `{"request_id":"send-101","question":"如何查看演示签到记录和导出权限？","network_mode":"online"}`。历史用同路径 `GET ?limit=20` | `200` SSE 或历史分页 |
-| 关闭弹窗后续收 | `GET /api/v1/qa/conversations/conv-101/messages/turn-101/events`，头 `Last-Event-ID: 3` | `200` 从第 4 帧开始。已收到终态时 `204` |
-| 完全断连期间的发问补记 | `POST /api/v1/qa/conversations/conv-101/offline-messages`，体 `{"request_id":"send-103","question":"如何打开演示资料？","snapshot_version":"faq-20261124-03","occurred_at":"2026-11-24T06:00:00Z","selected_faq_id":"faq-101","selected_faq_version":"faq-101-v3"}` | `201` 存入原快照对应结果，`200` 复用已存记录 |
-| 查文档、读出处 | `POST /api/v1/qa-provider/documents/search`，体 `{"query":"演示 签到 导出权限","limit":10}`。按候选调用 `POST /api/v1/qa-provider/documents/read`，体 `{"document_id":"doc-201","document_version":"rev-4","fragment_id":"section-8"}` | 各返回 `200`，先给候选定位，再给同版本原文 |
-
-```mermaid
-flowchart TD
-    Admin["后台保存并发布标准 QA"] --> Sync["算法定期拉取并启用有效快照"]
-    Sync --> Server["算法侧 FAQ 匹配"]
-    Sync --> Cache["业务后端向 iPad 下发快照"]
-    Ask["iPad 提交问题"] --> Reach{"算法服务可达？"}
-    Reach -->|可达| Server
-    Reach -->|不可达| Local["iPad 本地匹配 FAQ 或显示离线提示"]
-    Cache --> Local
-    Local --> Record["恢复连接后补记原轮次"]
-    Server -->|明确命中| Faq["原样返回标准答案与版本"]
-    Server -->|未命中| Mode{"本轮允许查在线知识？"}
-    Mode -->|离线| Hint["返回固定离线提示"]
-    Mode -->|在线| Read["搜索授权文档并读取原文"]
-    Read --> Result["完整支持、部分支持、无依据或失败"]
-    Faq --> Stream["SSE 与账号历史"]
-    Hint --> Stream
-    Result --> Stream
-    Record --> History["账号历史"]
+```json
+{
+  "session_id": "c2dabdf0-42fb-4e77-8edf-31100da5d800",
+  "request_id": "ask-demo-01",
+  "question": "怎么查看演示记录，能导出吗？"
+}
 ```
 
-## 3. FAQ 发布与本地副本
+算法在首次发问时建会话，并按 `session_id` 读取近期有效问答来理解追问。同一会话同一时间受理一个未完结轮次。关闭弹窗后重新打开时继续使用同一会话 ID。流断开后问答作业继续，业务后端原样重发三个字段即可接回原轮。重放从该轮开头开始，业务侧先清空该轮的临时正文。用户主动重试已失败的轮次时，在原会话内分配新的 `request_id`。会话 ID 由业务后端生成并与当前聊天绑定，作为服务间内部标识。
 
-1. 后台在保存和发布成功后形成不可变快照。新增、编辑、启停、删除或导入导致有效集合变更时生成新版本，停用或删除的条目从完整有效集合中移除。首版采用完整快照加条件请求，算法按可配置周期拉取。`ETag` 是带双引号的 `snapshot_version`，`304` 表示上次已同步版本仍有效。后台明确发布的空快照返回 `200` 和 `entries: []`。条件请求仅传一个先前成功收到的 ETag。
-2. 算法校验版本、行 ID 唯一性、正文和必填字段，在完整落库后原子切换当前版本。超时、格式错误或拉取失败沿用最近一次成功快照。业务后端向 iPad 转发当前有效快照，iPad 原子替换账号缓存，退出登录后按设备账户策略清除或隔离缓存。离线生效时间以最后一次成功同步为准。
-3. 快捷和联想使用已启用条目的标题、同义问法和关键词。点击携带 `selected_faq_id`、`selected_faq_version` 及该项标准问题。算法有可用快照时核对版本、启用状态和标准问题，过期或不一致时返回 `409 FAQ_SELECTION_STALE`，前台刷新候选。重复传输优先复用已经受理的轮次。
-4. 自由输入对标准问题和业务维护的**完整同义问**做唯一匹配。首版两端共享同一规则与用例：NFC 正规化，首尾去 Unicode White_Space，ASCII 字母统一小写，移除结尾一个 `?`、`？` 或 `。` 后再去首尾空白。保留中间空白、数字、否定词和条件。零匹配或多条匹配视为未命中。关键词与部分字符串用于联想，任何明确命中都原样返回标准答案和其版本。
+上一轮结束后，追问使用同一个 `session_id` 和新的 `request_id`。算法用已经受理的问答解析「这份记录」的指代。
 
-## 4. 网络模式与结果
+```json
+{
+  "session_id": "c2dabdf0-42fb-4e77-8edf-31100da5d800",
+  "request_id": "ask-demo-02",
+  "question": "这份记录可以在哪一页查看？"
+}
+```
 
-`network_mode` 由已鉴权业务调用链传入，`online` 表示本轮允许访问在线知识服务。`offline` 在算法服务仍可达时同样可以用 SSE 返回结果，并严格限定在已同步 QA，本轮对文档提供方和模型的调用次数均为零。已按 `online` 受理后发生依赖超时，按实际故障输出。
+### SSE 帧
 
-| 情况 | 结果与前台动作 |
+实际传输按 `event: <名称>` 和 `data: <单行 JSON>` 发送，每帧以空行分隔。处理期间可收到注释心跳。收到 `done` 后本轮结束。文档答案通过整轮依据校验后按段发送正文，业务端拼接 `delta.text` 并用 `done.answer` 对齐最终展示。
+
+| 事件 | 数据字段 | 中文说明 |
+|---|---|---|
+| `progress` | `stage` | `faq_match` 匹配标准 QA，`document_search` 检索文档，`answer_generation` 组织及核验答案 |
+| `delta` | `text` | 正文增量，原样拼接，包含必要换行 |
+| `done` | `request_id` | 关联本轮发送 ID |
+| `done` | `status` | 问答结果，取值见下表 |
+| `done` | `answer` | 完整正文或固定提示。部分覆盖时正文包含未覆盖提示 |
+| `done` | `sources` | FAQ 来源或按正文首次引用顺序排列的实际文档来源 |
+| `done` | `uncovered` | 资料未覆盖的问题点。部分覆盖时至少一项，其余为空数组 |
+| `done` | `error` | 失败时必填，含 `code` 与 `message` |
+
+**部分覆盖示例，按事件顺序展开**
+
+```json
+[
+  {"event": "progress", "data": {"stage": "faq_match"}},
+  {"event": "progress", "data": {"stage": "document_search"}},
+  {"event": "progress", "data": {"stage": "answer_generation"}},
+  {"event": "delta", "data": {"text": "进入演示记录页即可查看。[1]"}},
+  {"event": "delta", "data": {"text": "\n\n资料未覆盖：演示记录能否导出。"}},
+  {
+    "event": "done",
+    "data": {
+      "request_id": "ask-demo-01",
+      "status": "partially_supported",
+      "answer": "进入演示记录页即可查看。[1]\n\n资料未覆盖：演示记录能否导出。",
+      "sources": [
+        {
+          "type": "document",
+          "document_id": "doc-demo",
+          "version": "v1",
+          "title": "演示手册.pdf",
+          "format": "pdf",
+          "section": "演示记录",
+          "clause": "2.1",
+          "page": 2,
+          "quote": "进入演示记录页即可查看。",
+          "preview_url": "https://files.example.com/qa/doc-demo/v1.pdf"
+        }
+      ],
+      "uncovered": ["演示记录能否导出"]
+    }
+  }
+]
+```
+
+| 来源字段 | 适用类型 | 中文说明 |
+|---|---|---|
+| `type` | 全部，必填 | `faq` 表示标准 QA，`document` 表示文档引文 |
+| `faq_id` | `faq`，必填 | 标准 QA 的稳定 ID |
+| `document_id` | `document`，必填 | 后台分配并登记至算法知识库的文档稳定 ID |
+| `version` | 全部，必填 | 实际返回答案所用的 FAQ 版本或所引用文档的不可变版本 |
+| `title` | `document`，必填 | 文档名称 |
+| `format` | `document`，必填 | 文件格式，取 `pdf`、`txt`、`md`、`docx`、`doc` |
+| `section` / `clause` | `document`，选填 | 原文可核实的章节标题和条款号 |
+| `page` | PDF 必填 | 从 1 开始的原 PDF 物理页序号 |
+| `start_line` / `end_line` | TXT 和 Markdown 必填 | 原文本起止行号，从 1 开始，含两端。单行时两值相同 |
+| `quote` | `document`，必填 | 支撑对应正文的原文片段，容许解析造成的空白差异 |
+| `preview_url` | `document`，必填 | 绑定原件版本的系统内只读预览地址，由算法入库时登记 |
+
+正文的 `[1]` 对应 `sources[0]`，跨页时每个实际支撑页一条来源。业务端用 `preview_url` 打开对应版本。PDF 按 `page` 跳转，TXT 和 Markdown 按行号显示，Word 使用可核实的章节及引文定位。已完成轮次保留当时的文字和引用版本，供会话展示与重放。
+
+| `done.status` | 响应说明 |
 |---|---|
-| 任一模式明确命中 FAQ | `faq_answered`，逐字显示标准答案，并标记标准问答来源 |
-| 离线且未命中或本地没有可用快照 | `offline_faq_miss`，固定显示「对不起，您当前处于离线状态，知识问答暂不可用。」联网后可重新提交 |
-| 在线且找到充分证据 | `supported`，显示正文和实际引用 |
-| 在线且仅支持部分问题 | `partially_supported`，显示有证据的回答、实际引用及 `uncovered` 中的未覆盖问题 |
-| 在线检索成功且无可用依据 | `unsupported`，固定显示「不好意思，无法回复您的问题」 |
-| 在线检索失败 / 生成失败 | `retrieval_error` / `generation_error`，保留问题并显示重试 |
-| 在线尚无已同步 FAQ / 轮次执行中断 | `faq_unavailable` / `execution_error`，提示稍后重试 |
-| iPad 无法访问算法服务 | iPad 使用最后一份可用快照本地执行 FAQ；未命中或无快照时显示同一离线文案。该轮由设备产生，恢复连接后才补记到算法服务 |
+| `faq_answered` | 线上语义明确命中，返回标准答案原文及一条 FAQ 来源 |
+| `supported` | 有充分依据，返回带实际引文的完整答案 |
+| `partially_supported` | 返回有依据的内容、实际引文及未覆盖项 |
+| `unsupported` | 已完成判断且无知识支撑，固定回复「不好意思，无法回复您的问题」 |
+| `failed` | 返回失败提示及错误对象，来源和未覆盖项为空 |
 
-设备按账号保存待补记请求的 `request_id`、问题、快照版本及发生时间。已有会话继续使用其 ID，断网期间新建的本地会话恢复后先用稳定的建会 `request_id` 换取服务端会话 ID。算法在快照保留期内按原快照重放匹配并保存结果，记录 `execution=device_cache`。原快照缺失且已超过补记窗口时返回 `410 FAQ_SNAPSHOT_EXPIRED`，设备保留原显示结果。设备没有有效快照时用 `snapshot_version: null` 补记固定离线回复，此时省略两个快捷项字段。算法的快照回溯窗口须覆盖约定的设备补记窗口。
+**标准 QA 命中时的 `done.data`**
 
-业务后端遇到发问回执未知时首先使用同一 `request_id` 和同一请求体重试。若已在终端给出本地结果，恢复后补记仍复用同一 `request_id`。两条提交路径共享同一个会话级幂等空间，服务器以首次成功受理的记录为准，存在原轮次时通过历史中的 `request_id` 对账。
-
-## 5. 文档检索与出处
-
-仅在线且标准 QA 未命中后进入文档分支。算法可按证据缺口在预算内追加关键词或目录搜索，再读取选中的原文片段。业务知识服务在搜索和每次读取时校验账号、可选航班上下文、已发布状态和版本。航班上下文由业务后台绑定，涉及本班的事实须有该范围内的证据。
-
-模型使用算法分配的本轮 `source_id`。最终文档来源包含 `document_id`、`document_version`、`fragment_id`、文档名、可得位置和实际原文引文。SSE 正文增量通过 `source_ids` 关联支持它的证据，前端可在对应正文下展示出处。点击出处由业务后端按当前账号重新读取同一版本；若权限撤销、文档禁用或版本不可读，显示出处不可用。算法存档原答案和出处，输出文档历史或重放文档结果前复核当前授权；无权时历史保留问题并返回 `result_hidden=true`、`result=null`，续流或重复发问的文档事件重放返回 `403`。
-
-## 6. SSE、历史与重试
-
-- 发问通过参数和身份检查并持久化后返回 `200 text/event-stream`。首帧 `accepted` 带轮次 ID。之后发送 `progress`、实际引用的 `source`、`answer_delta` 和 `done`。每帧用空行结束，`data` 为一行 JSON。浏览器端由业务层负责转发与消费。[SSE 编码及续连规范](https://html.spec.whatwg.org/multipage/server-sent-events.html)
-- 只有已通过证据核验的正文可出流，`source` 先于引用它的增量，引用不完整的内容留在生成端审核。无依据、离线未命中可直接发送固定文本。下列示例以离线未命中作为最短完整路径，IDL 还包含部分支持和各种异常的完整流。
-- `done` 在最终结果提交成功后发送，且恰好一次。失败时界面按 `done.status` 呈现，并以 `done.answer` 替换本轮临时内容。响应头发出前的参数、身份和受理错误使用 HTTP 与 JSON 错误体。传输中断视为回执未知。
-- 关闭弹窗只停止当前展示，后台继续处理。重连请求用已应用事件号恢复，重放按 `turn_id + id` 去重。超过该轮最大已发布帧号的游标返回 `422`。流过期后从历史读取。会话一次允许一条运行中的问答，下一条可以在收到 `409 CONVERSATION_BUSY` 后按原请求重试。
-- 同一会话的不同提交内容使用不同 `request_id`。显式重试用新 ID 和 `retry_of_turn_id`，关联同一问题的旧轮次，保留旧失败记录。允许重试已标记 `retryable=true` 的终态或恢复联网后的 `offline_faq_miss`，重试问题文本与原轮次一致。历史分页使用返回的 `next_cursor`，每条轮次保留原始问题、处理状态及实际使用的版本。模型上下文仅读取同账号会话内最近的必要且当前可见的成功轮次。
-
-```text
-id: 1
-event: accepted
-data: {"turn_id":"turn-104","request_id":"send-104","seq":4}
-
-id: 2
-event: progress
-data: {"stage":"faq_match"}
-
-id: 3
-event: answer_delta
-data: {"text":"对不起，您当前处于离线状态，知识问答暂不可用。","source_ids":[]}
-
-id: 4
-event: done
-data: {"status":"offline_faq_miss","answer":"对不起，您当前处于离线状态，知识问答暂不可用。","sources":[],"uncovered":[],"retryable":false}
-
+```json
+{
+  "request_id": "ask-demo-02",
+  "status": "faq_answered",
+  "answer": "请在资料页打开演示手册。",
+  "sources": [{"type": "faq", "faq_id": "faq-demo", "version": "v3"}],
+  "uncovered": []
+}
 ```
 
-## 7. 联调确认项
+**生成失败时的 `done.data`**
 
-业务后端的 `qa-provider` 路径、身份透传方式、标准 QA 分发范围、快照历史和终端使用期限、流式事件保留窗口及会话留存期限按本稿与各端确认。知识文档原件与真实检索数据到位后，通过 PDF、Word 和文本定位样本验证原文与版本一致性，并用真实文档评估无向量检索质量。首轮可使用合成数据核对 FAQ 同步、两种离线分支、账号隔离、幂等和 SSE 结构。
+```json
+{
+  "request_id": "ask-demo-03",
+  "status": "failed",
+  "answer": "知识问答暂不可用，请稍后重试。",
+  "sources": [],
+  "uncovered": [],
+  "error": {"code": "GENERATION_FAILED", "message": "答案生成失败，请稍后重试。"}
+}
+```
+
+| 流内 `error.code` | 处理场景 |
+|---|---|
+| `KNOWLEDGE_NOT_READY` | 尚无成功同步的标准 QA 快照，或文档分支所需的共享索引尚未就绪 |
+| `FAQ_MATCH_FAILED` | 标准 QA 匹配服务故障 |
+| `RETRIEVAL_FAILED` | 文档查询、向量召回或重排服务故障 |
+| `GENERATION_FAILED` | 答案生成服务故障或结果格式无效 |
+| `SOURCE_VALIDATION_FAILED` | 实际引文无法定位或与来源不一致 |
+| `TURN_TIMEOUT` | 已受理轮次超过服务端时限 |
+
+## 2. 在线标准问题联想
+
+`POST /api/v1/qa/suggestions`。业务端输入防抖后调用，按响应顺序显示最多 5 条有效问题。候选携带 FAQ ID 与版本，以便业务端在点击时核对当前有效版本并展示其标准答案。联想请求独立于发送轮次，业务侧按最新输入消费响应。
+
+| 字段 | 位置 | 中文说明 |
+|---|---|---|
+| `query` | 请求，必填 | 当前输入文本，去掉首尾空白后须有内容，最长 200 字符 |
+| `items` | 响应，必填 | 按相关度降序排列的候选。成功且无候选时为空数组 |
+| `items[].faq_id` | 响应，必填 | 有效标准 QA 的稳定 ID |
+| `items[].version` | 响应，必填 | 此候选对应的标准 QA 版本 |
+| `items[].question` | 响应，必填 | 后台维护的标准问题原文 |
+
+```json
+{"query": "手册在哪里"}
+```
+
+```json
+{
+  "items": [
+    {"faq_id": "faq-demo", "version": "v3", "question": "在哪里查看演示手册？"}
+  ]
+}
+```
+
+## 3. 拉取标准 QA 快照
+
+`GET /api/v1/qa-provider/snapshot` 由业务后端提供。算法启动时拉取，之后默认每 5 分钟检查更新。业务端返回全部已启用的标准 QA。算法校验快照并将有效 FAQ 写入算法侧 PostgreSQL，提交后记录该 ETag。某条记录禁用或删除后，从下一份快照移除。
+
+| 字段 | 位置 | 中文说明 |
+|---|---|---|
+| `If-None-Match` | 请求头，选填 | 上一次成功提交的强 ETag，首次请求省略 |
+| `ETag` | `200`/`304` 响应头 | 当前完整快照的强 ETag，有效内容有变更时必须更换 |
+| `faqs` | 响应，必填 | 当前全部已启用的标准 QA，可为空 |
+| `faqs[].faq_id` | 响应，必填 | 标准 QA 稳定 ID，全快照唯一 |
+| `faqs[].version` | 响应，必填 | 标准问题、答案或参与匹配的元数据变更时更新 |
+| `faqs[].question` / `answer` | 响应，必填 | 后台维护的标准问题和标准答案原文 |
+| `faqs[].category` | 响应，选填 | 后台配置的问题分类 |
+| `faqs[].keywords` | 响应，选填 | 后台已有的关键词标签，用作候选召回线索 |
+
+后续请求头示例为 `If-None-Match: "qa-demo-v7"`。快照未变时返回 `304` 及同一 ETag，响应体为空。变更时返回 `200`，下例响应头为 `ETag: "qa-demo-v8"`。
+
+```json
+{
+  "faqs": [
+    {
+      "faq_id": "faq-demo",
+      "version": "v3",
+      "question": "在哪里查看演示手册？",
+      "answer": "请在资料页打开演示手册。",
+      "category": "操作指导类",
+      "keywords": [
+        "演示手册"
+      ]
+    }
+  ]
+}
+```
+
+## 4. 提交知识文档入库
+
+`PUT /api/v1/qa/documents/{document_id}/versions/{version}`。业务后端先保存上传原件及后台记录，再提交该文件版本。算法保存入库任务后返回 `202` 和 `processing`，业务据此展示「处理中」。算法 worker 随后下载原件、解析、分块并建立索引。
+
+| 字段 | 位置 | 中文说明 |
+|---|---|---|
+| `document_id` | 路径，必填 | 后台分配的稳定文档 ID，用于后台记录、算法索引和引用对账 |
+| `version` | 路径，必填 | 同一文档递增的不可变版本，格式为 `v1`、`v2` 等 |
+| `file_name` | 请求体，必填 | 原文件名，含 `.pdf`、`.txt`、`.md`、`.docx` 或 `.doc` 后缀 |
+| `file_url` | 请求体，必填 | 业务文件服务的内网 HTTPS 下载地址，须可读取该固定版本并在本次任务终态前保持有效 |
+| `sha256` | 请求体，必填 | 原件字节的 SHA-256 小写十六进制摘要，用于核对下载内容和幂等提交 |
+
+**请求示例** `PUT /api/v1/qa/documents/doc-demo/versions/v1`
+
+```json
+{
+  "file_name": "演示手册.pdf",
+  "file_url": "https://business.example.com/qa-files/doc-demo/v1",
+  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+```
+
+**受理示例** `202 Accepted`
+
+```json
+{
+  "document_id": "doc-demo",
+  "version": "v1",
+  "status": "processing"
+}
+```
+
+相同文档和版本按原请求重发时复用已有任务。仍在处理返回 `202`，该版本已经可检索或已处理失败返回 `200` 和对应状态。同版文件信息冲突、旧版本重新提交或同一文档已有另一版本正在处理时返回 `409`。业务更换原件或重新发起已失败的入库时提交下一版本。
+
+## 5. 回传文档入库结果
+
+`POST /api/v1/qa-provider/document-status` 由业务后端提供。算法在文档索引生效或最终失败后主动回调。处理中的初始状态取提交接口的回执。业务后端按 `document_id` 和 `version` 更新后台记录，持久化后返回 `204`。
+
+| 字段 | 位置 | 中文说明 |
+|---|---|---|
+| `document_id` | JSON，必填 | 与提交该文件时一致的后台文档 ID |
+| `version` | JSON，必填 | 本次状态所属的文件版本 |
+| `status` | JSON，必填 | `processing` 处理中，`completed` 已完成且可以被问答检索，`failed` 处理失败。回调只发送后两种终态 |
+| `error.code` | JSON，失败时必填 | 故障阶段，取 `FILE_FETCH_FAILED`、`PARSE_FAILED` 或 `INDEX_FAILED` |
+| `error.message` | JSON，失败时必填 | 可在业务后台展示的简明中文原因 |
+
+**完成回调**
+
+```json
+{
+  "document_id": "doc-demo",
+  "version": "v1",
+  "status": "completed"
+}
+```
+
+**失败回调**
+
+```json
+{
+  "document_id": "doc-demo",
+  "version": "v1",
+  "status": "failed",
+  "error": {
+    "code": "PARSE_FAILED",
+    "message": "未能从文件读取可用正文。"
+  }
+}
+```
+
+算法只有在合法分块和索引已写入、检索版本生效后才发送 `completed`。后台的「已启用」是业务管理状态，「已完成」是该版本的入库状态。回调超时或未收到 `204` 时，算法用原状态重试。业务接到重复回调、已淘汰版本回调或禁用、删除后的迟到回调时返回 `204`，保留当前记录。终态先于提交回执到达时，保留先收到的终态。
+
+## 6. 停用或删除文档
+
+`DELETE /api/v1/qa/documents/{document_id}/versions/{version}`。路径字段与提交一致，业务使用该文档当前最新版本。算法将该版本及其更早版本移出共享检索范围，作业仍在进行时阻止其发布。成功或重复通知返回 `204`，响应体为空。较早版本的迟到停用请求不会影响更新版。业务后台负责管理列表及上传原件，算法依据引用保留规则处理旧索引和已完成问答的出处。
+
+**请求示例** `DELETE /api/v1/qa/documents/doc-demo/versions/v1`
+
+现有安全管理手册作为首批已知原件。运行时通过同一入库流程接收后台后续上传的支持格式。 [入库设计](design.md)
+
+## HTTP 错误
+
+适用于未进入 SSE 的失败。HTTP 错误体统一含 `code` 和 `message`，SSE 已建立后的业务失败使用 `done.error`。
+
+| HTTP | `code` | 中文说明 |
+|---|---|---|
+| `401` | `UNAUTHENTICATED` | 服务凭证缺失或无效 |
+| `403` | `FORBIDDEN` | 调用方凭证缺少相应的服务权限 |
+| `409` | `REQUEST_ID_CONFLICT` / `CONVERSATION_BUSY` | 同一轮次 ID 对应不同问题，或该会话有另一轮正在处理 |
+| `409` | `DOCUMENT_VERSION_CONFLICT` / `DOCUMENT_BUSY` | 文档版本冲突，或同一文档的另一版本正在处理 |
+| `422` | `INVALID_REQUEST` | 入参错误，例如会话 ID 格式无效或问题为空 |
+| `415` | `UNSUPPORTED_FILE_TYPE` | 提交的文件后缀超出当前支持范围 |
+| `503` | `SERVICE_UNAVAILABLE` | 受理、联想或快照读取所需的依赖暂不可用 |
+
+```json
+{
+  "code": "CONVERSATION_BUSY",
+  "message": "当前会话已有问题正在处理。"
+}
+```
+
+设备到业务端或业务端到算法的连接中断由业务端提示。请求已受理但流中断时复用原发送 ID，成功结束且没有资料支持时才展示无依据文案。
