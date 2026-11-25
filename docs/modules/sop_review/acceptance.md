@@ -8,7 +8,7 @@
 | HTTP 契约 | 核对设计、OpenAPI、示例和契约测试。五条路径、快照与批次幂等、输入的 `speaker_id` 必传可为 `null`。GET 保留共用的四个字段，成功与失败仅带对应字段。覆盖、证据与纪要按契约省略无关字段。纪要两个章节数组都按阶段、议题、内容块嵌套。 |
 | 当前代码 | `git diff --check`，用既有环境运行 `uv run --locked --no-sync --offline pytest -q tests/test_sop_v07_api_contract.py tests/test_sessions.py tests/test_rounds.py`。合成回放和静态契约测试的结果分别记录。已有 Demo 保留 `/segments`、`final_seq` 和阶段事件，适用的测试只提供当前运行基线。 |
 
-本分支为文档及契约修订，下面两节列出 V1 实现后的验收条件。资料来源为 [V0.2 需求](<../../需求文档/航前协作需求规格说明书V0.2.docx>)、[V0.7 需求](<../../航前协作需求规格说明书V0.7.docx>)、[iPad 补录页面](<../../原型/ipad端V3(1).html#L62020>)、[设计](design.md) 和 [HTTP 接口](api.md)。
+V0.7 Demo 的实际验证结果随实施记录更新。下面两节列出确定性回放和正式联调的验收条件。[实施与验证记录](../../ai-work/tasks/static-sop-v07-demo.md) · [Demo 联调与运维](demo-runbook.md)。资料来源为 [V0.2 需求](<../../需求文档/航前协作需求规格说明书V0.2.docx>)、[V0.7 需求](<../../航前协作需求规格说明书V0.7.docx>)、[iPad 补录页面](<../../原型/ipad端V3(1).html#L62020>)、[设计](design.md) 和 [HTTP 接口](api.md)。
 
 ## 2. V1 实现后的确定性回放
 
