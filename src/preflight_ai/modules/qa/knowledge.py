@@ -1,0 +1,254 @@
+from hashlib import sha256
+from heapq import nsmallest
+from math import hypot, isfinite
+import re
+from unicodedata import normalize
+from urllib.parse import urlsplit
+
+from sqlalchemy.exc import SQLAlchemyError
+
+
+_FORMATS = {'pdf', 'txt', 'md', 'docx', 'doc'}
+_DOCUMENT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}')
+_VERSION = re.compile(r'v[1-9][0-9]{0,8}')
+_DIGEST = re.compile(r'[a-f0-9]{64}')
+_TERMS = re.compile(r'[\u3400-\u9fff]+|[a-z0-9]+(?:\.[a-z0-9]+)*')
+_ERROR_MESSAGES = {
+    'FILE_FETCH_FAILED': '未能读取或校验文件原件。',
+    'PARSE_FAILED': '未能从文件读取可用正文。',
+    'INDEX_FAILED': '未能建立文档索引。',
+}
+_MAX_CHUNKS = 4096
+_MAX_QUOTE = 4000
+_MAX_RESULTS = 8
+_EMBED_BATCH = 32
+
+
+class KnowledgeError(Exception):
+    def __init__(self, status, code, message):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def _invalid():
+    return KnowledgeError(422, 'INVALID_REQUEST', '文档标识、版本或原件信息有误。')
+
+
+def _version(document_id, version):
+    if (not isinstance(document_id, str) or not _DOCUMENT.fullmatch(document_id)
+            or not isinstance(version, str) or not _VERSION.fullmatch(version)):
+        raise _invalid()
+    return int(version[1:])
+
+
+def _format(file_name):
+    _, separator, suffix = file_name.rpartition('.')
+    return suffix.lower() if separator else ''
+
+
+def _valid_url(url):
+    if not url.startswith('https://') or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        return bool(parsed.hostname and parsed.username is None and '\\' not in url
+                    and (parsed.port is None or parsed.port > 0))
+    except ValueError:
+        return False
+
+
+def _validate_submission(body):
+    if not isinstance(body, dict) or set(body) != {'file_name', 'file_url', 'sha256'}:
+        raise _invalid()
+    if any(not isinstance(value, str) for value in body.values()):
+        raise _invalid()
+    name = body['file_name']
+    if not name.strip() or any(ord(ch) < 32 for ch in name):
+        raise _invalid()
+    if not _valid_url(body['file_url']) or not _DIGEST.fullmatch(body['sha256']):
+        raise _invalid()
+    if _format(name) not in _FORMATS:
+        raise KnowledgeError(415, 'UNSUPPORTED_FILE_TYPE', '当前不支持此文件格式。')
+
+
+def _terms(text, *, query=False):
+    for term in _TERMS.findall(normalize('NFKC', text).casefold()):
+        if not '\u3400' <= term[0] <= '\u9fff':
+            yield term
+        else:
+            if not query or len(term) == 1:
+                yield from term
+            yield from (term[i:i + 2] for i in range(len(term) - 1))
+
+
+def _positive_int(value):
+    return type(value) is int and value > 0
+
+
+def _record(parsed, fmt):
+    quote, locator = parsed['quote'], parsed['locator']
+    if (not isinstance(quote, str) or not quote.strip() or '\0' in quote or len(quote) > _MAX_QUOTE
+            or not isinstance(locator, dict) or locator.get('format', fmt) != fmt):
+        raise ValueError('invalid quote or source format')
+    fields = {'pdf': ('page',), 'txt': ('start_line', 'end_line'), 'md': ('start_line', 'end_line')}.get(fmt, ())
+    if any(not _positive_int(locator.get(field)) for field in fields):
+        raise ValueError('missing or invalid source coordinates')
+    if len(fields) == 2 and locator['end_line'] < locator['start_line']:
+        raise ValueError('reversed line range')
+    coordinates = dict(format=fmt, **{field: locator[field] for field in fields})
+    for field in ('section', 'clause'):
+        value = locator.get(field)
+        if value is not None:
+            if not isinstance(value, str) or not value.strip() or '\0' in value:
+                raise ValueError('invalid section or clause')
+            coordinates[field] = value
+    searchable = ' '.join([quote, coordinates.get('section', ''), coordinates.get('clause', '')])
+    terms = ' '.join(dict.fromkeys(_terms(searchable)))
+    return {'quote': quote, 'locator': coordinates, 'terms': f' {terms} ', 'embedding': None}
+
+
+def _unit_vectors(vectors, count):
+    if len(vectors) != count:
+        raise ValueError('wrong number of embeddings')
+    result = []
+    for vector in vectors:
+        if not 0 < len(vector) <= 8192 or (result and len(vector) != len(result[0])):
+            raise ValueError('inconsistent embedding dimensions')
+        if any(type(value) not in (int, float) or not isfinite(value) for value in vector):
+            raise ValueError('invalid embedding value')
+        norm = hypot(*vector)
+        if not norm or not isfinite(norm):
+            raise ValueError('invalid embedding norm')
+        result.append([value / norm for value in vector])
+    return result
+
+
+def _chunk_key(row):
+    return row['document_id'], row['version'], row['position']
+
+
+def _evidence(row):
+    document_id, version, position = _chunk_key(row)
+    return {
+        'chunk_id': f'{document_id}/v{version}/{position + 1}',
+        'document_id': document_id,
+        'version': f'v{version}',
+        'file_name': row['body']['file_name'],
+        'preview_url': row['body']['file_url'],
+        'quote': row['quote'],
+        'locator': row['locator'],
+    }
+
+
+class Knowledge:
+    def __init__(self, store, *, provider, parser, embed=None, lease_seconds=120, embedding_id='default'):
+        if not isfinite(lease_seconds) or lease_seconds <= 0:
+            raise ValueError('lease_seconds must be positive and finite')
+        if embed is not None and (not isinstance(embedding_id, str) or not embedding_id.strip()):
+            raise ValueError('embedding_id must identify the configured embedding model')
+        self.store = store
+        self.provider = provider
+        self.parser = parser
+        self.embed = embed
+        self.embedding_id = embedding_id
+        self.lease_seconds = lease_seconds
+
+    def submit(self, document_id, version, body):
+        number = _version(document_id, version)
+        _validate_submission(body)
+        status, error = self.store.submit(document_id, number, body)
+        if status == 'conflict':
+            raise KnowledgeError(409, 'DOCUMENT_VERSION_CONFLICT', '文档版本冲突。')
+        if status == 'busy':
+            raise KnowledgeError(409, 'DOCUMENT_BUSY', '该文档已有版本正在处理。')
+        payload = {'document_id': document_id, 'version': version, 'status': status}
+        if error:
+            payload['error'] = error
+        return (202 if status == 'processing' else 200), payload
+
+    def disable(self, document_id, version):
+        self.store.disable(document_id, _version(document_id, version))
+
+    def _fail(self, claim, code):
+        self.store.finish(claim, error={'code': code, 'message': _ERROR_MESSAGES[code]})
+        return True
+
+    def once(self):
+        claim = self.store.claim(self.lease_seconds)
+        if claim is None:
+            return False
+        body = claim['body']
+        try:
+            data = self.provider.file(body['file_url'], body['sha256'])
+            if not isinstance(data, bytes) or sha256(data).hexdigest() != body['sha256']:
+                raise ValueError('file digest mismatch')
+        except Exception:
+            return self._fail(claim, 'FILE_FETCH_FAILED')
+        try:
+            parsed = self.parser(body['file_name'], data)
+            if not 0 < len(parsed) <= _MAX_CHUNKS:
+                raise ValueError('invalid number of parsed chunks')
+            fmt = _format(body['file_name'])
+            records = [_record(chunk, fmt) for chunk in parsed]
+        except Exception:
+            return self._fail(claim, 'PARSE_FAILED')
+        dimensions = None
+        if self.embed is not None:
+            try:
+                for offset in range(0, len(records), _EMBED_BATCH):
+                    batch = records[offset:offset + _EMBED_BATCH]
+                    vectors = _unit_vectors(self.embed([row['quote'] for row in batch]), len(batch))
+                    if dimensions is not None and len(vectors[0]) != dimensions:
+                        raise ValueError('embedding dimensions changed between batches')
+                    dimensions = len(vectors[0])
+                    for row, vector in zip(batch, vectors):
+                        row['embedding'] = vector
+            except Exception:
+                return self._fail(claim, 'INDEX_FAILED')
+        try:
+            self.store.finish(claim, records=records, dimensions=dimensions,
+                              embedding_id=self.embedding_id if dimensions is not None else None)
+        except SQLAlchemyError:
+            return self._fail(claim, 'INDEX_FAILED')
+        return True
+
+    def notify_once(self):
+        claim = self.store.claim_notice(self.lease_seconds)
+        if claim is None:
+            return False
+        try:
+            self.provider.document_status(claim['payload'])
+        except Exception:
+            self.store.finish_notice(claim, delivered=False)
+        else:
+            self.store.finish_notice(claim, delivered=True)
+        return True
+
+    def snapshot(self):
+        return self.store.snapshot()
+
+    def search(self, scope, query):
+        if not scope or not query.strip():
+            return []
+        query = query[:2000]
+        words = list(dict.fromkeys(_terms(query, query=True)))[:48]
+        lists = [self.store.lexical(scope, words, _MAX_RESULTS)]
+        if self.embed is not None and self.store.has_vectors(scope, self.embedding_id):
+            vector, = _unit_vectors(self.embed([query]), 1)
+            # Exact scan over compatible vectors, streaming rows with a bounded top-k heap.
+            with self.store.vectors(scope, self.embedding_id, len(vector)) as rows:
+                scores = ((sum(a * b for a, b in zip(vector, row['embedding'])), row) for row in rows)
+                hits = nsmallest(_MAX_RESULTS, ((score, row) for score, row in scores if score > 0),
+                                 key=lambda hit: (-hit[0], _chunk_key(hit[1])))
+            lists.append([row for _, row in hits])
+        # Reciprocal rank fusion uses ranks, so lexical and cosine scores need not share a scale.
+        rows_by_key, scores = {}, {}
+        for results in lists:
+            for rank, row in enumerate(results, 1):
+                key = _chunk_key(row)
+                rows_by_key[key] = row
+                scores[key] = scores.get(key, 0) + 1 / (60 + rank)
+        ordered = sorted(scores, key=lambda key: (-scores[key], key))[:_MAX_RESULTS]
+        return [_evidence(rows_by_key[key]) for key in ordered]

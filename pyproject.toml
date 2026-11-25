@@ -12,6 +12,8 @@ dependencies = [
     "langgraph>=1,<2",
     "langgraph-checkpoint-postgres>=3,<4",
     "langchain-openai>=1,<2",
+    "grpcio>=1.70,<2",
+    "protobuf>=5,<8",
 ]
 
 [dependency-groups]

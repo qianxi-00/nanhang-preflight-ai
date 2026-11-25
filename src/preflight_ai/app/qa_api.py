@@ -1,0 +1,144 @@
+import asyncio
+import json
+from secrets import compare_digest
+from time import monotonic
+
+from fastapi import Depends, FastAPI, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy.exc import SQLAlchemyError
+from starlette.concurrency import run_in_threadpool
+
+from preflight_ai.modules.qa.knowledge import KnowledgeError
+from preflight_ai.modules.qa.turns import TurnError
+from preflight_ai.platform.qa_provider import ProviderError, file_url, https_url
+
+
+PREFIX = '/api/v1/qa'
+_MESSAGES = {
+    'UNAUTHENTICATED': '服务凭证缺失或无效。',
+    'FORBIDDEN': '服务凭证无权访问此接口。',
+    'INVALID_REQUEST': '请求参数或内容无效。',
+    'SERVICE_UNAVAILABLE': '知识问答暂不可用，请稍后重试。',
+}
+
+
+def _problem(status, code, message=None):
+    return JSONResponse({'code': code, 'message': message or _MESSAGES[code]}, status_code=status,
+                        headers={'WWW-Authenticate': 'Bearer'} if status == 401 else None)
+
+
+def _error(status, code):
+    return TurnError(status, code, _MESSAGES[code])
+
+
+class _Ingress:
+    def __init__(self, app, settings):
+        self.app = app
+        self.token = settings.qa_service_token.get_secret_value().encode()
+        self.provider_token = settings.qa_provider_token.get_secret_value().encode()
+        self.sop_token = settings.service_token.get_secret_value().encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http':
+            await self.app(scope, receive, send)
+            return
+        auth = [value for name, value in scope['headers'] if name == b'authorization']
+        if not self.token or self.token in (self.provider_token, self.sop_token):
+            response = _problem(503, 'SERVICE_UNAVAILABLE')
+        elif len(auth) == 1 and compare_digest(auth[0], b'Bearer ' + self.token):
+            await self.app(scope, receive, send)
+            return
+        elif len(auth) == 1 and self.provider_token and compare_digest(auth[0], b'Bearer ' + self.provider_token):
+            response = _problem(403, 'FORBIDDEN')
+        else:
+            response = _problem(401, 'UNAUTHENTICATED')
+        await response(scope, receive, send)
+
+
+def _sse(name, data):
+    return 'event: ' + name + '\ndata: ' + json.dumps(data, ensure_ascii=False, separators=(',', ':')) + '\n\n'
+
+
+def create_qa_app(settings, turns, knowledge):
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    app.add_middleware(_Ingress, settings=settings)
+
+    @app.exception_handler(TurnError)
+    @app.exception_handler(KnowledgeError)
+    async def known(request, exc):
+        return _problem(exc.status, exc.code, exc.message)
+
+    @app.exception_handler(SQLAlchemyError)
+    async def database_error(request, exc):
+        return _problem(503, 'SERVICE_UNAVAILABLE')
+
+    async def json_body(request: Request):
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > settings.qa_request_max_bytes:
+                raise _error(422, 'INVALID_REQUEST')
+            data.extend(chunk)
+        try:
+            decoded = json.loads(data)
+        except (ValueError, RecursionError):
+            raise _error(422, 'INVALID_REQUEST') from None
+        if not isinstance(decoded, dict):
+            raise _error(422, 'INVALID_REQUEST')
+        return decoded
+
+    @app.post('/ask')
+    def ask(body=Depends(json_body)):
+        if set(body) != {'session_id', 'request_id', 'question'} or any(type(value) is not str for value in body.values()):
+            raise _error(422, 'INVALID_REQUEST')
+        turns.submit(body)
+
+        async def stream():
+            last = 0
+            heartbeat = monotonic()
+            while True:
+                try:
+                    events = await run_in_threadpool(turns.events, body['session_id'], body['request_id'])
+                except (SQLAlchemyError, TurnError):
+                    # A lost stream resumes from the persisted beginning on the same request ID.
+                    return
+                for name, data in events[last:]:
+                    last += 1
+                    heartbeat = monotonic()
+                    yield _sse(name, data)
+                    if name == 'done':
+                        return
+                if monotonic() - heartbeat >= 10:
+                    yield ': heartbeat\n\n'
+                    heartbeat = monotonic()
+                await asyncio.sleep(settings.qa_poll_seconds)
+
+        return StreamingResponse(stream(), media_type='text/event-stream',
+                                 headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+
+    @app.post('/suggestions')
+    def suggest(body=Depends(json_body)):
+        if set(body) != {'query'} or type(body['query']) is not str:
+            raise _error(422, 'INVALID_REQUEST')
+        return turns.suggest(body['query'])
+
+    @app.put('/documents/{document_id}/versions/{version}')
+    def submit(document_id: str, version: str, response: Response, body=Depends(json_body)):
+        if set(body) != {'file_url', 'file_name', 'sha256'} or any(type(value) is not str for value in body.values()):
+            raise _error(422, 'INVALID_REQUEST')
+        try:
+            https_url(settings.qa_file_origin)
+        except ProviderError:
+            raise _error(503, 'SERVICE_UNAVAILABLE') from None
+        try:
+            file_url(body['file_url'], settings.qa_file_origin)
+        except ProviderError:
+            raise _error(422, 'INVALID_REQUEST') from None
+        response.status_code, payload = knowledge.submit(document_id, version, body)
+        return payload
+
+    @app.delete('/documents/{document_id}/versions/{version}', status_code=204)
+    def disable(document_id: str, version: str):
+        knowledge.disable(document_id, version)
+        return Response(status_code=204)
+
+    return app

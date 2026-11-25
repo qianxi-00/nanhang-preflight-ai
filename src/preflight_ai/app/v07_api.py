@@ -72,7 +72,7 @@ class Ingress:
         await self.app(scope, receive, send)
 
 
-def create_app(settings=None, *, store=None):
+def create_app(settings=None, *, store=None, qa=None):
     settings = settings or Settings()
     store = store or Store(settings.database_url)
     if not store.postgres:
@@ -140,4 +140,12 @@ def create_app(settings=None, *, store=None):
         return service.status(task_id)
 
     app.include_router(router)
+    if settings.qa_enabled:
+        from preflight_ai.app.qa_api import PREFIX as QA_PREFIX, create_qa_app
+
+        if qa is None:
+            from preflight_ai.app.qa_worker import api_services
+
+            qa = api_services(settings)
+        app.mount(QA_PREFIX, create_qa_app(settings, *qa))
     return app

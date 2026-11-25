@@ -1,0 +1,111 @@
+import json
+import re
+import ssl
+from hashlib import sha256
+from time import monotonic
+
+import httpx
+
+
+_STRONG_ETAG = re.compile(r'"[!\x23-\x7e]+"')
+_SNAPSHOT_MAX_BYTES = 8_000_000
+
+
+class ProviderError(RuntimeError):
+    pass
+
+
+def https_url(value: str) -> httpx.URL:
+    try:
+        url = httpx.URL(value)
+        if url.scheme == 'https' and url.host and not url.userinfo and not url.fragment:
+            return url
+    except (httpx.InvalidURL, ValueError):
+        pass
+    raise ProviderError('需要有效的 HTTPS 地址。')
+
+
+def file_url(value: str, allowed_origin: str) -> httpx.URL:
+    url, origin = https_url(value), https_url(allowed_origin)
+    if origin.path != '/' or origin.query or (url.host, url.port) != (origin.host, origin.port):
+        raise ProviderError('原件不在配置的文件服务范围内。')
+    return url
+
+
+def _body(response, maximum, deadline):
+    data = bytearray()
+    for chunk in response.iter_bytes():
+        if monotonic() > deadline or len(data) + len(chunk) > maximum:
+            raise ProviderError('业务响应超过读取限制。')
+        data.extend(chunk)
+    return bytes(data)
+
+
+class QaProvider:
+    def __init__(self, settings, *, client=None):
+        self.settings = settings
+        self.owns_client = client is None
+        self.client = client or httpx.Client(
+            trust_env=False,
+            verify=ssl.create_default_context(cafile=settings.qa_provider_ca_file or None),
+        )
+
+    def close(self):
+        if self.owns_client:
+            self.client.close()
+
+    def _endpoint(self, endpoint):
+        base = https_url(self.settings.qa_provider_base_url)
+        token = self.settings.qa_provider_token.get_secret_value()
+        if base.path != '/' or base.query or not token:
+            raise ProviderError('业务端地址或凭证尚未配置。')
+        return base.copy_with(path='/api/v1/qa-provider/' + endpoint), {'Authorization': 'Bearer ' + token}
+
+    def faq(self, etag):
+        url, headers = self._endpoint('snapshot')
+        if etag is not None:
+            if not _STRONG_ETAG.fullmatch(etag):
+                raise ProviderError('快照版本无效。')
+            headers['If-None-Match'] = etag
+        timeout = self.settings.qa_provider_timeout_seconds
+        deadline = monotonic() + timeout
+        try:
+            with self.client.stream('GET', url, headers=headers, timeout=timeout, follow_redirects=False) as response:
+                tag = response.headers.get('etag', '')
+                if not _STRONG_ETAG.fullmatch(tag):
+                    raise ProviderError('快照缺少有效的强 ETag。')
+                if response.status_code == 304 and etag == tag:
+                    return None
+                if response.status_code != 200:
+                    raise ProviderError('标准问答快照暂不可用。')
+                return tag, json.loads(_body(response, _SNAPSHOT_MAX_BYTES, deadline))
+        except (httpx.HTTPError, ValueError):
+            raise ProviderError('标准问答快照暂不可用。') from None
+
+    def document_status(self, payload):
+        url, headers = self._endpoint('document-status')
+        try:
+            with self.client.stream('POST', url, json=payload, headers=headers, follow_redirects=False,
+                                    timeout=self.settings.qa_provider_timeout_seconds) as response:
+                if response.status_code == 204:
+                    return
+        except httpx.HTTPError:
+            pass
+        raise ProviderError('业务端未确认文档状态。')
+
+    def file(self, address, digest):
+        url = file_url(address, self.settings.qa_file_origin)
+        token = self.settings.qa_file_token.get_secret_value()
+        headers = {'Authorization': 'Bearer ' + token} if token else {}
+        timeout = self.settings.qa_provider_timeout_seconds
+        deadline = monotonic() + timeout
+        try:
+            with self.client.stream('GET', url, headers=headers, timeout=timeout, follow_redirects=False) as response:
+                if response.status_code != 200:
+                    raise ProviderError('文档原件暂不可用。')
+                data = _body(response, self.settings.qa_file_max_bytes, deadline)
+                if not data or sha256(data).hexdigest() != digest:
+                    raise ProviderError('文档原件摘要不一致。')
+                return data
+        except httpx.HTTPError:
+            raise ProviderError('文档原件暂不可用。') from None

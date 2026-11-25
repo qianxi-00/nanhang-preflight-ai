@@ -1,0 +1,40 @@
+# Optional QA services. Apply together with compose.v07.yaml.
+services:
+  api:
+    environment:
+      QA_ENABLED: 'true'
+    env_file:
+      - path: ${SOP_V07_RUNTIME_DIR:-./.runtime}/qa-api.env
+        format: raw
+    depends_on:
+      qa-migrate:
+        condition: service_completed_successfully
+  qa-migrate:
+    image: nanhang-sop-v07:local
+    restart: 'no'
+    env_file:
+      - path: ${SOP_V07_RUNTIME_DIR:-./.runtime}/database.env
+        format: raw
+      - path: ${SOP_V07_RUNTIME_DIR:-./.runtime}/qa-api.env
+        format: raw
+    command: [python, -m, preflight_ai.app.qa_worker, --init-db]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  qa-worker:
+    image: nanhang-sop-v07:local
+    restart: unless-stopped
+    env_file:
+      - path: ${SOP_V07_RUNTIME_DIR:-./.runtime}/database.env
+        format: raw
+      - path: ${SOP_V07_RUNTIME_DIR:-./.runtime}/model.env
+        format: raw
+      - path: ${SOP_V07_RUNTIME_DIR:-./.runtime}/qa-worker.env
+        format: raw
+    volumes:
+      - '${SOP_V07_RUNTIME_DIR:-./.runtime}/model-route:/run/model-route:ro'
+      - '${SOP_V07_RUNTIME_DIR:-./.runtime}/qa-ca:/run/qa-ca:ro'
+    command: [python, -m, preflight_ai.app.qa_worker]
+    depends_on:
+      qa-migrate:
+        condition: service_completed_successfully

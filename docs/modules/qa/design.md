@@ -2,6 +2,8 @@
 
 在线问答作为现有 FastAPI 算法单仓中的 `qa` 模块。PDF 和 Word 解析复用 WeKnora v0.9.1 的 DocReader，分块和检索参考固定版本源码，应用侧按本项目规则组织答案。PostgreSQL + pgvector 保存知识索引、问答轮次及作业状态。首版设计包括算法 API、QA worker、数据库、DocReader 和获准的模型服务。上一轮完整 WeKnora Compose 属于解析验证环境。 [算法仓库架构](../../architecture/README.md) · [在线问答契约](api.md)
 
+当前集成版使用 PostgreSQL 版本化索引和有限次问答补查。词项匹配在数据库完成，可选向量保存在 PostgreSQL 并做精确余弦排序。本文的 `pgvector` 索引、独立重排器和 WeKnora 原生 Agent 属于后续评测选项。配置、启动和验收范围见[集成版运行说明](runbook.md)。
+
 ## 1. 需求与职责
 
 | 需求或原型入口 | 数据与职责 |
@@ -98,4 +100,4 @@ WeKnora v0.9.1 的 `smart-reasoning` 模式提供 ReAct 式问答，`rag-qa` 预
 | Agent 对照评测 | 用同一批简单问题、跨页表格、跨文档问题和多轮追问，对比单次检索与 WeKnora Agent 的正确率、引用有效率、延迟和调用次数。覆盖下线文档、证据不足和工具失败场景 |
 | 业务验收 | 检查后台 FAQ 变更、文档进度回传和共享索引更新。iPad 展示问答结果并定位引用版本及原文。并发测 QA 与 SOP、纪要任务资源隔离 |
 
-推荐开发配置、现有样本结果与未验证项以任务记录为准。本稿用于接口和方案评审。 [任务记录](../../ai-work/tasks/qa-agentic-rag.md)
+集成实现、验证数据和待验收项见[集成任务记录](../../ai-work/tasks/qa-stable-implementation.md)。原型和早期解析评测见[历史记录](../../ai-work/tasks/qa-agentic-rag.md)。
