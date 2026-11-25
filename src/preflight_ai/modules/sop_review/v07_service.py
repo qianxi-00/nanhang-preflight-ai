@@ -1,0 +1,262 @@
+from hashlib import sha256
+from json import dumps
+from uuid import uuid4
+
+from sqlalchemy import insert, select
+from sqlalchemy.exc import IntegrityError
+
+from preflight_ai.platform.sop_v07_store import batches, meetings, segments, tasks, utc_time
+
+
+MAIN_LIVE = 'main_live_review'
+MAIN_FINAL = 'main_final_review'
+SUPPLEMENT = 'supplement_review'
+MINUTES = 'minutes_generate'
+ACTIVE = ('queued', 'running')
+MESSAGES = {
+    'MEETING_NOT_FOUND': '未找到会议。',
+    'TASK_NOT_FOUND': '未找到任务。',
+    'SNAPSHOT_CONFLICT': '同一会议已冻结不同的规则快照。',
+    'BATCH_ID_CONFLICT': '该批次 ID 已用于其他内容，请检查原回执。',
+    'SEGMENT_GAP': '分句序号存在缺口，请从 next_expected_seq 继续发送。',
+    'SEGMENT_OVERLAP': '分句 ID 或序号已存在，请检查原回执。',
+    'LAST_SEQ_MISMATCH': '最终分句序号小于已确认游标。',
+    'EMPTY_MAIN_TRANSCRIPT': '主会没有可用分句。',
+    'EMPTY_SUPPLEMENT_TRANSCRIPT': '补录没有可用分句。',
+    'PHASE_FINALIZED': '该阶段已封口。',
+    'MAIN_RESULT_NOT_READY': '主会末检结果尚未就绪。',
+    'SUPPLEMENT_NOT_ALLOWED': '该场会议没有可补录的主会遗漏。',
+    'SUPPLEMENT_NOT_FINALIZED': '补录最终批尚未确认。',
+    'SUPPLEMENT_STATE_MISMATCH': '补录标记与收稿状态不一致。',
+    'OPERATION_INPUT_CONFLICT': '此操作已用不同参数受理。',
+    'INVALID_REQUEST': '请求字段缺失或不符合接口约定。',
+    'INVALID_RULE': '规则字段缺失、不合法或重复。',
+    'PAYLOAD_TOO_LARGE': '请求体或分句数量超过上限。',
+    'UNAUTHORIZED': '服务凭证缺失或无效。',
+    'SERVICE_UNAVAILABLE': '服务暂不可用，请稍后重试。',
+}
+
+
+class Problem(Exception):
+    def __init__(self, status, code, meeting_id=None, next_seq=None):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+        self.meeting_id = meeting_id
+        self.next_seq = next_seq
+
+
+def digest(value):
+    data = dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
+    return sha256(data.encode()).hexdigest()
+
+
+def initial_state():
+    phases = {phase: {'received': 0, 'reviewed': 0, 'sealed': None, 'latest': None}
+              for phase in ('main', 'supplement')}
+    return {**phases, 'position': 0, 'main_baseline': None, 'operations': {}, 'effective': None}
+
+
+def active_tasks(conn, meeting_id):
+    return conn.execute(select(tasks).where(
+        tasks.c.meeting_id == meeting_id, tasks.c.status.in_(ACTIVE),
+    ).order_by(tasks.c.position)).mappings().all()
+
+
+def new_task(conn, meeting_id, state, now, kind, phase, target, *, final=False, ready_at=None):
+    state['position'] += 1
+    task = {
+        'id': 'task-' + uuid4().hex, 'meeting_id': meeting_id, 'position': state['position'],
+        'kind': kind, 'phase': phase, 'phase_final': int(final), 'target': target, 'status': 'queued',
+        'created_at': now, 'ready_at': now if ready_at is None else ready_at,
+    }
+    conn.execute(insert(tasks).values(**task))
+    return task
+
+
+def common_status(task):
+    return {'meeting_id': task['meeting_id'], 'task_id': task['id'], 'kind': task['kind'], 'status': task['status']}
+
+
+def accepted(task):
+    return (202 if task['status'] in ACTIVE else 200,
+            {**common_status(task), 'poll_after_ms': 1500 if task['kind'] == MINUTES else 1000})
+
+
+class SopService:
+    def __init__(self, store, settings):
+        self.store = store
+        self.settings = settings
+
+    def _meeting(self, conn, meeting_id):
+        row = self.store.meeting(conn, meeting_id)
+        if row is None:
+            raise Problem(404, 'MEETING_NOT_FOUND', meeting_id)
+        return row
+
+    def start(self, request):
+        meeting_id = request.meeting_id
+        rules = [rule.model_dump(mode='json') for rule in request.rules]
+        snapshot = 'snap-' + uuid4().hex
+        try:
+            with self.store.transaction() as conn:
+                conn.execute(insert(meetings).values(id=meeting_id, snapshot_id=snapshot, rules=rules, state=initial_state()))
+            status = 201
+        except IntegrityError:
+            with self.store.engine.connect() as conn:
+                previous = conn.execute(select(meetings).where(meetings.c.id == meeting_id)).mappings().one_or_none()
+            if previous is None:
+                raise
+            if previous['rules'] != rules:
+                raise Problem(409, 'SNAPSHOT_CONFLICT', meeting_id) from None
+            snapshot, status = previous['snapshot_id'], 200
+        return status, {'meeting_id': meeting_id, 'snapshot_id': snapshot, 'state': 'main_ready', 'ready': True,
+                        'accepted_rule_count': len(rules)}
+
+    def schedule_live(self, conn, meeting_id, state, phase, now, *, received_new=False):
+        cursor = state[phase]
+        if cursor['sealed'] is not None:
+            return None
+        active = [task for task in active_tasks(conn, meeting_id) if task['phase'] == phase]
+        running = next((task for task in active if task['status'] == 'running'), None)
+        pending = next((task for task in active if task['status'] == 'queued' and not task['phase_final']), None)
+        start = (running['target'] if running else cursor['reviewed']) + 1
+        target = cursor['received']
+        if target < start or (pending is None and not received_new):
+            return None
+        if phase == 'main':
+            count, wait = self.settings.main_review_min_segments, self.settings.main_review_max_wait_seconds
+            kind = MAIN_LIVE
+        else:
+            count, wait = self.settings.supplement_review_min_segments, self.settings.supplement_review_max_wait_seconds
+            kind = SUPPLEMENT
+        first = conn.scalar(select(segments.c.received_at).where(
+            segments.c.meeting_id == meeting_id, segments.c.phase == phase, segments.c.seq == start,
+        ))
+        ready = now if target - start + 1 >= count else first + wait
+        if pending:
+            self.store.save_task(conn, pending['id'], target=target, ready_at=ready)
+            return pending['id']
+        return new_task(conn, meeting_id, state, now, kind, phase, target, ready_at=ready)['id']
+
+    def ingest(self, request):
+        meeting_id, phase = request.meeting_id, request.phase
+        payload = request.model_dump(mode='json', exclude_unset=True)
+        signature = digest(payload)
+        with self.store.transaction() as conn:
+            meeting = self._meeting(conn, meeting_id)
+            old = conn.execute(select(batches).where(
+                batches.c.meeting_id == meeting_id, batches.c.phase == phase, batches.c.batch_id == request.batch_id,
+            )).mappings().one_or_none()
+            if old:
+                if old['digest'] != signature:
+                    raise Problem(409, 'BATCH_ID_CONFLICT', meeting_id)
+                return {**old['receipt'], 'ack': 'duplicate'}
+            state = meeting['state']
+            cursor = state[phase]
+            if cursor['sealed'] is not None or MINUTES in state['operations']:
+                raise Problem(409, 'PHASE_FINALIZED', meeting_id)
+            if phase == 'supplement':
+                if not state['main_baseline']:
+                    raise Problem(409, 'MAIN_RESULT_NOT_READY', meeting_id)
+                baseline = self.store.task(conn, state['main_baseline'])['result']
+                if not baseline['omitted_rule_ids']:
+                    raise Problem(409, 'SUPPLEMENT_NOT_ALLOWED', meeting_id)
+            bodies = payload['segments']
+            expected = cursor['received'] + 1
+            for seq, body in enumerate(bodies, expected):
+                if body['seq'] != seq:
+                    reason = 'SEGMENT_OVERLAP' if body['seq'] < seq else 'SEGMENT_GAP'
+                    raise Problem(409, reason, meeting_id, expected)
+            ids = {body['segment_id'] for body in bodies}
+            repeated = ids and conn.scalar(select(segments.c.segment_id).where(
+                segments.c.meeting_id == meeting_id, segments.c.segment_id.in_(ids),
+            ).limit(1))
+            if len(ids) != len(bodies) or repeated:
+                raise Problem(409, 'SEGMENT_OVERLAP', meeting_id, expected)
+            through = cursor['received'] + len(bodies)
+            if not through:
+                raise Problem(422, 'EMPTY_SUPPLEMENT_TRANSCRIPT', meeting_id)
+            now = self.store.now(conn)
+            if bodies:
+                conn.execute(insert(segments), [{
+                    'meeting_id': meeting_id, 'phase': phase, 'seq': body['seq'], 'segment_id': body['segment_id'],
+                    'received_at': now, 'body': {**body, 'phase': phase},
+                } for body in bodies])
+            cursor['received'] = through
+            task_id = None
+            if request.is_final:
+                cursor['sealed'] = through
+                for task in active_tasks(conn, meeting_id):
+                    if task['phase'] == phase and task['status'] == 'queued':
+                        self.store.save_task(conn, task['id'], ready_at=now)
+                task_id = new_task(conn, meeting_id, state, now, SUPPLEMENT, phase, through, final=True)['id']
+            else:
+                scheduled = self.schedule_live(conn, meeting_id, state, phase, now, received_new=True)
+                if phase == 'supplement':
+                    task_id = scheduled
+            receipt = {
+                'meeting_id': meeting_id, 'phase': phase, 'batch_id': request.batch_id, 'ack': 'accepted',
+                'received_count': len(bodies), 'through_seq': through, 'next_expected_seq': through + 1,
+                'accepted_at': utc_time(now), 'review_task_id': task_id,
+                'review_state': 'queued' if task_id else 'not_scheduled',
+            }
+            conn.execute(insert(batches).values(meeting_id=meeting_id, phase=phase, batch_id=request.batch_id,
+                                                digest=signature, receipt=receipt))
+            self.store.save_state(conn, meeting_id, state)
+        return receipt
+
+    def trigger(self, meeting_id, kind, params):
+        with self.store.transaction() as conn:
+            meeting = self._meeting(conn, meeting_id)
+            state = meeting['state']
+            operations = state['operations']
+            phase = 'main' if kind == MAIN_FINAL else 'final'
+            now = self.store.now(conn)
+            if previous := operations.get(kind):
+                if previous['params'] != params:
+                    raise Problem(409, 'OPERATION_INPUT_CONFLICT', meeting_id)
+                old = self.store.task(conn, previous['task_id'])
+                if old['status'] != 'failed' or not old['retryable']:
+                    return accepted(old)
+                target = old['target']
+            elif kind == MAIN_FINAL:
+                target = params['last_seq']
+                through = state['main']['received']
+                if target > through:
+                    raise Problem(409, 'SEGMENT_GAP', meeting_id, through + 1)
+                if target < through:
+                    raise Problem(409, 'LAST_SEQ_MISMATCH', meeting_id, through + 1)
+                if not target:
+                    raise Problem(422, 'EMPTY_MAIN_TRANSCRIPT', meeting_id)
+                state['main']['sealed'] = target
+                for task in active_tasks(conn, meeting_id):
+                    if task['kind'] == MAIN_LIVE and task['status'] == 'queued':
+                        self.store.save_task(conn, task['id'], status='absorbed', ended_at=now)
+            else:
+                if not state['main_baseline']:
+                    raise Problem(409, 'MAIN_RESULT_NOT_READY', meeting_id)
+                supplement = state['supplement']
+                if params['supplement_used'] != bool(supplement['received']):
+                    raise Problem(409, 'SUPPLEMENT_STATE_MISMATCH', meeting_id)
+                if params['supplement_used'] and supplement['sealed'] is None:
+                    raise Problem(409, 'SUPPLEMENT_NOT_FINALIZED', meeting_id)
+                target = supplement['sealed'] or state['main']['sealed']
+            task = new_task(conn, meeting_id, state, now, kind, phase, target, final=True)
+            operations[kind] = {'task_id': task['id'], 'params': params}
+            self.store.save_state(conn, meeting_id, state)
+        return accepted(task)
+
+    def status(self, task_id):
+        with self.store.engine.connect() as conn:
+            task = self.store.task(conn, task_id)
+        if not task or task['kind'] == MAIN_LIVE:
+            raise Problem(404, 'TASK_NOT_FOUND')
+        body = common_status(task)
+        if task['status'] not in ACTIVE:
+            body['processing_duration_ms'] = max(0, int((task['ended_at'] - task['started_at']) * 1000))
+            if task['status'] == 'succeeded':
+                body['result'] = task['result']
+            else:
+                body.update(error_code=task['error_code'], retryable=bool(task['retryable']))
+        return body

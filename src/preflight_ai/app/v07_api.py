@@ -1,0 +1,143 @@
+from secrets import compare_digest
+from uuid import uuid4
+
+from fastapi import APIRouter, FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
+from starlette.datastructures import Headers
+
+from preflight_ai.contracts.sop_v07 import GenerateMinutes, MainEnd, MeetingStart, TranscriptBatch
+from preflight_ai.modules.sop_review.v07_service import MAIN_FINAL, MESSAGES, MINUTES, Problem, SopService
+from preflight_ai.platform.config import Settings
+from preflight_ai.platform.sop_v07_store import Store
+
+
+PREFIX = '/api/v1/sop'
+
+
+def problem_response(request_id, problem):
+    headers = {'WWW-Authenticate': 'Bearer'} if problem.status == 401 else None
+    return JSONResponse({
+        'code': problem.code, 'message': MESSAGES[problem.code], 'meeting_id': problem.meeting_id,
+        'request_id': request_id, 'next_expected_seq': problem.next_seq,
+    }, status_code=problem.status, headers=headers)
+
+
+class Ingress:
+    def __init__(self, app, settings):
+        self.app = app
+        self.token = settings.service_token.get_secret_value().encode()
+        self.max_bytes = settings.v07_request_max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http' or not scope['path'].startswith(PREFIX + '/'):
+            await self.app(scope, receive, send)
+            return
+        request_id = 'req-' + uuid4().hex
+        scope.setdefault('state', {})['request_id'] = request_id
+        headers = Headers(scope=scope)
+        if not self.token:
+            problem = Problem(503, 'SERVICE_UNAVAILABLE')
+        elif not compare_digest(headers.get('authorization', '').encode(), b'Bearer ' + self.token):
+            problem = Problem(401, 'UNAUTHORIZED')
+        else:
+            problem = None
+        if problem:
+            await problem_response(request_id, problem)(scope, receive, send)
+            return
+        if scope['method'] == 'POST':
+            body = bytearray()
+            while True:
+                event = await receive()
+                if event['type'] == 'http.disconnect':
+                    return
+                chunk = event.get('body', b'')
+                if len(body) + len(chunk) > self.max_bytes:
+                    await problem_response(request_id, Problem(413, 'PAYLOAD_TOO_LARGE'))(scope, receive, send)
+                    return
+                body.extend(chunk)
+                if not event.get('more_body'):
+                    break
+            original_receive = receive
+            delivered = False
+
+            async def receive():
+                nonlocal delivered
+                if delivered:
+                    return await original_receive()
+                delivered = True
+                return {'type': 'http.request', 'body': bytes(body), 'more_body': False}
+
+        await self.app(scope, receive, send)
+
+
+def create_app(settings=None, *, store=None):
+    settings = settings or Settings()
+    store = store or Store(settings.database_url)
+    if not store.postgres:
+        store.setup()
+    service = SopService(store, settings)
+    app = FastAPI(title='航前协作算法 V0.7', openapi_url=None)
+    app.state.settings = settings
+    app.state.service = service
+    app.add_middleware(Ingress, settings=settings)
+    router = APIRouter(prefix=PREFIX)
+
+    @app.get('/healthz', include_in_schema=False)
+    def health():
+        store.ready()
+        return {'status': 'ok'}
+
+    @app.exception_handler(Problem)
+    async def problem_handler(request: Request, exc: Problem):
+        return problem_response(request.state.request_id, exc)
+
+    @app.exception_handler(SQLAlchemyError)
+    async def unavailable(request: Request, exc: SQLAlchemyError):
+        return problem_response(getattr(request.state, 'request_id', 'req-' + uuid4().hex),
+                                Problem(503, 'SERVICE_UNAVAILABLE'))
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request: Request, exc: RequestValidationError):
+        meeting_id = request.path_params.get('meeting_id')
+        if meeting_id is None and isinstance(exc.body, dict):
+            candidate = exc.body.get('meeting_id')
+            if isinstance(candidate, str) and 0 < len(candidate) <= 256:
+                meeting_id = candidate
+        if request.url.path == PREFIX + '/transcripts' and any(
+            error['type'] == 'too_long' and error['loc'] == ('body', 'segments') for error in exc.errors()
+        ):
+            problem = Problem(413, 'PAYLOAD_TOO_LARGE', meeting_id)
+        else:
+            code = 'INVALID_RULE' if request.url.path == PREFIX + '/meetings/start' else 'INVALID_REQUEST'
+            problem = Problem(422, code, meeting_id)
+        return problem_response(request.state.request_id, problem)
+
+    @router.post('/meetings/start', status_code=201)
+    def start(payload: MeetingStart, response: Response):
+        response.status_code, result = service.start(payload)
+        return result
+
+    @router.post('/transcripts')
+    def transcripts(payload: TranscriptBatch):
+        return service.ingest(payload)
+
+    @router.post('/meetings/{meeting_id}/main/end', status_code=202)
+    def main_end(meeting_id: str, payload: MainEnd, response: Response):
+        response.status_code, result = service.trigger(meeting_id, MAIN_FINAL, payload.model_dump())
+        return result
+
+    @router.post('/meetings/{meeting_id}/minutes/generate', status_code=202)
+    def minutes(meeting_id: str, payload: GenerateMinutes, response: Response):
+        response.status_code, result = service.trigger(
+            meeting_id, MINUTES, payload.meeting_info.model_dump(mode='json', exclude_unset=True),
+        )
+        return result
+
+    @router.get('/tasks/{task_id}')
+    def task(task_id: str):
+        return service.status(task_id)
+
+    app.include_router(router)
+    return app

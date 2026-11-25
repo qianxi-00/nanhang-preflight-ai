@@ -20,7 +20,8 @@ def test_real_sop_shape() -> None:
     rules = load_rules(SOP)
     assert len(rules) == 13
     assert sum(len(rule.points) for rule in rules) == 43
-    assert sum(1 for rule in rules if rule.coverage_mode == "any") == 1
+    enabled = [rule for rule in json.loads(SOP.read_text(encoding="utf-8")) if rule.get("enabled", True)]
+    assert [rule.coverage_mode for rule in rules] == [rule["coverageMode"] for rule in enabled]
     assert [rule.id for rule in rules] == [f"sop-base-{index:02d}" for index in range(1, 14)]
     assert all(rule.recognition_prompt for rule in rules)
     assert all(rule.points for rule in rules)
@@ -38,6 +39,14 @@ def test_to_prompt_dict_roundtrip() -> None:
 
 def test_rules_hash_is_stable() -> None:
     assert rules_hash(load_rules(SOP)) == rules_hash(load_rules(SOP))
+
+
+def test_accepts_mixed_coverage_modes(tmp_path, raw_sop) -> None:
+    raw_sop[0]["coverageMode"] = "all"
+    raw_sop[1]["coverageMode"] = "any"
+    path = tmp_path / "sop.json"
+    path.write_text(json.dumps(raw_sop, ensure_ascii=False), encoding="utf-8")
+    assert [rule.coverage_mode for rule in load_rules(path)[:2]] == ["all", "any"]
 
 
 def test_rejects_wrong_rule_count(tmp_path, raw_sop) -> None:

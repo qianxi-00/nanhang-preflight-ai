@@ -1,0 +1,140 @@
+from uuid import uuid4
+
+from sqlalchemy import and_, func, insert, or_, select, update
+
+from preflight_ai.modules.sop_review.v07_service import ACTIVE, MAIN_FINAL, MINUTES, active_tasks
+from preflight_ai.platform.sop_v07_store import LeaseLost, attempts, tasks
+
+
+class Queue:
+    def __init__(self, service):
+        self.service = service
+        self.store = service.store
+        self.settings = service.settings
+
+    def candidates(self, limit=32):
+        head = select(tasks.c.meeting_id, func.min(tasks.c.position).label('position')).where(
+            tasks.c.status.in_(ACTIVE),
+        ).group_by(tasks.c.meeting_id).subquery()
+        with self.store.engine.connect() as conn:
+            now = self.store.now(conn)
+            return conn.scalars(select(tasks.c.meeting_id).join(head, and_(
+                tasks.c.meeting_id == head.c.meeting_id, tasks.c.position == head.c.position,
+            )).where(or_(
+                and_(tasks.c.status == 'queued', tasks.c.ready_at <= now),
+                and_(tasks.c.status == 'running', tasks.c.lease_until <= now),
+            )).order_by(tasks.c.ready_at, tasks.c.created_at, tasks.c.id).limit(limit)).all()
+
+    def _plan(self, meeting, task):
+        state = meeting['state']
+        phase = task['phase']
+        settings = self.settings
+        if task['kind'] == MINUTES:
+            deadline = settings.v07_minutes_deadline_seconds
+            meeting_info = state['operations'][MINUTES]['params']
+        else:
+            deadline = settings.v07_final_deadline_seconds if task['phase_final'] else settings.v07_review_deadline_seconds
+            meeting_info = None
+        return {
+            'snapshot_id': meeting['snapshot_id'], 'previous': state[phase]['latest'] if phase != 'final' else None,
+            'reviewed_seq': state[phase]['reviewed'] if phase != 'final' else 0,
+            'main_baseline': state['main_baseline'] if phase != 'main' else None,
+            'supplement_baseline': state['supplement']['latest'] if phase == 'final' else None,
+            'main': task['target'] if phase == 'main' else state['main']['sealed'],
+            'supplement': (task['target'] if phase == 'supplement' else state['supplement']['sealed'] or 0)
+            if phase != 'main' else 0,
+            'deadline_seconds': deadline, 'meeting_info': meeting_info,
+            'model': settings.model_name, 'output_version': 'v07-demo-1',
+            'limits': {
+                'context': settings.v07_model_context_tokens, 'output': settings.v07_model_output_tokens,
+                'calls': settings.v07_model_max_calls, 'tokens': settings.v07_model_max_tokens,
+                'retries': settings.v07_model_retries, 'timeout': settings.model_timeout_seconds,
+            },
+        }
+
+    def claim(self, meeting_id):
+        with self.store.transaction() as conn:
+            meeting = self.store.meeting(conn, meeting_id)
+            if not meeting:
+                return None
+            ordered = active_tasks(conn, meeting_id)
+            if not ordered:
+                return None
+            task = ordered[0]
+            now = self.store.now(conn)
+            recoveries = task['recoveries']
+            if task['status'] == 'running':
+                if task['lease_until'] > now:
+                    return None
+                self._end_attempt(conn, task, now, 'LEASE_EXPIRED')
+                expired = now >= task['started_at'] + task['plan']['deadline_seconds']
+                if expired or recoveries >= self.settings.v07_max_recoveries:
+                    code = 'TASK_DEADLINE' if expired else 'TASK_LEASE_EXHAUSTED'
+                    self._finish(conn, meeting, task, now, error_code=code, retryable=True)
+                    return None
+                recoveries += 1
+            elif task['ready_at'] > now:
+                return None
+            lease = uuid4().hex
+            plan = task['plan'] or self._plan(meeting, task)
+            started = task['started_at'] if task['started_at'] is not None else now
+            values = {
+                'lease': lease, 'lease_until': min(now + self.settings.v07_lease_seconds,
+                                                 started + plan['deadline_seconds']), 'status': 'running',
+                'started_at': started, 'recoveries': recoveries, 'plan': plan,
+            }
+            conn.execute(insert(attempts).values(lease=lease, task_id=task['id'], started_at=now))
+            self.store.save_task(conn, task['id'], **values)
+        return {**task, **values}
+
+    @staticmethod
+    def _end_attempt(conn, task, now, outcome):
+        conn.execute(update(attempts).where(attempts.c.lease == task['lease'], attempts.c.ended_at.is_(None)).values(
+            ended_at=now, outcome=outcome,
+        ))
+
+    def _finish(self, conn, meeting, task, now, *, result=None, error_code=None, retryable=False):
+        state = meeting['state']
+        phase = task['phase']
+        task_id = task['id']
+        if error_code is None:
+            plan = task['plan']
+            if plan['snapshot_id'] != meeting['snapshot_id']:
+                raise LeaseLost
+            if task['kind'] == MINUTES:
+                if state['operations'][MINUTES]['task_id'] != task_id or state['main_baseline'] != plan['main_baseline']:
+                    raise LeaseLost
+                state['effective'] = task_id
+            else:
+                cursor = state[phase]
+                if cursor['latest'] != plan['previous'] or cursor['reviewed'] > task['target']:
+                    raise LeaseLost
+                if task['phase_final'] and cursor['sealed'] != task['target']:
+                    raise LeaseLost
+                cursor['reviewed'] = task['target']
+                cursor['latest'] = task_id
+                if task['kind'] == MAIN_FINAL:
+                    state['main_baseline'] = task_id
+                    state['effective'] = task_id
+                elif phase == 'supplement' and task['phase_final']:
+                    state['effective'] = task_id
+        status = 'failed' if error_code else 'succeeded'
+        self.store.save_task(conn, task_id, status=status, ended_at=now, lease=None, lease_until=None,
+                             result=result, error_code=error_code, retryable=int(retryable))
+        self._end_attempt(conn, task, now, error_code or status)
+        if phase != 'final':
+            self.service.schedule_live(conn, meeting['id'], state, phase, now)
+        self.store.save_state(conn, meeting['id'], state)
+
+    def complete(self, claim, result):
+        with self.store.fenced(claim) as (conn, task, now):
+            meeting = self.store.meeting(conn, task['meeting_id'])
+            if now >= task['started_at'] + task['plan']['deadline_seconds']:
+                self._finish(conn, meeting, task, now, error_code='TASK_DEADLINE', retryable=True)
+                return
+            self._finish(conn, meeting, task, now, result=result)
+
+    def fail(self, claim, code, retryable):
+        with self.store.fenced(claim) as (conn, task, now):
+            meeting = self.store.meeting(conn, task['meeting_id'])
+            self._finish(conn, meeting, task, now, error_code=code, retryable=retryable)

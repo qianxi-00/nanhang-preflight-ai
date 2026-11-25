@@ -1,0 +1,131 @@
+from contextlib import contextmanager
+from hashlib import sha256
+from threading import BoundedSemaphore
+from time import sleep
+
+import psycopg
+from langgraph.checkpoint.postgres import PostgresSaver
+from langsmith import tracing_context
+
+from preflight_ai.platform.sop_v07_model import ExecutionError, TransportError, fit_input
+
+
+class FencedSaver(PostgresSaver):
+    def __init__(self, conn, *, store=None, claim=None):
+        super().__init__(conn)
+        self.store = store
+        self.claim = claim
+
+    def put(self, config, checkpoint, metadata, new_versions):
+        with self.store.fenced(self.claim):
+            return super().put(config, checkpoint, metadata, new_versions)
+
+    def put_writes(self, config, writes, task_id, task_path=''):
+        with self.store.fenced(self.claim):
+            return super().put_writes(config, writes, task_id, task_path)
+
+
+class ModelSlots:
+    def __init__(self, store, settings):
+        self.store = store
+        self.per_meeting = settings.v07_model_per_meeting
+        self.total = settings.v07_model_global
+        self.local = BoundedSemaphore(self.total)
+
+    @staticmethod
+    def _pg_slot(conn, namespace, start, count):
+        for offset in range(count):
+            key = (start + offset, namespace)
+            if conn.execute('SELECT pg_try_advisory_lock(%s::int, %s::int)', key).fetchone()[0]:
+                return key
+        return None
+
+    @contextmanager
+    def take(self, meeting_id, remaining):
+        if not self.store.postgres:
+            while not self.local.acquire(timeout=min(0.1, remaining())):
+                pass
+            try:
+                yield
+            finally:
+                self.local.release()
+            return
+        # Both advisory lock namespaces are dedicated to this service and share the same DB.
+        first = int.from_bytes(sha256(meeting_id.encode()).digest()[:4], 'big') % (2**31 - 64)
+        with psycopg.connect(self.store.postgres_dsn, autocommit=True, connect_timeout=5) as conn:
+            while True:
+                remaining()
+                per_meeting = self._pg_slot(conn, 7810701, first, self.per_meeting)
+                if per_meeting:
+                    if self._pg_slot(conn, 7810702, 0, self.total):
+                        break
+                    conn.execute('SELECT pg_advisory_unlock(%s::int, %s::int)', per_meeting)
+                sleep(0.06)
+            yield  # Closing the dedicated connection releases its locks, including after a worker exit.
+
+
+class TaskRuntime:
+    def __init__(self, store, claim, slots, model):
+        self.store = store
+        self.claim = claim
+        self.slots = slots
+        self.model = model
+        self.limits = claim['plan']['limits']
+
+    def remaining(self):
+        with self.store.fenced(self.claim) as (_, row, now):
+            remaining = row['started_at'] + row['plan']['deadline_seconds'] - now
+        if remaining <= 0:
+            raise ExecutionError('TASK_DEADLINE', retryable=True)
+        return remaining
+
+    def fits(self, prompt, payload, schema):
+        return fit_input(prompt, payload, schema) + self.limits['output'] <= self.limits['context']
+
+    def memo(self, key, compute):
+        key = sha256(key.encode()).hexdigest()
+        value = self.store.artifact(self.claim, key)
+        if value is not None:
+            return value
+        self.remaining()
+        return self.store.save_artifact(self.claim, key, compute())
+
+    def call(self, key, prompt, payload, schema):
+        cost = fit_input(prompt, payload, schema) + self.limits['output']
+        if cost > self.limits['context']:
+            raise ExecutionError('INPUT_BUDGET_EXCEEDED')
+        for attempt in range(self.limits['retries'] + 1):
+            try:
+                with self.slots.take(self.claim['meeting_id'], self.remaining):
+                    timeout = min(self.limits['timeout'], self.remaining())
+                    code = self.store.reserve_call(self.claim, cost, self.limits['calls'], self.limits['tokens'])
+                    if code:
+                        raise ExecutionError(code, retryable=(code == 'TASK_DEADLINE'))
+                    with tracing_context(enabled=False):
+                        return self.model(key, prompt, payload, schema, timeout=timeout, output_tokens=self.limits['output'])
+            except TransportError:
+                if attempt == self.limits['retries']:
+                    raise
+                sleep(min(2**attempt * 0.25, self.remaining()))
+
+    def _run(self, name, builder, initial, saver=None):
+        config = {'max_concurrency': self.slots.per_meeting,
+                  'configurable': {'thread_id': f"{self.claim['id']}:1:{name}"}}
+        graph = builder.compile(checkpointer=saver, name=name)
+        with tracing_context(enabled=False):
+            if saver is not None and saver.get_tuple(config) is not None:
+                current = graph.get_state(config)
+                # The very first checkpoint can exist before the input has been applied.
+                if current.next:
+                    return graph.invoke(None, config)
+                if current.values:
+                    return current.values
+            return graph.invoke(initial, config)
+
+    def run_graph(self, name, builder, initial):
+        self.remaining()
+        if self.store.postgres:
+            with FencedSaver.from_conn_string(self.store.postgres_dsn) as saver:
+                saver.store, saver.claim = self.store, self.claim
+                return self._run(name, builder, initial, saver)
+        return self._run(name, builder, initial)

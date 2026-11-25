@@ -10,6 +10,7 @@ __pycache__/
 recordings/
 transcripts/
 runtime/
+/.runtime/
 *.wav
 *.mp3
 *.m4a

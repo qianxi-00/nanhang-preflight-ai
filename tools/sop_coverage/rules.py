@@ -10,7 +10,6 @@ from .models import Point, Rule
 
 EXPECTED_RULES = 13
 EXPECTED_POINTS = 43
-EXPECTED_ANY_RULES = 1
 
 
 class RuleError(ValueError):
@@ -89,9 +88,6 @@ def validate_rule_set(rules: tuple[Rule, ...] | list[Rule]) -> None:
     point_count = sum(len(rule.points) for rule in rules)
     if point_count != EXPECTED_POINTS:
         raise RuleError(f"识别要点应为 {EXPECTED_POINTS} 个，实际 {point_count} 个")
-    any_count = sum(1 for rule in rules if rule.coverage_mode == "any")
-    if any_count != EXPECTED_ANY_RULES:
-        raise RuleError(f"any 规则应为 {EXPECTED_ANY_RULES} 条，实际 {any_count} 条")
     ids = [rule.id for rule in rules]
     if len(set(ids)) != len(ids):
         raise RuleError("规则 id 重复")

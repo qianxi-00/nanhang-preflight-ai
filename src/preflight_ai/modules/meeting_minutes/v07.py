@@ -1,0 +1,488 @@
+from collections import defaultdict
+from datetime import datetime, timezone
+from typing import TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from pydantic import ValidationError
+
+from preflight_ai.contracts.sop_v07 import MeetingInfo
+from preflight_ai.modules.sop_review.v07_windows import WindowBudgetError, transcript_windows
+
+from ._v07_content import (
+    DRAFT_PROMPT, REPAIR_PROMPT, SCAN_PROMPT, DraftOutput, MinutesError, Presented, ScanOutput,
+    address, covers, order, public_block, quote_key,
+)
+from ._v07_coverage import locked_sources, review_anchors
+
+_PREFIX = 'minutes/v07'
+_OTHER = '其他会议事项'
+_ROUNDS = 2
+_LOCATIONS = 3
+
+
+class _State(TypedDict, total=False):
+    scan_ref: str
+    draft_ref: str
+    check_ref: str
+    repair_round: int
+    remaining: int
+    result_ref: str
+
+
+def _context_limit() -> MinutesError:
+    return MinutesError('MODEL_CONTEXT_LIMIT', 'Minutes cannot read all required sources within the configured context')
+
+
+def _missing_work():
+    raise MinutesError('MINUTES_WORK_MISSING', 'A minutes work reference is unavailable')
+
+
+def _scan_payload(rules: list[dict], include_other: bool, window: list[dict]) -> dict:
+    return {'rules': rules, 'include_other': include_other, 'segments': window}
+
+
+def _scan_plan(runtime, rules: list[dict], segments: list[dict], *, include_other: bool = True):
+    fits = lambda window: runtime.fits(SCAN_PROMPT, _scan_payload(rules, include_other, window), ScanOutput)
+    if fits([]):
+        try:
+            return [(rules, include_other, transcript_windows(segments, fits))]
+        except WindowBudgetError:
+            pass
+    if len(rules) > 1:
+        middle = len(rules) // 2
+        return (_scan_plan(runtime, rules[:middle], segments, include_other=include_other)
+                + _scan_plan(runtime, rules[middle:], segments, include_other=False))
+    if rules and include_other:
+        return (_scan_plan(runtime, rules, segments, include_other=False)
+                + _scan_plan(runtime, [], segments, include_other=True))
+    raise _context_limit()
+
+
+def _verify_scan_ranges(windows: list[list[dict]], sources: dict) -> None:
+    covered_to = dict.fromkeys(sources, 0)
+    previous = []
+    for window in windows:
+        if previous and (len(window) < 3 or previous[-2:] != window[:2]):
+            raise _context_limit()
+        for part in window[(2 if previous else 0):]:
+            key = address(part)
+            start, end = part['source_start'], part['source_end']
+            if (key not in sources or start != covered_to[key] or end <= start
+                    or end > len(sources[key]['text']) or sources[key]['text'][start:end] != part['text']):
+                raise _context_limit()
+            covered_to[key] = end
+        previous = window
+    if any(end != len(sources[key]['text']) for key, end in covered_to.items()):
+        raise _context_limit()
+
+
+def _scan_window(runtime, work_key: str, rules: list[dict], include_other: bool, window: list[dict], sources: dict):
+    payload = _scan_payload(rules, include_other, window)
+    if not runtime.fits(SCAN_PROMPT, payload, ScanOutput):
+        raise _context_limit()
+    allowed = {rule['id'] for rule in rules}
+    if include_other:
+        allowed.add(None)
+    output = runtime.call(work_key, SCAN_PROMPT, payload, ScanOutput)
+    presented = Presented(window, sources)
+    candidates, problems = [], []
+    dropped = 0
+    for candidate in output.candidates:
+        if candidate.rule_id not in allowed:
+            raise MinutesError('MODEL_INVALID_OUTPUT', 'Minutes candidate is outside its planned rule group',
+                               retryable=True)
+        try:
+            cites = presented.evidence(candidate.evidence, 'main' if candidate.rule_id is None else None)
+        except ValueError:
+            if candidate.kind == 'case':
+                dropped += 1
+                continue
+            refs = [ref.model_dump(exclude={'quote'}) for ref in candidate.evidence]
+            if not refs or any(address(ref) not in presented.parts for ref in refs):
+                raise MinutesError('INVALID_EVIDENCE', 'A scan candidate has no valid location to repair',
+                                   retryable=True) from None
+            problems.extend({**_issue('INVALID_EVIDENCE', ref, detail='候选引文不符，按段址回读',
+                                      kind='question' if candidate.kind == 'question' and ref['phase'] == 'main' else None),
+                             'rule_id': candidate.rule_id} for ref in refs)
+            continue
+        candidates.append({**candidate.model_dump(exclude={'evidence'}), 'evidence': cites})
+    return {'candidates': candidates, 'issues': problems, 'dropped_optional_evidence': dropped}
+
+
+def _merge_candidates(items: list[dict]) -> dict[str | None, list[dict]]:
+    by_topic = defaultdict(dict)
+    for item in items:
+        key = item['kind'], tuple(quote_key(cite) for cite in item['evidence'])
+        by_topic[item['rule_id']].setdefault(key, item)
+    return {ident: sorted(unique.values(), key=lambda item: order(item['evidence'][0]))
+            for ident, unique in by_topic.items()}
+
+
+def _source_reads(runtime, prompt: str, payload: dict, refs: list[dict],
+                  sources: dict, by_position: dict) -> list[dict]:
+    reading = {}
+    for ref in refs:
+        phase, _, seq = address(ref)
+        for nearby in (seq - 1, seq, seq + 1):
+            segment = by_position.get((phase, nearby))
+            if segment is not None:
+                reading[address(segment)] = segment
+    full = sorted(reading.values(), key=order)
+    if runtime.fits(prompt, {**payload, 'segments': full}, DraftOutput):
+        return full
+
+    # Large original segments were scanned in parts. Read the decisive spans with local context.
+    spans = defaultdict(list)
+    for ref in refs:
+        key = address(ref)
+        text = sources[key]['text']
+        start = text.index(ref['quote'])
+        spans[key].append((max(0, start - 64), min(len(text), start + len(ref['quote']) + 64)))
+    narrow = []
+    for segment in full:
+        key = address(segment)
+        text = segment['text']
+        bounds = sorted(spans.get(key) or [(0, min(len(text), 64))])
+        union: list[tuple[int, int]] = []
+        for start, end in bounds:
+            if union and start <= union[-1][1]:
+                first, last = union.pop()
+                union.append((first, max(last, end)))
+            else:
+                union.append((start, end))
+        narrow.extend({**segment, 'text': text[start:end], 'source_start': start, 'source_end': end}
+                      for start, end in union)
+    if runtime.fits(prompt, {**payload, 'segments': narrow}, DraftOutput):
+        return narrow
+    raise _context_limit()
+
+
+def _issue(code: str, ref: dict, *, detail: str, kind: str | None = None) -> dict:
+    phase, ident, seq = address(ref)
+    return {'code': code, 'phase': phase, 'segment_id': ident, 'seq': seq, 'detail': detail, 'kind': kind}
+
+
+def _draft_topic(runtime, key: str, rule: dict | None, candidates: list[dict], required: list[dict],
+                 sources: dict, by_position: dict, *, problems: list[dict] | None = None,
+                 prior_questions: list[dict] | None = None) -> dict:
+    prior_questions = prior_questions or []
+    supplement = any(cite['phase'] == 'supplement' for cite in required)
+    refs = [*required, *(cite for item in candidates for cite in item['evidence'])]
+    payload = {'rule': rule, 'candidates': candidates, 'coverage_evidence': required, 'supplement_required': supplement}
+    if problems is not None:
+        locations = {address(problem): problem for problem in problems}
+        payload['locations'] = [dict(phase=phase, segment_id=ident, seq=seq) for phase, ident, seq in locations]
+        payload['problems'] = problems
+        payload['prior_questions'] = prior_questions
+        # Only re-read the indicated source sites and their immediate same-phase neighbors.
+        refs = [ref for ref in refs if address(ref) in locations]
+        located = {address(ref) for ref in refs}
+        for location in locations:
+            if location not in located:
+                seg = sources[location]
+                refs.append({**seg, 'quote': seg['text'].lstrip()[:64]})
+    if not refs or (problems is None and not supplement and not any(ref['phase'] == 'main' for ref in refs)):
+        return {'blocks': [], 'issues': [], 'dropped_optional': []}
+
+    prompt = REPAIR_PROMPT if problems is not None else DRAFT_PROMPT
+    reading = _source_reads(runtime, prompt, payload, refs, sources, by_position)
+    payload['segments'] = reading
+    try:
+        output = runtime.call(key, prompt, payload, DraftOutput)
+    except Exception as exc:
+        if not isinstance(exc, ValidationError) and getattr(exc, 'code', None) != 'MODEL_INVALID_OUTPUT':
+            raise
+        sites = {address(ref): ref for ref in refs if ref['phase'] == 'main' or supplement}
+        issues = [_issue('MODEL_INVALID_OUTPUT', ref, detail='纪要块响应结构非法') for ref in sites.values()]
+        return {'blocks': [], 'issues': issues, 'dropped_optional': []}
+    # Existing questions can anchor a new turn without re-reading their original segments.
+    carried = [ref for turn in prior_questions for ref in turn['evidence']]
+    presented = Presented(reading + [{**ref, 'text': ref['quote']} for ref in carried], sources)
+    questions = carried + [ref for item in candidates if item['kind'] == 'question' for ref in item['evidence']]
+    question_sites = {address(problem) for problem in problems or [] if problem['kind'] == 'question'}
+    valid, issues, dropped = [], [], []
+    for block in output.blocks:
+        if block.phase == 'supplement' and not supplement:
+            continue
+        try:
+            public = public_block(block, presented)
+            if block.phase == 'supplement' and not any(
+                ref['phase'] == 'supplement' and covers(_fact_evidence(public), ref) for ref in required
+            ):
+                continue
+            if problems is not None and not any(address(ref) in locations for ref in public['evidence']):
+                continue
+            if public.get('source_mode') == 'dialogue':
+                unsupported = [ref for ref in public['turns'][0]['evidence']
+                               if address(ref) not in question_sites and not covers(questions, ref)
+                               and not any(covers([ref], question) for question in questions)]
+                if unsupported:
+                    issues.extend(_issue('INVALID_EVIDENCE', ref, detail='真实问句缺少提问候选支持') for ref in unsupported)
+                    continue
+            valid.append(public)
+        except ValueError as exc:
+            code = getattr(exc, 'code', 'MODEL_INVALID_OUTPUT')
+            proposal = [cite.model_dump() for cite in block.evidence]
+            location = next((ref for ref in proposal if address(ref) in presented.parts and ref['phase'] == block.phase),
+                            next((ref for ref in refs if ref['phase'] == block.phase), refs[0]))
+            optional = block.kind == 'case' or (block.kind == 'qa' and block.source_mode == 'summarized')
+            if optional:
+                # Required anchors are checked independently, even if such a block was their only candidate.
+                dropped.append({'code': code, 'kind': block.kind})
+            else:
+                issues.append(_issue(code, location, detail='纪要块证据或结构非法', kind=block.kind))
+    return {'blocks': valid, 'issues': issues, 'dropped_optional': dropped}
+
+
+def _fact_evidence(block: dict) -> list[dict]:
+    if 'text' in block:
+        return block['evidence']
+    return [ref for turn in block['turns'] if turn['role'] == 'answer' for ref in turn['evidence']]
+
+
+def _validate_topics(topics: list[dict], items: list[tuple[dict | None, list[dict], list[dict]]]) -> list[dict]:
+    issues = []
+    for index, (topic, (_, candidates, required)) in enumerate(zip(topics, items)):
+        blocks = topic['blocks']
+        facts = [ref for block in blocks for ref in _fact_evidence(block)]
+        missing = [ref for ref in required if not covers(facts, ref)]
+        if missing:
+            issues.extend({**_issue('INVALID_EVIDENCE', ref, detail='缺少终审关键原文的正式纪要内容'), 'topic': index}
+                          for ref in missing)
+        dialogue_questions = [cite for block in blocks if block.get('source_mode') == 'dialogue'
+                              for turn in block['turns'] if turn['role'] == 'question' for cite in turn['evidence']]
+        for candidate in candidates:
+            kind = candidate['kind']
+            if kind not in ('question', 'answer', 'correction', 'counterevidence'):
+                continue
+            represented = dialogue_questions if kind == 'question' else facts
+            for ref in candidate['evidence']:
+                if ref['phase'] == 'main' and not covers(represented, ref):
+                    issues.append({**_issue('INVALID_EVIDENCE', ref, detail=f'缺少主会发言（{kind}）',
+                                            kind='question' if kind == 'question' else None), 'topic': index})
+        issues.extend({**problem, 'topic': index} for problem in topic['issues'])
+    return issues
+
+
+def _merge_dialogues(blocks: list[dict]) -> list[dict]:
+    merged = []
+    at_question = {}
+    for block in blocks:
+        if block.get('source_mode') != 'dialogue':
+            merged.append(block)
+            continue
+        question, *answers = block['turns']
+        key = frozenset(quote_key(ref) for ref in question['evidence'])
+        if key not in at_question:
+            at_question[key] = len(merged)
+            merged.append(block)
+            continue
+        index = at_question[key]
+        previous = merged[index]
+        turns = {tuple(quote_key(ref) for ref in turn['evidence']): turn for turn in previous['turns'][1:]}
+        for answer in answers:
+            turns.setdefault(tuple(quote_key(ref) for ref in answer['evidence']), answer)
+        cites = {quote_key(ref): ref for ref in previous['evidence'] + block['evidence']}
+        merged[index] = {**previous, 'evidence': sorted(cites.values(), key=order),
+                         'turns': [previous['turns'][0], *sorted(turns.values(), key=lambda turn: order(turn['evidence'][0]))]}
+    return merged
+
+
+def _assemble(items: list[tuple[dict | None, list[dict], list[dict]]], topics: list[dict], phase: str):
+    grouped = {rule['sopStage']: [] for rule, _, _ in items if rule is not None}
+    for (rule, _, _), topic in zip(items, topics):
+        if rule is None and phase == 'supplement':
+            continue
+        stage = rule['sopStage'] if rule is not None else _OTHER
+        blocks = [block for block in topic['blocks'] if block['evidence'][0]['phase'] == phase]
+        unique = []
+        for block in sorted(blocks, key=lambda block: order(block['evidence'][0])):
+            if block not in unique:
+                unique.append(block)
+        if unique:
+            grouped.setdefault(stage, []).append({'rule_id': rule['id'] if rule is not None else None,
+                                                  'topic': rule['name'] if rule is not None else _OTHER,
+                                                  'blocks': unique})
+    return [{'sop_stage': stage, 'topics': stage_topics} for stage, stage_topics in grouped.items() if stage_topics]
+
+
+def _resolves(problem: dict, blocks: list[dict]) -> bool:
+    kind = problem['kind']
+    for block in blocks:
+        if kind == 'question':
+            if block.get('source_mode') != 'dialogue':
+                continue
+            refs = block['turns'][0]['evidence']
+        elif kind is None or kind == block['kind']:
+            refs = block['evidence']
+        else:
+            continue
+        if any(address(ref) == address(problem) for ref in refs):
+            return True
+    return False
+
+
+def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: dict,
+             main_baseline: dict, final_coverage: dict) -> dict:
+    """Generate a V0.7 MinutesDocument from locked data and an independent final review."""
+    try:
+        MeetingInfo.model_validate(meeting_info)
+        if not rules or len({rule['id'] for rule in rules}) != len(rules):
+            raise ValueError
+    except (ValidationError, ValueError, TypeError, KeyError):
+        raise MinutesError('INVALID_MINUTES_INPUT', 'Invalid meeting metadata or rule snapshot') from None
+    supplement_used = meeting_info['supplement_used']
+    sources, through = locked_sources(segments, supplement_used)
+    required = review_anchors(rules, sources, through, main_baseline=main_baseline,
+                              final_coverage=final_coverage, supplement_used=supplement_used)
+
+    speakers = {}
+    inputs = []
+    for original in segments:
+        speaker = original['speaker_id']
+        opaque = speakers.setdefault(speaker, len(speakers) + 1) if speaker is not None else None
+        inputs.append({key: original[key] for key in ('phase', 'segment_id', 'seq', 'text')} | {'speaker_ref': opaque})
+    by_position = {(seg['phase'], seg['seq']): seg for seg in inputs}
+
+    def load(key: str):
+        return runtime.memo(key, _missing_work)
+
+    def scan(_state: _State):
+        key = f'{_PREFIX}/scanned'
+
+        def compute():
+            all_candidates, problems, dropped = [], {}, 0
+            if inputs:
+                plans = _scan_plan(runtime, rules, inputs)
+                for group, (batch, include_other, windows) in enumerate(plans):
+                    _verify_scan_ranges(windows, sources)
+                    for index, window in enumerate(windows):
+                        window_key = f'{_PREFIX}/scan/{group}/{index}'
+                        result = runtime.memo(window_key, lambda: _scan_window(
+                            runtime, window_key, batch, include_other, window, sources))
+                        all_candidates.extend(result['candidates'])
+                        for problem in result['issues']:
+                            position = (problem['rule_id'], address(problem), problem['kind'])
+                            problems.setdefault(position, problem)
+                        dropped += result['dropped_optional_evidence']
+            return {'candidates': all_candidates, 'issues': list(problems.values()), 'dropped_optional_evidence': dropped}
+
+        runtime.memo(key, compute)
+        return {'scan_ref': key}
+
+    def topics_for(state: _State):
+        candidates = _merge_candidates(load(state['scan_ref'])['candidates'])
+        return [(rule, candidates.get(rule['id'], []), required.get(rule['id'], [])) for rule in rules] + [
+            (None, candidates.get(None, []), [])]
+
+    def draft(state: _State):
+        key = f'{_PREFIX}/drafted'
+
+        def compute():
+            scan_issues = defaultdict(list)
+            for problem in load(state['scan_ref'])['issues']:
+                scan_issues[problem['rule_id']].append({key: val for key, val in problem.items() if key != 'rule_id'})
+            topics = []
+            for index, (rule, candidates, refs) in enumerate(topics_for(state)):
+                ident = rule['id'] if rule is not None else None
+                work = f'{_PREFIX}/draft/{index}'
+                topic = runtime.memo(work, lambda: _draft_topic(
+                    runtime, work, rule, candidates, refs, sources, by_position))
+                required_positions = {address(ref) for ref in refs}
+                topic['issues'] += [problem for problem in scan_issues[ident]
+                                    if (problem['phase'] == 'main' or address(problem) in required_positions)
+                                    and not _resolves(problem, topic['blocks'])]
+                topics.append(topic)
+            return {'topics': topics, 'tried': []}
+
+        runtime.memo(key, compute)
+        return {'draft_ref': key}
+
+    def check(state: _State):
+        key = f"{_PREFIX}/checked/{state['repair_round']}"
+        bundle = load(state['draft_ref'])
+        issues = runtime.memo(key, lambda: _validate_topics(bundle['topics'], topics_for(state)))
+        return {'check_ref': key, 'remaining': len(issues)}
+
+    def repair(state: _State):
+        round_no = state['repair_round'] + 1
+        key = f'{_PREFIX}/repaired/{round_no}'
+
+        def compute():
+            bundle = load(state['draft_ref'])
+            items = topics_for(state)
+            tried = {tuple(item) for item in bundle['tried']}
+            places = {}
+            for issue in load(state['check_ref']):
+                places.setdefault((issue['topic'], *address(issue)), []).append(issue)
+            targets = sorted(places, key=lambda loc: (loc in tried, places[loc][0]['detail'].startswith('纪要块')))
+            selected = targets[:_LOCATIONS]
+            by_topic = defaultdict(list)
+            for location in selected:
+                by_topic[location[0]].extend(places[location])
+            updated = list(bundle['topics'])
+            for index, problems in by_topic.items():
+                rule, candidates, refs = items[index]
+                locations = {address(problem) for problem in problems}
+                focused = [item for item in candidates if any(address(cite) in locations for cite in item['evidence'])]
+                phases = {phase for phase, _, _ in locations}
+                previous = updated[index]
+                questions = [block['turns'][0] for block in previous['blocks']
+                             if block.get('source_mode') == 'dialogue' and block['evidence'][0]['phase'] in phases]
+                work = f'{_PREFIX}/repair/{round_no}/{index}'
+                fixed = runtime.memo(work, lambda: _draft_topic(
+                    runtime, work, rule, focused, refs, sources, by_position, problems=problems, prior_questions=questions))
+                updated[index] = {
+                    'blocks': _merge_dialogues(previous['blocks'] + fixed['blocks']),
+                    'issues': [problem for problem in previous['issues'] if not _resolves(problem, fixed['blocks'])]
+                               + fixed['issues'],
+                    'dropped_optional': previous['dropped_optional'] + fixed['dropped_optional'],
+                }
+            return {'topics': updated, 'tried': [*bundle['tried'], *[list(location) for location in selected]]}
+
+        runtime.memo(key, compute)
+        return {'draft_ref': key, 'repair_round': round_no}
+
+    def route(state: _State):
+        if not state['remaining']:
+            return 'assemble'
+        return 'repair' if state['repair_round'] < _ROUNDS else 'fail'
+
+    def fail(state: _State):
+        issues = load(state['check_ref'])
+        code = 'INVALID_EVIDENCE' if any(problem['code'] == 'INVALID_EVIDENCE' for problem in issues) else 'MODEL_INVALID_OUTPUT'
+        raise MinutesError(code, 'Required minutes evidence or structure is invalid after bounded repair', retryable=True)
+
+    def assemble(state: _State):
+        key = f'{_PREFIX}/document'
+
+        def compute():
+            topics = load(state['draft_ref'])['topics']
+            items = topics_for(state)
+            return {
+                'title': f"{meeting_info['flight_no']} 航前协作会议纪要",
+                'generated_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
+                'meeting_info': dict(meeting_info),
+                'sections': _assemble(items, topics, 'main'),
+                'supplement_sections': _assemble(items, topics, 'supplement'),
+            }
+
+        runtime.memo(key, compute)
+        return {'result_ref': key}
+
+    graph = StateGraph(_State)
+    graph.add_node('scan', scan)
+    graph.add_node('draft', draft)
+    graph.add_node('check', check)
+    graph.add_node('repair', repair)
+    graph.add_node('fail', fail)
+    graph.add_node('assemble', assemble)
+    graph.add_edge(START, 'scan')
+    graph.add_edge('scan', 'draft')
+    graph.add_edge('draft', 'check')
+    graph.add_conditional_edges('check', route, ['assemble', 'repair', 'fail'])
+    graph.add_edge('repair', 'check')
+    graph.add_edge('fail', END)
+    graph.add_edge('assemble', END)
+    completed = runtime.run_graph(_PREFIX, graph, {'repair_round': 0})
+    return load(completed['result_ref'])
