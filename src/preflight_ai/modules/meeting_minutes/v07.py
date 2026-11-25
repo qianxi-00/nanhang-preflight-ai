@@ -207,7 +207,7 @@ def _draft_topic(runtime, key: str, rule: dict | None, candidates: list[dict], r
         try:
             public = public_block(block, presented)
             if block.phase == 'supplement' and not any(
-                ref['phase'] == 'supplement' and covers(_fact_evidence(public), ref) for ref in required
+                ref['phase'] == 'supplement' and _covers_anchor([public], questions, ref) for ref in required
             ):
                 continue
             if problems is not None and not any(address(ref) in locations for ref in public['evidence']):
@@ -240,17 +240,30 @@ def _fact_evidence(block: dict) -> list[dict]:
     return [ref for turn in block['turns'] if turn['role'] == 'answer' for ref in turn['evidence']]
 
 
+def _question_evidence(blocks: list[dict]) -> list[dict]:
+    return [ref for block in blocks if block.get('source_mode') == 'dialogue'
+            for ref in block['turns'][0]['evidence']]
+
+
+def _covers_anchor(blocks: list[dict], scanned_questions: list[dict], ref: dict) -> bool:
+    if any(covers(_fact_evidence(block), ref) for block in blocks):
+        return True
+    # A VAD segment can include a question followed by an unrelated statement.
+    return covers(scanned_questions, ref) and covers(_question_evidence(blocks), ref)
+
+
 def _validate_topics(topics: list[dict], items: list[tuple[dict | None, list[dict], list[dict]]]) -> list[dict]:
     issues = []
     for index, (topic, (_, candidates, required)) in enumerate(zip(topics, items)):
         blocks = topic['blocks']
         facts = [ref for block in blocks for ref in _fact_evidence(block)]
-        missing = [ref for ref in required if not covers(facts, ref)]
+        scanned_questions = [ref for candidate in candidates if candidate['kind'] == 'question'
+                             for ref in candidate['evidence']]
+        missing = [ref for ref in required if not _covers_anchor(blocks, scanned_questions, ref)]
         if missing:
             issues.extend({**_issue('INVALID_EVIDENCE', ref, detail='缺少终审关键原文的正式纪要内容'), 'topic': index}
                           for ref in missing)
-        dialogue_questions = [cite for block in blocks if block.get('source_mode') == 'dialogue'
-                              for turn in block['turns'] if turn['role'] == 'question' for cite in turn['evidence']]
+        dialogue_questions = _question_evidence(blocks)
         for candidate in candidates:
             kind = candidate['kind']
             if kind not in ('question', 'answer', 'correction', 'counterevidence'):

@@ -456,6 +456,36 @@ def test_unanswered_question_does_not_satisfy_a_required_fact_via_block_evidence
     assert fact == rendered_paragraph(f)
 
 
+@pytest.mark.parametrize('anchor_is_question', [True, False])
+def test_only_the_verified_question_span_can_supply_a_minutes_anchor(anchor_is_question):
+    from preflight_ai.modules.meeting_minutes._v07_content import MinutesError
+    from preflight_ai.modules.meeting_minutes.v07 import generate
+
+    question = '大家的健康状态能否执行任务？'
+    separate_fact = '下午两点复核设备。'
+    segment = source('main', 1, question + separate_fact)
+    current = rule('health', '健康询问')
+    work = data([current], [segment], claims={('health', '确认'): [segment]}, origins={'health': 'main'})
+    work['final_coverage']['rules'][0]['evidence'] = [ref(segment, question if anchor_is_question else separate_fact)]
+
+    def respond(key, payload):
+        if '/scan/' in key:
+            return {'candidates': [dict(candidate('health', 'question', segment), evidence=[ref(segment, question)])]}
+        return {'blocks': [qa('健康询问', [turn('question', segment, question)])]}
+
+    replay = Replay(respond)
+    if anchor_is_question:
+        result = generate(runtime=replay, **work)
+        blocks = topic(result['sections'], 'health')['blocks']
+        assert len(blocks) == 1 and blocks[0]['source_mode'] == 'dialogue'
+        assert [line['role'] for line in blocks[0]['turns']] == ['question']
+        assert all('/repair/' not in key for key, _ in replay.calls)
+    else:
+        with pytest.raises(MinutesError) as error:
+            generate(runtime=replay, **work)
+        assert error.value.code == 'INVALID_EVIDENCE'
+
+
 def test_malformed_draft_structure_is_repaired_without_memoizing_model_output():
     from preflight_ai.modules.meeting_minutes.v07 import generate
 
