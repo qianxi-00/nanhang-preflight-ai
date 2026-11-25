@@ -1,192 +1,1243 @@
-# 静态 SOP 后端 HTTP 接口契约（联调评审稿）
+# 静态 SOP 接口说明（V0.7 评审稿）
 
-**状态：待业务与后端共同评审，尚未实现，不是现有 Demo 的 OpenAPI。** 业务后端负责本场适用规则、会议状态、ASR 确认、页面展示和归档；算法冻结规则、持久化 VAD 分段、异步审查并输出有证据的分阶段结果。审查策略见[三阶段方案](design.md)。
+本说明面向业务后端联调。完整字段定义、中文说明和示例收录在 [OpenAPI 3.1 JSON](openapi.json)。可在 Apifox 的「项目设置 → 导入数据 → OpenAPI/Swagger」选择该文件。见 [Apifox 导入文档](https://docs.apifox.com/import-openapi-swagger)。
 
-## 1. 对接总览
+业务后端提供本场规则、录音转写后的确认分句和会议元信息，负责页面展示和业务归档。算法冻结规则快照，交付带原文证据的 SOP 覆盖结果和结构化纪要。示例均为合成数据。
 
-统一前缀 `/api/v1/sop`。HTTPS、UTF-8 JSON、`Authorization: Bearer <服务令牌>`；只允许后端服务访问，不向 H5 下发凭证。`X-Request-ID` 仅用于诊断，不是幂等键；响应回传该 ID 或服务生成的 ID。API 时间戳使用 UTC RFC 3339；段时间是该阶段相对音频起点的毫秒。算法不接音频、ASR 中间状态、说话人档案或无关个人信息。
+## 调用顺序
 
-| 方法及路径（省略前缀） | 何时调用 | 成功与执行方式 |
+所有路径以 `/api/v1/sop` 开头。服务间使用 HTTPS、UTF-8 JSON 和 Bearer 凭证。服务凭证由业务后端持有。
+
+| 操作 | 方法和路径 | 返回 |
 |---|---|---|
-| `POST /sessions` | H5 首次实际「一键进会」时，一次性提供本场规则 | `201` 或同请求幂等 `200`；同步校验并冻结快照，不调模型 |
-| `PUT /sessions/{id}/transcripts/{phase}/batches/{batch_id}` | 主会或补录交付已确认的 VAD 分段批次 | `200`；同步事务落库并回执，审查另行异步调度 |
-| `PUT /sessions/{id}/transcripts/{phase}/revisions/{revision_id}` | 纠错、删除、重切等非追加修订（非日常路径） | `200`；校验基线后重建该阶段工作稿 |
-| `POST /sessions/{id}/events` | 开始补录、选择终审输入并关闭整场 | `202` 表示受理，审查异步 |
-| `GET /sessions/{id}/results?after_version=0&limit=20` | 查询收稿游标、现场结果和正式结果 | `200`，同步分页 |
-| `GET /tasks/{id}` | 查询等待、运行、成功或失败原因 | `200`，同步 |
-| `POST /tasks/{id}/retry` | 可恢复故障处理后重排仍有效的原任务 | `202`，不更换快照或输入范围 |
+| 一键进会 | `POST /api/v1/sop/meetings/start` | 同步冻结快照，`ready=true` 后可推送转写 |
+| 主会或补录收稿 | `POST /api/v1/sop/transcripts` | 同步持久化回执，补录另带异步识别任务 ID |
+| 主会结束 | `POST /api/v1/sop/meetings/{meeting_id}/main/end` | `202` 受理主会末检，轮询取得完整覆盖结果和遗漏清单 |
+| 生成纪要 | `POST /api/v1/sop/meetings/{meeting_id}/minutes/generate` | `202` 受理整场复核与纪要任务，支持跳过补录 |
+| 查询任务 | `GET /api/v1/sop/tasks/{task_id}` | 按任务 ID 获取补录、主会末检或纪要状态与结果 |
 
-收稿回执不等待模型。算法只有在数据库事务提交成功后才返回 `2xx`；后端应把网络超时、连接断开或 `502/503` 看作“回执未知”，使用同一 `batch_id` 和同一内容摘要重传。应用层语义是**至少一次投递、服务端幂等去重**，不是重新实现 TCP。
+| 页面 | 首次取数 | 后续刷新 |
+|---|---|---|
+| 图一 · 可补充事项清单 | 主会末检的 `rules` 和 `omitted_rule_ids` | 补录中轮询 `supplement_review`，按主会原遗漏规则 ID 更新勾选和要点 |
+| 图二 · AI 纪要覆盖率 | 无补录用主会末检，有补录用 `phase_final=true` 的补录末检 | 协作纪要任务成功后，用 `final_sop_coverage` 更新比例、规则和逐要点结果 |
+| 图三 · 协作纪要详情 | 后端单独发起纪要任务，成功后读取 `minutes` | 正文、问答、案例、补讲和最终遗漏使用同一份复核结果 |
 
-## 2. 建会与规则快照
+## 1. 一键进会并冻结规则
 
-`POST /sessions` 接收业务会议稳定 ID `meeting_id` 及本场实际适用的 `rules[]`。后端参考[静态规则导出](../../静态SOP.json)筛选规则，但不把整个后台规则库或原型页面交给算法。每条规则必须满足：`ruleType=base`、`enabled=true`、`id` 在本场唯一、`name` 非空、`coverageMode` 为 `all|any`、`recognitionPoints` 至少一项且点名在本规则内唯一。字段名与静态导出一致：`schemaVersion`、`sopStage`、`itemCategory`、`slot`、`riskLevel`、`recognitionPrompt`、`source` 可选。
+`POST /api/v1/sop/meetings/start`
+
+- `meeting_id` 由业务后端分配，同一场会议使用同一个 ID。
+- `rules` 为本场选中的完整启用基础规则，字段沿用 [静态 SOP 导出](../../静态SOP.json)。`recognitionPoints` 列出识别要点，`recognitionPrompt` 提供语义判定提示，`coverageMode` 指定全部命中 `all` 或任一命中 `any`。覆盖率分母取本场快照中的规则数。
+- 算法提交快照后返回 `201`。原样重试返回 `200` 和原快照。相同会议 ID 携带不同规则返回 `409 SNAPSHOT_CONFLICT`。
+
+**请求**
 
 ```json
 {
-  "meeting_id": "demo-001",
-  "rules": [{
-    "id": "demo-check", "name": "签到与异常报告", "schemaVersion": "sop-v3",
-    "ruleType": "base", "enabled": true, "coverageMode": "all",
-    "recognitionPoints": [
-      {"name": "签到", "description": "确认已完成签到"},
-      {"name": "异常报告", "description": "说明发现异常后应向乘务长报告"}
-    ],
-    "recognitionPrompt": "识别签到和异常报告是否均有明确确认。"
-  }]
-}
-```
-
-回执：
-
-```json
-{"session_id":"s1","snapshot_id":"sha256:abc","rule_count":1,"state":"main"}
-```
-
-算法按规则对象键无序、规则和要点列表有序的规范化内容计算 `snapshot_id`，冻结规则正文及顺序为 `R0`。同一 `meeting_id` 和同一快照重试返回原会话；内容不同返回 `409 SNAPSHOT_CONFLICT`。后续请求不重复传规则，也不传待审规则 ID 清单；会中只传转写和生命周期事件。首次建会失败时，后端保留候选规则和待送批次，使用原请求重试。
-
-## 3. 统一批次收稿接口
-
-### 3.1 批次请求
-
-`phase` 只允许 `main` 或 `supplement`。主会建会成功后即可收稿；补录必须先收到 `supplement_start`。主会和补录的 `seq` 都从 1 开始，`batch_id` 在同一会话和阶段内唯一。普通路径只传**增量段**，不重复累计前缀；一批可以有 1～20 段，后端可按 10 段发送，算法不要求每批都触发模型。
-
-```http
-PUT /api/v1/sop/sessions/s1/transcripts/main/batches/main-b0001
-Authorization: Bearer <服务令牌>
-Content-Type: application/json
-
-{
-  "first_seq": 1,
-  "last_seq": 2,
-  "is_final": false,
-  "content_sha256": "sha256:request-body-without-digest",
-  "segments": [
-    {"phase":"main","seq":1,"segment_id":"m01","start_ms":0,"end_ms":2500,"text":"本组签到已完成。"},
-    {"phase":"main","seq":2,"segment_id":"m02","start_ms":2500,"end_ms":6200,"text":"出现异常请报告乘务长。"}
+  "meeting_id": "demo-meeting-01",
+  "rules": [
+    {
+      "id": "sop-base-01",
+      "name": "职业形象与飞行装具检查",
+      "sopStage": "协作确认",
+      "itemCategory": "协作确认",
+      "ruleType": "base",
+      "slot": "强制必讲",
+      "riskLevel": "中",
+      "coverageMode": "any",
+      "recognitionPoints": [
+        {
+          "name": "职业形象检查",
+          "description": "确认组员仪容仪表符合出勤标准。"
+        },
+        {
+          "name": "飞行装具检查",
+          "description": "确认飞行装具符合要求。"
+        }
+      ],
+      "recognitionPrompt": "识别职业形象和飞行装具检查是否已完成。",
+      "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+      "schemaVersion": "sop-v3",
+      "enabled": true
+    },
+    {
+      "id": "demo-duty",
+      "name": "分工确认",
+      "sopStage": "协作确认",
+      "itemCategory": "协作确认",
+      "ruleType": "base",
+      "slot": "强制必讲",
+      "riskLevel": "中",
+      "coverageMode": "any",
+      "recognitionPoints": [
+        {
+          "name": "资料核对分工",
+          "description": "明确负责资料核对的岗位。"
+        }
+      ],
+      "recognitionPrompt": "识别会上是否确认分工确认。",
+      "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+      "schemaVersion": "sop-v3",
+      "enabled": true
+    }
   ]
 }
 ```
 
-服务端校验：`first_seq=last_seq=0` 仅可用于空阶段最终批；非空批次段内 `seq` 必须连续且首尾与外层一致；段的 `segment_id` 非空且在本阶段唯一；`text` 非空白；`start_ms/end_ms` 非负且末时不早于起时。算法按 `seq` 排序，不按音频时间重排，也不要求段间无重叠。`received_at` 由算法生成，不能由音频 `end_ms` 代替网络到达时间。
-
-### 3.2 最终批与回执
-
-`is_final=true` 表示该阶段不再有任何新 VAD 段，当前 `last_seq` 成为不可追加的阶段末序号。算法停止该阶段的普通会中调度，排队主会末检或补录收口；后端仍须轮询任务和结果。最终批不能跳过缺失序号；丢失时只重传原批次，不能换一个新 `batch_id` 硬推进。
-
-成功回执示例：
+**响应 `201`**
 
 ```json
 {
-  "ack":"accepted", "session_id":"s1", "phase":"main", "batch_id":"main-b0001",
-  "ingest_revision":1,
-  "received":{"first_seq":1,"last_seq":2,"count":2},
-  "through_seq":2, "next_expected_seq":3, "is_final":false,
-  "phase_state":"main", "review":{"scheduled":false,"task_id":null},
-  "received_at":"2026-11-23T02:10:01Z"
+  "meeting_id": "demo-meeting-01",
+  "snapshot_id": "snap-7fb9d1",
+  "state": "main_ready",
+  "ready": true,
+  "accepted_rule_count": 2
 }
 ```
 
-算法为每个已接受批次分配单调的 `ingest_revision`；它只表示收稿版本，不表示模型已审到哪里。`through_seq` 是连续已持久化段的末序号，`next_expected_seq` 是下一段应从哪里开始。最终批回执的 `phase_state` 为 `main_closing` 或 `supplement_closing`，并可带 `review.scheduled=true/task_id`。
+## 2. 主会、补录统一转写收稿
 
-同一批次因回执丢失而原样重传时，返回 `200` 和首次回执的等价内容，`ack` 为 `duplicate`，不重复写段、不新增模型任务。批次摘要异文返回 `409 BATCH_ID_CONFLICT`。新批次 `first_seq` 大于 `next_expected_seq` 返回 `409 SEGMENT_GAP`；小于游标但不是精确重放返回 `409 SEGMENT_OVERLAP`。冲突体必须附当前 `{ingest_revision,through_seq,next_expected_seq}`，让后端先补缺段或确认是否重传了错误批次。
+`POST /api/v1/sop/transcripts`
 
-空阶段封口请求可以是：
-
-```json
-{"first_seq":0,"last_seq":0,"is_final":true,"content_sha256":"sha256:empty","segments":[]}
-```
-
-### 3.3 修订路径
-
-前文纠错、删除、重切或 ASR 重分段不能伪装成追加批次。使用 `PUT /sessions/{id}/transcripts/{phase}/revisions/{revision_id}`，请求携带 `base_ingest_revision`、完整阶段段列表、`is_final` 和内容摘要；服务端以事务替换阶段工作稿并生成新的 `ingest_revision`，之后重新计算可继承证据和会中任务代次。该路径只在 `close` 前可用；正文一旦变化，首版保守地从阶段基线重算。`revision_id` 同内容重试幂等，异文返回 `409 REVISION_ID_CONFLICT`。
-
-### 3.4 重试规则
-
-- `200/201`：已持久化；后端推进自己的发送游标。
-- 网络超时、连接断开、`502/503`：保留原 JSON，按退避重试同一 `batch_id`；不能用新批次号代替未知结果。
-- `409 SEGMENT_GAP`：按返回的 `next_expected_seq` 找到缺段后再发；不暂存无法拼成连续稿的尾批。
-- `409 PHASE_FINALIZED`：阶段已由最终批封口，只能走修订路径或人工处置。
-- `413`：整批拒收、不截断、不入库；后端缩小批次后使用新的 `batch_id`。
-- `422`：字段、时间范围、摘要或段内连续性非法，修正后再发；原批次不得被异文复用。
-
-## 4. 阶段事件与生命周期
-
-事件端点：`POST /api/v1/sop/sessions/{id}/events`。`event_id` 是事件幂等键；同 ID 同内容重放返回首次回执，异文返回 `409 EVENT_CONFLICT`。
-
-| `kind` | 附加字段 | 受理条件与效果 |
-|---|---|---|
-| `supplement_start` | 无 | 主会 `main_result` 已成功发布且仍有遗漏；进入 `supplement`，每场一次 |
-| `close` | `main_ingest_revision`、`supplement_ingest_revision`（无补录为 `null`） | 主会或补录均已由最终批封口并完成现场收口；锁定指定完整稿，入队 `final_audit` |
-
-补录开始示例：
-
-```json
-{"event_id":"sup-start-1","kind":"supplement_start"}
-```
-
-整场关闭示例：
-
-```json
-{"event_id":"close-1","kind":"close","main_ingest_revision":4,"supplement_ingest_revision":2}
-```
-
-事件回执为 `202`：
-
-```json
-{"event_id":"close-1","state":"closing","task_id":"t-final-1"}
-```
-
-`close` 受理后拒收普通批次和修订。迟到的模型结果由任务代次检查挡住，不得写回已锁定的正式输入；不可取消的在途调用仍需有界超时。未收到最终批、模型失败或证据不足不能当作“零遗漏”或“全部遗漏”。
-
-## 5. 结果、任务和错误
-
-`GET /sessions/{id}/results` 的 `after_version` 默认 0，`limit` 范围 1～50（默认 20）。响应至少包含：
-
-| 字段 | 含义 |
+| 字段 | 中文说明 |
 |---|---|
-| `session_id/meeting_id/snapshot_id/state` | 会话、业务会议、规则快照和生命周期状态 |
-| `latest_received.main/supplement` | `{ingest_revision,through_seq,next_expected_seq,is_final}`；只代表已收稿 |
-| `latest_reviewed.main/supplement` | `{ingest_revision,through_seq,task_id}`；只代表模型已成功审查的输入 |
-| `tasks` | 活跃任务和最新失败任务：`task_id/kind/status/retryable/error_code` |
-| `versions` | `version > after_version` 的发布结果，按版本升序分页 |
-| `next_after_version/has_more` | 断点续取游标；空页保留请求游标 |
+| `meeting_id` | 入会接口已确认的业务会议 ID |
+| `phase` | `main` 表示主会，`supplement` 表示补录 |
+| `batch_id` | 阶段内稳定批次 ID，网络重试复用原值和原请求 |
+| `is_final` | 主会固定为 `false`。补录传 `true` 时永久封口 |
+| `segments` | 本次新确认的 ASR 分句，单批最多 20 段。补录尾段已提前提交时，可发 `segments: []` 的最终批 |
+| `segments[].segment_id` / `seq` | 分句 ID 在同一会议内唯一。序号在各阶段分别从 1 开始，连续递增 |
+| `segments[].text` | 后端确认的分句原文，必须含有效文本 |
+| `segments[].audio_start_ms` / `audio_end_ms` | 可选，成对提供，以对应阶段音频起点为零，结束不早于开始 |
+| `segments[].speaker_id` | 必传。已识别时使用同场稳定的匿名 ID，无法识别时传 `null`。字段省略或字符串全空白返回 `422` |
 
-发布版本含 `version`、`kind`（`main_result/supplement_update/supplement_end/final_audit`）、`formal`、`task_id`、`published_at` 和 `input.main_ingest_revision/input.supplement_ingest_revision`。会中结果 `formal=false`；只有 `final_audit` 且 `formal=true` 才能归档。规则、要点、`omissions`、`changed_rule_ids` 和证据仍按[三阶段方案](design.md)返回全量快照；证据定位包含 `phase/ingest_revision/segment_id/seq/start_ms/end_ms/quote`。
+数据提交后返回 `200`。后端按阶段串行发送，依据回执的 `through_seq` 和 `next_expected_seq` 更新进度。若超时或连接中断，按同一批次 ID 和相同 JSON 字段值重试。精确重放返回 `ack=duplicate`，沿用首次确认的时间、游标和任务 ID，封口后也可重放。持续缺序时先从 `next_expected_seq` 补齐。
 
-`GET /tasks/{id}` 返回 `task_id/session_id/kind/status/input/created_at/started_at/finished_at/wait_reason/error_code/retryable/attempts`。状态包括 `waiting_input`、`queued`、`running`、`succeeded`、`failed`、`superseded`。可恢复失败使用 `POST /tasks/{id}/retry`，请求 `{"request_id":"retry-1"}`，同请求重放返回原 `202`；重试不更换规则快照、收稿版本或审查范围。
+### 主会只收稿
 
-统一错误体：
+**请求**
 
 ```json
-{"code":"SEGMENT_GAP","message":"批次起始序号晚于下一期待序号","request_id":"rq-17","current":{"ingest_revision":3,"through_seq":20,"next_expected_seq":21}}
+{
+  "meeting_id": "demo-meeting-01",
+  "phase": "main",
+  "batch_id": "main-batch-0001",
+  "is_final": false,
+  "segments": [
+    {
+      "segment_id": "main-0001",
+      "seq": 1,
+      "text": "大家确认仪容仪表检查已完成。",
+      "speaker_id": "speaker-01",
+      "audio_start_ms": 0,
+      "audio_end_ms": 4200
+    },
+    {
+      "segment_id": "main-0002",
+      "seq": 2,
+      "text": "资料核对这项由二号位负责。",
+      "speaker_id": null
+    }
+  ]
+}
 ```
 
-`401` 凭证无效，`404` 资源不存在，`409` 状态/版本/幂等/游标冲突，`413` 载荷超限，`422` 字段非法，`502/503` 上游或服务暂不可用。错误、诊断日志和指标不记录真实转写原文、说话人信息或模型明文。
+**响应 `200`**
 
-终审成功后，算法释放运行态租约并将会话、规则快照、全部 VAD 段、收稿回执、审查版本和正式结果保留在数据库；本期不删除。后续 30/60 天清理需单独确定权限、审计和保留策略，不属于本契约。
-
-## 6. 调度配置与联调确认
-
-批次发送频率和模型审查频率是两个参数：后端可以每 10 段发送，算法可以每 10 或每 20 个新段触发一次审查；收稿不等于调用模型。下一阶段实现应在 `src/preflight_ai/platform/config.py` 增加并校验以下配置，本轮仅把它们作为接口契约：
-
-| 配置 | 建议默认值 | 作用 |
-|---|---:|---|
-| `transcript_batch_max_segments` | `20` | 单个 HTTP 批次段数硬上限 |
-| `review_trigger_segments` | `10` | 自上次成功审查后累计的新段数阈值；改成 20 即每 20 段触发 |
-| `review_flush_seconds` | `20` | 有新稿但未达段数阈值时的最大等待时间；不是十分钟固定预检或结果 SLA |
-| `review_max_inflight` | `1` | 每场同时运行的现场审查数 |
-| `review_max_pending` | `1` | 每场最多保留一个待启动候选 |
-
-现有 `model_timeout_seconds`、`worker_concurrency` 继续适用；`precheck_seconds=600` 只属于现有 Demo/旧方案，不是新协议的固定触发条件。联调需确认真实到稿时间戳、稳定 `segment_id`、修订率、批量上限、数据库保留期限和授权端点；样例文件没有这些信息，不能从音频时间推断。
-
-## 附录：现有 Demo
-
-从 `dev` 执行 `uv sync --locked`，按[环境模板](../../../.env.example)配置私有 `.env`。API 和 worker 使用同一 `DATABASE_URL`：
-
-```powershell
-uv run uvicorn preflight_ai.app.api:create_app --factory --host 127.0.0.1 --port 8000
-uv run python -m preflight_ai.app.worker
+```json
+{
+  "meeting_id": "demo-meeting-01",
+  "phase": "main",
+  "batch_id": "main-batch-0001",
+  "ack": "accepted",
+  "received_count": 2,
+  "through_seq": 2,
+  "next_expected_seq": 3,
+  "accepted_at": "2026-11-24T09:10:01Z",
+  "review_task_id": null,
+  "review_state": "not_scheduled"
+}
 ```
 
-Demo 默认 SQLite；`SERVICE_TOKEN` 配服务凭证，真实模型仅使用获准的 `MODEL_BASE_URL`、`MODEL_NAME` 和按需 `MODEL_API_KEY`。原 `/docs`、`/openapi.json` 使用 `POST /sessions/{id}/segments`、`final_seq` 及不带批次回执的 `close`；它不等同于本稿的批次端点、规则递减、重算、终审和保留策略。[合成数据](../../../evals/sop_review/example.json)和[回放基线](acceptance.md)只属于现有 Demo。
+### 补录收稿并异步识别
+
+主会末检成功且仍有遗漏时，第一批补录自动开启该阶段。回执的 `review_task_id` 可立即用于轮询。尚未运行的任务可合并连续批次并共享任务 ID，正在运行的任务保持输入范围。下例是另一场会议的会中补录。该场完整入会规则、主会分句和末检结果见 [OpenAPI 场景示例](openapi.json)。
+
+**请求**
+
+```json
+{
+  "meeting_id": "demo-meeting-02",
+  "phase": "supplement",
+  "batch_id": "supplement-batch-0001",
+  "is_final": false,
+  "segments": [
+    {
+      "segment_id": "sup-0001",
+      "seq": 1,
+      "text": "现在确认装备已经交接。",
+      "speaker_id": "speaker-02"
+    }
+  ]
+}
+```
+
+**响应 `200`**
+
+```json
+{
+  "meeting_id": "demo-meeting-02",
+  "phase": "supplement",
+  "batch_id": "supplement-batch-0001",
+  "ack": "accepted",
+  "received_count": 1,
+  "through_seq": 1,
+  "next_expected_seq": 2,
+  "accepted_at": "2026-11-24T10:22:01Z",
+  "review_task_id": "task-sup-live-02",
+  "review_state": "queued"
+}
+```
+
+结束补录前先收齐尾段。尾段可以随 `is_final=true` 的批次提交，或在尾段已确认后发送空最终批。
+
+<details>
+<summary>展开空最终批请求</summary>
+
+```json
+{
+  "meeting_id": "demo-meeting-02",
+  "phase": "supplement",
+  "batch_id": "supplement-batch-0002",
+  "is_final": true,
+  "segments": []
+}
+```
+
+</details>
+
+<details>
+<summary>展开最终批回执</summary>
+
+```json
+{
+  "meeting_id": "demo-meeting-02",
+  "phase": "supplement",
+  "batch_id": "supplement-batch-0002",
+  "ack": "accepted",
+  "received_count": 0,
+  "through_seq": 1,
+  "next_expected_seq": 2,
+  "accepted_at": "2026-11-24T10:22:27Z",
+  "review_task_id": "task-sup-end-02",
+  "review_state": "queued"
+}
+```
+
+</details>
+
+后端按补录结果的 `through_seq` 应用累计覆盖，同一序号优先使用 `phase_final=true` 的末检结果。任务执行失败时保留上一份已校验结果。补录已封口的场次仍可发起纪要独立复核。
+
+## 3. 结束主会并计算完整覆盖率
+
+`POST /api/v1/sop/meetings/{meeting_id}/main/end`
+
+路径参数 `meeting_id` 为业务会议 ID。等 ASR 尾段和全部主会批次收到持久化回执后，提交最终 `last_seq`。它必须等于算法已收主会游标。核对成功后封口并异步审查全部主会原文和快照规则。覆盖率为 `已覆盖规则数 / 本场快照规则数`，每条规则计一次。
+
+**请求**
+
+```json
+{
+  "last_seq": 2
+}
+```
+
+**响应 `202`**
+
+```json
+{
+  "meeting_id": "demo-meeting-01",
+  "task_id": "task-main-01",
+  "kind": "main_final_review",
+  "status": "queued",
+  "poll_after_ms": 1000
+}
+```
+
+使用 `task_id` 轮询。成功时返回全部规则和逐要点结果。图一根据 `omitted_rule_ids` 展示遗漏，业务后端决定是否发起补录。图二在无补录场次复用这份覆盖结果。主会若没有可用文本，提交 `last_seq=0` 会收到 `422 EMPTY_MAIN_TRANSCRIPT`。
+
+## 4. 生成纪要并复核整场
+
+`POST /api/v1/sop/meetings/{meeting_id}/minutes/generate`
+
+路径参数 `meeting_id` 为主会末检已成功的会议 ID。请求体的 `meeting_info` 包含以下字段。
+
+| 字段 | 中文说明 |
+|---|---|
+| `flight_no`、`flight_date` | 必填，航班号和航班日期 |
+| `supplement_used` | 必填。实际发起补录时为 `true`，补录最终批须已回执。从未提交补录批时为 `false` |
+| `departure`、`arrival`、`aircraft_type` | 可选，出发地、目的地和机型 |
+| `crew_leader_name`、`crew_leader_employee_no`、`department` | 可选，乘务长姓名、员工号和部门 |
+| `duration_seconds` | 可选，业务后端计算的有效会议时长，单位为秒 |
+
+算法从收稿记录读取全文。首次受理时锁定输入并关闭补录入口。任务独立复核全部规则，抽取正文、问答、案例和补讲。业务后端通常在补录末检成功后发起纪要。补录已封口且末检重试耗尽时，也可直接发起独立复核，期间图二显示对应处理状态。
+
+后端以纪要任务 ID 幂等保存详情和正式覆盖。成功后同时刷新图二和图三，即使覆盖率数值相同，也更新规则及要点。图二采用终审结果后，历史任务和晚到的主会、补录结果仍可查。纪要任务失败时，图二维持已有覆盖或处理状态。
+
+**请求**
+
+```json
+{
+  "meeting_info": {
+    "flight_no": "DEMO01",
+    "flight_date": "2026-11-24",
+    "departure": "北京首都",
+    "arrival": "上海浦东",
+    "aircraft_type": "B737-800",
+    "crew_leader_name": "示例乘务长",
+    "crew_leader_employee_no": "DEMO-001",
+    "department": "乘务一部",
+    "duration_seconds": 1680,
+    "supplement_used": false
+  }
+}
+```
+
+**响应 `202`**
+
+```json
+{
+  "meeting_id": "demo-meeting-01",
+  "task_id": "task-minutes-01",
+  "kind": "minutes_generate",
+  "status": "queued",
+  "poll_after_ms": 1500
+}
+```
+
+## 5. 查询任务进度和结果
+
+`GET /api/v1/sop/tasks/{task_id}`
+
+路径参数 `task_id` 取自收稿回执的 `review_task_id` 或异步操作回执的 `task_id`。GET 无请求体。`poll_after_ms` 是异步操作回执建议的首次轮询等待时间，单位为毫秒。
+
+| `status` | 后端处理 |
+|---|---|
+| `queued` / `running` | 保持处理中并继续轮询，`result` 为 `null` |
+| `succeeded` | 按 `kind` 读取结果。主会 `main_final_review` 和补录 `supplement_review` 都返回累计规则结果，纪要 `minutes_generate` 返回正式覆盖与结构化纪要 |
+| `failed` | 读取 `error_code`，用 `retryable` 判断能否重提原主会结束或纪要操作。补录任务由算法内部重试 |
+
+### 主会末检成功 `200`
+
+主会末检、补录会中、补录末检和纪要中的 `final_sop_coverage` 共用 `CoverageResult`。
+
+| 字段 | 取值与用法 |
+|---|---|
+| `covered_rule_count`、`total_rule_count`、`coverage_rate` | 已覆盖规则数、快照规则数、两者相除的比例。每条规则计一次，比例为 0 到 1 |
+| `rules[]` | 每条快照规则恰好一项，包含规则状态、`coverage_mode`、覆盖来源、判定依据及证据 |
+| `rules[].point_results[]` | 本规则全部要点的名称、`point_description`、状态和证据分句 ID |
+| `rules[].missing_points` | 本规则全部未命中要点名称，包含已覆盖 `any` 规则内的未命中要点 |
+| `omitted_rule_ids` | 当前 `uncovered` 规则 ID。图一依据这些 ID 展示遗漏及未覆盖要点，图三从正式结果生成最终遗漏 |
+| `phase_scope`、`through_seq`、`phase_final` | 范围、当前范围已审末序号、是否已审至封口。`main_and_supplement` 使用补录序号，`final` 取最后启用阶段的序号 |
+
+按快照的 `coverageMode` 聚合。`any` 命中一个要点即可覆盖。`all` 需要全部要点，主会与补录的有效证据可联合满足。“已讨论”或证据不足的要点保持 `uncovered`。示例中仪容仪表已覆盖，飞行装具要点未覆盖，但其规则仍按 `any` 计为覆盖。
+
+```json
+{
+  "meeting_id": "demo-meeting-01",
+  "task_id": "task-main-01",
+  "kind": "main_final_review",
+  "status": "succeeded",
+  "created_at": "2026-11-24T09:20:00Z",
+  "finished_at": "2026-11-24T09:20:18Z",
+  "processing_duration_ms": 17300,
+  "result": {
+    "phase_scope": "main",
+    "through_seq": 2,
+    "phase_final": true,
+    "covered_rule_count": 1,
+    "total_rule_count": 2,
+    "coverage_rate": 0.5,
+    "rules": [
+      {
+        "rule_id": "sop-base-01",
+        "rule_name": "职业形象与飞行装具检查",
+        "sop_stage": "协作确认",
+        "risk_level": "中",
+        "coverage_mode": "any",
+        "status": "covered",
+        "covered_by": "main",
+        "explanation": "any 模式下，已确认仪容仪表检查即可满足规则。",
+        "confidence": 0.91,
+        "point_results": [
+          {
+            "point_name": "职业形象检查",
+            "point_description": "确认组员仪容仪表符合出勤标准。",
+            "status": "covered",
+            "evidence_segment_ids": [
+              "main-0001"
+            ]
+          },
+          {
+            "point_name": "飞行装具检查",
+            "point_description": "确认飞行装具符合要求。",
+            "status": "uncovered",
+            "evidence_segment_ids": []
+          }
+        ],
+        "missing_points": [
+          "飞行装具检查"
+        ],
+        "evidence": [
+          {
+            "phase": "main",
+            "segment_id": "main-0001",
+            "seq": 1,
+            "quote": "大家确认仪容仪表检查已完成。",
+            "audio_start_ms": 0,
+            "audio_end_ms": 4200
+          }
+        ]
+      },
+      {
+        "rule_id": "demo-duty",
+        "rule_name": "分工确认",
+        "sop_stage": "协作确认",
+        "risk_level": "中",
+        "coverage_mode": "any",
+        "status": "uncovered",
+        "covered_by": null,
+        "explanation": "本轮未识别到资料核对分工的有效证据。",
+        "confidence": 0.82,
+        "point_results": [
+          {
+            "point_name": "资料核对分工",
+            "point_description": "明确负责资料核对的岗位。",
+            "status": "uncovered",
+            "evidence_segment_ids": []
+          }
+        ],
+        "missing_points": [
+          "资料核对分工"
+        ],
+        "evidence": []
+      }
+    ],
+    "omitted_rule_ids": [
+      "demo-duty"
+    ]
+  },
+  "error_code": null,
+  "retryable": false
+}
+```
+
+### 补录会中成功 `200`
+
+后端以 `review_task_id` 轮询。示例中 `phase_final=false`，算法使用主会的清单核对证据和补录的交接证据，更新 `all` 规则。页面在接到该结果时就可打钩。
+
+<details>
+<summary>展开会中累计覆盖响应</summary>
+
+```json
+{
+  "meeting_id": "demo-meeting-02",
+  "task_id": "task-sup-live-02",
+  "kind": "supplement_review",
+  "status": "succeeded",
+  "created_at": "2026-11-24T10:22:01Z",
+  "finished_at": "2026-11-24T10:22:24Z",
+  "processing_duration_ms": 2800,
+  "result": {
+    "phase_scope": "main_and_supplement",
+    "through_seq": 1,
+    "phase_final": false,
+    "covered_rule_count": 1,
+    "total_rule_count": 3,
+    "coverage_rate": 0.3333333333333333,
+    "rules": [
+      {
+        "rule_id": "demo-equipment",
+        "rule_name": "交接检查",
+        "sop_stage": "协作确认",
+        "risk_level": "中",
+        "coverage_mode": "all",
+        "status": "covered",
+        "covered_by": "supplement",
+        "explanation": "主会确认清单，补录确认装备交接，两项均满足。",
+        "confidence": 0.91,
+        "point_results": [
+          {
+            "point_name": "清单核对",
+            "point_description": "确认清单已核对。",
+            "status": "covered",
+            "evidence_segment_ids": [
+              "main-0001"
+            ]
+          },
+          {
+            "point_name": "交接确认",
+            "point_description": "确认装备已完成交接。",
+            "status": "covered",
+            "evidence_segment_ids": [
+              "sup-0001"
+            ]
+          }
+        ],
+        "missing_points": [],
+        "evidence": [
+          {
+            "phase": "main",
+            "segment_id": "main-0001",
+            "seq": 1,
+            "quote": "会前清单已经核对。"
+          },
+          {
+            "phase": "supplement",
+            "segment_id": "sup-0001",
+            "seq": 1,
+            "quote": "现在确认装备已经交接。"
+          }
+        ]
+      },
+      {
+        "rule_id": "demo-duty",
+        "rule_name": "分工确认",
+        "sop_stage": "协作确认",
+        "risk_level": "中",
+        "coverage_mode": "any",
+        "status": "uncovered",
+        "covered_by": null,
+        "explanation": "本轮未识别到资料核对分工的有效证据。",
+        "confidence": 0.82,
+        "point_results": [
+          {
+            "point_name": "资料核对分工",
+            "point_description": "明确负责资料核对的岗位。",
+            "status": "uncovered",
+            "evidence_segment_ids": []
+          }
+        ],
+        "missing_points": [
+          "资料核对分工"
+        ],
+        "evidence": []
+      },
+      {
+        "rule_id": "demo-records",
+        "rule_name": "记录归档确认",
+        "sop_stage": "协作确认",
+        "risk_level": "中",
+        "coverage_mode": "any",
+        "status": "uncovered",
+        "covered_by": null,
+        "explanation": "完整转写未找到记录已归档的确认。",
+        "confidence": 0.82,
+        "point_results": [
+          {
+            "point_name": "确认归档",
+            "point_description": "确认记录已归档。",
+            "status": "uncovered",
+            "evidence_segment_ids": []
+          }
+        ],
+        "missing_points": [
+          "确认归档"
+        ],
+        "evidence": []
+      }
+    ],
+    "omitted_rule_ids": [
+      "demo-duty",
+      "demo-records"
+    ]
+  },
+  "error_code": null,
+  "retryable": false
+}
+```
+
+</details>
+
+### 补录末检成功 `200`
+
+补录任务返回相同的规则结构。`through_seq` 为补录已审末序号，`phase_final=true` 表示已审至补录封口。`covered_by` 指示覆盖来源，`null` 表示规则未覆盖。下例对应最终批的 `task-sup-end-02`。该版本可先显示在图二。
+
+```json
+{
+  "meeting_id": "demo-meeting-02",
+  "task_id": "task-sup-end-02",
+  "kind": "supplement_review",
+  "status": "succeeded",
+  "created_at": "2026-11-24T10:22:27Z",
+  "finished_at": "2026-11-24T10:22:29Z",
+  "processing_duration_ms": 1000,
+  "result": {
+    "phase_scope": "main_and_supplement",
+    "through_seq": 1,
+    "phase_final": true,
+    "covered_rule_count": 1,
+    "total_rule_count": 3,
+    "coverage_rate": 0.3333333333333333,
+    "rules": [
+      {
+        "rule_id": "demo-equipment",
+        "rule_name": "交接检查",
+        "sop_stage": "协作确认",
+        "risk_level": "中",
+        "coverage_mode": "all",
+        "status": "covered",
+        "covered_by": "supplement",
+        "explanation": "主会确认清单，补录确认装备交接，两项均满足。",
+        "confidence": 0.91,
+        "point_results": [
+          {
+            "point_name": "清单核对",
+            "point_description": "确认清单已核对。",
+            "status": "covered",
+            "evidence_segment_ids": [
+              "main-0001"
+            ]
+          },
+          {
+            "point_name": "交接确认",
+            "point_description": "确认装备已完成交接。",
+            "status": "covered",
+            "evidence_segment_ids": [
+              "sup-0001"
+            ]
+          }
+        ],
+        "missing_points": [],
+        "evidence": [
+          {
+            "phase": "main",
+            "segment_id": "main-0001",
+            "seq": 1,
+            "quote": "会前清单已经核对。"
+          },
+          {
+            "phase": "supplement",
+            "segment_id": "sup-0001",
+            "seq": 1,
+            "quote": "现在确认装备已经交接。"
+          }
+        ]
+      },
+      {
+        "rule_id": "demo-duty",
+        "rule_name": "分工确认",
+        "sop_stage": "协作确认",
+        "risk_level": "中",
+        "coverage_mode": "any",
+        "status": "uncovered",
+        "covered_by": null,
+        "explanation": "本轮未识别到资料核对分工的有效证据。",
+        "confidence": 0.82,
+        "point_results": [
+          {
+            "point_name": "资料核对分工",
+            "point_description": "明确负责资料核对的岗位。",
+            "status": "uncovered",
+            "evidence_segment_ids": []
+          }
+        ],
+        "missing_points": [
+          "资料核对分工"
+        ],
+        "evidence": []
+      },
+      {
+        "rule_id": "demo-records",
+        "rule_name": "记录归档确认",
+        "sop_stage": "协作确认",
+        "risk_level": "中",
+        "coverage_mode": "any",
+        "status": "uncovered",
+        "covered_by": null,
+        "explanation": "完整转写未找到记录已归档的确认。",
+        "confidence": 0.82,
+        "point_results": [
+          {
+            "point_name": "确认归档",
+            "point_description": "确认记录已归档。",
+            "status": "uncovered",
+            "evidence_segment_ids": []
+          }
+        ],
+        "missing_points": [
+          "确认归档"
+        ],
+        "evidence": []
+      }
+    ],
+    "omitted_rule_ids": [
+      "demo-duty",
+      "demo-records"
+    ]
+  },
+  "error_code": null,
+  "retryable": false
+}
+```
+
+### 纪要生成成功 `200`
+
+`main_omitted_rule_ids` 保留首份遗漏清单，`final_sop_coverage` 刷新图二。图三按以下结构展示。
+
+| 字段 | 内容 |
+|---|---|
+| `minutes.sections[]` | 主会内容按 SOP 阶段及规则归类，含有证据的非 SOP 事项可单列 |
+| `blocks[]` 的 `paragraph` | 通报、安排或分工的摘要，附原文证据 |
+| `blocks[]` 的 `qa` | 有序 `turns` 及逐轮证据。`source_mode=dialogue` 代表会上真实互动，`summarized` 代表按有证据的发言归纳。界面展示 Q/A。真实互动只有提问时只返回 Q |
+| `blocks[]` 的 `case` | `title`、案例整理 `text`、原文证据。只提及的案例可注明未展开 |
+| `minutes.supplement_sections[]` | 原主会遗漏中确需补录证据才覆盖的规则及实际补讲。无补录时为空，页面隐藏该区域 |
+| 最终遗漏 | 从 `final_sop_coverage.rules` 取 `uncovered` 规则及未覆盖要点和原因，直接用于图三底部 |
+
+下例无补录。图二起初复用主会覆盖率 `0.5`，纪要查回主会原文，纠正分工漏判并返回 `1.0`。
+
+```json
+{
+  "meeting_id": "demo-meeting-01",
+  "task_id": "task-minutes-01",
+  "kind": "minutes_generate",
+  "status": "succeeded",
+  "created_at": "2026-11-24T09:21:00Z",
+  "finished_at": "2026-11-24T09:21:24Z",
+  "processing_duration_ms": 23100,
+  "result": {
+    "main_omitted_rule_ids": [
+      "demo-duty"
+    ],
+    "final_sop_coverage": {
+      "phase_scope": "final",
+      "through_seq": 2,
+      "phase_final": true,
+      "covered_rule_count": 2,
+      "total_rule_count": 2,
+      "coverage_rate": 1.0,
+      "rules": [
+        {
+          "rule_id": "sop-base-01",
+          "rule_name": "职业形象与飞行装具检查",
+          "sop_stage": "协作确认",
+          "risk_level": "中",
+          "coverage_mode": "any",
+          "status": "covered",
+          "covered_by": "main",
+          "explanation": "any 模式下，已确认仪容仪表检查即可满足规则。",
+          "confidence": 0.91,
+          "point_results": [
+            {
+              "point_name": "职业形象检查",
+              "point_description": "确认组员仪容仪表符合出勤标准。",
+              "status": "covered",
+              "evidence_segment_ids": [
+                "main-0001"
+              ]
+            },
+            {
+              "point_name": "飞行装具检查",
+              "point_description": "确认飞行装具符合要求。",
+              "status": "uncovered",
+              "evidence_segment_ids": []
+            }
+          ],
+          "missing_points": [
+            "飞行装具检查"
+          ],
+          "evidence": [
+            {
+              "phase": "main",
+              "segment_id": "main-0001",
+              "seq": 1,
+              "quote": "大家确认仪容仪表检查已完成。",
+              "audio_start_ms": 0,
+              "audio_end_ms": 4200
+            }
+          ]
+        },
+        {
+          "rule_id": "demo-duty",
+          "rule_name": "分工确认",
+          "sop_stage": "协作确认",
+          "risk_level": "中",
+          "coverage_mode": "any",
+          "status": "covered",
+          "covered_by": "main",
+          "explanation": "主会原文明确资料核对由二号位负责，终审纠正末检漏判。",
+          "confidence": 0.91,
+          "point_results": [
+            {
+              "point_name": "资料核对分工",
+              "point_description": "明确负责资料核对的岗位。",
+              "status": "covered",
+              "evidence_segment_ids": [
+                "main-0002"
+              ]
+            }
+          ],
+          "missing_points": [],
+          "evidence": [
+            {
+              "phase": "main",
+              "segment_id": "main-0002",
+              "seq": 2,
+              "quote": "资料核对这项由二号位负责。"
+            }
+          ]
+        }
+      ],
+      "omitted_rule_ids": []
+    },
+    "minutes": {
+      "title": "DEMO01 航前协作会议纪要",
+      "generated_at": "2026-11-24T09:21:24Z",
+      "meeting_info": {
+        "flight_no": "DEMO01",
+        "flight_date": "2026-11-24",
+        "departure": "北京首都",
+        "arrival": "上海浦东",
+        "aircraft_type": "B737-800",
+        "crew_leader_name": "示例乘务长",
+        "crew_leader_employee_no": "DEMO-001",
+        "department": "乘务一部",
+        "duration_seconds": 1680,
+        "supplement_used": false
+      },
+      "sections": [
+        {
+          "sop_stage": "协作确认",
+          "topic": "职业形象与飞行装具检查",
+          "rule_id": "sop-base-01",
+          "blocks": [
+            {
+              "kind": "paragraph",
+              "text": "乘务组确认仪容仪表检查已完成。",
+              "evidence": [
+                {
+                  "phase": "main",
+                  "segment_id": "main-0001",
+                  "seq": 1,
+                  "quote": "大家确认仪容仪表检查已完成。",
+                  "audio_start_ms": 0,
+                  "audio_end_ms": 4200
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "sop_stage": "协作确认",
+          "topic": "分工确认",
+          "rule_id": "demo-duty",
+          "blocks": [
+            {
+              "kind": "paragraph",
+              "text": "资料核对由二号位负责。",
+              "evidence": [
+                {
+                  "phase": "main",
+                  "segment_id": "main-0002",
+                  "seq": 2,
+                  "quote": "资料核对这项由二号位负责。"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "supplement_sections": []
+    }
+  },
+  "error_code": null,
+  "retryable": false
+}
+```
+
+有补录场次先用补录末检的 `1/3`，纪要复核后更新为 `2/3`。交接检查仍来自补录，分工恢复到主会正文，记录归档确认继续列为最终遗漏。
+
+<details>
+<summary>展开含补讲、实际问答、归纳问答和案例的纪要响应</summary>
+
+```json
+{
+  "meeting_id": "demo-meeting-02",
+  "task_id": "task-minutes-02",
+  "kind": "minutes_generate",
+  "status": "succeeded",
+  "created_at": "2026-11-24T10:23:00Z",
+  "finished_at": "2026-11-24T10:24:10Z",
+  "processing_duration_ms": 67800,
+  "result": {
+    "main_omitted_rule_ids": [
+      "demo-equipment",
+      "demo-duty",
+      "demo-records"
+    ],
+    "final_sop_coverage": {
+      "phase_scope": "final",
+      "through_seq": 1,
+      "phase_final": true,
+      "covered_rule_count": 2,
+      "total_rule_count": 3,
+      "coverage_rate": 0.6666666666666666,
+      "rules": [
+        {
+          "rule_id": "demo-equipment",
+          "rule_name": "交接检查",
+          "sop_stage": "协作确认",
+          "risk_level": "中",
+          "coverage_mode": "all",
+          "status": "covered",
+          "covered_by": "supplement",
+          "explanation": "主会确认清单，补录确认装备交接，两项均满足。",
+          "confidence": 0.91,
+          "point_results": [
+            {
+              "point_name": "清单核对",
+              "point_description": "确认清单已核对。",
+              "status": "covered",
+              "evidence_segment_ids": [
+                "main-0001"
+              ]
+            },
+            {
+              "point_name": "交接确认",
+              "point_description": "确认装备已完成交接。",
+              "status": "covered",
+              "evidence_segment_ids": [
+                "sup-0001"
+              ]
+            }
+          ],
+          "missing_points": [],
+          "evidence": [
+            {
+              "phase": "main",
+              "segment_id": "main-0001",
+              "seq": 1,
+              "quote": "会前清单已经核对。"
+            },
+            {
+              "phase": "supplement",
+              "segment_id": "sup-0001",
+              "seq": 1,
+              "quote": "现在确认装备已经交接。"
+            }
+          ]
+        },
+        {
+          "rule_id": "demo-duty",
+          "rule_name": "分工确认",
+          "sop_stage": "协作确认",
+          "risk_level": "中",
+          "coverage_mode": "any",
+          "status": "covered",
+          "covered_by": "main",
+          "explanation": "主会原文和问答确认二号位负责资料核对。",
+          "confidence": 0.91,
+          "point_results": [
+            {
+              "point_name": "资料核对分工",
+              "point_description": "明确负责资料核对的岗位。",
+              "status": "covered",
+              "evidence_segment_ids": [
+                "main-0001"
+              ]
+            }
+          ],
+          "missing_points": [],
+          "evidence": [
+            {
+              "phase": "main",
+              "segment_id": "main-0001",
+              "seq": 1,
+              "quote": "资料核对由二号位负责。"
+            }
+          ]
+        },
+        {
+          "rule_id": "demo-records",
+          "rule_name": "记录归档确认",
+          "sop_stage": "协作确认",
+          "risk_level": "中",
+          "coverage_mode": "any",
+          "status": "uncovered",
+          "covered_by": null,
+          "explanation": "完整转写未找到记录已归档的确认。",
+          "confidence": 0.82,
+          "point_results": [
+            {
+              "point_name": "确认归档",
+              "point_description": "确认记录已归档。",
+              "status": "uncovered",
+              "evidence_segment_ids": []
+            }
+          ],
+          "missing_points": [
+            "确认归档"
+          ],
+          "evidence": []
+        }
+      ],
+      "omitted_rule_ids": [
+        "demo-records"
+      ]
+    },
+    "minutes": {
+      "title": "DEMO02 航前协作会议纪要",
+      "generated_at": "2026-11-24T10:24:10Z",
+      "meeting_info": {
+        "flight_no": "DEMO02",
+        "flight_date": "2026-11-24",
+        "departure": "北京首都",
+        "arrival": "上海浦东",
+        "aircraft_type": "B737-800",
+        "crew_leader_name": "示例乘务长",
+        "crew_leader_employee_no": "DEMO-001",
+        "department": "乘务一部",
+        "duration_seconds": 1680,
+        "supplement_used": true
+      },
+      "sections": [
+        {
+          "sop_stage": "协作确认",
+          "topic": "交接检查",
+          "rule_id": "demo-equipment",
+          "blocks": [
+            {
+              "kind": "paragraph",
+              "text": "会前清单已核对。",
+              "evidence": [
+                {
+                  "phase": "main",
+                  "segment_id": "main-0001",
+                  "seq": 1,
+                  "quote": "会前清单已经核对。"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "sop_stage": "协作确认",
+          "topic": "分工确认",
+          "rule_id": "demo-duty",
+          "blocks": [
+            {
+              "kind": "qa",
+              "source_mode": "dialogue",
+              "turns": [
+                {
+                  "role": "question",
+                  "text": "哪一号位负责资料核对？",
+                  "evidence": [
+                    {
+                      "phase": "main",
+                      "segment_id": "main-0002",
+                      "seq": 2,
+                      "quote": "资料由哪个岗位核对？"
+                    }
+                  ]
+                },
+                {
+                  "role": "answer",
+                  "text": "二号位负责。",
+                  "evidence": [
+                    {
+                      "phase": "main",
+                      "segment_id": "main-0003",
+                      "seq": 3,
+                      "quote": "二号位负责核对。"
+                    }
+                  ]
+                },
+                {
+                  "role": "answer",
+                  "text": "另一条发言也确认由二号位负责。",
+                  "evidence": [
+                    {
+                      "phase": "main",
+                      "segment_id": "main-0004",
+                      "seq": 4,
+                      "quote": "我也确认是二号位。"
+                    }
+                  ]
+                }
+              ],
+              "evidence": [
+                {
+                  "phase": "main",
+                  "segment_id": "main-0002",
+                  "seq": 2,
+                  "quote": "资料由哪个岗位核对？"
+                },
+                {
+                  "phase": "main",
+                  "segment_id": "main-0003",
+                  "seq": 3,
+                  "quote": "二号位负责核对。"
+                },
+                {
+                  "phase": "main",
+                  "segment_id": "main-0004",
+                  "seq": 4,
+                  "quote": "我也确认是二号位。"
+                }
+              ]
+            },
+            {
+              "kind": "qa",
+              "source_mode": "dialogue",
+              "turns": [
+                {
+                  "role": "question",
+                  "text": "核对结束后什么时候汇报？",
+                  "evidence": [
+                    {
+                      "phase": "main",
+                      "segment_id": "main-0005",
+                      "seq": 5,
+                      "quote": "资料核对结束后什么时候汇报？"
+                    }
+                  ]
+                }
+              ],
+              "evidence": [
+                {
+                  "phase": "main",
+                  "segment_id": "main-0005",
+                  "seq": 5,
+                  "quote": "资料核对结束后什么时候汇报？"
+                }
+              ]
+            },
+            {
+              "kind": "qa",
+              "source_mode": "summarized",
+              "turns": [
+                {
+                  "role": "question",
+                  "text": "本次资料核对如何分工？",
+                  "evidence": [
+                    {
+                      "phase": "main",
+                      "segment_id": "main-0001",
+                      "seq": 1,
+                      "quote": "资料核对由二号位负责。"
+                    }
+                  ]
+                },
+                {
+                  "role": "answer",
+                  "text": "由二号位负责。",
+                  "evidence": [
+                    {
+                      "phase": "main",
+                      "segment_id": "main-0001",
+                      "seq": 1,
+                      "quote": "资料核对由二号位负责。"
+                    }
+                  ]
+                }
+              ],
+              "evidence": [
+                {
+                  "phase": "main",
+                  "segment_id": "main-0001",
+                  "seq": 1,
+                  "quote": "资料核对由二号位负责。"
+                }
+              ]
+            },
+            {
+              "kind": "case",
+              "title": "资料标签混用案例",
+              "text": "会上提到曾发生两套资料标签混用，核对发现后分开存放。",
+              "evidence": [
+                {
+                  "phase": "main",
+                  "segment_id": "main-0006",
+                  "seq": 6,
+                  "quote": "举个例子，上次两套资料标签混用了，核对时发现问题，后来分开放置。"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "supplement_sections": [
+        {
+          "sop_stage": "协作确认",
+          "topic": "交接检查",
+          "rule_id": "demo-equipment",
+          "blocks": [
+            {
+              "kind": "paragraph",
+              "text": "补录确认装备已经交接。",
+              "evidence": [
+                {
+                  "phase": "supplement",
+                  "segment_id": "sup-0001",
+                  "seq": 1,
+                  "quote": "现在确认装备已经交接。"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "error_code": null,
+  "retryable": false
+}
+```
+
+</details>
+
+### 任务失败 `200`
+
+查询成功时返回 HTTP `200`。示例为纪要任务模型超时，任务状态为 `failed`。出错时图二保留此前成功版本。
+
+```json
+{
+  "meeting_id": "demo-meeting-01",
+  "task_id": "task-minutes-failed-01",
+  "kind": "minutes_generate",
+  "status": "failed",
+  "created_at": "2026-11-24T09:21:00Z",
+  "finished_at": "2026-11-24T09:21:45Z",
+  "processing_duration_ms": 45000,
+  "result": null,
+  "error_code": "MODEL_TIMEOUT",
+  "retryable": true
+}
+```
+
+## 回执未知和失败重试
+
+| 情形 | 处理方式 |
+|---|---|
+| 收稿请求超时或 `503` | 保留并重传原请求。根据原批次回执更新进度 |
+| `409 SEGMENT_GAP` / `SEGMENT_OVERLAP` / `BATCH_ID_CONFLICT` | 对照已确认游标补齐缺口。已经接受的批次始终对应原请求内容 |
+| 主会最终序号不符 | 大于收稿游标为 `409 SEGMENT_GAP`，小于游标为 `409 LAST_SEQ_MISMATCH`，响应都给出下一期望序号 |
+| 阶段条件未满足 | `409`。已封口或纪要受理后拒收新分句 `PHASE_FINALIZED`。主会结果未就绪 `MAIN_RESULT_NOT_READY`、补录不开放 `SUPPLEMENT_NOT_ALLOWED`、补录未封口 `SUPPLEMENT_NOT_FINALIZED`、补录标记与实际状态不一致 `SUPPLEMENT_STATE_MISMATCH` |
+| 重复触发主会结束或纪要 | 原参数重提时，活跃任务返回 `202` 和原 ID，成功或不可重试失败返回 `200` 和原 ID。可重试失败时创建一个新尝试并返回新 ID，历史任务可继续查询。参数变化返回 `409 OPERATION_INPUT_CONFLICT` |
+| 其他请求错误 | `401` 核对服务凭证，`404` 核对会议或任务 ID，`413` 整批拒收后拆小并使用新批次 ID，`422` 修正参数后提交 |
+
+例如收稿发现缺序时返回 `409`。
+
+```json
+{
+  "code": "SEGMENT_GAP",
+  "message": "分句序号存在缺口，请从 next_expected_seq 继续发送。",
+  "meeting_id": "demo-meeting-01",
+  "request_id": "req-01JDC7F6",
+  "next_expected_seq": 5
+}
+```
+
+算法侧保留规则、确认分句、收稿回执和任务结果。算法判定、阶段流程及当前 Demo 的实现差异见 [V0.7 算法方案](design.md)。
