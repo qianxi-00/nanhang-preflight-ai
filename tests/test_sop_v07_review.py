@@ -208,6 +208,44 @@ def test_structural_omissions_and_nonliteral_evidence_fail_before_model_work_can
         assert runtime.artifacts == {}
 
 
+def test_incomplete_group_is_rechecked_without_assuming_omitted_points_are_uncovered():
+    from preflight_ai.modules.sop_review.v07_review import review
+
+    def answer(payload):
+        result = literal_match(payload)
+        if len(result['points']) > 1:
+            result['points'].pop()
+        return result
+
+    result = review(runtime=ModelDouble(answer), rules=[rule('r', ['装备', '清单'], mode='all')],
+                    segments=[segment(1, '装备和清单已确认')], phase='main', through_seq=1)
+
+    assert result['coverage_rate'] == 1
+    assert [point['evidence_segment_ids'] for point in result['rules'][0]['point_results']] == [
+        ['main-1'], ['main-1'],
+    ]
+
+
+@pytest.mark.parametrize('bad_finding', ['missing_locator', 'nonliteral_quote'])
+def test_invalid_point_citation_is_reread_in_the_same_window(bad_finding):
+    from preflight_ai.modules.sop_review.v07_review import review
+
+    original = segment(1, '装备和清单，已确认')
+
+    def answer(payload):
+        if payload['operation'] == 'reread':
+            return literal_match(payload)
+        faulty = (judgment(status='needs_context') if bad_finding == 'missing_locator'
+                  else judgment([ref(original, '清单已确认')]))
+        return answer_each(payload, lambda name: faulty if name == '清单' else judgment([ref(original, name)]))
+
+    result = review(runtime=ModelDouble(answer), rules=[rule('r', ['装备', '清单'], mode='all')],
+                    segments=[original], phase='main', through_seq=1)
+
+    assert result['coverage_rate'] == 1
+    assert [evidence['quote'] for evidence in result['rules'][0]['evidence']] == ['装备', '清单']
+
+
 def test_gap_in_locked_segments_fails_before_calling_model():
     from preflight_ai.modules.sop_review.v07_review import ReviewError, review
 
@@ -365,7 +403,7 @@ def test_missing_window_artifact_stops_review_even_if_siblings_succeed():
     with pytest.raises(ReviewError) as failure:
         review(runtime=runtime, rules=[rule('r', ['装备'])], segments=segments, phase='main', through_seq=4)
     assert failure.value.code == 'MODEL_INVALID_OUTPUT'
-    assert len(runtime.calls) == 2
+    assert [payload['segments'][0]['seq'] for _, payload in runtime.calls] == [1, 2, 2]
     assert len(runtime.artifacts) == 1
 
 
@@ -420,6 +458,109 @@ def test_rule_groups_split_before_fragmenting_ordinary_originals():
     assert result['omitted_rule_ids'] == ['r1', 'r2']
     assert all(len(payload['rules']) == 1 for _, payload in runtime.calls)
     assert all(part['text'] == '字词句' for _, payload in runtime.calls for part in payload['segments'])
+
+
+@pytest.mark.parametrize('phase', ['main', 'final'])
+def test_same_stage_rereads_resolve_each_point_in_one_shared_call(phase):
+    from preflight_ai.modules.sop_review.v07_review import review
+
+    rules = [rule('r1', ['装备']), rule('r2', ['清单'])]
+    segments = [segment(i, text) for i, text in enumerate([
+        '装备已确认。', '装备议题结束。', '议题甲', '议题乙', '待核对清单。', '清单已确认。',
+    ], 1)]
+    anchors = {'装备': ref(segments[0]), '清单': ref(segments[-1])}
+
+    def answer(payload):
+        if payload['operation'] == 'scan':
+            return answer_each(payload, lambda name: judgment(
+                [anchors[name]], status='needs_context' if phase == 'main' else 'covered'))
+        return answer_each(payload, lambda name: judgment([anchors[name]])
+                           if name == '装备' or phase == 'main' else judgment(explanation='清单仍有疑问。'))
+
+    runtime = ModelDouble(answer)
+    result = review(runtime=runtime, rules=rules, segments=segments, phase=phase, through_seq=6)
+
+    assert [row['point_results'][0]['evidence_segment_ids'] for row in result['rules']] == [
+        ['main-1'], ['main-6'] if phase == 'main' else [],
+    ]
+    assert [call['operation'] for _, call in runtime.calls] == ['scan', 'reread']
+    payload = runtime.calls[-1][1]
+    assert [part['seq'] for part in payload['segments']] == [1, 2, 5, 6]
+    assert payload['point_context'] == [
+        {'rule_id': 'r1', 'point_name': '装备', 'segment_indexes': [0, 1]},
+        {'rule_id': 'r2', 'point_name': '清单', 'segment_indexes': [2, 3]},
+    ]
+
+
+@pytest.mark.parametrize('field', ['evidence', 'counterevidence'])
+def test_batched_reread_repairs_only_the_point_citing_another_points_context(field):
+    from preflight_ai.modules.sop_review.v07_review import review
+
+    original = [segment(i, text) for i, text in enumerate([
+        '装备已确认。', '议题甲', '议题乙', '议题丙', '清单已确认。',
+    ], 1)]
+    anchors = {'装备': ref(original[0]), '清单': ref(original[-1])}
+
+    def answer(payload):
+        result = answer_each(payload, lambda name: judgment([anchors[name]]))
+        if payload['operation'] == 'reread' and len(result['points']) == 2:
+            result['points'][0][field] = [anchors['清单']]
+        return result
+
+    runtime = ModelDouble(answer)
+    result = review(runtime=runtime, rules=[rule('r', list(anchors), mode='all')], segments=original,
+                    phase='final', through_seq=5)
+
+    assert [point['evidence_segment_ids'] for point in result['rules'][0]['point_results']] == [
+        ['main-1'], ['main-5'],
+    ]
+    _, batch, repair = [payload for _, payload in runtime.calls]
+    assert len(batch['rules'][0]['recognitionPoints']) == 2
+    assert [point['name'] for point in repair['rules'][0]['recognitionPoints']] == ['装备']
+    assert [part['seq'] for part in repair['segments']] == [1, 2]
+
+
+def test_oversized_reread_group_uses_fitting_subgroups_without_an_extra_model_call():
+    from preflight_ai.modules.sop_review.v07_review import review
+
+    rules = [rule('r', ['装备', '清单', '分工', '资料'], mode='all')]
+    runtime = ModelDouble(literal_match, budget=lambda payload: payload['operation'] != 'reread'
+                          or len(payload['rules'][0]['recognitionPoints']) <= 2)
+    result = review(runtime=runtime, rules=rules, segments=[segment(1, '确认装备、清单、分工、资料。')],
+                    phase='final', through_seq=1)
+
+    assert result['coverage_rate'] == 1
+    assert [[point['name'] for point in payload['rules'][0]['recognitionPoints']]
+            for _, payload in runtime.calls if payload['operation'] == 'reread'] == [
+        ['装备', '清单'], ['分工', '资料'],
+    ]
+
+
+@pytest.mark.parametrize('failure', ['duplicate', 'malformed', 'output_limit'])
+def test_invalid_reread_group_is_bisected_without_losing_individual_judgments(failure):
+    from preflight_ai.modules.sop_review.v07_review import review
+    from preflight_ai.platform.sop_v07_model import ExecutionError
+
+    rules = [rule('r', ['装备', '清单', '分工', '资料'], mode='all')]
+
+    def answer(payload):
+        result = literal_match(payload)
+        if payload['operation'] == 'reread' and len(result['points']) == 4:
+            if failure == 'duplicate':
+                result['points'][-1] = result['points'][0]
+            elif failure == 'malformed':
+                result['points'][0]['status'] = 'maybe'
+            else:
+                raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True)
+        return result
+
+    runtime = ModelDouble(answer)
+    result = review(runtime=runtime, rules=rules, segments=[segment(1, '确认装备、清单、分工、资料。')],
+                    phase='final', through_seq=1)
+
+    assert [item['quote'] for item in result['rules'][0]['evidence']] == ['装备', '清单', '分工', '资料']
+    assert [len(payload['rules'][0]['recognitionPoints']) for _, payload in runtime.calls
+            if payload['operation'] == 'reread'] == [4, 2, 2]
 
 
 def test_malformed_original_segment_gets_a_stable_input_error():

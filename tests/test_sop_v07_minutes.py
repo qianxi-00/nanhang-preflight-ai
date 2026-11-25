@@ -273,6 +273,73 @@ def test_critical_missing_content_fails_after_two_three_location_repairs():
     assert len(repairs) == 6
 
 
+def test_verified_quotes_are_preserved_when_structured_minutes_cannot_be_repaired():
+    from preflight_ai.modules.meeting_minutes.v07 import generate
+
+    current = rule('duty', '分工确认')
+    question = source('main', 1, '请问应急设备是否已经核查？')
+    answer = source('main', 2, '已经核查。', speaker='another-replay-id')
+    added = source('supplement', 1, '补充确认装备已交接。')
+    unrelated = source('supplement', 2, '这是无关的闲聊。')
+    parts = [question, answer, added, unrelated]
+    work = data([current], parts, used=True, claims={('duty', '确认'): parts[:3]},
+                origins={'duty': 'supplement'})
+
+    def respond(key, payload):
+        if '/scan/' in key:
+            return {'candidates': [candidate('duty', kind, seg) for kind, seg in zip(
+                ('question', 'answer', 'statement', 'statement'), parts)]}
+        return {'blocks': [{'kind': 'invalid'}]}
+
+    result = generate(runtime=Replay(respond), **work)
+    main = topic(result['sections'], 'duty')['blocks']
+    supplement = topic(result['supplement_sections'], 'duty')['blocks']
+    assert [(row['text'], row['evidence']) for row in main] == [
+        ('提问原文：' + question['text'], [ref(question)]),
+        ('原文摘录：' + answer['text'], [ref(answer)]),
+    ]
+    assert supplement == [rendered_paragraph(added, '原文摘录：' + added['text'])]
+    assert all(set(row) == {'kind', 'text', 'evidence'} for row in main)
+
+
+def test_extraction_preserves_verified_main_anchor_omitted_by_minutes_scan():
+    from preflight_ai.modules.meeting_minutes.v07 import generate
+
+    current = rule('duty', '交接确认')
+    confirmed = source('main', 1, '确认装备已交接。')
+    work = data([current], [confirmed], claims={('duty', '确认'): [confirmed]}, origins={'duty': 'main'})
+
+    def respond(key, payload):
+        if '/scan/' in key:
+            return {'candidates': []}
+        return {'blocks': [{'kind': 'invalid'}]}
+
+    result = generate(runtime=Replay(respond), **work)
+    assert topic(result['sections'], 'duty')['blocks'] == [
+        rendered_paragraph(confirmed, '原文摘录：' + confirmed['text'])]
+
+
+def test_extraction_discards_rejected_draft_when_all_anchors_are_already_represented():
+    from preflight_ai.modules.meeting_minutes.v07 import generate
+
+    current = rule('duty', '分工确认')
+    confirmation = source('supplement', 1, '确认装备已交接。')
+    optional = source('supplement', 2, '随口提到其他安排。')
+    work = data([current], [confirmation, optional], used=True,
+                claims={('duty', '确认'): [confirmation]}, origins={'duty': 'supplement'})
+
+    def respond(key, payload):
+        if '/scan/' in key:
+            return {'candidates': [candidate('duty', 'statement', seg) for seg in (confirmation, optional)]}
+        if '/repair/' in key:
+            return {'blocks': []}
+        invalid = dict(paragraph(optional), evidence=[{**source_ref(optional), 'seq': 99}])
+        return {'blocks': [paragraph(confirmation), invalid]}
+
+    result = generate(runtime=Replay(respond), **work)
+    assert topic(result['supplement_sections'], 'duty')['blocks'] == [rendered_paragraph(confirmation)]
+
+
 def test_inconsistent_final_coverage_fails_before_scanning():
     from preflight_ai.modules.meeting_minutes.v07 import MinutesError, generate
 

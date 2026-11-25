@@ -141,7 +141,7 @@ class Store:
             if now >= row['started_at'] + row['plan']['deadline_seconds']:
                 return 'TASK_DEADLINE'
             calls, tokens = row['calls'] + 1, row['tokens'] + input_tokens
-            if calls > max_calls or tokens > max_tokens:
+            if calls > max_calls or (max_tokens is not None and tokens > max_tokens):
                 return 'TASK_BUDGET_EXHAUSTED'
             self.save_task(conn, row['id'], calls=calls, tokens=tokens)
         return None

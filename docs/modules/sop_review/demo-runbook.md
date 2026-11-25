@@ -23,7 +23,7 @@ curl --noproxy '*' --cacert "$runtime/tls/ca.crt" --fail https://192.168.16.69:1
 
 Compose 数据卷 `nanhang-sop-v07_data` 保存规则快照、确认转写、回执、审查和纪要结果，以及可恢复的执行状态。常规停止可用 `docker compose ... stop`，重新启动后继续使用同一个卷。
 
-测试环境的 Worker 直接访问 `https://api.deepseek.com/v1`。DeepSeek-V4.1-Flash 使用 API 模型标识 `deepseek-flash`。在服务器运行目录的 `model.env` 中设置 `MODEL_BASE_URL`、`MODEL_NAME` 和 `MODEL_API_KEY`，以及 `V07_MODEL_STRUCTURE=json_mode`、`V07_MODEL_THINKING=disabled`。默认每次请求的输入预算为 500,000，输出上限为 64,000，可用 `V07_MODEL_CONTEXT_TOKENS` 与 `V07_MODEL_OUTPUT_TOKENS` 配置。输入按原文、提示词和响应结构的 UTF-8 字节做保守估算。更新模型配置后重新创建 Worker，并用合成请求复查模型。
+测试环境的 Worker 直接访问 `https://api.deepseek.com/v1`。DeepSeek-V4.1-Flash 使用 API 模型标识 `deepseek-flash`。在服务器运行目录的 `model.env` 中设置 `MODEL_BASE_URL`、`MODEL_NAME` 和 `MODEL_API_KEY`，以及 `V07_MODEL_STRUCTURE=json_mode`、`V07_MODEL_THINKING=disabled`。默认每次请求的输入预算为 500,000，输出上限为 64,000，可用 `V07_MODEL_CONTEXT_TOKENS` 与 `V07_MODEL_OUTPUT_TOKENS` 配置。输入按原文、提示词和响应结构的 UTF-8 字节做保守估算。每个任务默认通过截止时间和最大调用次数限制执行，统计输入估算与输出额度的累计预留。需要额外限制累计预留时，单独设置 `V07_MODEL_MAX_TOKENS`。更新模型配置后重新创建 Worker，并用合成请求复查模型。
 
 ```bash
 docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml up -d --force-recreate worker

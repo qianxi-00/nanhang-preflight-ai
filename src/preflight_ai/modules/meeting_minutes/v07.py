@@ -10,7 +10,7 @@ from preflight_ai.modules.sop_review.v07_windows import WindowBudgetError, trans
 
 from ._v07_content import (
     DRAFT_PROMPT, REPAIR_PROMPT, SCAN_PROMPT, DraftOutput, MinutesError, Presented, ScanOutput,
-    address, covers, order, public_block, quote_key,
+    address, covers, normalize_evidence, order, public_block, quote_key,
 )
 from ._v07_coverage import locked_sources, review_anchors
 
@@ -235,21 +235,33 @@ def _draft_topic(runtime, key: str, rule: dict | None, candidates: list[dict], r
 
 
 def _fact_evidence(block: dict) -> list[dict]:
+    if block.get('_verified_question') or block.get('_verified_anchor'):
+        return []
     if 'text' in block:
         return block['evidence']
     return [ref for turn in block['turns'] if turn['role'] == 'answer' for ref in turn['evidence']]
 
 
 def _question_evidence(blocks: list[dict]) -> list[dict]:
-    return [ref for block in blocks if block.get('source_mode') == 'dialogue'
-            for ref in block['turns'][0]['evidence']]
+    refs = []
+    for block in blocks:
+        if block.get('source_mode') == 'dialogue':
+            refs.extend(block['turns'][0]['evidence'])
+        elif block.get('_verified_question'):
+            refs.extend(block['evidence'])
+    return refs
 
 
 def _covers_anchor(blocks: list[dict], scanned_questions: list[dict], ref: dict) -> bool:
-    if any(covers(_fact_evidence(block), ref) for block in blocks):
+    if any(covers(_fact_evidence(block), ref) or
+           (block.get('_verified_anchor') and ref in block['evidence']) for block in blocks):
         return True
     # A VAD segment can include a question followed by an unrelated statement.
     return covers(scanned_questions, ref) and covers(_question_evidence(blocks), ref)
+
+
+def _scanned_questions(candidates: list[dict]) -> list[dict]:
+    return [ref for candidate in candidates if candidate['kind'] == 'question' for ref in candidate['evidence']]
 
 
 def _validate_topics(topics: list[dict], items: list[tuple[dict | None, list[dict], list[dict]]]) -> list[dict]:
@@ -257,9 +269,7 @@ def _validate_topics(topics: list[dict], items: list[tuple[dict | None, list[dic
     for index, (topic, (_, candidates, required)) in enumerate(zip(topics, items)):
         blocks = topic['blocks']
         facts = [ref for block in blocks for ref in _fact_evidence(block)]
-        scanned_questions = [ref for candidate in candidates if candidate['kind'] == 'question'
-                             for ref in candidate['evidence']]
-        missing = [ref for ref in required if not _covers_anchor(blocks, scanned_questions, ref)]
+        missing = [ref for ref in required if not _covers_anchor(blocks, _scanned_questions(candidates), ref)]
         if missing:
             issues.extend({**_issue('INVALID_EVIDENCE', ref, detail='缺少终审关键原文的正式纪要内容'), 'topic': index}
                           for ref in missing)
@@ -275,6 +285,47 @@ def _validate_topics(topics: list[dict], items: list[tuple[dict | None, list[dic
                                             kind='question' if kind == 'question' else None), 'topic': index})
         issues.extend({**problem, 'topic': index} for problem in topic['issues'])
     return issues
+
+
+def _extract_verified(topic: dict, candidates: list[dict], required: list[dict], sources: dict) -> dict:
+    """Use literal excerpts if bounded repair still cannot render verified speech."""
+    blocks = list(topic['blocks'])
+    questions = _scanned_questions(candidates)
+    missing = [ref for ref in required if not _covers_anchor(blocks, questions, ref)]
+    for candidate in candidates:
+        kind = candidate['kind']
+        represented = _question_evidence(blocks) if kind == 'question' else [
+            ref for block in blocks for ref in _fact_evidence(block)]
+        for ref in candidate['evidence']:
+            if covers(represented, ref):
+                continue
+            supports_anchor = any(covers([ref], anchor) for anchor in missing)
+            main_speech = ref['phase'] == 'main' and kind != 'case'
+            if not supports_anchor and not main_speech:
+                continue
+            cite = normalize_evidence(ref, sources)
+            label = '提问原文：' if kind == 'question' else '原文摘录：'
+            block = {'kind': 'paragraph', 'text': label + cite['quote'], 'evidence': [cite]}
+            if kind == 'question':
+                block['_verified_question'] = True
+            if block not in blocks:
+                blocks.append(block)
+    # The independent review can verify an anchor the minutes scan missed.
+    # Preserve the literal passage without inferring its role in a dialogue.
+    for ref in missing:
+        if ref['phase'] != 'main' or _covers_anchor(blocks, questions, ref):
+            continue
+        if any(address(question) == address(ref) for question in questions):
+            continue
+        cite = normalize_evidence(ref, sources)
+        blocks.append({'kind': 'paragraph', 'text': '原文摘录：' + cite['quote'],
+                       'evidence': [cite], '_verified_anchor': True})
+    if not blocks:
+        return topic
+    # Rejected drafts contributed no content. The final check still requires each verified source
+    # and retains unresolved issues from scanning the transcript.
+    draft_errors = {'纪要块响应结构非法', '纪要块证据或结构非法', '真实问句缺少提问候选支持'}
+    return {**topic, 'blocks': blocks, 'issues': [p for p in topic['issues'] if p['detail'] not in draft_errors]}
 
 
 def _merge_dialogues(blocks: list[dict]) -> list[dict]:
@@ -307,7 +358,8 @@ def _assemble(items: list[tuple[dict | None, list[dict], list[dict]]], topics: l
         if rule is None and phase == 'supplement':
             continue
         stage = rule['sopStage'] if rule is not None else _OTHER
-        blocks = [block for block in topic['blocks'] if block['evidence'][0]['phase'] == phase]
+        blocks = [{key: value for key, value in block.items() if key not in ('_verified_question', '_verified_anchor')}
+                  for block in topic['blocks'] if block['evidence'][0]['phase'] == phase]
         unique = []
         for block in sorted(blocks, key=lambda block: order(block['evidence'][0])):
             if block not in unique:
@@ -459,12 +511,24 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     def route(state: _State):
         if not state['remaining']:
             return 'assemble'
-        return 'repair' if state['repair_round'] < _ROUNDS else 'fail'
+        return 'repair' if state['repair_round'] < _ROUNDS else 'extract'
 
-    def fail(state: _State):
-        issues = load(state['check_ref'])
-        code = 'INVALID_EVIDENCE' if any(problem['code'] == 'INVALID_EVIDENCE' for problem in issues) else 'MODEL_INVALID_OUTPUT'
-        raise MinutesError(code, 'Required minutes evidence or structure is invalid after bounded repair', retryable=True)
+    def extract(state: _State):
+        key = f'{_PREFIX}/extracted'
+
+        def compute():
+            bundle = load(state['draft_ref'])
+            affected = {problem['topic'] for problem in load(state['check_ref'])}
+            items = topics_for(state)
+            topics = [_extract_verified(topic, candidates, refs, sources) if index in affected else topic
+                      for index, (topic, (_, candidates, refs)) in enumerate(zip(bundle['topics'], items))]
+            return {**bundle, 'topics': topics, 'remaining_issues': _validate_topics(topics, items)}
+
+        issues = runtime.memo(key, compute)['remaining_issues']
+        if issues:
+            code = 'INVALID_EVIDENCE' if any(p['code'] == 'INVALID_EVIDENCE' for p in issues) else 'MODEL_INVALID_OUTPUT'
+            raise MinutesError(code, 'Required minutes evidence or structure is invalid after bounded repair', retryable=True)
+        return {'draft_ref': key}
 
     def assemble(state: _State):
         key = f'{_PREFIX}/document'
@@ -488,14 +552,14 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     graph.add_node('draft', draft)
     graph.add_node('check', check)
     graph.add_node('repair', repair)
-    graph.add_node('fail', fail)
+    graph.add_node('extract', extract)
     graph.add_node('assemble', assemble)
     graph.add_edge(START, 'scan')
     graph.add_edge('scan', 'draft')
     graph.add_edge('draft', 'check')
-    graph.add_conditional_edges('check', route, ['assemble', 'repair', 'fail'])
+    graph.add_conditional_edges('check', route, ['assemble', 'repair', 'extract'])
     graph.add_edge('repair', 'check')
-    graph.add_edge('fail', END)
+    graph.add_edge('extract', 'assemble')
     graph.add_edge('assemble', END)
     completed = runtime.run_graph(_PREFIX, graph, {'repair_round': 0})
     return load(completed['result_ref'])
