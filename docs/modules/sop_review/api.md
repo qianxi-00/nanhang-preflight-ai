@@ -114,7 +114,11 @@
 
 数据提交后返回 `200`。后端按阶段串行发送，依据回执的 `through_seq` 和 `next_expected_seq` 更新进度。若超时或连接中断，按同一批次 ID 和相同 JSON 字段值重试。精确重放返回 `ack=duplicate`，沿用首次确认的时间、游标和任务 ID，封口后也可重放。持续缺序时先从 `next_expected_seq` 补齐。
 
-### 主会只收稿
+算法侧按新增的已确认段数或最长等待时间触发后台识别，先达到任一条件即开始调度。主会默认 20 段或 180 秒，补录默认 5 段或 30 秒。计时起点是最早未审段的持久化接收时间。单批最多 20 段是 HTTP 收稿限制，业务后端可按实际到稿节奏提交。
+
+### 主会收稿回执
+
+会中轮次在算法侧异步运行，本接口同步返回收稿结果。业务后端在主会结束后查询完整覆盖结果。
 
 **请求**
 
@@ -162,7 +166,7 @@
 
 ### 补录收稿并异步识别
 
-主会末检成功且仍有遗漏时，第一批补录自动开启该阶段。回执的 `review_task_id` 可立即用于轮询。尚未运行的任务可合并连续批次并共享任务 ID，正在运行的任务保持输入范围。下例是另一场会议的会中补录。该场完整入会规则、主会分句和末检结果见 [OpenAPI 场景示例](openapi.json)。
+主会末检成功且仍有遗漏时，第一批补录自动开启该阶段。回执的 `review_task_id` 可立即用于轮询。任务在达到段数或等待阈值前为 `queued`。连续批次可合并进同一个待执行任务并共享 ID，开始执行后固定其输入末序号。下例是另一场会议的会中补录。该场完整入会规则、主会分句和末检结果见 [OpenAPI 场景示例](openapi.json)。
 
 **请求**
 
@@ -200,7 +204,7 @@
 }
 ```
 
-结束补录前先收齐尾段。尾段可以随 `is_final=true` 的批次提交，或在尾段已确认后发送空最终批。
+结束补录前先收齐尾段。尾段可以随 `is_final=true` 的批次提交，或在尾段已确认后发送空最终批。最终批一经收稿即封口，并立即安排独立的末检任务。已向后端返回 ID 的会中任务提前执行并结算，末检随后按封口序号完成；会中任务失败时，末检仍按上次成功的累计状态和完整原文复核剩余要点。
 
 <details>
 <summary>展开空最终批请求</summary>
@@ -243,7 +247,7 @@
 
 `POST /api/v1/sop/meetings/{meeting_id}/main/end`
 
-路径参数 `meeting_id` 为业务会议 ID。等 ASR 尾段和全部主会批次收到持久化回执后，提交最终 `last_seq`。它必须等于算法已收主会游标。核对成功后封口并异步审查全部主会原文和快照规则。覆盖率为 `已覆盖规则数 / 本场快照规则数`，每条规则计一次。
+路径参数 `meeting_id` 为业务会议 ID。等 ASR 尾段和全部主会批次收到持久化回执后，提交最终 `last_seq`。它必须等于算法已收主会游标。核对成功后封口并异步安排末检。算法继承会中已经验证的逐点结果，用封口后的全部主会原文复核剩余要点。覆盖率为 `已覆盖规则数 / 本场快照规则数`，每条规则计一次。
 
 **请求**
 
@@ -322,11 +326,28 @@
 
 路径参数 `task_id` 取自收稿回执的 `review_task_id` 或异步操作回执的 `task_id`。GET 无请求体。`poll_after_ms` 是异步操作回执建议的首次轮询等待时间，单位为毫秒。
 
-| `status` | 后端处理 |
-|---|---|
-| `queued` / `running` | 保持处理中并继续轮询，`result` 为 `null` |
-| `succeeded` | 按 `kind` 读取结果。主会 `main_final_review` 和补录 `supplement_review` 都返回累计规则结果，纪要 `minutes_generate` 返回正式覆盖与结构化纪要 |
-| `failed` | 读取 `error_code`，用 `retryable` 判断能否重提原主会结束或纪要操作。补录任务由算法内部重试 |
+所有响应包含 `meeting_id`、`task_id`、`kind`、`status`。其余字段按状态返回。
+
+| `status` | 附加字段 | 后端处理 |
+|---|---|---|
+| `queued` / `running` | 无 | 保持处理中并继续轮询 |
+| `succeeded` | `result`、`processing_duration_ms` | 主会 `main_final_review` 和补录 `supplement_review` 返回全规则逐点累计结果。纪要 `minutes_generate` 返回正式覆盖与结构化纪要 |
+| `failed` | `error_code`、`retryable`、`processing_duration_ms` | 根据错误码和重试标记处理。主会末检、纪要可按约定重提原操作，补录任务由算法内部重试 |
+
+`processing_duration_ms` 从本次执行开始计到终态，包含执行中的模型重试。排队和等待 ASR 尾段的时间另计。
+
+### 排队或运行中 `200`
+
+首次轮询可能收到以下排队回执。进入执行后 `status` 变为 `running`，字段相同。
+
+```json
+{
+  "meeting_id": "demo-meeting-01",
+  "task_id": "task-main-01",
+  "kind": "main_final_review",
+  "status": "queued"
+}
+```
 
 ### 主会末检成功 `200`
 
@@ -341,7 +362,7 @@
 | `omitted_rule_ids` | 当前 `uncovered` 规则 ID。图一依据这些 ID 展示遗漏及未覆盖要点，图三从正式结果生成最终遗漏 |
 | `phase_scope`、`through_seq`、`phase_final` | 范围、当前范围已审末序号、是否已审至封口。`main_and_supplement` 使用补录序号，`final` 取最后启用阶段的序号 |
 
-按快照的 `coverageMode` 聚合。`any` 命中一个要点即可覆盖。`all` 需要全部要点，主会与补录的有效证据可联合满足。“已讨论”或证据不足的要点保持 `uncovered`。示例中仪容仪表已覆盖，飞行装具要点未覆盖，但其规则仍按 `any` 计为覆盖。
+按快照的 `coverageMode` 聚合。`any` 命中一个要点即可覆盖，其他未覆盖要点继续参加后续同阶段审查。`all` 需要全部要点，主会与补录的有效证据可联合满足。“已讨论”或证据不足的要点保持 `uncovered`。示例中仪容仪表已覆盖，飞行装具要点未覆盖，该规则仍按 `any` 计为覆盖。
 
 ```json
 {
@@ -349,8 +370,6 @@
   "task_id": "task-main-01",
   "kind": "main_final_review",
   "status": "succeeded",
-  "created_at": "2026-11-24T09:20:00Z",
-  "finished_at": "2026-11-24T09:20:18Z",
   "processing_duration_ms": 17300,
   "result": {
     "phase_scope": "main",
@@ -369,7 +388,6 @@
         "status": "covered",
         "covered_by": "main",
         "explanation": "any 模式下，已确认仪容仪表检查即可满足规则。",
-        "confidence": 0.91,
         "point_results": [
           {
             "point_name": "职业形象检查",
@@ -409,7 +427,6 @@
         "status": "uncovered",
         "covered_by": null,
         "explanation": "本轮未识别到资料核对分工的有效证据。",
-        "confidence": 0.82,
         "point_results": [
           {
             "point_name": "资料核对分工",
@@ -427,9 +444,7 @@
     "omitted_rule_ids": [
       "demo-duty"
     ]
-  },
-  "error_code": null,
-  "retryable": false
+  }
 }
 ```
 
@@ -446,8 +461,6 @@
   "task_id": "task-sup-live-02",
   "kind": "supplement_review",
   "status": "succeeded",
-  "created_at": "2026-11-24T10:22:01Z",
-  "finished_at": "2026-11-24T10:22:24Z",
   "processing_duration_ms": 2800,
   "result": {
     "phase_scope": "main_and_supplement",
@@ -466,7 +479,6 @@
         "status": "covered",
         "covered_by": "supplement",
         "explanation": "主会确认清单，补录确认装备交接，两项均满足。",
-        "confidence": 0.91,
         "point_results": [
           {
             "point_name": "清单核对",
@@ -510,7 +522,6 @@
         "status": "uncovered",
         "covered_by": null,
         "explanation": "本轮未识别到资料核对分工的有效证据。",
-        "confidence": 0.82,
         "point_results": [
           {
             "point_name": "资料核对分工",
@@ -533,7 +544,6 @@
         "status": "uncovered",
         "covered_by": null,
         "explanation": "完整转写未找到记录已归档的确认。",
-        "confidence": 0.82,
         "point_results": [
           {
             "point_name": "确认归档",
@@ -552,9 +562,7 @@
       "demo-duty",
       "demo-records"
     ]
-  },
-  "error_code": null,
-  "retryable": false
+  }
 }
 ```
 
@@ -570,8 +578,6 @@
   "task_id": "task-sup-end-02",
   "kind": "supplement_review",
   "status": "succeeded",
-  "created_at": "2026-11-24T10:22:27Z",
-  "finished_at": "2026-11-24T10:22:29Z",
   "processing_duration_ms": 1000,
   "result": {
     "phase_scope": "main_and_supplement",
@@ -590,7 +596,6 @@
         "status": "covered",
         "covered_by": "supplement",
         "explanation": "主会确认清单，补录确认装备交接，两项均满足。",
-        "confidence": 0.91,
         "point_results": [
           {
             "point_name": "清单核对",
@@ -634,7 +639,6 @@
         "status": "uncovered",
         "covered_by": null,
         "explanation": "本轮未识别到资料核对分工的有效证据。",
-        "confidence": 0.82,
         "point_results": [
           {
             "point_name": "资料核对分工",
@@ -657,7 +661,6 @@
         "status": "uncovered",
         "covered_by": null,
         "explanation": "完整转写未找到记录已归档的确认。",
-        "confidence": 0.82,
         "point_results": [
           {
             "point_name": "确认归档",
@@ -676,9 +679,7 @@
       "demo-duty",
       "demo-records"
     ]
-  },
-  "error_code": null,
-  "retryable": false
+  }
 }
 ```
 
@@ -688,12 +689,15 @@
 
 | 字段 | 内容 |
 |---|---|
-| `minutes.sections[]` | 主会内容按 SOP 阶段及规则归类，含有证据的非 SOP 事项可单列 |
-| `blocks[]` 的 `paragraph` | 通报、安排或分工的摘要，附原文证据 |
-| `blocks[]` 的 `qa` | 有序 `turns` 及逐轮证据。`source_mode=dialogue` 代表会上真实互动，`summarized` 代表按有证据的发言归纳。界面展示 Q/A。真实互动只有提问时只返回 Q |
-| `blocks[]` 的 `case` | `title`、案例整理 `text`、原文证据。只提及的案例可注明未展开 |
-| `minutes.supplement_sections[]` | 原主会遗漏中确需补录证据才覆盖的规则及实际补讲。无补录时为空，页面隐藏该区域 |
+| `minutes.sections[]` | 主会内容，每个 `sop_stage` 归为一组。确有原文依据的非 SOP 事项归入「其他会议事项」 |
+| `topics[]` | 每组包含一个或多个议题。`rule_id` 对应快照规则，非 SOP 事项为 `null`。`topic` 是议题标题，`blocks[]` 是按原文顺序组织的内容 |
+| `blocks[]` 的 `paragraph` | 通报、安排或分工的摘要 `text`，附原文证据 |
+| `blocks[]` 的 `qa` | `title`、有序 `turns` 及逐轮证据。`source_mode=dialogue` 代表会上真实互动，`summarized` 代表按有证据的发言归纳。真实互动只有提问时只返回 Q |
+| `blocks[]` 的 `case` | `title`、原文证据，以及案例正文 `text` 或按发言整理的 `turns`，二者也可同时提供。只提及的案例可注明未展开 |
+| `minutes.supplement_sections[]` | 同样按阶段和议题归组。只包含主会原遗漏中确需补录证据才覆盖的规则及实际补讲。无相应补讲时为空，页面隐藏该区域 |
 | 最终遗漏 | 从 `final_sop_coverage.rules` 取 `uncovered` 规则及未覆盖要点和原因，直接用于图三底部 |
+
+主会纪要引用主会分句，补录纪要引用补录分句。整场覆盖结果可同时引用两个阶段以说明规则是如何补齐的。
 
 下例无补录。图二起初复用主会覆盖率 `0.5`，纪要查回主会原文，纠正分工漏判并返回 `1.0`。
 
@@ -703,8 +707,6 @@
   "task_id": "task-minutes-01",
   "kind": "minutes_generate",
   "status": "succeeded",
-  "created_at": "2026-11-24T09:21:00Z",
-  "finished_at": "2026-11-24T09:21:24Z",
   "processing_duration_ms": 23100,
   "result": {
     "main_omitted_rule_ids": [
@@ -727,7 +729,6 @@
           "status": "covered",
           "covered_by": "main",
           "explanation": "any 模式下，已确认仪容仪表检查即可满足规则。",
-          "confidence": 0.91,
           "point_results": [
             {
               "point_name": "职业形象检查",
@@ -767,7 +768,6 @@
           "status": "covered",
           "covered_by": "main",
           "explanation": "主会原文明确资料核对由二号位负责，终审纠正末检漏判。",
-          "confidence": 0.91,
           "point_results": [
             {
               "point_name": "资料核对分工",
@@ -809,39 +809,42 @@
       "sections": [
         {
           "sop_stage": "协作确认",
-          "topic": "职业形象与飞行装具检查",
-          "rule_id": "sop-base-01",
-          "blocks": [
+          "topics": [
             {
-              "kind": "paragraph",
-              "text": "乘务组确认仪容仪表检查已完成。",
-              "evidence": [
+              "rule_id": "sop-base-01",
+              "topic": "职业形象与飞行装具检查",
+              "blocks": [
                 {
-                  "phase": "main",
-                  "segment_id": "main-0001",
-                  "seq": 1,
-                  "quote": "大家确认仪容仪表检查已完成。",
-                  "audio_start_ms": 0,
-                  "audio_end_ms": 4200
+                  "kind": "paragraph",
+                  "text": "乘务组确认仪容仪表检查已完成。",
+                  "evidence": [
+                    {
+                      "phase": "main",
+                      "segment_id": "main-0001",
+                      "seq": 1,
+                      "quote": "大家确认仪容仪表检查已完成。",
+                      "audio_start_ms": 0,
+                      "audio_end_ms": 4200
+                    }
+                  ]
                 }
               ]
-            }
-          ]
-        },
-        {
-          "sop_stage": "协作确认",
-          "topic": "分工确认",
-          "rule_id": "demo-duty",
-          "blocks": [
+            },
             {
-              "kind": "paragraph",
-              "text": "资料核对由二号位负责。",
-              "evidence": [
+              "rule_id": "demo-duty",
+              "topic": "分工确认",
+              "blocks": [
                 {
-                  "phase": "main",
-                  "segment_id": "main-0002",
-                  "seq": 2,
-                  "quote": "资料核对这项由二号位负责。"
+                  "kind": "paragraph",
+                  "text": "资料核对由二号位负责。",
+                  "evidence": [
+                    {
+                      "phase": "main",
+                      "segment_id": "main-0002",
+                      "seq": 2,
+                      "quote": "资料核对这项由二号位负责。"
+                    }
+                  ]
                 }
               ]
             }
@@ -850,9 +853,7 @@
       ],
       "supplement_sections": []
     }
-  },
-  "error_code": null,
-  "retryable": false
+  }
 }
 ```
 
@@ -867,8 +868,6 @@
   "task_id": "task-minutes-02",
   "kind": "minutes_generate",
   "status": "succeeded",
-  "created_at": "2026-11-24T10:23:00Z",
-  "finished_at": "2026-11-24T10:24:10Z",
   "processing_duration_ms": 67800,
   "result": {
     "main_omitted_rule_ids": [
@@ -893,7 +892,6 @@
           "status": "covered",
           "covered_by": "supplement",
           "explanation": "主会确认清单，补录确认装备交接，两项均满足。",
-          "confidence": 0.91,
           "point_results": [
             {
               "point_name": "清单核对",
@@ -937,7 +935,6 @@
           "status": "covered",
           "covered_by": "main",
           "explanation": "主会原文和问答确认二号位负责资料核对。",
-          "confidence": 0.91,
           "point_results": [
             {
               "point_name": "资料核对分工",
@@ -967,7 +964,6 @@
           "status": "uncovered",
           "covered_by": null,
           "explanation": "完整转写未找到记录已归档的确认。",
-          "confidence": 0.82,
           "point_results": [
             {
               "point_name": "确认归档",
@@ -1004,97 +1000,109 @@
       "sections": [
         {
           "sop_stage": "协作确认",
-          "topic": "交接检查",
-          "rule_id": "demo-equipment",
-          "blocks": [
+          "topics": [
             {
-              "kind": "paragraph",
-              "text": "会前清单已核对。",
-              "evidence": [
+              "rule_id": "demo-equipment",
+              "topic": "交接检查",
+              "blocks": [
                 {
-                  "phase": "main",
-                  "segment_id": "main-0001",
-                  "seq": 1,
-                  "quote": "会前清单已经核对。"
+                  "kind": "paragraph",
+                  "text": "会前清单已核对。",
+                  "evidence": [
+                    {
+                      "phase": "main",
+                      "segment_id": "main-0001",
+                      "seq": 1,
+                      "quote": "会前清单已经核对。"
+                    }
+                  ]
                 }
               ]
-            }
-          ]
-        },
-        {
-          "sop_stage": "协作确认",
-          "topic": "分工确认",
-          "rule_id": "demo-duty",
-          "blocks": [
+            },
             {
-              "kind": "qa",
-              "source_mode": "dialogue",
-              "turns": [
+              "rule_id": "demo-duty",
+              "topic": "分工确认",
+              "blocks": [
                 {
-                  "role": "question",
-                  "text": "哪一号位负责资料核对？",
+                  "kind": "qa",
+                  "source_mode": "dialogue",
+                  "turns": [
+                    {
+                      "role": "question",
+                      "text": "哪一号位负责资料核对？",
+                      "evidence": [
+                        {
+                          "phase": "main",
+                          "segment_id": "main-0002",
+                          "seq": 2,
+                          "quote": "资料由哪个岗位核对？"
+                        }
+                      ]
+                    },
+                    {
+                      "role": "answer",
+                      "text": "二号位负责。",
+                      "evidence": [
+                        {
+                          "phase": "main",
+                          "segment_id": "main-0003",
+                          "seq": 3,
+                          "quote": "二号位负责核对。"
+                        }
+                      ]
+                    },
+                    {
+                      "role": "answer",
+                      "text": "另一条发言也确认由二号位负责。",
+                      "evidence": [
+                        {
+                          "phase": "main",
+                          "segment_id": "main-0004",
+                          "seq": 4,
+                          "quote": "我也确认是二号位。"
+                        }
+                      ]
+                    }
+                  ],
                   "evidence": [
                     {
                       "phase": "main",
                       "segment_id": "main-0002",
                       "seq": 2,
                       "quote": "资料由哪个岗位核对？"
-                    }
-                  ]
-                },
-                {
-                  "role": "answer",
-                  "text": "二号位负责。",
-                  "evidence": [
+                    },
                     {
                       "phase": "main",
                       "segment_id": "main-0003",
                       "seq": 3,
                       "quote": "二号位负责核对。"
-                    }
-                  ]
-                },
-                {
-                  "role": "answer",
-                  "text": "另一条发言也确认由二号位负责。",
-                  "evidence": [
+                    },
                     {
                       "phase": "main",
                       "segment_id": "main-0004",
                       "seq": 4,
                       "quote": "我也确认是二号位。"
                     }
-                  ]
-                }
-              ],
-              "evidence": [
-                {
-                  "phase": "main",
-                  "segment_id": "main-0002",
-                  "seq": 2,
-                  "quote": "资料由哪个岗位核对？"
+                  ],
+                  "title": "资料核对的责任号位"
                 },
                 {
-                  "phase": "main",
-                  "segment_id": "main-0003",
-                  "seq": 3,
-                  "quote": "二号位负责核对。"
-                },
-                {
-                  "phase": "main",
-                  "segment_id": "main-0004",
-                  "seq": 4,
-                  "quote": "我也确认是二号位。"
-                }
-              ]
-            },
-            {
-              "kind": "qa",
-              "source_mode": "dialogue",
-              "turns": [
-                {
-                  "role": "question",
-                  "text": "核对结束后什么时候汇报？",
+                  "kind": "qa",
+                  "source_mode": "dialogue",
+                  "turns": [
+                    {
+                      "role": "question",
+                      "text": "核对结束后什么时候汇报？",
+                      "evidence": [
+                        {
+                          "phase": "main",
+                          "segment_id": "main-0005",
+                          "seq": 5,
+                          "quote": "资料核对结束后什么时候汇报？"
+                        }
+                      ]
+                    }
+                  ],
                   "evidence": [
                     {
                       "phase": "main",
@@ -1102,37 +1110,38 @@
                       "seq": 5,
                       "quote": "资料核对结束后什么时候汇报？"
                     }
-                  ]
-                }
-              ],
-              "evidence": [
-                {
-                  "phase": "main",
-                  "segment_id": "main-0005",
-                  "seq": 5,
-                  "quote": "资料核对结束后什么时候汇报？"
-                }
-              ]
-            },
-            {
-              "kind": "qa",
-              "source_mode": "summarized",
-              "turns": [
-                {
-                  "role": "question",
-                  "text": "本次资料核对如何分工？",
-                  "evidence": [
-                    {
-                      "phase": "main",
-                      "segment_id": "main-0001",
-                      "seq": 1,
-                      "quote": "资料核对由二号位负责。"
-                    }
-                  ]
+                  ],
+                  "title": "资料核对后的汇报时间"
                 },
                 {
-                  "role": "answer",
-                  "text": "由二号位负责。",
+                  "kind": "qa",
+                  "source_mode": "summarized",
+                  "turns": [
+                    {
+                      "role": "question",
+                      "text": "本次资料核对如何分工？",
+                      "evidence": [
+                        {
+                          "phase": "main",
+                          "segment_id": "main-0001",
+                          "seq": 1,
+                          "quote": "资料核对由二号位负责。"
+                        }
+                      ]
+                    },
+                    {
+                      "role": "answer",
+                      "text": "由二号位负责。",
+                      "evidence": [
+                        {
+                          "phase": "main",
+                          "segment_id": "main-0001",
+                          "seq": 1,
+                          "quote": "资料核对由二号位负责。"
+                        }
+                      ]
+                    }
+                  ],
                   "evidence": [
                     {
                       "phase": "main",
@@ -1140,28 +1149,21 @@
                       "seq": 1,
                       "quote": "资料核对由二号位负责。"
                     }
+                  ],
+                  "title": "资料核对分工确认"
+                },
+                {
+                  "kind": "case",
+                  "title": "资料标签混用案例",
+                  "text": "会上提到曾发生两套资料标签混用，核对发现后分开存放。",
+                  "evidence": [
+                    {
+                      "phase": "main",
+                      "segment_id": "main-0006",
+                      "seq": 6,
+                      "quote": "举个例子，上次两套资料标签混用了，核对时发现问题，后来分开放置。"
+                    }
                   ]
-                }
-              ],
-              "evidence": [
-                {
-                  "phase": "main",
-                  "segment_id": "main-0001",
-                  "seq": 1,
-                  "quote": "资料核对由二号位负责。"
-                }
-              ]
-            },
-            {
-              "kind": "case",
-              "title": "资料标签混用案例",
-              "text": "会上提到曾发生两套资料标签混用，核对发现后分开存放。",
-              "evidence": [
-                {
-                  "phase": "main",
-                  "segment_id": "main-0006",
-                  "seq": 6,
-                  "quote": "举个例子，上次两套资料标签混用了，核对时发现问题，后来分开放置。"
                 }
               ]
             }
@@ -1171,18 +1173,22 @@
       "supplement_sections": [
         {
           "sop_stage": "协作确认",
-          "topic": "交接检查",
-          "rule_id": "demo-equipment",
-          "blocks": [
+          "topics": [
             {
-              "kind": "paragraph",
-              "text": "补录确认装备已经交接。",
-              "evidence": [
+              "rule_id": "demo-equipment",
+              "topic": "交接检查",
+              "blocks": [
                 {
-                  "phase": "supplement",
-                  "segment_id": "sup-0001",
-                  "seq": 1,
-                  "quote": "现在确认装备已经交接。"
+                  "kind": "paragraph",
+                  "text": "补录确认装备已经交接。",
+                  "evidence": [
+                    {
+                      "phase": "supplement",
+                      "segment_id": "sup-0001",
+                      "seq": 1,
+                      "quote": "现在确认装备已经交接。"
+                    }
+                  ]
                 }
               ]
             }
@@ -1190,9 +1196,7 @@
         }
       ]
     }
-  },
-  "error_code": null,
-  "retryable": false
+  }
 }
 ```
 
@@ -1208,10 +1212,7 @@
   "task_id": "task-minutes-failed-01",
   "kind": "minutes_generate",
   "status": "failed",
-  "created_at": "2026-11-24T09:21:00Z",
-  "finished_at": "2026-11-24T09:21:45Z",
   "processing_duration_ms": 45000,
-  "result": null,
   "error_code": "MODEL_TIMEOUT",
   "retryable": true
 }
