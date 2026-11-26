@@ -4,12 +4,12 @@ V0.7 FastAPI 同时承载 SOP、协作纪要和在线问答。问答按需启用
 
 ## 部署配置
 
-沿用 V0.7 的数据库、模型和 TLS 配置。通过部署维护者管理的环境文件设置下列参数，数据库连接需要建表权限。`QA_DATABASE_URL` 可选，省略时使用 `DATABASE_URL`。API 和 QA Worker 的有效数据库地址必须一致。
+沿用 V0.7 的数据库、模型和 TLS 配置。通过部署维护者管理的环境文件设置下列参数，数据库连接需要建表权限。集成部署在每套环境内共用 PostgreSQL 和 `DATABASE_URL`。保持 `QA_DATABASE_URL` 未设置。Windows 集成工作区的本地环境连接 `127.0.0.1:15432/nanhang_preflight_dev`，服务器连接 Compose 的 `postgres` 服务。数据库已启用 `vector`，首版检索仍采用词项与精确余弦排序。
 
 | 配置来源 | 字段及用途 |
 |---|---|
 | `qa-api.env` | `QA_SERVICE_TOKEN` 用于后端调用算法问答接口。`QA_PROVIDER_TOKEN` 是独立的业务接口凭证，用于识别误传的凭证。`QA_FILE_ORIGIN` 指定 HTTPS 原件服务的源地址，不带路径。按需配置 `QA_DATABASE_URL` 和 `QA_TURN_TIMEOUT_SECONDS` |
-| `qa-worker.env` | `QA_PROVIDER_BASE_URL` 指向业务提供 FAQ 快照和接收状态通知的 HTTPS 源地址。配置同一 `QA_PROVIDER_TOKEN`、`QA_FILE_ORIGIN` 和可选 `QA_FILE_TOKEN`。如 API 使用独立问答数据库，应填入同一 `QA_DATABASE_URL` |
+| `qa-worker.env` | `QA_PROVIDER_BASE_URL` 指向业务提供 FAQ 快照和接收状态通知的 HTTPS 源地址。填写 `QA_PROVIDER_TOKEN`、`QA_FILE_ORIGIN` 和按需使用的 `QA_FILE_TOKEN`，其中 `QA_PROVIDER_TOKEN` 和 `QA_FILE_ORIGIN` 与 API 侧配置一致 |
 | `qa-worker.env` | `QA_DOCREADER_ADDRESS` 使用 QA Worker 能访问的私网 gRPC `host:port`，`QA_DOCREADER_ENGINE` 选择已验证的解析引擎。PDF 解析器须返回物理页码，出入站服务由部署配置限制 |
 | `qa-worker.env` | 可选的 `QA_EMBEDDING_BASE_URL`、`QA_EMBEDDING_NAME` 和 `QA_EMBEDDING_API_KEY` 应配套填写，使用获准的 Embedding 服务。替换模型后重新索引文档版本 |
 | `model.env` | QA Worker 和 SOP Worker 使用同一套模型配置约定。连接、模型和推理选项按部署准备 |
@@ -19,8 +19,11 @@ V0.7 FastAPI 同时承载 SOP、协作纪要和在线问答。问答按需启用
 已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 在启动时建表，`qa-worker` 启动 FAQ、入库、问答和回调循环。DocReader 是已配置的外部服务。[Compose 配置](../../../compose.qa.yaml)
 
 ```bash
-docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml -f compose.qa.yaml up -d --build --wait
-docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml -f compose.qa.yaml ps -a
+compose=(docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml -f compose.pgvector.yaml -f compose.qa.yaml)
+"${compose[@]}" up -d --build --wait api worker
+# 配齐业务后端、文件服务和 DocReader 后启动问答 Worker。
+"${compose[@]}" up -d qa-worker
+"${compose[@]}" ps -a
 ```
 
 在本地直接启动时，先执行 `uv sync --locked`，再在加载部署配置的终端执行以下命令。API、QA Worker 和 SOP Worker 分别运行。`GET /healthz` 反映 SOP 数据库状态。问答可用状态通过实际联想及问答轮次确认。

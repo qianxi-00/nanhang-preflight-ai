@@ -1,0 +1,8 @@
+# Use a separate data volume when switching an existing PostgreSQL deployment.
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.2-pg16
+
+volumes:
+  data:
+    name: ${SOP_V07_PGVECTOR_VOLUME:-nanhang-sop-v07_pgvector_data}

@@ -1,6 +1,6 @@
 # V0.7 Demo 联调与运维
 
-测试服务地址为 `https://192.168.16.69:18117`。服务端 Git 工作副本位于 `/data/caoke/nanhang-preflight-ai`，跟踪公司 GitLab 的 [`origin/test`](http://192.168.16.90:8888/caoke/nanhang-preflight-ai/-/tree/test)。测试版本从 `dev` 合入 `test`。Docker Compose 项目 `nanhang-sop-v07` 运行 V0.7 API、Worker 和独立 PostgreSQL。首次启动由 `migrate` 建立业务运行表和 LangGraph 检查点表。模型能力探测通过后，Worker 开始领取任务。
+测试服务地址为 `https://192.168.16.69:18117`。服务端 Git 工作副本位于 `/data/caoke/nanhang-preflight-ai`，部署分支为 `agent/sop-v07-demo`。Docker Compose 项目 `nanhang-sop-v07` 运行 V0.7 API、SOP Worker 和共享 PostgreSQL。问答环境见[问答运行说明](../qa/runbook.md)。首次启动由 `migrate` 建立业务运行表和 LangGraph 检查点表。模型能力探测通过后，Worker 开始领取任务。
 
 - 后端可在 Apifox 导入 OpenAPI，并按接口示例依次完成入会、收稿、主会末检、可选补录和纪要生成。全程通过同一查询接口取得异步任务状态。[OpenAPI 3.1](openapi.json) · [接口与示例](api.md)
 - HTTPS 客户端使用本测试环境的 CA 校验证书链和地址。公有 CA 证书副本位于服务器 `/data/caoke/.nanhang-sop-v07/tls/ca.crt`。服务端接收 `Authorization: Bearer ...`。联调凭证由部署维护者通过现有安全渠道交接。
@@ -15,23 +15,24 @@ cd /data/caoke/nanhang-preflight-ai
 runtime=/data/caoke/.nanhang-sop-v07
 git status --short --branch
 git pull --ff-only
-docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml up -d --build --wait
-docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml ps -a
-docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml logs --tail=20 worker
+compose=(docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml -f compose.pgvector.yaml -f compose.qa.yaml)
+"${compose[@]}" up -d --build --wait api worker
+"${compose[@]}" ps -a
+"${compose[@]}" logs --tail=20 worker
 curl --noproxy '*' --cacert "$runtime/tls/ca.crt" --fail https://192.168.16.69:18117/healthz
 ```
 
-Compose 数据卷 `nanhang-sop-v07_data` 保存规则快照、确认转写、回执、审查和纪要结果，以及可恢复的执行状态。常规停止可用 `docker compose ... stop`，重新启动后继续使用同一个卷。
+共享 PostgreSQL 保存 SOP 快照、转写、审查、纪要、问答版本和轮次。默认使用数据卷 `nanhang-sop-v07_pgvector_data`。旧数据卷 `nanhang-sop-v07_data` 保留作为切换前还原点。操作该服务时同时传入上述 Compose 配置。
 
 测试环境的 Worker 直接访问 `https://api.deepseek.com/v1`。DeepSeek-V4.1-Flash 使用 API 模型标识 `deepseek-flash`。在服务器运行目录的 `model.env` 中设置 `MODEL_BASE_URL`、`MODEL_NAME` 和 `MODEL_API_KEY`，以及 `V07_MODEL_STRUCTURE=json_mode`、`V07_MODEL_THINKING=disabled`。默认每次请求的输入预算为 500,000，输出上限为 64,000，可用 `V07_MODEL_CONTEXT_TOKENS` 与 `V07_MODEL_OUTPUT_TOKENS` 配置。输入按原文、提示词和响应结构的 UTF-8 字节做保守估算。每个任务默认通过截止时间和最大调用次数限制执行，统计输入估算与输出额度的累计预留。需要额外限制累计预留时，单独设置 `V07_MODEL_MAX_TOKENS`。更新模型配置后重新创建 Worker，并用合成请求复查模型。
 
 ```bash
-docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml up -d --force-recreate worker
-docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml exec -T worker \
+"${compose[@]}" up -d --force-recreate worker
+"${compose[@]}" exec -T worker \
   python -m preflight_ai.app.v07_worker --probe-model
 ```
 
-Windows 开发环境连接本机 Docker PostgreSQL `127.0.0.1:5432` 的 `nanhang_sop_v07_dev` 库。通过本地环境设置 `DATABASE_URL`、`SERVICE_TOKEN` 和现有模型设置，再运行下列命令。API 仅监听回环地址。Worker 在另一个终端运行。
+Windows 集成工作区连接本机 `nanhang-qa-pgvector` 容器上 `127.0.0.1:15432` 的 `nanhang_preflight_dev` 库。SOP、纪要和问答共用 `DATABASE_URL`。通过本地环境设置 `DATABASE_URL`、`SERVICE_TOKEN` 和现有模型设置，再运行下列命令。API 仅监听回环地址。Worker 在另一个终端运行。
 
 ```bash
 uv sync --locked
