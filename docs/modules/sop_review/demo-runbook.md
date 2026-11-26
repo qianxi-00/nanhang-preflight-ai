@@ -2,7 +2,7 @@
 
 测试服务地址为 `https://192.168.16.69:18117`。服务端 Git 工作副本位于 `/data/caoke/nanhang-preflight-ai`，部署分支为 `agent/sop-v07-demo`。Docker Compose 项目 `nanhang-sop-v07` 运行 V0.7 API、SOP Worker 和共享 PostgreSQL。问答环境见[问答运行说明](../qa/runbook.md)。首次启动由 `migrate` 建立业务运行表和 LangGraph 检查点表。模型能力探测通过后，Worker 开始领取任务。
 
-- 后端可在 Apifox 导入 OpenAPI，并按接口示例依次完成入会、收稿、主会末检、可选补录和纪要生成。全程通过同一查询接口取得异步任务状态。[OpenAPI 3.1](openapi.json) · [接口与示例](api.md)
+- **联调版本请勿混用。** 当前部署的 V0.7 仍通过独立的 `main/end` 封口、显式请求生成纪要并轮询任务。复现该服务时，从部署提交读取同版本 IDL（`git show 664ca25:docs/modules/sop_review/openapi.json`）。当前工作区的 [0.8.0 OpenAPI](openapi.json)、[接口说明](api.md)和[后端结果接收接口](backend-result-receiver.md)是下一版评审稿，不适用于该运行实例。
 - HTTPS 客户端使用本测试环境的 CA 校验证书链和地址。公有 CA 证书副本位于服务器 `/data/caoke/.nanhang-sop-v07/tls/ca.crt`。服务端接收 `Authorization: Bearer ...`。联调凭证由部署维护者通过现有安全渠道交接。
 - `GET /healthz` 返回 `{"status":"ok"}` 表示 HTTPS API 和数据库可用。Worker 启动日志中的 `structured_model method=...` 表示已通过模型能力探测。端到端处理状态以实际任务查询为准。
 

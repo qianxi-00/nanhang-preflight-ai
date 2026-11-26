@@ -1,36 +1,30 @@
-# 静态 SOP 接口说明（V0.7 评审稿）
+# 航前协作 · SOP 识别与协作纪要接口（契约 0.8.0）
 
-本说明面向业务后端联调。完整字段定义、中文说明和示例收录在 [OpenAPI 3.1 JSON](openapi.json)。可在 Apifox 的「项目设置 → 导入数据 → OpenAPI/Swagger」选择该文件。见 [Apifox 导入文档](https://docs.apifox.com/import-openapi-swagger)。
+**后端接入要点：普通批只确认收稿，最后一批同时收稿和封口；识别结果由算法推给业务后端。** 契约版本升级不改变 URL 的 `/api/v1` 前缀。[OpenAPI 3.1](openapi.json) 含双方接口、字段中文说明、错误和完整合成示例；[算法方案](design.md)描述如何判定；[业务后端结果接收接口](backend-result-receiver.md)描述如何可靠投递。本版是后续开发依据，**当前已部署的 V0.7 服务仍使用旧契约**，不要仅切换调用方。
 
-业务后端提供本场规则、录音转写后的确认分句和会议元信息，负责页面展示和业务归档。算法冻结规则快照，交付带原文证据的 SOP 覆盖结果和结构化纪要。示例均为合成数据。
+## 一次会议的调用顺序
 
-## 调用顺序
-
-所有路径以 `/api/v1/sop` 开头。服务间使用 HTTPS、UTF-8 JSON 和 Bearer 凭证。服务凭证由业务后端持有。
-
-| 操作 | 方法和路径 | 返回 |
+| 提供方 | 接口 | 成功意味着什么 |
 |---|---|---|
-| 一键进会 | `POST /api/v1/sop/meetings/start` | 同步冻结快照，`ready=true` 后可推送转写 |
-| 主会或补录收稿 | `POST /api/v1/sop/transcripts` | 同步持久化回执，补录另带异步识别任务 ID |
-| 主会结束 | `POST /api/v1/sop/meetings/{meeting_id}/main/end` | `202` 受理主会末检，轮询取得完整覆盖结果和遗漏清单 |
-| 生成纪要 | `POST /api/v1/sop/meetings/{meeting_id}/minutes/generate` | `202` 受理整场复核与纪要任务，支持跳过补录 |
-| 查询任务 | `GET /api/v1/sop/tasks/{task_id}` | 按任务 ID 获取补录、主会末检或纪要状态与结果 |
+| 算法 | `POST /api/v1/sop/meetings/start` | `201` 冻结会议元信息及规则快照；原样重试 `200` |
+| 算法 | `POST /api/v1/sop/transcripts` | `200` 表示本批已持久化；两阶段均以 `is_final=true` 封口并安排末检，不同步等待模型 |
+| 算法 | `POST /api/v1/sop/meetings/{meeting_id}/minutes/generate` | **仅主会有漏项且用户选择不补录时**发起；首次 `202`。不为自动路径再发一次 |
+| **业务后端** | `POST /api/v1/sop-provider/task-results` | 算法发结果，业务后端写入成功才回 `204`。前端通过业务后端获得更新 |
+| 算法 | `GET /api/v1/sop/tasks/{task_id}` | 漏送排查、断线补查或灰度核对；不是正常业务的刷新机制 |
 
-| 页面 | 首次取数 | 后续刷新 |
+| 主会末检结果及用户决定 | 后端下一步 | 谁发起纪要、用哪些稿件 |
 |---|---|---|
-| 图一 · 可补充事项清单 | 主会末检的 `rules` 和 `omitted_rule_ids` | 补录中轮询 `supplement_review`，按主会原遗漏规则 ID 更新勾选和要点 |
-| 图二 · AI 纪要覆盖率 | 无补录用主会末检，有补录用 `phase_final=true` 的补录末检 | 协作纪要任务成功后，用 `final_sop_coverage` 更新比例、规则和逐要点结果 |
-| 图三 · 协作纪要详情 | 后端单独发起纪要任务，成功后读取 `minutes` | 正文、问答、案例、补讲和最终遗漏使用同一份复核结果 |
+| 主会全部**规则**达标 | 展示主会最终结果；不再开补录、不调用纪要接口 | 算法自动发起，只读主会全文 |
+| 主会仍有漏项；用户跳过补录 | 明确调用一次 `minutes/generate` | 手动决定后算法执行，只读主会全文 |
+| 主会仍有漏项；用户补录 | 继续往同一转写接口发 `phase=supplement`，末批封口 | 补录末检成功后算法自动发起，无论是否尚有漏项，读主会和补录全文 |
 
-## 1. 一键进会并冻结规则
+算法不能从沉默或超时推断用户跳过了补录。主会有漏项后，在业务做出分支选择前保留会议状态。所有接口按环境配置 HTTPS；算法入站凭证与业务接收推送的凭证分开。
 
-`POST /api/v1/sop/meetings/start`
+## 1. 一键进会：先准备后续自动生成所需的信息
 
-- `meeting_id` 由业务后端分配，同一场会议使用同一个 ID。
-- `rules` 为本场选中的完整启用基础规则，字段沿用 [静态 SOP 导出](../../静态SOP.json)。`recognitionPoints` 列出识别要点，`recognitionPrompt` 提供语义判定提示，`coverageMode` 指定全部命中 `all` 或任一命中 `any`。覆盖率分母取本场快照中的规则数。
-- 算法提交快照后返回 `201`。原样重试返回 `200` 和原快照。相同会议 ID 携带不同规则返回 `409 SNAPSHOT_CONFLICT`。
+`POST /api/v1/sop/meetings/start`。`meeting_id` 是业务侧稳定 ID；`rules` 是本场**完整**、非空的启用基础规则快照，采用[静态 SOP 字段](../../静态SOP.json)。`meeting_info` 前移到开会请求：至少有 `flight_no`、`flight_date`，其余可选字段以实际已知值为准。不要在此预测是否补录、填假时长或用模型补造元信息；`supplement_used` 是结果中按封存输入形成的事实。`ready=true` 后可以发送首批。相同会议 ID 的精确重放复用快照；篡改已冻结的规则或元信息返回冲突。
 
-**请求**
+**withoutSupplement · 未补录会议的规则快照**
 
 ```json
 {
@@ -80,11 +74,21 @@
       "schemaVersion": "sop-v3",
       "enabled": true
     }
-  ]
+  ],
+  "meeting_info": {
+    "flight_no": "DEMO01",
+    "flight_date": "2026-11-24",
+    "departure": "北京首都",
+    "arrival": "上海浦东",
+    "aircraft_type": "B737-800",
+    "crew_leader_name": "示例乘务长",
+    "crew_leader_employee_no": "DEMO-001",
+    "department": "乘务一部"
+  }
 }
 ```
 
-**响应 `201`**
+**201 · 首次入会，新快照**
 
 ```json
 {
@@ -96,31 +100,100 @@
 }
 ```
 
-## 2. 主会、补录统一转写收稿
+**重复开会安全重试 · 示例**
 
-`POST /api/v1/sop/transcripts`
+```json
+{
+  "meeting_id": "demo-meeting-01",
+  "snapshot_id": "snap-7fb9d1",
+  "state": "main_ready",
+  "ready": true,
+  "accepted_rule_count": 2
+}
+```
 
-| 字段 | 中文说明 |
+**mainAllCovered · 主会全覆盖自动纪要的入会快照**
+
+```json
+{
+  "meeting_id": "demo-meeting-03",
+  "rules": [
+    {
+      "id": "sop-base-01",
+      "name": "职业形象与飞行装具检查",
+      "sopStage": "协作确认",
+      "itemCategory": "协作确认",
+      "ruleType": "base",
+      "slot": "强制必讲",
+      "riskLevel": "中",
+      "coverageMode": "any",
+      "recognitionPoints": [
+        {
+          "name": "职业形象检查",
+          "description": "确认组员仪容仪表符合出勤标准。"
+        },
+        {
+          "name": "飞行装具检查",
+          "description": "确认飞行装具符合要求。"
+        }
+      ],
+      "recognitionPrompt": "识别职业形象和飞行装具检查是否已完成。",
+      "source": "附件3.客舱乘务组航前协作会参考话术（2026版）.pdf",
+      "schemaVersion": "sop-v3",
+      "enabled": true
+    }
+  ],
+  "meeting_info": {
+    "flight_no": "DEMO03",
+    "flight_date": "2026-11-24",
+    "departure": "北京首都",
+    "arrival": "上海浦东",
+    "aircraft_type": "B737-800",
+    "crew_leader_name": "示例乘务长",
+    "crew_leader_employee_no": "DEMO-001",
+    "department": "乘务一部"
+  }
+}
+```
+
+**全覆盖场次快照 · 已冻结一条演示规则**
+
+```json
+{
+  "meeting_id": "demo-meeting-03",
+  "snapshot_id": "snap-demo-03",
+  "state": "main_ready",
+  "ready": true,
+  "accepted_rule_count": 1
+}
+```
+
+
+## 2. 同一转写接口完成收稿和阶段末检
+
+`POST /api/v1/sop/transcripts`。传的是**已确认 ASR 文本**和可选音频定位，不上传音频文件。按阶段连续序号发送，业务侧只在确认 ASR 尾句已到齐时才标记最后一批。
+
+| 字段 | 调用约定 |
 |---|---|
-| `meeting_id` | 入会接口已确认的业务会议 ID |
-| `phase` | `main` 表示主会，`supplement` 表示补录 |
-| `batch_id` | 阶段内稳定批次 ID，网络重试复用原值和原请求 |
-| `is_final` | 主会固定为 `false`。补录传 `true` 时永久封口 |
-| `segments` | 本次新确认的 ASR 分句，单批最多 20 段。补录尾段已提前提交时，可发 `segments: []` 的最终批 |
-| `segments[].segment_id` / `seq` | 分句 ID 在同一会议内唯一。序号在各阶段分别从 1 开始，连续递增 |
-| `segments[].text` | 后端确认的分句原文，必须含有效文本 |
-| `segments[].audio_start_ms` / `audio_end_ms` | 可选，成对提供，以对应阶段音频起点为零，结束不早于开始 |
-| `segments[].speaker_id` | 必传。已识别时使用同场稳定的匿名 ID，无法识别时传 `null`。字段省略或字符串全空白返回 `422` |
+| `meeting_id` / `phase` | 同一场会议；`main`、`supplement` 各自从 `seq=1` 开始 |
+| `batch_id` | 在本会议本阶段唯一；超时按同 ID、同内容、同 `is_final` 重传 |
+| `is_final` | **两阶段含义相同**：`false` 仍可追加；`true` 表示本批是本阶段最后一批。收齐并验序后永久封口。批内有多段时，最后一条为阶段尾段，不在每条分句上另加结束标志 |
+| `segments` | 新到的确认分句，每批最多 20 条。可把尾句放在最终批；如果末句已经确认收妥，可用新 `batch_id` 发空数组和 `is_final=true`。不允许用空阶段完成末检 |
+| `segment_id` / `seq` / `text` | 同场唯一分句 ID、本阶段连续序号和非空确认原文；证据始终回指原句 |
+| `speaker_id` / `audio_start_ms` / `audio_end_ms` | 匿名说话人字段必传，无法辨别时传 `null`；时间可选、成对传入，相对本阶段起点 |
 
-数据提交后返回 `200`。后端按阶段串行发送，依据回执的 `through_seq` 和 `next_expected_seq` 更新进度。若超时或连接中断，按同一批次 ID 和相同 JSON 字段值重试。精确重放返回 `ack=duplicate`，沿用首次确认的时间、游标和任务 ID，封口后也可重放。持续缺序时先从 `next_expected_seq` 补齐。
+校验顺序：先识别批次精确重放，再校验阶段状态和连续性。缺序拒绝**整批**，不推进游标、不封口；按返回的 `next_expected_seq` 补齐后重发。封口后不得追加；最终批重放仍返回首次受理的时间、游标和 `review_task_id`（`ack` 改为 `duplicate`），不重复安排末检或纪要。同一批次 ID 不可从普通批“改写”为最终批。算法能识别序号缺口，但不能发现后端从未发送也未声明的未来尾句。
 
-算法侧按新增的已确认段数或最长等待时间触发后台识别，先达到任一条件即开始调度。主会默认 20 段或 180 秒，补录默认 5 段或 30 秒。计时起点是最早未审段的持久化接收时间。单批最多 20 段是 HTTP 收稿限制，业务后端可按实际到稿节奏提交。
+| 入站批次 | `200` 回执 | 算法完成识别后的对外动作 |
+|---|---|---|
+| 主会普通批 | 收稿游标，不提供内部预检任务 | 主会内部维护逐点命中及证据；不推送、不算覆盖率 |
+| 主会最终批 | 稳定的主会末检任务 ID | 推全部规则、逐要点、遗漏与规则覆盖率；是否自动发起纪要按上表 |
+| 补录普通批 | 关联的实时审查任务 ID；允许待执行批次合并 | 每当一个实时审查实际完成，推当前累计快照和游标；**没有 `coverage_rate`**，不能把缺省解释为 0% |
+| 补录最终批 | 独立的补录末检任务 ID，即使与上一实时轮次游标相同 | 推含覆盖率的累计完整结果，并自动发起纪要；两个任务、两个通知，不让页面等待纪要 |
 
-### 主会收稿回执
+“完整”指**本阶段文本齐备、对外结果齐备**，不代表再问模型一遍所有规则。主会末检用主会完整转写检查尚未覆盖的要点。补录的候选仅为主会末检未达标规则中仍缺的要点：继承结构化状态和证据引用，**绝不把主会转写发给补录判定模型**。已达标 `any` 规则下残留的未覆盖要点仍如实列出，但不进补录候选。若没有候选，直接合成结果，不制造模型调用。收稿批大小不同于识别节奏，默认主会 20 段或 180 秒、补录 5 段或 30 秒，封口不等定时器。
 
-会中轮次在算法侧异步运行，本接口同步返回收稿结果。业务后端在主会结束后查询完整覆盖结果。
-
-**请求**
+**mainBatch · 主会收稿**
 
 ```json
 {
@@ -147,7 +220,7 @@
 }
 ```
 
-**响应 `200`**
+**mainReceipt · 只确认主会收稿**
 
 ```json
 {
@@ -160,15 +233,60 @@
   "next_expected_seq": 3,
   "accepted_at": "2026-11-24T09:10:01Z",
   "review_task_id": null,
-  "review_state": "not_scheduled"
+  "review_state": "not_scheduled",
+  "is_final": false
 }
 ```
 
-### 补录收稿并异步识别
+**mainFinal · 已有主会分句后的独立封口批**
 
-主会末检成功且仍有遗漏时，第一批补录自动开启该阶段。回执的 `review_task_id` 可立即用于轮询。任务在达到段数或等待阈值前为 `queued`。连续批次可合并进同一个待执行任务并共享 ID，开始执行后固定其输入末序号。下例是另一场会议的会中补录。该场完整入会规则、主会分句和末检结果见 [OpenAPI 场景示例](openapi.json)。
+```json
+{
+  "meeting_id": "demo-meeting-01",
+  "phase": "main",
+  "batch_id": "main-batch-0002",
+  "is_final": true,
+  "segments": []
+}
+```
 
-**请求**
+**mainFinalReceipt · 主会封口，立即受理主会末检**
+
+```json
+{
+  "meeting_id": "demo-meeting-01",
+  "phase": "main",
+  "batch_id": "main-batch-0002",
+  "ack": "accepted",
+  "received_count": 0,
+  "through_seq": 2,
+  "next_expected_seq": 3,
+  "accepted_at": "2026-11-24T09:10:02Z",
+  "review_task_id": "task-main-01",
+  "review_state": "queued",
+  "is_final": true
+}
+```
+
+**finalBatch replay · 主会最终批响应丢失后原样重放**
+
+```json
+{
+  "meeting_id": "demo-meeting-01",
+  "phase": "main",
+  "batch_id": "main-batch-0002",
+  "ack": "duplicate",
+  "received_count": 0,
+  "through_seq": 2,
+  "next_expected_seq": 3,
+  "accepted_at": "2026-11-24T09:10:02Z",
+  "review_task_id": "task-main-01",
+  "review_state": "queued",
+  "is_final": true
+}
+```
+
+**supplementLive · 补录会中新确认分句**
 
 ```json
 {
@@ -187,7 +305,7 @@
 }
 ```
 
-**响应 `200`**
+**supplementLiveReceipt · 会中回执和识别任务**
 
 ```json
 {
@@ -200,14 +318,12 @@
   "next_expected_seq": 2,
   "accepted_at": "2026-11-24T10:22:01Z",
   "review_task_id": "task-sup-live-02",
-  "review_state": "queued"
+  "review_state": "queued",
+  "is_final": false
 }
 ```
 
-结束补录前先收齐尾段。尾段可以随 `is_final=true` 的批次提交，或在尾段已确认后发送空最终批。最终批一经收稿即封口，并立即安排独立的末检任务。已向后端返回 ID 的会中任务提前执行并结算，末检随后按封口序号完成；会中任务失败时，末检仍按上次成功的累计状态和完整原文复核剩余要点。
-
-<details>
-<summary>展开空最终批请求</summary>
+**supplementFinal · 尾段已收齐后的空最终批**
 
 ```json
 {
@@ -219,10 +335,7 @@
 }
 ```
 
-</details>
-
-<details>
-<summary>展开最终批回执</summary>
+**supplementFinalReceipt · 最终批回执和末检任务**
 
 ```json
 {
@@ -235,134 +348,269 @@
   "next_expected_seq": 2,
   "accepted_at": "2026-11-24T10:22:27Z",
   "review_task_id": "task-sup-end-02",
-  "review_state": "queued"
+  "review_state": "queued",
+  "is_final": true
 }
 ```
 
-</details>
-
-后端按补录结果的 `through_seq` 应用累计覆盖，同一序号优先使用 `phase_final=true` 的末检结果。任务执行失败时保留上一份已校验结果。补录已封口的场次仍可发起纪要独立复核。
-
-## 3. 结束主会并计算完整覆盖率
-
-`POST /api/v1/sop/meetings/{meeting_id}/main/end`
-
-路径参数 `meeting_id` 为业务会议 ID。等 ASR 尾段和全部主会批次收到持久化回执后，提交最终 `last_seq`。它必须等于算法已收主会游标。核对成功后封口并异步安排末检。算法继承会中已经验证的逐点结果，用封口后的全部主会原文复核剩余要点。覆盖率为 `已覆盖规则数 / 本场快照规则数`，每条规则计一次。
-
-**请求**
+**allCoveredMainFinal · 主会最终批直接携带尾段**
 
 ```json
 {
-  "last_seq": 2
+  "meeting_id": "demo-meeting-03",
+  "phase": "main",
+  "batch_id": "main-batch-0001",
+  "is_final": true,
+  "segments": [
+    {
+      "segment_id": "main-0001",
+      "seq": 1,
+      "text": "大家确认仪容仪表检查已完成。",
+      "speaker_id": "speaker-01",
+      "audio_start_ms": 0,
+      "audio_end_ms": 4200
+    },
+    {
+      "segment_id": "main-0002",
+      "seq": 2,
+      "text": "资料核对这项由二号位负责。",
+      "speaker_id": null
+    }
+  ]
 }
 ```
 
-**响应 `202`**
+**allCoveredMainFinalReceipt · 收妥尾段并安排主会末检**
 
 ```json
 {
-  "meeting_id": "demo-meeting-01",
-  "task_id": "task-main-01",
-  "kind": "main_final_review",
-  "status": "queued",
-  "poll_after_ms": 1000
+  "meeting_id": "demo-meeting-03",
+  "phase": "main",
+  "batch_id": "main-batch-0001",
+  "ack": "accepted",
+  "received_count": 2,
+  "through_seq": 2,
+  "next_expected_seq": 3,
+  "accepted_at": "2026-11-24T09:10:01Z",
+  "review_task_id": "task-main-03",
+  "review_state": "queued",
+  "is_final": true
 }
 ```
 
-使用 `task_id` 轮询。成功时返回全部规则和逐要点结果。图一根据 `omitted_rule_ids` 展示遗漏，业务后端决定是否发起补录。图二在无补录场次复用这份覆盖结果。主会若没有可用文本，提交 `last_seq=0` 会收到 `422 EMPTY_MAIN_TRANSCRIPT`。
 
-## 4. 生成纪要并复核整场
+## 3. 手动纪要：只用于明确跳过补录
 
-`POST /api/v1/sop/meetings/{meeting_id}/minutes/generate`
+`POST /api/v1/sop/meetings/{meeting_id}/minutes/generate`。`meeting_id` 在路径中；请求明确表示跳过，不再重新传会议元信息、规则或转写。只有主会末检成功、存在遗漏且补录尚未开始时才能首次走这条路径；补录已开始，不能用它“抢跑”。跳过与补录首批并发，用一次原子状态切换决定胜方；拒绝另一请求，不能丢弃已接受的补录。
 
-路径参数 `meeting_id` 为主会末检已成功的会议 ID。请求体的 `meeting_info` 包含以下字段。
+自动、手动共用一条纪要流水线：锁定快照与各已选阶段最终游标，按本场**全部选定转写和完整规则**独立复核，保留原覆盖/遗漏、阶段归属与可追溯证据。一次发布 `minutes` 和 `final_sop_coverage`；独立复核允许纠正阶段结论，不覆盖主会/补录历史。业务后端收到通知后同时刷新覆盖概览与纪要详情。不要为了重试推送重新调用模型。
 
-| 字段 | 中文说明 |
-|---|---|
-| `flight_no`、`flight_date` | 必填，航班号和航班日期 |
-| `supplement_used` | 必填。实际发起补录时为 `true`，补录最终批须已回执。从未提交补录批时为 `false` |
-| `departure`、`arrival`、`aircraft_type` | 可选，出发地、目的地和机型 |
-| `crew_leader_name`、`crew_leader_employee_no`、`department` | 可选，乘务长姓名、员工号和部门 |
-| `duration_seconds` | 可选，业务后端计算的有效会议时长，单位为秒 |
-
-算法从收稿记录读取全文。首次受理时锁定输入并关闭补录入口。任务独立复核全部规则，抽取正文、问答、案例和补讲。业务后端通常在补录末检成功后发起纪要。补录已封口且末检重试耗尽时，也可直接发起独立复核，期间图二显示对应处理状态。
-
-后端以纪要任务 ID 幂等保存详情和正式覆盖。成功后同时刷新图二和图三，即使覆盖率数值相同，也更新规则及要点。图二采用终审结果后，历史任务和晚到的主会、补录结果仍可查。纪要任务失败时，图二维持已有覆盖或处理状态。
-
-**请求**
+**skipSupplement · 用户选择跳过补录**
 
 ```json
 {
-  "meeting_info": {
-    "flight_no": "DEMO01",
-    "flight_date": "2026-11-24",
-    "departure": "北京首都",
-    "arrival": "上海浦东",
-    "aircraft_type": "B737-800",
-    "crew_leader_name": "示例乘务长",
-    "crew_leader_employee_no": "DEMO-001",
-    "department": "乘务一部",
-    "duration_seconds": 1680,
-    "supplement_used": false
-  }
+  "supplement_used": false
 }
 ```
 
-**响应 `202`**
+**skipSupplement受理 · 明确跳过补录后受理纪要**
 
 ```json
 {
   "meeting_id": "demo-meeting-01",
   "task_id": "task-minutes-01",
   "kind": "minutes_generate",
-  "status": "queued",
-  "poll_after_ms": 1500
-}
-```
-
-## 5. 查询任务进度和结果
-
-`GET /api/v1/sop/tasks/{task_id}`
-
-路径参数 `task_id` 取自收稿回执的 `review_task_id` 或异步操作回执的 `task_id`。GET 无请求体。`poll_after_ms` 是异步操作回执建议的首次轮询等待时间，单位为毫秒。
-
-所有响应包含 `meeting_id`、`task_id`、`kind`、`status`。其余字段按状态返回。
-
-| `status` | 附加字段 | 后端处理 |
-|---|---|---|
-| `queued` / `running` | 无 | 保持处理中并继续轮询 |
-| `succeeded` | `result`、`processing_duration_ms` | 主会 `main_final_review` 和补录 `supplement_review` 返回全规则逐点累计结果。纪要 `minutes_generate` 返回正式覆盖与结构化纪要 |
-| `failed` | `error_code`、`retryable`、`processing_duration_ms` | 根据错误码和重试标记处理。主会末检、纪要可按约定重提原操作，补录任务由算法内部重试 |
-
-`processing_duration_ms` 从本次执行开始计到终态，包含执行中的模型重试。排队和等待 ASR 尾段的时间另计。
-
-### 排队或运行中 `200`
-
-首次轮询可能收到以下排队回执。进入执行后 `status` 变为 `running`，字段相同。
-
-```json
-{
-  "meeting_id": "demo-meeting-01",
-  "task_id": "task-main-01",
-  "kind": "main_final_review",
   "status": "queued"
 }
 ```
 
-### 主会末检成功 `200`
+**skipSupplementReplay · 重复跳过请求已成功，返回原纪要任务**
 
-主会末检、补录会中、补录末检和纪要中的 `final_sop_coverage` 共用 `CoverageResult`。
+```json
+{
+  "meeting_id": "demo-meeting-01",
+  "task_id": "task-minutes-01",
+  "kind": "minutes_generate",
+  "status": "succeeded",
+  "processing_duration_ms": 23100,
+  "result": {
+    "main_omitted_rule_ids": [
+      "demo-duty"
+    ],
+    "final_sop_coverage": {
+      "phase_scope": "final",
+      "through_seq": 2,
+      "phase_final": true,
+      "covered_rule_count": 2,
+      "total_rule_count": 2,
+      "coverage_rate": 1.0,
+      "rules": [
+        {
+          "rule_id": "sop-base-01",
+          "rule_name": "职业形象与飞行装具检查",
+          "sop_stage": "协作确认",
+          "risk_level": "中",
+          "coverage_mode": "any",
+          "status": "covered",
+          "covered_by": "main",
+          "explanation": "any 模式下，已确认仪容仪表检查即可满足规则。",
+          "point_results": [
+            {
+              "point_name": "职业形象检查",
+              "point_description": "确认组员仪容仪表符合出勤标准。",
+              "status": "covered",
+              "evidence_segment_ids": [
+                "main-0001"
+              ]
+            },
+            {
+              "point_name": "飞行装具检查",
+              "point_description": "确认飞行装具符合要求。",
+              "status": "uncovered",
+              "evidence_segment_ids": []
+            }
+          ],
+          "missing_points": [
+            "飞行装具检查"
+          ],
+          "evidence": [
+            {
+              "phase": "main",
+              "segment_id": "main-0001",
+              "seq": 1,
+              "quote": "大家确认仪容仪表检查已完成。",
+              "audio_start_ms": 0,
+              "audio_end_ms": 4200
+            }
+          ]
+        },
+        {
+          "rule_id": "demo-duty",
+          "rule_name": "分工确认",
+          "sop_stage": "协作确认",
+          "risk_level": "中",
+          "coverage_mode": "any",
+          "status": "covered",
+          "covered_by": "main",
+          "explanation": "主会原文明确资料核对由二号位负责，终审纠正末检漏判。",
+          "point_results": [
+            {
+              "point_name": "资料核对分工",
+              "point_description": "明确负责资料核对的岗位。",
+              "status": "covered",
+              "evidence_segment_ids": [
+                "main-0002"
+              ]
+            }
+          ],
+          "missing_points": [],
+          "evidence": [
+            {
+              "phase": "main",
+              "segment_id": "main-0002",
+              "seq": 2,
+              "quote": "资料核对这项由二号位负责。"
+            }
+          ]
+        }
+      ],
+      "omitted_rule_ids": []
+    },
+    "minutes": {
+      "title": "DEMO01 航前协作会议纪要",
+      "generated_at": "2026-11-24T09:21:24Z",
+      "meeting_info": {
+        "flight_no": "DEMO01",
+        "flight_date": "2026-11-24",
+        "departure": "北京首都",
+        "arrival": "上海浦东",
+        "aircraft_type": "B737-800",
+        "crew_leader_name": "示例乘务长",
+        "crew_leader_employee_no": "DEMO-001",
+        "department": "乘务一部",
+        "supplement_used": false
+      },
+      "sections": [
+        {
+          "sop_stage": "协作确认",
+          "topics": [
+            {
+              "rule_id": "sop-base-01",
+              "topic": "职业形象与飞行装具检查",
+              "blocks": [
+                {
+                  "kind": "paragraph",
+                  "text": "乘务组确认仪容仪表检查已完成。",
+                  "evidence": [
+                    {
+                      "phase": "main",
+                      "segment_id": "main-0001",
+                      "seq": 1,
+                      "quote": "大家确认仪容仪表检查已完成。",
+                      "audio_start_ms": 0,
+                      "audio_end_ms": 4200
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "rule_id": "demo-duty",
+              "topic": "分工确认",
+              "blocks": [
+                {
+                  "kind": "paragraph",
+                  "text": "资料核对由二号位负责。",
+                  "evidence": [
+                    {
+                      "phase": "main",
+                      "segment_id": "main-0002",
+                      "seq": 2,
+                      "quote": "资料核对这项由二号位负责。"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "supplement_sections": []
+    }
+  }
+}
+```
 
-| 字段 | 取值与用法 |
+
+## 4. 结果主动推送：业务后端实现接收端
+
+`POST /api/v1/sop-provider/task-results` 是**算法 → 业务后端**，不是算法提供的第 5 个入站路由。双方约定每环境的固定接收地址和专用 Bearer；不用在入会或分句中传任意回调 URL。请求信封 `{schema_version, event_type, event_id, event_seq, task}`：`event_id` 去重；`event_seq` 是同场发布序号（不是 ASR `seq`）；`task` 和任务 GET 的终态对象一致。`204` 无正文，只在结果及去重记录已持久化后返回。首次投递由提交后通知立即唤醒；网络延迟不可能为零，是否成功不能靠一次发包来推断。
+
+| 哪种结果 | 业务后端消费方式 |
 |---|---|
-| `covered_rule_count`、`total_rule_count`、`coverage_rate` | 已覆盖规则数、快照规则数、两者相除的比例。每条规则计一次，比例为 0 到 1 |
-| `rules[]` | 每条快照规则恰好一项，包含规则状态、`coverage_mode`、覆盖来源、判定依据及证据 |
-| `rules[].point_results[]` | 本规则全部要点的名称、`point_description`、状态和证据分句 ID |
-| `rules[].missing_points` | 本规则全部未命中要点名称，包含已覆盖 `any` 规则内的未命中要点 |
-| `omitted_rule_ids` | 当前 `uncovered` 规则 ID。图一依据这些 ID 展示遗漏及未覆盖要点，图三从正式结果生成最终遗漏 |
-| `phase_scope`、`through_seq`、`phase_final` | 范围、当前范围已审末序号、是否已审至封口。`main_and_supplement` 使用补录序号，`final` 取最后启用阶段的序号 |
+| 主会末检 | 显示全部规则和要点，按 `omitted_rule_ids` 构建可补充事项；`next_minutes_task_id` 表示已自动受理后续纪要，可用于补查 |
+| 补录实时 | 更新主会原遗漏规则的勾选和证据；不显示实时覆盖率，不用轮询 |
+| 补录末检 | 即使与最后实时结果 `through_seq` 相等，也以末检为准；以全场规则为分母，展示累计覆盖和遗漏 |
+| 纪要成功 | 两阶段结束后最终权威版本。可先于迟到的阶段通知到达；收到后不让旧事件回退界面 |
+| 对外任务失败 | 推失败终态及错误码，仅改变任务状态；不把“检测失败”当成“全部未覆盖”，不抹掉上轮成功结果 |
 
-按快照的 `coverageMode` 聚合。`any` 命中一个要点即可覆盖，其他未覆盖要点继续参加后续同阶段审查。`all` 需要全部要点，主会与补录的有效证据可联合满足。“已讨论”或证据不足的要点保持 `uncovered`。示例中仪容仪表已覆盖，飞行装具要点未覆盖，该规则仍按 `any` 计为覆盖。
+成功结果含 `phase_scope`、阶段 `through_seq` 和 `phase_final`（纪要中在 `final_sop_coverage` 内）。`rules[]` 逐条含规则状态、`covered_by`、快照 `coverage_mode`、每个要点状态/缺项及逐句证据；证据用 `phase`、`segment_id`、`seq`、`quote` 锁定原文，有时间时保留。主会证据已足够时归 `main`，需要补录才能满足时归 `supplement`，未达标为 `null`；`all` 规则允许用结构化结果组合两阶段不同要点的合法证据。不论主会还是补录，**末检覆盖率 = 已覆盖规则数 / 本场冻结规则总数**，不按要点数、不按补录候选数。终审也用同一分母。
+
+四种 `event_type`（`main.final`、`supplement.live`、`supplement.final`、`minutes.final`）的完整请求、失败样例、去重及接收代码责任，见[业务后端需实现的结果接收接口](backend-result-receiver.md)。
+
+## 5. 查询任务进度和结果
+
+`GET /api/v1/sop/tasks/{task_id}` 保留，用于已知任务的补查。正常页面不必设置轮询定时器。普通主会批没有公开预检 ID；阶段末检 ID 来自最终批收稿回执；手动纪要 ID 来自受理回执；自动纪要 ID 来自阶段末检成功终态的 `next_minutes_task_id`，也在纪要本身的推送中出现。若连主会末检通知也漏收，可从原最终批回执开始补查，而非猜测 task ID。
+
+| `status` | 任务字段（除 `meeting_id`、`task_id`、`kind`、`status`） |
+|---|---|
+| `queued` / `running` | 尚无结果或失败字段，只在补查接口出现 |
+| `succeeded` | `processing_duration_ms`、`result`；自动受理纪要的阶段末检另带 `next_minutes_task_id` |
+| `failed` | `processing_duration_ms`、`error_code`、`retryable`，不带虚构结果 |
+
+`processing_duration_ms` 是执行耗时，不等同于从收稿到后端持久化通知的端到端延迟。`MinutesDocument` 按 `sop_stage → topics → blocks` 组织段落、问答与案例，原文问答和有依据的归纳问答分开；资料不支持的回答不补写。主会正文、实际补讲和终审遗漏分开展示。下列示例为任务对象，也是相应推送信封的 `task`；均可在 [IDL](openapi.json) 中定位。
+
+**mainResult · 主会末检，未补录场景**
 
 ```json
 {
@@ -448,12 +696,115 @@
 }
 ```
 
-### 补录会中成功 `200`
+**mainResultWithOmissions · 有补录场景的主会遗漏**
 
-后端以 `review_task_id` 轮询。示例中 `phase_final=false`，算法使用主会的清单核对证据和补录的交接证据，更新 `all` 规则。页面在接到该结果时就可打钩。
+```json
+{
+  "meeting_id": "demo-meeting-02",
+  "task_id": "task-main-02",
+  "kind": "main_final_review",
+  "status": "succeeded",
+  "processing_duration_ms": 16100,
+  "result": {
+    "phase_scope": "main",
+    "through_seq": 6,
+    "phase_final": true,
+    "covered_rule_count": 0,
+    "total_rule_count": 3,
+    "coverage_rate": 0.0,
+    "rules": [
+      {
+        "rule_id": "demo-equipment",
+        "rule_name": "交接检查",
+        "sop_stage": "协作确认",
+        "risk_level": "中",
+        "coverage_mode": "all",
+        "status": "uncovered",
+        "covered_by": null,
+        "explanation": "清单已核对，主会未提及交接完成。",
+        "point_results": [
+          {
+            "point_name": "清单核对",
+            "point_description": "确认清单已核对。",
+            "status": "covered",
+            "evidence_segment_ids": [
+              "main-0001"
+            ]
+          },
+          {
+            "point_name": "交接确认",
+            "point_description": "确认装备已完成交接。",
+            "status": "uncovered",
+            "evidence_segment_ids": []
+          }
+        ],
+        "missing_points": [
+          "交接确认"
+        ],
+        "evidence": [
+          {
+            "phase": "main",
+            "segment_id": "main-0001",
+            "seq": 1,
+            "quote": "会前清单已经核对。"
+          }
+        ]
+      },
+      {
+        "rule_id": "demo-duty",
+        "rule_name": "分工确认",
+        "sop_stage": "协作确认",
+        "risk_level": "中",
+        "coverage_mode": "any",
+        "status": "uncovered",
+        "covered_by": null,
+        "explanation": "本轮未识别到资料核对分工的有效证据。",
+        "point_results": [
+          {
+            "point_name": "资料核对分工",
+            "point_description": "明确负责资料核对的岗位。",
+            "status": "uncovered",
+            "evidence_segment_ids": []
+          }
+        ],
+        "missing_points": [
+          "资料核对分工"
+        ],
+        "evidence": []
+      },
+      {
+        "rule_id": "demo-records",
+        "rule_name": "记录归档确认",
+        "sop_stage": "协作确认",
+        "risk_level": "中",
+        "coverage_mode": "any",
+        "status": "uncovered",
+        "covered_by": null,
+        "explanation": "完整转写未找到记录已归档的确认。",
+        "point_results": [
+          {
+            "point_name": "确认归档",
+            "point_description": "确认记录已归档。",
+            "status": "uncovered",
+            "evidence_segment_ids": []
+          }
+        ],
+        "missing_points": [
+          "确认归档"
+        ],
+        "evidence": []
+      }
+    ],
+    "omitted_rule_ids": [
+      "demo-equipment",
+      "demo-duty",
+      "demo-records"
+    ]
+  }
+}
+```
 
-<details>
-<summary>展开会中累计覆盖响应</summary>
+**supplementLiveResult · 补录会中更新，供实时打钩**
 
 ```json
 {
@@ -468,7 +819,6 @@
     "phase_final": false,
     "covered_rule_count": 1,
     "total_rule_count": 3,
-    "coverage_rate": 0.3333333333333333,
     "rules": [
       {
         "rule_id": "demo-equipment",
@@ -566,11 +916,7 @@
 }
 ```
 
-</details>
-
-### 补录末检成功 `200`
-
-补录任务返回相同的规则结构。`through_seq` 为补录已审末序号，`phase_final=true` 表示已审至补录封口。`covered_by` 指示覆盖来源，`null` 表示规则未覆盖。下例对应最终批的 `task-sup-end-02`。该版本可先显示在图二。
+**supplementResult · 补录末检，图二初始覆盖**
 
 ```json
 {
@@ -679,27 +1025,12 @@
       "demo-duty",
       "demo-records"
     ]
-  }
+  },
+  "next_minutes_task_id": "task-minutes-02"
 }
 ```
 
-### 纪要生成成功 `200`
-
-`main_omitted_rule_ids` 保留首份遗漏清单，`final_sop_coverage` 刷新图二。图三按以下结构展示。
-
-| 字段 | 内容 |
-|---|---|
-| `minutes.sections[]` | 主会内容，每个 `sop_stage` 归为一组。确有原文依据的非 SOP 事项归入「其他会议事项」 |
-| `topics[]` | 每组包含一个或多个议题。`rule_id` 对应快照规则，非 SOP 事项为 `null`。`topic` 是议题标题，`blocks[]` 是按原文顺序组织的内容 |
-| `blocks[]` 的 `paragraph` | 通报、安排或分工的摘要 `text`，附原文证据 |
-| `blocks[]` 的 `qa` | `title`、有序 `turns` 及逐轮证据。`source_mode=dialogue` 代表会上真实互动，`summarized` 代表按有证据的发言归纳。真实互动只有提问时只返回 Q |
-| `blocks[]` 的 `case` | `title`、原文证据，以及案例正文 `text` 或按发言整理的 `turns`，二者也可同时提供。只提及的案例可注明未展开 |
-| `minutes.supplement_sections[]` | 同样按阶段和议题归组。只包含主会原遗漏中确需补录证据才覆盖的规则及实际补讲。无相应补讲时为空，页面隐藏该区域 |
-| 最终遗漏 | 从 `final_sop_coverage.rules` 取 `uncovered` 规则及未覆盖要点和原因，直接用于图三底部 |
-
-主会纪要引用主会分句，补录纪要引用补录分句。整场覆盖结果可同时引用两个阶段以说明规则是如何补齐的。
-
-下例无补录。图二起初复用主会覆盖率 `0.5`，纪要查回主会原文，纠正分工漏判并返回 `1.0`。
+**minutesResult · 未补录会议纪要，复核后刷新图二**
 
 ```json
 {
@@ -803,7 +1134,6 @@
         "crew_leader_name": "示例乘务长",
         "crew_leader_employee_no": "DEMO-001",
         "department": "乘务一部",
-        "duration_seconds": 1680,
         "supplement_used": false
       },
       "sections": [
@@ -857,10 +1187,7 @@
 }
 ```
 
-有补录场次先用补录末检的 `1/3`，纪要复核后更新为 `2/3`。交接检查仍来自补录，分工恢复到主会正文，记录归档确认继续列为最终遗漏。
-
-<details>
-<summary>展开含补讲、实际问答、归纳问答和案例的纪要响应</summary>
+**minutesWithSupplement · 有补录会议纪要与修正后的图二覆盖**
 
 ```json
 {
@@ -994,7 +1321,6 @@
         "crew_leader_name": "示例乘务长",
         "crew_leader_employee_no": "DEMO-001",
         "department": "乘务一部",
-        "duration_seconds": 1680,
         "supplement_used": true
       },
       "sections": [
@@ -1200,11 +1526,7 @@
 }
 ```
 
-</details>
-
-### 任务失败 `200`
-
-查询成功时返回 HTTP `200`。示例为纪要任务模型超时，任务状态为 `failed`。出错时图二保留此前成功版本。
+**minutesFailed · 纪要失败，图二保留旧结果**
 
 ```json
 {
@@ -1218,27 +1540,181 @@
 }
 ```
 
-## 回执未知和失败重试
-
-| 情形 | 处理方式 |
-|---|---|
-| 收稿请求超时或 `503` | 保留并重传原请求。根据原批次回执更新进度 |
-| `409 SEGMENT_GAP` / `SEGMENT_OVERLAP` / `BATCH_ID_CONFLICT` | 对照已确认游标补齐缺口。已经接受的批次始终对应原请求内容 |
-| 主会最终序号不符 | 大于收稿游标为 `409 SEGMENT_GAP`，小于游标为 `409 LAST_SEQ_MISMATCH`，响应都给出下一期望序号 |
-| 阶段条件未满足 | `409`。已封口或纪要受理后拒收新分句 `PHASE_FINALIZED`。主会结果未就绪 `MAIN_RESULT_NOT_READY`、补录不开放 `SUPPLEMENT_NOT_ALLOWED`、补录未封口 `SUPPLEMENT_NOT_FINALIZED`、补录标记与实际状态不一致 `SUPPLEMENT_STATE_MISMATCH` |
-| 重复触发主会结束或纪要 | 原参数重提时，活跃任务返回 `202` 和原 ID，成功或不可重试失败返回 `200` 和原 ID。可重试失败时创建一个新尝试并返回新 ID，历史任务可继续查询。参数变化返回 `409 OPERATION_INPUT_CONFLICT` |
-| 其他请求错误 | `401` 核对服务凭证，`404` 核对会议或任务 ID，`413` 整批拒收后拆小并使用新批次 ID，`422` 修正参数后提交 |
-
-例如收稿发现缺序时返回 `409`。
+**mainAllCovered · 主会规则全部达标，自动纪要任务已建立**
 
 ```json
 {
-  "code": "SEGMENT_GAP",
-  "message": "分句序号存在缺口，请从 next_expected_seq 继续发送。",
-  "meeting_id": "demo-meeting-01",
-  "request_id": "req-01JDC7F6",
-  "next_expected_seq": 5
+  "meeting_id": "demo-meeting-03",
+  "task_id": "task-main-03",
+  "kind": "main_final_review",
+  "status": "succeeded",
+  "processing_duration_ms": 17300,
+  "result": {
+    "phase_scope": "main",
+    "through_seq": 2,
+    "phase_final": true,
+    "covered_rule_count": 1,
+    "total_rule_count": 1,
+    "coverage_rate": 1.0,
+    "rules": [
+      {
+        "rule_id": "sop-base-01",
+        "rule_name": "职业形象与飞行装具检查",
+        "sop_stage": "协作确认",
+        "risk_level": "中",
+        "coverage_mode": "any",
+        "status": "covered",
+        "covered_by": "main",
+        "explanation": "any 模式下，已确认仪容仪表检查即可满足规则。",
+        "point_results": [
+          {
+            "point_name": "职业形象检查",
+            "point_description": "确认组员仪容仪表符合出勤标准。",
+            "status": "covered",
+            "evidence_segment_ids": [
+              "main-0001"
+            ]
+          },
+          {
+            "point_name": "飞行装具检查",
+            "point_description": "确认飞行装具符合要求。",
+            "status": "uncovered",
+            "evidence_segment_ids": []
+          }
+        ],
+        "missing_points": [
+          "飞行装具检查"
+        ],
+        "evidence": [
+          {
+            "phase": "main",
+            "segment_id": "main-0001",
+            "seq": 1,
+            "quote": "大家确认仪容仪表检查已完成。",
+            "audio_start_ms": 0,
+            "audio_end_ms": 4200
+          }
+        ]
+      }
+    ],
+    "omitted_rule_ids": []
+  },
+  "next_minutes_task_id": "task-minutes-03"
 }
 ```
 
-算法侧保留规则、确认分句、收稿回执和任务结果。Demo 运维说明提供测试地址、证书和合成联调命令。[V0.7 算法方案](design.md) · [Demo 联调与运维](demo-runbook.md)
+**minutesAutoMain · 未补录，主会全覆盖后自动生成纪要**
+
+```json
+{
+  "meeting_id": "demo-meeting-03",
+  "task_id": "task-minutes-03",
+  "kind": "minutes_generate",
+  "status": "succeeded",
+  "processing_duration_ms": 23100,
+  "result": {
+    "main_omitted_rule_ids": [],
+    "final_sop_coverage": {
+      "phase_scope": "final",
+      "through_seq": 2,
+      "phase_final": true,
+      "covered_rule_count": 1,
+      "total_rule_count": 1,
+      "coverage_rate": 1.0,
+      "rules": [
+        {
+          "rule_id": "sop-base-01",
+          "rule_name": "职业形象与飞行装具检查",
+          "sop_stage": "协作确认",
+          "risk_level": "中",
+          "coverage_mode": "any",
+          "status": "covered",
+          "covered_by": "main",
+          "explanation": "any 模式下，已确认仪容仪表检查即可满足规则。",
+          "point_results": [
+            {
+              "point_name": "职业形象检查",
+              "point_description": "确认组员仪容仪表符合出勤标准。",
+              "status": "covered",
+              "evidence_segment_ids": [
+                "main-0001"
+              ]
+            },
+            {
+              "point_name": "飞行装具检查",
+              "point_description": "确认飞行装具符合要求。",
+              "status": "uncovered",
+              "evidence_segment_ids": []
+            }
+          ],
+          "missing_points": [
+            "飞行装具检查"
+          ],
+          "evidence": [
+            {
+              "phase": "main",
+              "segment_id": "main-0001",
+              "seq": 1,
+              "quote": "大家确认仪容仪表检查已完成。",
+              "audio_start_ms": 0,
+              "audio_end_ms": 4200
+            }
+          ]
+        }
+      ],
+      "omitted_rule_ids": []
+    },
+    "minutes": {
+      "title": "DEMO03 航前协作会议纪要",
+      "generated_at": "2026-11-24T09:21:24Z",
+      "meeting_info": {
+        "flight_no": "DEMO03",
+        "flight_date": "2026-11-24",
+        "departure": "北京首都",
+        "arrival": "上海浦东",
+        "aircraft_type": "B737-800",
+        "crew_leader_name": "示例乘务长",
+        "crew_leader_employee_no": "DEMO-001",
+        "department": "乘务一部",
+        "supplement_used": false
+      },
+      "sections": [
+        {
+          "sop_stage": "协作确认",
+          "topics": [
+            {
+              "rule_id": "sop-base-01",
+              "topic": "职业形象与飞行装具检查",
+              "blocks": [
+                {
+                  "kind": "paragraph",
+                  "text": "乘务组确认仪容仪表检查已完成。",
+                  "evidence": [
+                    {
+                      "phase": "main",
+                      "segment_id": "main-0001",
+                      "seq": 1,
+                      "quote": "大家确认仪容仪表检查已完成。",
+                      "audio_start_ms": 0,
+                      "audio_end_ms": 4200
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "supplement_sections": []
+    }
+  }
+}
+```
+
+
+## 迁移、重放和错误处理
+
+- **移除旧 `POST /api/v1/sop/meetings/{meeting_id}/main/end`（Apifox 540860898）。** 它原有的“尾段齐备、封口、创建末检任务”全部转给主会最终批。新版不保留第二种封口命令；不要一边发最终批一边再调用旧接口。新后端不能对未升级的 Demo 使用这套流程。
+- 先在独立环境验证双方版本、接收 URL、凭证和证书，再启用回调；按会议固定协议版本，已有旧会话按旧协议走完。验证主会全覆盖、主会漏项跳过、主会漏项补录三条完整路径，以及末批重发和失败投递。现有按 `/main/end` 和常态 GET 轮询编排的 Apifox 场景只适用于旧版本。
+- 受理回执未知：只重放同一请求。`401` 检查方向及凭证；`404` 检查 ID；`409` 根据缺序游标或阶段冲突恢复；`413` 未接受的大批拆小重发；`422` 修复非法字段或空阶段。失败的模型任务和已生成但尚未送达的通知是两类不同的故障，见[可靠投递](push-draft.md)。
+- 联调验收见[验收清单](acceptance.md)。历史部署命令见 [V0.7 Demo 运维说明](demo-runbook.md)；这些命令不是 V0.8 已部署的证明。
