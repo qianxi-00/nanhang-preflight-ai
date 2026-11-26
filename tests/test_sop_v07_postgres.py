@@ -51,6 +51,7 @@ def postgres_store():
         settings = _TestSettings(
             _env_file=None, database_url=isolated_dsn.get_secret_value(),
             service_token='integration-token', model_name='postgres-recovery-replay', model_api_key='',
+            sop_protocol='0.7.0',
             main_review_min_segments=2, v07_lease_seconds=5, v07_max_recoveries=1,
         )
         with psycopg.connect(admin_dsn.get_secret_value(), autocommit=True, connect_timeout=5) as conn:
