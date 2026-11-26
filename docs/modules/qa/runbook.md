@@ -8,7 +8,7 @@ V0.7 FastAPI 同时承载 SOP、协作纪要和在线问答。问答按需启用
 
 | 配置来源 | 字段及用途 |
 |---|---|
-| `qa-api.env` | `QA_SERVICE_TOKEN` 用于后端调用算法问答接口。`QA_PROVIDER_TOKEN` 是独立的业务接口凭证，用于识别误传的凭证。`QA_FILE_ORIGIN` 指定 HTTPS 原件服务的源地址，不带路径。按需配置 `QA_DATABASE_URL` 和 `QA_TURN_TIMEOUT_SECONDS` |
+| `qa-api.env` | `QA_SERVICE_TOKEN` 用于后端调用算法问答接口。`QA_PROVIDER_TOKEN` 是独立的业务接口凭证，用于识别误传的凭证。`QA_FILE_ORIGIN` 指定 HTTPS 原件服务的源地址，不带路径。按需配置 `QA_TURN_TIMEOUT_SECONDS` |
 | `qa-worker.env` | `QA_PROVIDER_BASE_URL` 指向业务提供 FAQ 快照和接收状态通知的 HTTPS 源地址。填写 `QA_PROVIDER_TOKEN`、`QA_FILE_ORIGIN` 和按需使用的 `QA_FILE_TOKEN`，其中 `QA_PROVIDER_TOKEN` 和 `QA_FILE_ORIGIN` 与 API 侧配置一致 |
 | `qa-worker.env` | `QA_DOCREADER_ADDRESS` 使用 QA Worker 能访问的私网 gRPC `host:port`，`QA_DOCREADER_ENGINE` 选择已验证的解析引擎。PDF 解析器须返回物理页码，出入站服务由部署配置限制 |
 | `qa-worker.env` | 可选的 `QA_EMBEDDING_BASE_URL`、`QA_EMBEDDING_NAME` 和 `QA_EMBEDDING_API_KEY` 应配套填写，使用获准的 Embedding 服务。替换模型后重新索引文档版本 |
@@ -16,7 +16,7 @@ V0.7 FastAPI 同时承载 SOP、协作纪要和在线问答。问答按需启用
 
 问答、SOP、业务提供方使用各自的 Bearer。预览引用沿用提交时保存的版本地址，应在引用保留期内可用。原件下载服务与业务回调服务分别鉴权。模型回答只接收必要的上下文、候选原文和分块 ID，引用地址与原件定位由算法组装。服务侧内网 CA 如有需要，可放入运行目录的 `qa-ca` 子目录，通过 `QA_PROVIDER_CA_FILE` 指定容器内 `/run/qa-ca` 下的文件。
 
-已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 在启动时建表，`qa-worker` 启动 FAQ、入库、问答和回调循环。DocReader 是已配置的外部服务。[Compose 配置](../../../compose.qa.yaml)
+已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 在启动时建表，`qa-worker` 启动 FAQ、入库、问答和回调循环。DocReader 由部署环境提供。启用 PDF 入库前，用合成 PDF 验证 gRPC 返回物理页码。服务器现有 `WeKnora-docreader` 用合成 Word 验证通过，合成 PDF 缺少物理页码。[Compose 配置](../../../compose.qa.yaml)
 
 ```bash
 compose=(docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml -f compose.pgvector.yaml -f compose.qa.yaml)
