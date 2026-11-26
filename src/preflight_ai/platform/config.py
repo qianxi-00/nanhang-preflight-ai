@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     supplement_pause_seconds: float = Field(2, gt=0)
     supplement_window_seconds: float = Field(10, gt=0)
 
+    sop_protocol: Literal['0.7.0', '0.8.0'] = '0.7.0'
+    sop_result_url: str = ''
+    sop_result_token: SecretStr = SecretStr('')
+    sop_result_ca_file: str = ''
     main_review_min_segments: int = Field(20, ge=1)
     main_review_max_wait_seconds: float = Field(180, gt=0)
     supplement_review_min_segments: int = Field(5, ge=1)

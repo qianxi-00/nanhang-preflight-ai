@@ -88,23 +88,48 @@ class MainEnd(Payload):
     last_seq: int = Field(ge=0)
 
 
-class MeetingInfo(Payload):
+class StartMeetingInfo(Payload):
     flight_no: NonBlank
     flight_date: Annotated[str, StringConstraints(pattern=r'^\d{4}-\d{2}-\d{2}$')]
-    supplement_used: bool
     departure: str | None = None
     arrival: str | None = None
     aircraft_type: str | None = None
     crew_leader_name: str | None = None
     crew_leader_employee_no: str | None = None
     department: str | None = None
-    duration_seconds: int | None = Field(default=None, ge=0)
 
     @model_validator(mode='after')
     def validate_info(self):
         date.fromisoformat(self.flight_date)
         if any(getattr(self, name) is None for name in self.model_fields_set):
             raise ValueError('meeting metadata fields cannot be null')
+        return self
+
+
+class MeetingInfo(StartMeetingInfo):
+    supplement_used: bool
+    duration_seconds: int | None = Field(default=None, ge=0)
+
+
+class PhaseMeetingStart(MeetingStart):
+    meeting_info: StartMeetingInfo
+
+
+class PhaseBatch(TranscriptBatch):
+    @model_validator(mode='after')
+    def final_only_for_supplement(self):
+        if not self.is_final and not self.segments:
+            raise ValueError('ordinary batches must contain segments')
+        return self
+
+
+class SkipSupplement(Payload):
+    supplement_used: bool
+
+    @model_validator(mode='after')
+    def skips_supplement(self):
+        if self.supplement_used:
+            raise ValueError('manual generation requires explicit skip')
         return self
 
 

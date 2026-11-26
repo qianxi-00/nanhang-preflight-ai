@@ -7,7 +7,9 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.datastructures import Headers
 
-from preflight_ai.contracts.sop_v07 import GenerateMinutes, MainEnd, MeetingStart, TranscriptBatch
+from preflight_ai.contracts.sop_v07 import (
+    GenerateMinutes, MainEnd, MeetingStart, PhaseBatch, PhaseMeetingStart, SkipSupplement, TranscriptBatch,
+)
 from preflight_ai.modules.sop_review.v07_service import MAIN_FINAL, MESSAGES, MINUTES, Problem, SopService
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.sop_v07_store import Store
@@ -72,13 +74,13 @@ class Ingress:
         await self.app(scope, receive, send)
 
 
-def create_app(settings=None, *, store=None, qa=None):
+def create_app(settings=None, *, store=None, qa=None, protocol=None):
     settings = settings or Settings()
     store = store or Store(settings.database_url)
     if not store.postgres:
         store.setup()
-    service = SopService(store, settings)
-    app = FastAPI(title='航前协作算法 V0.7', openapi_url=None)
+    service = SopService(store, settings, protocol=protocol)
+    app = FastAPI(title=f'航前协作算法 {protocol or settings.sop_protocol}', openapi_url=None)
     app.state.settings = settings
     app.state.service = service
     app.add_middleware(Ingress, settings=settings)
@@ -114,26 +116,35 @@ def create_app(settings=None, *, store=None, qa=None):
             problem = Problem(422, code, meeting_id)
         return problem_response(request.state.request_id, problem)
 
+    Start = PhaseMeetingStart if service.phase_seal else MeetingStart
+    Batch = PhaseBatch if service.phase_seal else TranscriptBatch
+
     @router.post('/meetings/start', status_code=201)
-    def start(payload: MeetingStart, response: Response):
+    def start(payload: Start, response: Response):
         response.status_code, result = service.start(payload)
         return result
 
     @router.post('/transcripts')
-    def transcripts(payload: TranscriptBatch):
+    def transcripts(payload: Batch):
         return service.ingest(payload)
 
-    @router.post('/meetings/{meeting_id}/main/end', status_code=202)
-    def main_end(meeting_id: str, payload: MainEnd, response: Response):
-        response.status_code, result = service.trigger(meeting_id, MAIN_FINAL, payload.model_dump())
-        return result
+    if service.phase_seal:
+        @router.post('/meetings/{meeting_id}/minutes/generate', status_code=202)
+        def skip_supplement(meeting_id: str, payload: SkipSupplement, response: Response):
+            response.status_code, result = service.skip_supplement(meeting_id)
+            return result
+    else:
+        @router.post('/meetings/{meeting_id}/main/end', status_code=202)
+        def main_end(meeting_id: str, payload: MainEnd, response: Response):
+            response.status_code, result = service.trigger(meeting_id, MAIN_FINAL, payload.model_dump())
+            return result
 
-    @router.post('/meetings/{meeting_id}/minutes/generate', status_code=202)
-    def minutes(meeting_id: str, payload: GenerateMinutes, response: Response):
-        response.status_code, result = service.trigger(
-            meeting_id, MINUTES, payload.meeting_info.model_dump(mode='json', exclude_unset=True),
-        )
-        return result
+        @router.post('/meetings/{meeting_id}/minutes/generate', status_code=202)
+        def minutes(meeting_id: str, payload: GenerateMinutes, response: Response):
+            response.status_code, result = service.trigger(
+                meeting_id, MINUTES, payload.meeting_info.model_dump(mode='json', exclude_unset=True),
+            )
+            return result
 
     @router.get('/tasks/{task_id}')
     def task(task_id: str):

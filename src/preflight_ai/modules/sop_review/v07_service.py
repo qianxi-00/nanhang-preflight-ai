@@ -5,7 +5,7 @@ from uuid import uuid4
 from sqlalchemy import insert, select
 from sqlalchemy.exc import IntegrityError
 
-from preflight_ai.platform.sop_v07_store import batches, meetings, segments, tasks, utc_time
+from preflight_ai.platform.sop_v07_store import batches, meetings, outbox, segments, tasks, utc_time
 
 
 MAIN_LIVE = 'main_live_review'
@@ -84,9 +84,10 @@ def accepted(task):
 
 
 class SopService:
-    def __init__(self, store, settings):
+    def __init__(self, store, settings, *, protocol=None):
         self.store = store
         self.settings = settings
+        self.phase_seal = (protocol or settings.sop_protocol) == '0.8.0'
 
     def _meeting(self, conn, meeting_id):
         row = self.store.meeting(conn, meeting_id)
@@ -97,17 +98,20 @@ class SopService:
     def start(self, request):
         meeting_id = request.meeting_id
         rules = [rule.model_dump(mode='json') for rule in request.rules]
+        state = initial_state()
+        if self.phase_seal:
+            state.update(protocol='0.8.0', meeting_info=request.meeting_info.model_dump(exclude_unset=True))
         snapshot = 'snap-' + uuid4().hex
         try:
             with self.store.transaction() as conn:
-                conn.execute(insert(meetings).values(id=meeting_id, snapshot_id=snapshot, rules=rules, state=initial_state()))
+                conn.execute(insert(meetings).values(id=meeting_id, snapshot_id=snapshot, rules=rules, state=state))
             status = 201
         except IntegrityError:
             with self.store.engine.connect() as conn:
                 previous = conn.execute(select(meetings).where(meetings.c.id == meeting_id)).mappings().one_or_none()
             if previous is None:
                 raise
-            if previous['rules'] != rules:
+            if previous['rules'] != rules or previous['state'].get('meeting_info') != state.get('meeting_info'):
                 raise Problem(409, 'SNAPSHOT_CONFLICT', meeting_id) from None
             snapshot, status = previous['snapshot_id'], 200
         return status, {'meeting_id': meeting_id, 'snapshot_id': snapshot, 'state': 'main_ready', 'ready': True,
@@ -176,7 +180,8 @@ class SopService:
                 raise Problem(409, 'SEGMENT_OVERLAP', meeting_id, expected)
             through = cursor['received'] + len(bodies)
             if not through:
-                raise Problem(422, 'EMPTY_SUPPLEMENT_TRANSCRIPT', meeting_id)
+                code = 'EMPTY_MAIN_TRANSCRIPT' if phase == 'main' else 'EMPTY_SUPPLEMENT_TRANSCRIPT'
+                raise Problem(422, code, meeting_id)
             now = self.store.now(conn)
             if bodies:
                 conn.execute(insert(segments), [{
@@ -189,8 +194,12 @@ class SopService:
                 cursor['sealed'] = through
                 for task in active_tasks(conn, meeting_id):
                     if task['phase'] == phase and task['status'] == 'queued':
-                        self.store.save_task(conn, task['id'], ready_at=now)
-                task_id = new_task(conn, meeting_id, state, now, SUPPLEMENT, phase, through, final=True)['id']
+                        if phase == 'main':
+                            self.store.save_task(conn, task['id'], status='absorbed', ended_at=now)
+                        else:
+                            self.store.save_task(conn, task['id'], ready_at=now)
+                kind = MAIN_FINAL if phase == 'main' else SUPPLEMENT
+                task_id = new_task(conn, meeting_id, state, now, kind, phase, through, final=True)['id']
             else:
                 scheduled = self.schedule_live(conn, meeting_id, state, phase, now, received_new=True)
                 if phase == 'supplement':
@@ -201,6 +210,8 @@ class SopService:
                 'accepted_at': utc_time(now), 'review_task_id': task_id,
                 'review_state': 'queued' if task_id else 'not_scheduled',
             }
+            if self.phase_seal:
+                receipt['is_final'] = request.is_final
             conn.execute(insert(batches).values(meeting_id=meeting_id, phase=phase, batch_id=request.batch_id,
                                                 digest=signature, receipt=receipt))
             self.store.save_state(conn, meeting_id, state)
@@ -247,11 +258,46 @@ class SopService:
             self.store.save_state(conn, meeting_id, state)
         return accepted(task)
 
+    def create_minutes(self, conn, meeting_id, state, now, *, automatic):
+        supplement = state['supplement']['sealed'] or 0
+        task = new_task(conn, meeting_id, state, now, MINUTES, 'final', supplement or state['main']['sealed'], final=True)
+        state['operations'][MINUTES] = {
+            'task_id': task['id'], 'params': {**state['meeting_info'], 'supplement_used': bool(supplement)},
+            'automatic': automatic,
+        }
+        return task
+
+    def skip_supplement(self, meeting_id):
+        with self.store.transaction() as conn:
+            state = self._meeting(conn, meeting_id)['state']
+            prior = state['operations'].get(MINUTES)
+            if prior and not prior['automatic']:
+                task = self.store.task(conn, prior['task_id'])
+                return (202 if task['status'] in ACTIVE else 200), self.public_task(conn, task)
+            if not state['main_baseline']:
+                raise Problem(409, 'MAIN_RESULT_NOT_READY', meeting_id)
+            if prior or state['supplement']['received']:
+                raise Problem(409, 'OPERATION_INPUT_CONFLICT', meeting_id)
+            task = self.create_minutes(conn, meeting_id, state, self.store.now(conn), automatic=False)
+            self.store.save_state(conn, meeting_id, state)
+            return 202, common_status(task)
+
     def status(self, task_id):
         with self.store.engine.connect() as conn:
             task = self.store.task(conn, task_id)
-        if not task or task['kind'] == MAIN_LIVE:
-            raise Problem(404, 'TASK_NOT_FOUND')
+            if not task or task['kind'] == MAIN_LIVE:
+                raise Problem(404, 'TASK_NOT_FOUND')
+            return self.public_task(conn, task)
+
+    def public_task(self, conn, task):
+        if self.phase_seal and task['status'] not in ACTIVE:
+            event = conn.scalar(select(outbox.c.body).where(outbox.c.task_id == task['id']))
+            if event is not None:
+                return event['task']
+        return self.serialize_task(task)
+
+    @staticmethod
+    def serialize_task(task):
         body = common_status(task)
         if task['status'] not in ACTIVE:
             body['processing_duration_ms'] = max(0, int((task['ended_at'] - task['started_at']) * 1000))

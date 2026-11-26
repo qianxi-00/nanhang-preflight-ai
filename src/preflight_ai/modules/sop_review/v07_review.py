@@ -205,7 +205,7 @@ def _empty(explanation='锁定范围内未找到充分证据。') -> dict:
     return {'status': 'uncovered', 'explanation': explanation, 'evidence': []}
 
 
-def _read_baseline(result: dict, rules: list[dict], index: dict, *, scope: str, through_seq: int) -> dict:
+def _read_baseline(result: dict, rules: list[dict], index: dict, *, scope: str, through_seq: int, verified_main=None, phase_seal=False) -> dict:
     def require(condition):
         if not condition:
             raise ValueError
@@ -225,9 +225,12 @@ def _read_baseline(result: dict, rules: list[dict], index: dict, *, scope: str, 
                 address = _address(quote)
                 require(scope != 'main' or address[0] == 'main')
                 require(not ((scope == 'main' or address[0] == 'supplement') and address[2] > through_seq))
-                checked = _evidence(index.get(address), *address, quote['quote'])
+                if verified_main is not None and address[0] == 'main':
+                    require(quote in verified_main.get(address, []))
+                else:
+                    require(_evidence(index.get(address), *address, quote['quote']) == quote)
                 _audio(quote)
-                require(checked == quote and quote not in by_id[quote['segment_id']])
+                require(quote not in by_id[quote['segment_id']])
                 by_id[quote['segment_id']].append(quote)
             missing = []
             main_only = []
@@ -259,8 +262,11 @@ def _read_baseline(result: dict, rules: list[dict], index: dict, *, scope: str, 
         covered_count = len(rules) - len(omitted)
         require(result['omitted_rule_ids'] == omitted and type(result['covered_rule_count']) is int
                 and result['covered_rule_count'] == covered_count and type(result['total_rule_count']) is int
-                and result['total_rule_count'] == len(rules) and type(result['coverage_rate']) in (int, float)
-                and result['coverage_rate'] == covered_count / len(rules))
+                and result['total_rule_count'] == len(rules))
+        if phase_seal and not result['phase_final']:
+            require('coverage_rate' not in result)
+        else:
+            require(type(result['coverage_rate']) in (int, float) and result['coverage_rate'] == covered_count / len(rules))
         return findings
     except (AttributeError, KeyError, TypeError, ValueError):
         raise _invalid_input('Invalid previously published coverage baseline') from None
@@ -410,7 +416,7 @@ def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, ret
 
 
 def _assemble(rules: list[dict], findings: dict, *, phase: str, through_seq: int, phase_final: bool,
-              preserved_explanations: dict[str, str]) -> dict:
+              preserved_explanations: dict[str, str], include_rate=True) -> dict:
     rows = []
     for rule in rules:
         evidence = []
@@ -444,7 +450,7 @@ def _assemble(rules: list[dict], findings: dict, *, phase: str, through_seq: int
     covered_count = len(rows) - len(omitted)
     return dict(phase_scope='main_and_supplement' if phase == 'supplement' else phase,
                 through_seq=through_seq, phase_final=phase_final, covered_rule_count=covered_count,
-                total_rule_count=len(rows), coverage_rate=covered_count / len(rows), rules=rows,
+                total_rule_count=len(rows), **({'coverage_rate': covered_count / len(rows)} if include_rate else {}), rules=rows,
                 omitted_rule_ids=omitted)
 
 
@@ -659,7 +665,8 @@ def _missing_artifact():
 
 def review(*, runtime, rules: list[dict], segments: list[dict],
            phase: Literal['main', 'supplement', 'final'], through_seq: int, reviewed_seq: int = 0,
-           previous: dict | None = None, main_baseline: dict | None = None, phase_final: bool = True) -> dict:
+           previous: dict | None = None, main_baseline: dict | None = None, phase_final: bool = True,
+           phase_seal: bool = False) -> dict:
     """Review immutable inputs and assemble one validated public coverage result."""
     rules = _snapshot(rules)
     index, last = _locked_segments(segments)
@@ -675,20 +682,34 @@ def review(*, runtime, rules: list[dict], segments: list[dict],
     target = ('supplement' if last['supplement'] else 'main') if phase == 'final' else phase
     if last[target] != through_seq or phase == 'main' and last['supplement']:
         raise _invalid_input('Locked transcript does not match target cursor')
+    verified_main = None
+    if phase_seal and phase == 'supplement':
+        if last['main'] or not main_baseline:
+            raise _invalid_input('Supplement requires its own transcript and a verified main result')
+        verified_main = defaultdict(list)
+        for rule in main_baseline['rules']:
+            for ref in rule['evidence']:
+                verified_main[_address(ref)].append(ref)
     if previous is not None:
-        baseline = _read_baseline(previous, rules, index, scope=scope, through_seq=reviewed_seq)
+        baseline = _read_baseline(previous, rules, index, scope=scope, through_seq=reviewed_seq,
+                                  verified_main=verified_main, phase_seal=phase_seal)
     else:
         baseline = {}
     eligible = {rule['id'] for rule in rules}
     if phase == 'supplement':
         if not main_baseline or main_baseline.get('phase_final') is not True:
             raise _invalid_input('Supplement requires a complete main baseline')
-        original = _read_baseline(main_baseline, rules, index, scope='main', through_seq=last['main'])
+        main_seq = main_baseline['through_seq'] if verified_main is not None else last['main']
+        original = _read_baseline(main_baseline, rules, index, scope='main', through_seq=main_seq,
+                                  verified_main=verified_main, phase_seal=phase_seal)
         eligible = set(main_baseline['omitted_rule_ids'])
         if previous is None:
             baseline = original
     if previous is not None and reviewed_seq == through_seq:
-        return {**previous, 'phase_final': phase_final}
+        result = {**previous, 'phase_final': phase_final}
+        if phase_seal and phase_final:
+            result['coverage_rate'] = result['covered_rule_count'] / result['total_rule_count']
+        return result
     baseline_result = previous if previous is not None else main_baseline if phase == 'supplement' else None
 
     candidates = []
@@ -705,7 +726,7 @@ def review(*, runtime, rules: list[dict], segments: list[dict],
     groups = {f'sop-review:{seed}:group:{i}': (group, windows) for i, (group, windows) in enumerate(
         _scan_plan(runtime, phase, marked, candidates) if marked else [])}
     corrections = {f'sop-review:{seed}:point:{i}': work for i, work in enumerate(
-        _counter_work(rules, baseline, marked))}
+        [] if phase_seal else _counter_work(rules, baseline, marked))}
     plan_keys = [*groups, *corrections]
 
     def dispatch(state: _GraphState):
@@ -762,7 +783,7 @@ def review(*, runtime, rules: list[dict], segments: list[dict],
                 for rule in group:
                     preserved.pop(rule['id'], None)
         result = _assemble(rules, findings, phase=phase, through_seq=through_seq,
-                           phase_final=phase_final, preserved_explanations=preserved)
+                           phase_final=phase_final, preserved_explanations=preserved, include_rate=phase_final or not phase_seal)
         ref = f'sop-review:{seed}:result'
         if runtime.memo(ref, lambda: result) != result:
             raise _invalid_output('Inconsistent cached SOP review result')

@@ -79,7 +79,7 @@ class Worker:
         coverage = review(
             runtime=runtime, rules=rules, segments=sources, phase=claim['phase'], through_seq=claim['target'],
             reviewed_seq=plan['reviewed_seq'], previous=previous, main_baseline=main,
-            phase_final=bool(claim['phase_final']),
+            phase_final=bool(claim['phase_final']), phase_seal=plan.get('protocol') == '0.8.0',
         )
         if claim['kind'] != MINUTES:
             return coverage

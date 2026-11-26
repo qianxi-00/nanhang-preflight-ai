@@ -62,6 +62,19 @@ attempts = Table(
 )
 
 
+outbox = Table(
+    'sop_v08_outbox', metadata,
+    Column('id', String(64), primary_key=True),
+    Column('meeting_id', ForeignKey(meetings.c.id), nullable=False),
+    Column('task_id', ForeignKey(tasks.c.id), nullable=False, unique=True),
+    Column('event_seq', Integer, nullable=False), Column('body', JSON, nullable=False),
+    Column('status', String(16), nullable=False), Column('ready_at', Float, nullable=False),
+    Column('lease', String(64)), Column('attempt_count', Integer, nullable=False, default=0),
+    Column('last_error', String(64)), UniqueConstraint('meeting_id', 'event_seq'),
+)
+Index('ix_sop_v08_outbox_ready', outbox.c.status, outbox.c.ready_at)
+
+
 class Store:
     def __init__(self, url, *, clock=None):
         self.engine = create_engine(url, pool_pre_ping=True, hide_parameters=True)
