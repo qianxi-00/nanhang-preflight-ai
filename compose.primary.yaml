@@ -1,0 +1,23 @@
+# Apply last, after the V0.7, pgvector and QA overlays in the existing Compose project.
+services:
+  api:
+    image: ${SOP_PRIMARY_IMAGE:?use the tested deployment image}
+    environment:
+      SOP_PROTOCOL: 0.8.0
+      QA_ENABLED: 'true'
+    command: [uvicorn, 'preflight_ai.app.sop_primary:create_app', --factory, --host, 0.0.0.0, --port, '8443', --no-access-log, --ssl-keyfile, /run/tls/server.key, --ssl-certfile, /run/tls/server.crt]
+  worker:
+    image: ${SOP_PRIMARY_IMAGE:?use the tested deployment image}
+    environment:
+      SOP_PROTOCOL: 0.8.0
+  sender:
+    image: ${SOP_PRIMARY_IMAGE:?use the tested deployment image}
+    restart: unless-stopped
+    env_file:
+      - path: ${SOP_V07_RUNTIME_DIR:?}/database.env
+        format: raw
+      - path: ${SOP_PRIMARY_SENDER_ENV:?set the fixed HTTPS receiver and separate credential}
+        format: raw
+    volumes:
+      - '${SOP_V07_RUNTIME_DIR}/tls/ca.crt:/run/ca.crt:ro'
+    command: [python, -m, preflight_ai.app.v08_sender]

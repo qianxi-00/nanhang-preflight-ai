@@ -27,8 +27,9 @@ def problem_response(request_id, problem):
 
 
 class Ingress:
-    def __init__(self, app, settings):
+    def __init__(self, app, settings, legacy=None):
         self.app = app
+        self.legacy = legacy
         self.token = settings.service_token.get_secret_value().encode()
         self.max_bytes = settings.v07_request_max_bytes
 
@@ -71,10 +72,14 @@ class Ingress:
                 delivered = True
                 return {'type': 'http.request', 'body': bytes(body), 'more_body': False}
 
+            if self.legacy and self.legacy.matches(scope['path'], body):
+                await self.legacy.app(scope, receive, send)
+                return
+
         await self.app(scope, receive, send)
 
 
-def create_app(settings=None, *, store=None, qa=None, protocol=None):
+def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None):
     settings = settings or Settings()
     store = store or Store(settings.database_url)
     if not store.postgres:
@@ -83,7 +88,7 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None):
     app = FastAPI(title=f'航前协作算法 {protocol or settings.sop_protocol}', openapi_url=None)
     app.state.settings = settings
     app.state.service = service
-    app.add_middleware(Ingress, settings=settings)
+    app.add_middleware(Ingress, settings=settings, legacy=legacy)
     router = APIRouter(prefix=PREFIX)
 
     @app.get('/healthz', include_in_schema=False)

@@ -4,6 +4,7 @@
 
 - **联调版本请勿混用。** 当前部署的 V0.7 仍通过独立的 `main/end` 封口、显式请求生成纪要并轮询任务。复现该服务时，从部署提交读取同版本 IDL（`git show 664ca25:docs/modules/sop_review/openapi.json`）。当前工作区的 [0.8.0 OpenAPI](openapi.json)、[接口说明](api.md)和[后端结果接收接口](backend-result-receiver.md)对应独立的 V0.8 测试实例，联调入口见文末。
 - HTTPS 客户端使用本测试环境的 CA 校验证书链和地址。公有 CA 证书副本位于服务器 `/data/caoke/.nanhang-sop-v07/tls/ca.crt`。服务端接收 `Authorization: Bearer ...`。联调凭证由部署维护者通过现有安全渠道交接。
+- 后端联调期间，更新代码、重建镜像或重启容器时，继续使用 `/data/caoke/.nanhang-sop-v07/api.env` 中现有的 `SERVICE_TOKEN`。令牌轮换由维护者另行安排。
 - `GET /healthz` 返回 `{"status":"ok"}` 表示 HTTPS API 和数据库可用。Worker 启动日志中的 `structured_model method=...` 表示已通过模型能力探测。端到端处理状态以实际任务查询为准。
 
 ## 服务端运维
