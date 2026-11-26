@@ -1,84 +1,41 @@
-# V0.7 Demo 联调与运维
+# 18117 后端联调与运维
 
-测试服务地址为 `https://192.168.16.69:18117`。服务端 Git 工作副本位于 `/data/caoke/nanhang-preflight-ai`，部署分支为 `agent/sop-v07-demo`。Docker Compose 项目 `nanhang-sop-v07` 运行 V0.7 API、SOP Worker 和共享 PostgreSQL。问答环境见[问答运行说明](../qa/runbook.md)。首次启动由 `migrate` 建立业务运行表和 LangGraph 检查点表。模型能力探测通过后，Worker 开始领取任务。
+## 对接地址与协议
 
-- **联调版本请勿混用。** 当前部署的 V0.7 仍通过独立的 `main/end` 封口、显式请求生成纪要并轮询任务。复现该服务时，从部署提交读取同版本 IDL（`git show 664ca25:docs/modules/sop_review/openapi.json`）。当前工作区的 [0.8.0 OpenAPI](openapi.json)、[接口说明](api.md)和[后端结果接收接口](backend-result-receiver.md)对应独立的 V0.8 测试实例，联调入口见文末。
-- HTTPS 客户端使用本测试环境的 CA 校验证书链和地址。公有 CA 证书副本位于服务器 `/data/caoke/.nanhang-sop-v07/tls/ca.crt`。服务端接收 `Authorization: Bearer ...`。联调凭证由部署维护者通过现有安全渠道交接。
+后端使用 `https://192.168.16.69:18117`。新会议走 V0.8，普通批收稿，最后一批 `is_final=true` 封口；主会全覆盖或补录末检成功后自动生成纪要，主会存在遗漏且用户选择跳过补录时才人工触发。业务后端接收结果回调，按 `event_id` 持久去重。`GET /api/v1/sop/tasks/{task_id}` 用于结果核对。[接口说明](api.md) · [OpenAPI](openapi.json) · [后端接收接口](backend-result-receiver.md)
+
 - 后端联调期间，更新代码、重建镜像或重启容器时，继续使用 `/data/caoke/.nanhang-sop-v07/api.env` 中现有的 `SERVICE_TOKEN`。令牌轮换由维护者另行安排。
-- `GET /healthz` 返回 `{"status":"ok"}` 表示 HTTPS API 和数据库可用。Worker 启动日志中的 `structured_model method=...` 表示已通过模型能力探测。端到端处理状态以实际任务查询为准。
+- HTTPS 使用原有测试 CA（服务器 `/data/caoke/.nanhang-sop-v07/tls/ca.crt`）。上行 SOP、上行问答、下行结果接收器分别使用各自的 Bearer。当前下行固定地址为 `https://192.168.16.69:18129/api/v1/sop-provider/task-results`，接收方是持久化模拟件。对接业务接收服务时，在受限发送器配置中替换地址、出站令牌与必要的 CA，再重新创建 sender，并以受理后持久化返回的 `204` 核验。
+- 切换前已创建的 V0.7 会议仍按原协议完成，任务 ID 继续查询。新会议的 `main/end` 返回 `404`。历史协议可用 `git show 664ca25:docs/modules/sop_review/openapi.json` 查阅。
+- 18117 同时挂载问答。`GET /healthz` 验证 API 和数据库连接。问答可用性还取决于业务快照、索引、解析器和问答 Worker。[问答运行说明](../qa/runbook.md) · [此次联调逐项实测](../../ai-work/tasks/18117-cutover-review.md)
 
-## 服务端运维
+## 服务器维护
 
-在 `192.168.16.69` 上执行。运行目录持有独立服务凭证、数据库配置、模型配置和 TLS 文件。Compose 发布的端口只有 `192.168.16.69:18117`。
+服务器工作副本为 `/data/caoke/nanhang-preflight-ai`。Compose 项目名沿用 `nanhang-sop-v07`，同库保存历史任务、原转写、问答数据和 V0.8 结果投递记录。主入口切换使用 `agent/sop-primary-18117`。以下命令采用切换时记录的镜像和受限环境文件。
 
 ```bash
 cd /data/caoke/nanhang-preflight-ai
 runtime=/data/caoke/.nanhang-sop-v07
+. "$runtime/primary-overlay.env"
+compose=(docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml -f compose.pgvector.yaml -f compose.qa.yaml -f compose.primary.yaml)
 git status --short --branch
-git pull --ff-only
-compose=(docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml -f compose.pgvector.yaml -f compose.qa.yaml)
-"${compose[@]}" up -d --build --wait api worker
+"${compose[@]}" config --quiet
 "${compose[@]}" ps -a
-"${compose[@]}" logs --tail=20 worker
 curl --noproxy '*' --cacert "$runtime/tls/ca.crt" --fail https://192.168.16.69:18117/healthz
 ```
 
-共享 PostgreSQL 保存 SOP 快照、转写、审查、纪要、问答版本和轮次。默认使用数据卷 `nanhang-sop-v07_pgvector_data`。旧数据卷 `nanhang-sop-v07_data` 保留作为切换前还原点。操作该服务时同时传入上述 Compose 配置。
+需要按现有镜像重新创建服务时，先检查在途会议及待投递事件，再执行 `"${compose[@]}" up -d --no-deps --no-build --force-recreate api worker sender`。API 使用 `preflight_ai.app.sop_primary:create_app`；默认的 V0.7 API 入口仅适用于旧实例。更新镜像时先核对 Git 提交、构建并验证对应标签，再更新 `primary-overlay.env` 的镜像引用。数据库持久卷是 `nanhang-sop-v07_pgvector_data`。
 
-测试环境的 Worker 直接访问 `https://api.deepseek.com/v1`。DeepSeek-V4.1-Flash 使用 API 模型标识 `deepseek-flash`。在服务器运行目录的 `model.env` 中设置 `MODEL_BASE_URL`、`MODEL_NAME` 和 `MODEL_API_KEY`，以及 `V07_MODEL_STRUCTURE=json_mode`、`V07_MODEL_THINKING=disabled`。默认每次请求的输入预算为 500,000，输出上限为 64,000，可用 `V07_MODEL_CONTEXT_TOKENS` 与 `V07_MODEL_OUTPUT_TOKENS` 配置。输入按原文、提示词和响应结构的 UTF-8 字节做保守估算。每个任务默认通过截止时间和最大调用次数限制执行，统计输入估算与输出额度的累计预留。需要额外限制累计预留时，单独设置 `V07_MODEL_MAX_TOKENS`。更新模型配置后重新创建 Worker，并用合成请求复查模型。
+回退时先停止创建新会议，并结清 V0.8 在途任务和未确认事件，或另行保留同库的 V0.8 处理路径。旧程序无法承担新会议的封口与主动投递。回退基线为 `664ca25`，切换前镜像标签为 `nanhang-sop-v07:before-18117-v08`。保留原数据库和 outbox。切换时保存的备份及验证方式见[切换记录](../../ai-work/tasks/18117-cutover-review.md)。
 
-```bash
-"${compose[@]}" up -d --force-recreate worker
-"${compose[@]}" exec -T worker \
-  python -m preflight_ai.app.v07_worker --probe-model
-```
+## 模型与复验
 
-Windows 集成工作区连接本机 `nanhang-qa-pgvector` 容器上 `127.0.0.1:15432` 的 `nanhang_preflight_dev` 库。SOP、纪要和问答共用 `DATABASE_URL`。通过本地环境设置 `DATABASE_URL`、`SERVICE_TOKEN` 和现有模型设置，再运行下列命令。API 仅监听回环地址。Worker 在另一个终端运行。
+服务器 SOP Worker 使用 DeepSeek 官方 `deepseek-flash`，通过 `https://api.deepseek.com/v1` 调用。每次调用输入预算 500,000、输出上限 64,000，另有单任务截止时间与调用次数限制。受限模型环境位于 `/data/caoke/.nanhang-sop-v07/model.env`。可以用 `"${compose[@]}" exec -T worker python -m preflight_ai.app.v07_worker --probe-model` 检查结构化响应能力。
 
-```bash
-uv sync --locked
-uv run --locked python -m preflight_ai.app.v07_worker --init-db
-uv run --locked uvicorn preflight_ai.app.v07_api:create_app --factory --host 127.0.0.1 --port 18118 --no-access-log
-uv run --locked python -m preflight_ai.app.v07_worker
-```
+用带 TLS 和地址校验的客户端逐项验证入会、分句收稿与重放、人工跳过补录、任务查询及业务侧回调。真实原转写回放使用已有授权样本和[回放客户端](../../../evals/sop_review/v08_replay.py)，只将凭证和原件放在受限运行环境。[验收表](acceptance.md) · [双环境联调记录](../../ai-work/tasks/sop-v08-runtime.md)
 
-## 合成冒烟与验收
+本地回归运行 `uv sync --locked`、`uv run --locked pytest -q`。通过 `SOP_V07_TEST_POSTGRES` 提供允许创建临时 schema 的测试连接后，单独运行 `uv run --locked pytest -q tests/test_sop_v07_postgres.py tests/test_sop_v08_postgres.py`，覆盖工作进程接管及并发发送器的事件重投。
 
-在服务器上使用环境目录里现有的服务凭证，运行真实模型的主会直接纪要和补录后纪要。脚本校验 TLS、鉴权、回执重放、两套覆盖结果、公开引文与原始分句的对应关系，输出覆盖率、证据数和处理耗时。[合成冒烟脚本](../../../evals/sop_review/v07_smoke.py)
+## 独立候选实例
 
-```bash
-cd /data/caoke/nanhang-preflight-ai
-runtime=/data/caoke/.nanhang-sop-v07
-(
-  set -a
-  . "$runtime/api.env"
-  set +a
-  python3 evals/sop_review/v07_smoke.py --url https://192.168.16.69:18117 \
-    --ca "$runtime/tls/ca.crt"
-)
-```
-
-VAD 回放按转写分句的结束时间发送已脱敏样本。`--speed 24 --batch-size 5` 表示按原始音频时间的 24 倍速发送，每批最多 5 段。脚本加入一条合成核验规则，证据位于合成补录，历史抽样规则的遗漏单独输出。受限运行目录保存本次脱敏样本。执行路径见 [VAD 回放脚本](../../../evals/sop_review/v07_vad_replay.py)。
-
-```bash
-(
-  set -a
-  . "$runtime/api.env"
-  set +a
-  export NO_PROXY=192.168.16.69
-  python3 evals/sop_review/v07_vad_replay.py --fixture "$runtime/v07_vad_fixture.json" \
-    --url https://192.168.16.69:18117 --ca "$runtime/tls/ca.crt" --speed 24 --batch-size 5
-)
-```
-
-通过 `SOP_V07_TEST_POSTGRES` 指定允许创建临时 schema 的 PostgreSQL 连接后，可单独运行 `uv run --locked pytest -q tests/test_sop_v07_postgres.py`。
-
-本地运行 `uv sync --locked` 和 `uv run --locked pytest -q`。旧版回放仍可用原入口。真实会议盲标、长会并发性能及业务页面归档按验收表执行。[验收表](acceptance.md) · [实施与验证记录](../../ai-work/tasks/static-sop-v07-demo.md)
-
-## V0.8 测试联调
-
-算法地址 `https://192.168.16.69:18128`，模拟业务结果接收地址 `https://192.168.16.69:18129/api/v1/sop-provider/task-results`。两端沿用内网测试 CA，各自使用独立 Bearer。候选服务启用 `SOP_PROTOCOL=0.8.0`，在共享 PostgreSQL 实例中独占 `nanhang_sop_v08_candidate` 数据库。Windows 回放使用相同端口的回环地址，测试进程随回放结束退出。
-
-服务器在 `/data/caoke/nanhang-sop-v08-candidate` 使用 [Compose](../../../compose.v08.yaml) 启动迁移、API、模型 Worker、发送器和模拟接收器。`SOP_V08_RUNTIME_DIR` 下分别保存数据库、API、发送器和接收器的受限配置。发送器通过 `SOP_RESULT_URL`、`SOP_RESULT_TOKEN`、`SOP_RESULT_CA_FILE` 访问业务 HTTPS 地址。镜像以 `SOP_V08_BUILD_TAG` 标识。使用严格文件权限检出时，给容器运行组对挂载的模拟接收器目录以遍历权限，对接收器脚本以读权限。
-
-新会议按入会版本路由，旧会议继续使用原实例直至收尾。回退时将新会议送回原入口，保留已有候选会议和 outbox 直到结算与投递完成。发送器只接受持久落库后的 `204`。可在修复接收地址或凭证后，在 sender 容器中运行 `python -m preflight_ai.app.v08_sender --replay EVENT_ID` 重新投递隔离事件。查看[后端接收手册](backend-result-receiver.md)和[双环境联调记录](../../ai-work/tasks/sop-v08-runtime.md)。
+`18128` 是保留的 V0.8 候选入口，使用独立入站凭证和 `nanhang_sop_v08_candidate` 库。`18129` 是两套联调共享的模拟业务接收器。候选工作副本 `/data/caoke/nanhang-sop-v08-candidate` 使用独立 [Compose 配置](../../../compose.v08.yaml)。接收器持久化后返回 `204`。处理接收地址或凭证故障后，可以在对应 sender 容器运行 `python -m preflight_ai.app.v08_sender --replay EVENT_ID`，重投已隔离的事件。

@@ -1,6 +1,6 @@
 # 问答与 SOP / 纪要集成版运行说明
 
-V0.7 FastAPI 同时承载 SOP、协作纪要和在线问答。问答按需启用，独立运行 QA Worker，使用自己的会话、入库、回调和事件表。业务后端仍负责 FAQ 管理、文档上传、权限和预览。SSE 帧在持久化后发送，业务可用相同请求体重新连接并从头读取原轮次。[问答契约](api.md) · [SOP 运行手册](../sop_review/demo-runbook.md)
+18117 的 FastAPI 入口同时承载 V0.8 新会议、历史会议和在线问答。问答按需启用，独立运行 QA Worker，使用自己的会话、入库、回调和事件表。业务后端仍负责 FAQ 管理、文档上传、权限和预览。SSE 帧在持久化后发送，业务可用相同请求体重新连接并从头读取原轮次。[问答契约](api.md) · [SOP 运行手册](../sop_review/demo-runbook.md)
 
 ## 部署配置
 
@@ -19,8 +19,10 @@ V0.7 FastAPI 同时承载 SOP、协作纪要和在线问答。问答按需启用
 已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 在启动时建表，`qa-worker` 启动 FAQ、入库、问答和回调循环。DocReader 由部署环境提供。启用 PDF 入库前，用合成 PDF 验证 gRPC 返回物理页码。服务器现有 `WeKnora-docreader` 用合成 Word 验证通过，合成 PDF 缺少物理页码。[Compose 配置](../../../compose.qa.yaml)
 
 ```bash
-compose=(docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml -f compose.pgvector.yaml -f compose.qa.yaml)
-"${compose[@]}" up -d --build --wait api worker
+runtime=/data/caoke/.nanhang-sop-v07
+. "$runtime/primary-overlay.env"
+compose=(docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml -f compose.pgvector.yaml -f compose.qa.yaml -f compose.primary.yaml)
+"${compose[@]}" ps api worker sender
 # 配齐业务后端、文件服务和 DocReader 后启动问答 Worker。
 "${compose[@]}" up -d qa-worker
 "${compose[@]}" ps -a
