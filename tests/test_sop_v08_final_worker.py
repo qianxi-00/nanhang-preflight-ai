@@ -39,11 +39,16 @@ def test_minutes_resolves_a_lost_stage_positive_before_publication(tmp_path, pha
         if operation == 'final_evidence_reread':
             if budget_exhausted:
                 raise ExecutionError('TASK_BUDGET_EXHAUSTED')
-            ref = {'phase': phase, 'segment_id': f'{phase}-1', 'seq': 1, 'quote': line}
-            return schema.model_validate(dict(rule_id='r1', point_name='核对岗位', status='covered',
-                                              explanation='原文明确了核对岗位和负责组。', evidence=[ref],
-                                              old_checks=[dict(examined=ref, disposition='supports',
-                                                               reason='负责组明确。', counterevidence=[])], criteria=[]))
+            candidate, = payload['prior_candidates']
+            assert (candidate['phase'], candidate['segment_id'], candidate['seq'], candidate['quote']) == (
+                phase, f'{phase}-1', 1, line,
+            )
+            return schema.model_validate({'verdict': {
+                'status': 'covered', 'explanation': '原文明确了核对岗位和负责组。',
+                'old_checks': [dict(candidate_id=candidate['candidate_id'], passage=None,
+                                    disposition='supports', reason='负责组明确。', counterevidence=[])],
+                'additional_evidence': [],
+            }})
         return replay_model(key, prompt, payload, schema, **limits)
 
     worker = Worker(app.state.service, model)
