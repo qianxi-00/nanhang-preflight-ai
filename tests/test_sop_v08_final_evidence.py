@@ -207,6 +207,28 @@ def test_additional_evidence_materializes_only_selected_prior_passages_in_order(
     assert 'additional_evidence' not in audit
 
 
+@pytest.mark.parametrize('extra_quote, expected_quotes', [
+    ('甲接班。', ['甲接班。']),
+    ('甲接班。签收单在台面。', ['甲接班。签收单在台面。', '甲接班。']),
+])
+def test_additional_evidence_accepts_redundant_verified_support(extra_quote, expected_quotes):
+    rules = [rule('r', ['交接'])]
+    parts = [segment(1, '甲接班。签收单在台面。')]
+    previous = ref(parts[0], '甲接班。')
+    prior = wire(rules, 'main', 1, {'交接': [previous]})
+    final = wire(rules, 'final', 1, {})
+    action = dict(candidate_id='P1', disposition='supports', reason='确认甲接班。', counterevidence=[])
+    reply = decision('交接', [action], [ref(parts[0], extra_quote)])
+    reply['additional_evidence'] = reply.pop('evidence')
+    runtime = ModelDouble(lambda _: reply)
+
+    result = reconcile(runtime, rules, parts, prior, final)
+
+    assert [key.rsplit(':', 1)[-1] for key, _ in runtime.calls] == ['model']
+    assert result['rules'][0]['evidence'] == [ref(parts[0], quote) for quote in expected_quotes]
+    assert next(iter(runtime.artifacts.values()))['old_checks'] == [check(previous, '确认甲接班。', 'supports')]
+
+
 @pytest.mark.parametrize('defect, message', [
     ('both', 'Model returned malformed structured review output'),
     ('both_with_null', 'Model returned malformed structured review output'),
@@ -214,7 +236,6 @@ def test_additional_evidence_materializes_only_selected_prior_passages_in_order(
     ('null', 'Model returned malformed structured review output'),
     ('uncovered_with_support', 'Final judgment and sufficient evidence chain disagree'),
     ('covered_without_evidence', 'Final judgment and sufficient evidence chain disagree'),
-    ('duplicate', 'Additional evidence repeats a selected prior passage'),
     ('insufficient_in_additional', 'Prior evidence disposition contradicts the final judgment'),
     ('superseded_in_additional', 'Superseded evidence requires a later literal correction'),
     ('nonliteral', 'Evidence does not match a source segment'),
@@ -241,7 +262,7 @@ def test_additional_evidence_invalid_replies_cannot_publish_after_one_repair(def
         reply['status'] = 'uncovered'
     elif defect == 'covered_without_evidence':
         action.update(disposition='insufficient', reason='只说明原定安排。')
-    elif defect in ('duplicate', 'insufficient_in_additional', 'superseded_in_additional'):
+    elif defect in ('insufficient_in_additional', 'superseded_in_additional'):
         reply['additional_evidence'] = [previous]
         if defect == 'insufficient_in_additional':
             action.update(disposition='insufficient', reason='只说明原定安排。')
@@ -699,7 +720,6 @@ def test_shared_candidate_rejects_malformed_numbered_excerpts(malformed):
     ('duplicate_candidate', 'Unknown or repeated prior candidate ID'),
     ('no_candidate', 'malformed structured review output'),
     ('both_forms', 'malformed structured review output'),
-    ('null_literal_with_option', 'malformed structured review output'),
     ('outside_selected_chain', 'disposition contradicts the final judgment'),
     ('no_later_correction', 'requires a later literal correction'),
 ])
@@ -734,8 +754,8 @@ def _reconcile_shared_excerpt_failure(variant, error):
             literal = dict(action)
         elif variant == 'no_candidate':
             del action['candidate_id']
-        elif variant in ('both_forms', 'null_literal_with_option'):
-            action['examined'] = first if variant == 'both_forms' else None
+        elif variant == 'both_forms':
+            action['examined'] = first
         elif variant == 'outside_selected_chain':
             action['examined_option'] = 2
         elif variant == 'no_later_correction':
@@ -750,6 +770,33 @@ def _reconcile_shared_excerpt_failure(variant, error):
     assert not runtime.artifacts
 
 
+@pytest.mark.parametrize('padding', [{}, {'examined': None}])
+def test_shared_decision_accepts_bound_unique_id_without_copying_literal(padding):
+    rules = [rule('r', ['目标', '相邻'])]
+    parts = [segment(1, 'Shared first. Shared second.'), segment(2, 'Unique fixture.')]
+    first, second = [ref(parts[0], text) for text in ('Shared first.', 'Shared second.')]
+    unique = ref(parts[1])
+    prior = wire(rules, 'main', 2, {'目标': [first, unique], '相邻': [second]})
+    final = wire(rules, 'final', 2, {'相邻': [second]})
+
+    def adjudicate(payload):
+        shared, unshared = payload['prior_candidates']
+        selected = dict(candidate_id=shared['candidate_id'], examined_option=1, disposition='supports',
+                        reason='原话确认目标。', counterevidence=[])
+        distinct = dict(candidate_id=unshared['candidate_id'], disposition='supports',
+                        reason='独立原话确认目标。', counterevidence=[], **padding)
+        return decision('目标', [selected, distinct], [first, unique])
+
+    runtime = ModelDouble(adjudicate)
+    result = reconcile(runtime, rules, parts, prior, final,
+                       findings=[finding('目标'), finding('相邻', [second])])
+
+    assert result['rules'][0]['evidence'] == [first, unique, second]
+    assert len(runtime.calls) == 1
+    audit = next(row for row in runtime.artifacts.values() if 'old_checks' in row)
+    assert [row['examined'] for row in audit['old_checks']] == [first, unique]
+
+
 def test_shared_candidate_advertises_alternatives_for_each_check_and_repairs_omission():
     rules = [rule('r', ['装具', '证照'])]
     parts = [segment(1, '装具已核对。证照在手。'), segment(2, '检查清单已打印。')]
@@ -762,16 +809,12 @@ def test_shared_candidate_advertises_alternatives_for_each_check_and_repairs_omi
     class SharedExcerpts(ModelDouble):
         def call(self, key, prompt, payload, schema):
             contract = schema.model_json_schema()
-            branches = [contract['$defs'][ref['$ref'].rsplit('/', 1)[-1]]
-                        for ref in contract['properties']['old_checks']['items']['anyOf']]
-            literal, = [item for item in branches if 'examined' in item['required']]
-            numbered, = [item for item in branches if 'examined_option' in item['required']]
-            assert 'examined_option' not in literal['properties']
-            assert 'examined' not in numbered['properties']
-            assert 'candidate_id' in numbered['required']
-            option = numbered['properties']['examined_option']
+            old_check = contract['properties']['old_checks']['items']['$ref'].rsplit('/', 1)[-1]
+            shape = contract['$defs'][old_check]
+            assert not {'candidate_id', 'examined', 'examined_option'} & set(shape['required'])
+            option = shape['properties']['examined_option']
             assert option['type'] == 'integer' and option['minimum'] == 1
-            assert all(item['additionalProperties'] is False for item in branches)
+            assert shape['additionalProperties'] is False
             assert all(field in prompt for field in ('examined_option', 'candidate_id', 'quote_options'))
             if self.calls:
                 initial_prompt = self.initial_prompt
@@ -790,7 +833,7 @@ def test_shared_candidate_advertises_alternatives_for_each_check_and_repairs_omi
         insufficient = dict(check(list_printed, '打印清单未确认装具。'), candidate_id=unique['candidate_id'])
         del support['examined']
         if len(runtime.calls) == 2:
-            support['examined_option'] = 1
+            support.update(examined_option=1, examined=None)
         return decision('装具', [support, insufficient], [gear])
 
     runtime = SharedExcerpts(adjudicate)
