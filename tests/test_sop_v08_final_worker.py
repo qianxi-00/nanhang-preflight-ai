@@ -45,8 +45,9 @@ def test_minutes_resolves_a_lost_stage_positive_before_publication(tmp_path, pha
             )
             return schema.model_validate({'verdict': {
                 'status': 'covered', 'explanation': '原文明确了核对岗位和负责组。',
-                'old_checks': [dict(candidate_id=candidate['candidate_id'],
-                                    disposition='supports', reason='负责组明确。', counterevidence=[])],
+                'old_checks': {candidate['candidate_id']: dict(
+                    disposition='supports', reason='负责组明确。', counterevidence=[],
+                )},
                 'additional_evidence': [],
             }})
         return replay_model(key, prompt, payload, schema, **limits)
