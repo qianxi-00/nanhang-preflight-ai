@@ -40,13 +40,37 @@ def test_scores_points_and_facts_with_separate_error_denominators():
     ]}
     result = score(gold, {'rules': rules}, segments, minutes=minutes)
     assert result['counts'] == {
-        'points': 3, 'false_coverage': 1, 'missed_coverage': 1, 'missing_points': 0,
+        'points': 3, 'ambiguous_points': 0, 'false_coverage': 1, 'missed_coverage': 1, 'missing_points': 0,
         'wrong_evidence': 1, 'invalid_evidence': 1, 'rules': 1, 'wrong_rule': 1,
         'facts': 2, 'missed_fact': 1, 'missed_critical_fact': 1, 'unsupported_fact': 0,
         'forbidden_fact': 1, 'wrong_phase_evidence': 0,
     }
     assert result['points'][0]['outcome'] == 'wrong_evidence'
     assert [row['outcome'] for row in result['facts']] == ['matched', 'forbidden_fact', 'missed_fact']
+
+
+def test_ambiguous_gold_points_are_reported_without_scoring_them():
+    evidence = ref('main', 1, '似乎已经完成')
+    gold = {'points': [
+        {'rule_id': 'r', 'point_name': '已裁决', 'status': 'uncovered'},
+        {'rule_id': 'r', 'point_name': '待人工裁决', 'status': 'ambiguous'},
+    ]}
+    coverage = {'rules': [{'rule_id': 'r', 'evidence': [evidence], 'point_results': [
+        {'point_name': '已裁决', 'status': 'uncovered', 'evidence_segment_ids': []},
+        {'point_name': '待人工裁决', 'status': 'covered', 'evidence_segment_ids': ['main-1']},
+    ]}]}
+    result = score(gold, coverage, [dict(evidence, text=evidence['quote'])])
+    assert result['counts']['points'] == 1
+    assert result['counts']['ambiguous_points'] == 1
+    assert result['counts']['false_coverage'] == 0
+    assert result['points'][1] == dict(rule_id='r', point_name='待人工裁决', actual='covered', outcome='ambiguous')
+
+
+@pytest.mark.parametrize('status', ['', 'unknown'])
+def test_unknown_gold_status_fails_instead_of_counting_a_model_error(status):
+    gold = {'points': [{'rule_id': 'r', 'point_name': '已裁决', 'status': status}]}
+    with pytest.raises(ValueError, match='Invalid gold point status'):
+        score(gold, {'rules': []}, [])
 
 
 def test_compare_matches_repetition_and_manifest_before_counting_deltas():

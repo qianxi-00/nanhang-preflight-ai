@@ -21,7 +21,7 @@ def score(gold, coverage, segments, *, minutes=None):
     invalid = set()
     wrong_phase = set()
     counts = Counter(dict.fromkeys((
-        'points', 'false_coverage', 'missed_coverage', 'missing_points', 'wrong_evidence',
+        'points', 'ambiguous_points', 'false_coverage', 'missed_coverage', 'missing_points', 'wrong_evidence',
         'invalid_evidence', 'rules', 'wrong_rule', 'facts', 'missed_fact', 'missed_critical_fact',
         'unsupported_fact', 'forbidden_fact', 'wrong_phase_evidence',
     ), 0))
@@ -58,10 +58,16 @@ def score(gold, coverage, segments, *, minutes=None):
     for label in gold.get('points', []):
         key = label['rule_id'], label['point_name']
         expected = label['status']
-        expected_chains = chains(label) if expected == 'covered' else []
-        counts['points'] += 1
         actual, refs = points.get(key, ({}, []))
         status = actual.get('status')
+        if expected == 'ambiguous':
+            counts['ambiguous_points'] += 1
+            point_results.append(dict(rule_id=key[0], point_name=key[1], actual=status, outcome='ambiguous'))
+            continue
+        if expected not in ('covered', 'uncovered'):
+            raise ValueError('Invalid gold point status')
+        expected_chains = chains(label) if expected == 'covered' else []
+        counts['points'] += 1
         outcome = 'matched'
         if status is None:
             outcome = 'missing_points'
