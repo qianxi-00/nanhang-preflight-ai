@@ -213,5 +213,38 @@ def public_block(block: Block, presented: Presented) -> dict:
     return result
 
 
+def align_block(block: dict, *, literal: bool, anchors: list[dict], sources: dict, title: str) -> dict:
+    """Bind each disputed fact (paragraph, case text or turn) to the source it renders."""
+    if not literal and not any(covers(block['evidence'], anchor) for anchor in anchors):
+        return block
+
+    def grounded(text: str, citations: list[dict]) -> list[dict]:
+        if not literal and not any(covers(citations, anchor) for anchor in anchors):
+            return citations
+        # The model selects addresses, not quotes. A whole VAD segment can contain unrelated facts.
+        proof = [cite for cite in citations if cite['phase'] == 'main'
+                 and text == cite['quote'].strip() == sources[address(cite)]['text'].strip()]
+        proof.extend(anchor for anchor in anchors if text == anchor['quote'].strip() and covers(citations, anchor))
+        if not proof:
+            raise MinutesError('INVALID_EVIDENCE', 'Rendered fact needs its own verbatim source', retryable=True)
+        return list({quote_key(ref): ref for ref in proof}.values())
+
+    spans = []
+    if 'text' in block:
+        spans = grounded(block['text'], block['evidence'])
+        if literal and spans[0]['phase'] == 'main' and not any(covers(spans, anchor) for anchor in anchors):
+            block['text'] = '主会发言摘录（非终审结论）：' + block['text']
+    if 'text' in block and 'turns' in block:
+        # The public union also includes question turns, which cannot establish a factual claim.
+        block['_prose_evidence'] = spans.copy()
+    for turn in block.get('turns', []):
+        turn['evidence'] = grounded(turn['text'], turn['evidence'])
+        spans.extend(turn['evidence'])
+    block['evidence'] = sorted({quote_key(ref): ref for ref in spans}.values(), key=order)
+    if 'title' in block and (literal or any(covers(block['evidence'], anchor) for anchor in anchors)):
+        block['title'] = title
+    return block
+
+
 def _turn_order(turn: dict) -> tuple[bool, int]:
     return order(turn['evidence'][0])

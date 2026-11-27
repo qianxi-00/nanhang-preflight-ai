@@ -118,6 +118,7 @@ def test_final_candidates_restore_all_windows_and_chosen_quotes_on_replay():
     assert [(r['rule_id'], r['point_name'], r['status'], r['evidence']) for r in collected['findings']] == [
         ('r', '交接', 'uncovered', []),
     ]
+    assert collected['findings'][0]['counterevidence'] == [ref(parts[-1])]
     runtime.calls.clear()
     fresh = {}
     assert review(**kwargs, final_candidates=fresh) == result

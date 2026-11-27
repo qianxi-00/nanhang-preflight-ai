@@ -701,6 +701,9 @@ def _combine_scans(runtime, key: str, phase: str, group: list[dict], scans: list
             chosen = _empty('补录原文未提供必要新增证据。')
         else:
             chosen = _empty(rows[-1]['explanation'])
+        if v08 and phase == 'final' and not positives:
+            # The public negative has no supporting quote. Preserve the correction for final adjudication.
+            chosen = {**chosen, 'counterevidence': [ref for row in rows for ref in row['counterevidence']]}
         results.append(dict(chosen, rule_id=rule_id, point_name=name))
     return results
 
