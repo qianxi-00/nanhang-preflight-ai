@@ -212,18 +212,113 @@ def test_source_competition_searches_whole_main_once_then_prefers_independent_su
     assert [p['operation'] for _, p in rt.calls] == ['final_main_search', 'final_evidence_reread']
 
 
-def test_cannot_search_only_first_windows_and_report_absence_when_the_full_plan_exceeds_cap():
+@pytest.mark.parametrize('call_limit', [4, 10])
+def test_long_main_source_search_obeys_frozen_task_budget_and_covers_every_window(call_limit):
     from preflight_ai.platform.sop_v07_model import ExecutionError
 
     rules = [rule('r', ['主题'])]
     parts = [segment(i, f'原文{i}') for i in range(1, 12)] + [segment(1, '新增', phase='supplement')]
-    prior = wire(rules, 'main', 11, {'主题': [ref(parts[0])]})
+    old, last = ref(parts[0]), ref(parts[-2])
+    prior = wire(rules, 'main', 11, {'主题': [old]})
     final = wire(rules, 'final', 1, {'主题': [ref(parts[-1])]})
-    rt = ModelDouble(lambda p: pytest.fail('over-budget search must not be sent'),
-                     budget=lambda payload: len(payload['segments']) <= 3)
-    with pytest.raises(ExecutionError, match='INPUT_BUDGET_EXCEEDED'):
+    visited = set()
+    def answer(p):
+        if len(rt.calls) > call_limit:
+            raise ExecutionError('MODEL_CALL_LIMIT')
+        if p['operation'] == 'final_main_search':
+            seqs = {s['seq'] for s in p['segments']}
+            visited.update(seqs)
+            return {'points': [finding('主题', [last] if 11 in seqs else [])]}
+        assert visited == set(range(1, 12))
+        return decision('主题', [check(old, '未指出实际主题。')], [last])
+
+    rt = ModelDouble(answer, budget=lambda p: p['operation'] != 'final_main_search' or len(p['segments']) <= 3)
+    if call_limit == 4:
+        with pytest.raises(ExecutionError, match='MODEL_CALL_LIMIT'):
+            reconcile(rt, rules, parts, prior, final)
+        assert len(visited) < 11 and all(p['operation'] == 'final_main_search' for _, p in rt.calls)
+    else:
+        assert reconcile(rt, rules, parts, prior, final)['rules'][0]['evidence'] == [last]
+        assert len(rt.calls) == 10
+
+
+@pytest.mark.parametrize('limit', [2, 3])
+def test_main_search_packs_full_windows_by_rule_without_crossing_point_evidence(limit):
+    rules = [rule('r', ['甲', '乙', '一致']), rule('s', ['丙'])]
+    parts = [segment(i, f'主会{i}') for i in range(1, 18)]
+    old, same, remote, correction = ref(parts[0]), ref(parts[2]), ref(parts[10]), ref(parts[16])
+    prior = wire(rules, 'main', 17, {'甲': [old], '乙': [old], '丙': [old], '一致': [same]})
+    final = wire(rules, 'final', 17, {'一致': [same]})
+    searched = []
+
+    def names(p):
+        return [(r['id'], q['name']) for r in p['rules'] for q in r['recognitionPoints']]
+
+    def reply(p):
+        group = names(p)
+        if p['operation'] == 'final_main_search':
+            assert len(set(r['id'] for r in p['rules'])) == len(p['rules'])
+            assert [s['seq'] for s in p['segments']] == list(range(1, 18))
+            searched.append(group)
+            return {'points': [{**finding(name, [remote] if name == '甲' else [],
+                                          [correction] if name == '乙' else []), 'rule_id': rid}
+                               for rid, name in reversed(group)]}
+        (rid, name), = group
+        assert p['candidate_evidence'] == ([remote] if name == '甲' else [])
+        assert p['candidate_counterevidence'] == ([correction] if name == '乙' else [])
+        return decision(name, [check(old, '原话没有给出确认内容。')], p['candidate_evidence'], rid=rid)
+
+    rt = ModelDouble(reply, budget=lambda p: len(names(p)) <= limit)
+    out = reconcile(rt, rules, parts, prior, final)
+    assert out['rules'][0]['evidence'] == [remote, same]
+    assert len(searched) == (1 if limit == 3 else 2)
+    assert len(rt.calls) == 3 + len(searched)
+    cached = [[(r['rule_id'], r['point_name']) for r in value['points']]
+              for value in rt.artifacts.values() if 'points' in value]
+    assert cached == searched
+    assert reconcile(rt, rules, parts, prior, final) == out and len(rt.calls) == 3 + len(searched)
+
+
+@pytest.mark.parametrize('bad', ['unseen_quote', 'duplicate', 'wrong_name', 'missing'])
+def test_invalid_batch_member_alone_retries_and_exhausts_its_point_repair(bad):
+    from preflight_ai.modules.sop_review.v07_review import ReviewError
+
+    rules = [rule('r', ['甲', '乙'])]
+    parts = [segment(i, f'主会{i}') for i in range(1, 12)]
+    old = ref(parts[0])
+    prior = wire(rules, 'main', 11, {'甲': [old], '乙': [old]})
+    final = wire(rules, 'final', 11, {})
+    searched, decided = [], []
+
+    def answer(p):
+        names = [q['name'] for q in p['rules'][0]['recognitionPoints']]
+        if p['operation'] == 'final_main_search':
+            searched.append(names)
+            a, b = finding('甲'), finding('乙')
+            if len(searched) == 1:
+                rows = {'unseen_quote': [a, finding('乙', [dict(old, quote='伪造')])],
+                        'duplicate': [a, b, b], 'wrong_name': [a, finding('错')], 'missing': [a]}
+                return {'points': rows[bad]}
+            return {'points': [b]}
+        decided.append(names[0])
+        checks = [check(old, '未说明本点。')] if decided.count('甲') == 2 and names == ['甲'] else []
+        return decision(names[0], checks)
+
+    rt = ModelDouble(answer)
+    with pytest.raises(ReviewError):
         reconcile(rt, rules, parts, prior, final)
-    assert not rt.calls
+    assert searched == [['甲', '乙'], ['乙']]
+    assert decided == ['甲', '甲', '乙']
+
+
+@pytest.mark.parametrize('reason', ['找不到指定片段。', 'cannot locate'])
+def test_locator_only_failure_with_exact_quote_uses_repair_for_semantic_disposition(reason):
+    rules, parts = [rule('r', ['检查'])], [segment(1, '检查了吗？')]
+    a = ref(parts[0])
+    reasons = iter([reason, '原文只有提问，未说明动作。'])
+    rt = ModelDouble(lambda p: decision('检查', [check(a, next(reasons))]))
+    result = reconcile(rt, rules, parts, wire(rules, 'main', 1, {'检查': [a]}), wire(rules, 'final', 1, {}))
+    assert result['coverage_rate'] == 0 and len(rt.calls) == 2
 
 
 def test_equipment_chain_requires_literal_support_for_both_criteria():

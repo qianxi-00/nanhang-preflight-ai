@@ -79,7 +79,8 @@ _BATCH_REREAD_PROMPT = '''逐点回读 SOP 要点的决定性原文和相关邻�
 返回 uncovered。covered 只列充分且必要的原址逐字引用。主会独立满足时只引主会。
 如果是补录的新增点，必须有补录原话提供必要新增信息。'''
 
-_V08_REVIEW_POLICY = 'v08_point_text_1'
+_V08_REVIEW_POLICY = 'v08_point_text_2'
+V08_PEOPLE_POINT = ('sop-base-07', '人的因素', '结合机组配置、人员资质、特殊旅客等人员信息识别风险。')
 
 V08_PEOPLE_FACTOR_GUIDANCE = '''
 对于 sop-base-07 的「人的因素」，本班具体特殊旅客类别及针对性照顾交接安排可等效体现人员风险识别，
@@ -288,8 +289,8 @@ def _request(operation: str, phase: str, rules: list[dict], segments: list[dict]
 
 
 def _scope_request(prompt: str, payload: dict, main_context: dict | None, *, v08: bool) -> tuple[str, dict]:
-    if v08 and any(rule['id'] == 'sop-base-07' and any(p['name'] == '人的因素' for p in rule['recognitionPoints'])
-                   for rule in payload['rules']):
+    if v08 and any((rule['id'], point['name'], point['description']) == V08_PEOPLE_POINT
+                   for rule in payload['rules'] for point in rule['recognitionPoints']):
         prompt += V08_PEOPLE_FACTOR_GUIDANCE
     if main_context:
         scoped = {rule['id']: main_context[rule['id']] for rule in payload['rules'] if rule['id'] in main_context}

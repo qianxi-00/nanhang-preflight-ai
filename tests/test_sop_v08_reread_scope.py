@@ -51,6 +51,7 @@ def test_people_factor_guidance_follows_only_its_point_in_scan_and_reread(v08):
 
     parts = [segment(1, '本班一名无人陪伴儿童，落地由二号位与地面办理交接。')]
     rules = [rule('sop-base-07', ['人的因素', '管理因素']), rule('other', ['人的因素'])]
+    rules[0]['recognitionPoints'][0]['description'] = '结合机组配置、人员资质、特殊旅客等人员信息识别风险。'
     runtime = Capture(lambda p: answer_each(p, lambda _: judgment([ref(parts[0])])),
                       budget=lambda p: sum(len(r['recognitionPoints']) for r in p['rules']) == 1)
     review(runtime=runtime, rules=rules, segments=parts, phase='final', through_seq=1, phase_seal=v08)
@@ -62,6 +63,15 @@ def test_people_factor_guidance_follows_only_its_point_in_scan_and_reread(v08):
             assert all(fragment in prompt for fragment in ['具体', '特殊旅客', '针对性', '交接', '风险名称', '仅提及', '不足'])
         else:
             assert '特殊旅客' not in prompt
+
+
+def test_same_named_point_with_revised_definition_keeps_its_own_criteria():
+    from preflight_ai.modules.sop_review.v07_review import _scan_request
+
+    revised = rule('sop-base-07', ['人的因素'])
+    revised['recognitionPoints'][0]['description'] = '记录机组人员的当值资格。'
+    prompt, _ = _scan_request('main', [revised], [], None, {}, v08=True)
+    assert '针对性交接' not in prompt
 
 
 class CheckpointDouble(ModelDouble):
