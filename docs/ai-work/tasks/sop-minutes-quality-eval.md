@@ -52,3 +52,10 @@
 - 服务器只读核对时，`18117` API/Worker 为 `e6fac96`，`18128` API/Worker 为 `84b2e46`，两环境的 Sender 均为 `business-callback-20261127`。算法入站用 HTTPS，出站以受限配置注入独立 Bearer，固定走 `http://192.168.16.102:8088/api/v1/sop-provider/task-results`。历史会议 `402` 四次 `204`，`356` 返回会议不存在的 `400`。
 - 当前本机合成门禁通过。授权目录里已有真实原文及历史结果，本轮尚缺双人裁决金标及冻结验收点，尚无基线和候选各三次真实模型对照，也未取得三条联调路径对应的新有效业务测试会议记录。
 - 真实质量门禁通过后，用固定候选 SHA 更新 `18128`，先记镜像 SHA、配置和在途任务，再用新有效会议分别验证主会全覆盖、明确跳过、补录完成。按 `event_id`、`event_seq`、`task_id` 对账 HTTP `204`、后端持久事件、业务投影和算法 GET。接着协调 QA 窗口，定向更新 `18117` 的 SOP Worker。回滚目标为上一可用的 V0.8 Worker 镜像，保留数据库、outbox、Sender、共享 API 与 QA 服务。[部署分工与配置](../../modules/sop_review/demo-runbook.md#L14)
+
+### 更新与回滚预检
+
+- 本机从固定 SHA 的 `git archive --format=tar <SHA> Dockerfile pyproject.toml uv.lock src` 构建生产镜像，镜像 ID 为 `sha256:c2b541779d5e50535c1c699801b297fdf03b9f00bb35b91e29aa904bd793d494`。锁定生产依赖安装通过，容器用户为 `10001:10001`。在 `--network none` 容器里验证 Worker、Sender 和两个算法模块可导入，`jsonschema` 未安装。用各自的临时 SQLite 验证候选和主入口工厂的 `/healthz` 均返回 `200`。
+- 以 `421e5d420f1c03c6ce1f1eddda1e308dff0dbc20` 为候选代码快照。2026-11-27 只读核对两个 HTTPS `/healthz`，均返回 `200`。当时 `18128` 的 API 与 Worker 镜像 ID 为 `sha256:91c670041fcdb6b0691bae0658a627c377fd77764af26ecf5fa4218f2dccb85a`，`18117` SOP Worker 镜像 ID 为 `sha256:e7f38880f563aaaf953221fee41d205eecf6721bf4251c6d78caecd07607caff`。更新窗口开始时重新记录实际镜像和容器 ID。
+- 本机用占位环境执行 `docker compose config --no-env-resolution --format json`，逐字段比较加镜像覆盖层前后的结果。`18128` 覆盖 `api` 和 `worker` 的 `image`，`18117` 仅覆盖 `worker` 的 `image`，其余渲染字段相同。实施前在服务器以现行受限配置复验一次。保留每套服务的现行 Compose 参数，把仅含 `image` 的覆盖层附在现行文件列表之后。
+- 确认目标环境在途 SOP 任务结清后，`18128` 执行 `up -d --no-deps --no-build --pull never api worker`。通过三路径联调并对齐 QA 窗口后，`18117` 执行 `up -d --no-deps --no-build --pull never worker`。核对目标容器镜像 ID、其他服务容器 ID、HTTPS 健康和新任务出站。回滚时将同一覆盖层改为窗口开始前记录的 V0.8 镜像，按对应服务名单执行同一命令，再复查任务、outbox 和回调。
