@@ -1,6 +1,6 @@
 import pytest
 
-from preflight_ai.modules.meeting_minutes.v07 import generate
+from preflight_ai.modules.meeting_minutes.v07 import MinutesError, generate
 from test_sop_v07_minutes import Replay, candidate, coverage, data, paragraph, ref, rule, source, source_ref, topic, turn
 
 
@@ -119,6 +119,69 @@ def test_green_excerpt_selects_only_the_final_quote_on_draft_and_fallback(model_
     block, = topic(document['supplement_sections'], 'service')['blocks']
     assert actual in block['text'] and '箱体' not in block['text']
     assert block['evidence'] == [ref(s, actual)]
+
+
+@pytest.mark.parametrize('relationship', ['disjoint', 'overlap', 'ambiguous'])
+def test_independent_anchor_and_scanned_question_can_share_a_main_segment(relationship):
+    question = '谁来跟进投诉？'
+    fact = '由二号位跟进。'
+    text = question + fact
+    if relationship == 'overlap':
+        fact = question[-3:] + fact
+    elif relationship == 'ambiguous':
+        text += fact
+    main = source('main', 1, text)
+    work = data([rule('service', '服务投诉交接')], [main],
+                claims={('service', '确认'): [main]}, origins={'service': 'main'})
+    work['final_coverage']['rules'][0]['evidence'] = [ref(main, fact)]
+
+    def respond(key, payload):
+        if '/scan/' in key:
+            return {'candidates': [{**candidate('service', 'question', main), 'evidence': [ref(main, question)]}]}
+        return {'blocks': []}
+
+    replay = Replay(respond)
+    if relationship == 'disjoint':
+        document = generate(runtime=replay, align_final_evidence=True, **work)
+        blocks = topic(document['sections'], 'service')['blocks']
+        assert [(block['text'], block['evidence']) for block in blocks] == [
+            ('提问原文：' + question, [ref(main, question)]), ('原文摘录：' + fact, [ref(main, fact)])]
+    else:
+        with pytest.raises(MinutesError, match='after bounded repair') as exc:
+            generate(runtime=replay, align_final_evidence=True, **work)
+        assert exc.value.code == 'INVALID_EVIDENCE'
+    assert [key.split('/')[-2] for key, _ in replay.calls if '/repair/' in key] == ['1', '2']
+    if relationship == 'disjoint':
+        with pytest.raises(MinutesError, match='after bounded repair'):
+            generate(runtime=Replay(respond), **work)
+
+
+def test_independent_supplement_anchor_is_retained_if_minutes_scan_and_repairs_miss_it():
+    fact = '由二号位跟进投诉。'
+    supplement = source('supplement', 1, '箱体归位。' + fact)
+    work = data([rule('service', '服务投诉交接')], [supplement], used=True,
+                claims={('service', '确认'): [supplement]}, origins={'service': 'supplement'})
+    work['final_coverage']['rules'][0]['evidence'] = [ref(supplement, fact)]
+
+    def respond(key, payload):
+        return {'candidates': []} if '/scan/' in key else {'blocks': []}
+
+    document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
+    assert document['sections'] == []
+    block, = topic(document['supplement_sections'], 'service')['blocks']
+    assert block['text'] == '原文摘录：' + fact and block['evidence'] == [ref(supplement, fact)]
+    with pytest.raises(MinutesError, match='after bounded repair'):
+        generate(runtime=Replay(respond), **work)
+
+    def invalid_scan(key, payload):
+        if '/scan/' in key:
+            return {'candidates': [{**candidate('service', 'answer', supplement),
+                                    'evidence': [ref(supplement, '凭空引文')]}]}
+        return {'blocks': []}
+
+    with pytest.raises(MinutesError, match='after bounded repair') as exc:
+        generate(runtime=Replay(invalid_scan), align_final_evidence=True, **work)
+    assert exc.value.code == 'INVALID_EVIDENCE'
 
 
 def test_withdrawn_old_confirmation_does_not_turn_a_main_request_into_a_completed_check():

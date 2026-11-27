@@ -118,6 +118,59 @@ def test_unverified_disposition_has_one_repair_then_fails_technically(bad):
     assert len(runtime.calls) == 2
 
 
+@pytest.mark.parametrize('bad, expected_hint, error', [
+    ('wrong_point', {'kind': 'point_identity_mismatch',
+                     'expected_point': {'rule_id': 'r', 'point_name': '交接'}},
+     'Final adjudication returned the wrong point or no explanation'),
+    ('uncovered_with_evidence', {'kind': 'status_evidence_mismatch', 'status': 'uncovered', 'evidence_count': 1},
+     'Final judgment and sufficient evidence chain disagree'),
+    ('insufficient_selected', {'kind': 'prior_disposition_mismatch', 'candidate_id': 'P1',
+                               'disposition': 'insufficient', 'in_selected_evidence': True},
+     'Prior evidence disposition contradicts the final judgment'),
+    ('supports_omitted', {'kind': 'prior_disposition_mismatch', 'candidate_id': 'P1',
+                          'disposition': 'supports', 'in_selected_evidence': False},
+     'Prior evidence disposition contradicts the final judgment'),
+])
+@pytest.mark.parametrize('corrected', [True, False], ids=['corrected', 'still-invalid'])
+def test_final_evidence_repair_targets_the_exact_contract_conflict(bad, expected_hint, error, corrected):
+    from preflight_ai.modules.sop_review.v07_review import ReviewError
+
+    rules = [rule('r', ['交接'])]
+    parts = [segment(1, '仍需确认交接人。'), segment(2, '当天由值班员交接。')]
+    old, new = map(ref, parts)
+    prior = wire(rules, 'main', 2, {'交接': [old]})
+    final = wire(rules, 'final', 2, {})
+    insufficient = dict(candidate_id='P1', disposition='insufficient', reason='没有确定交接人。', counterevidence=[])
+    valid = decision('交接', [insufficient], [new])
+    invalid = deepcopy(valid)
+    if bad == 'wrong_point':
+        invalid['point_name'] = '交接确认'
+    elif bad == 'uncovered_with_evidence':
+        invalid['status'] = 'uncovered'
+    elif bad == 'insufficient_selected':
+        invalid['evidence'] = [old]
+    else:
+        # A valid legacy locator continues to identify the prior candidate without an explicit ID.
+        invalid['old_checks'] = [check(old, '错误地认为交接人已确定。', 'supports')]
+
+    replies = iter([invalid, valid if corrected else invalid])
+    runtime = ModelDouble(lambda _: next(replies))
+    if corrected:
+        result = reconcile(runtime, rules, parts, prior, final)
+        assert result['rules'][0]['status'] == 'covered'
+        assert result['rules'][0]['evidence'] == [new]
+    else:
+        with pytest.raises(ReviewError, match=error) as exc:
+            reconcile(runtime, rules, parts, prior, final)
+        assert exc.value.code == 'MODEL_INVALID_OUTPUT'
+
+    (first_key, first), (repair_key, repair) = runtime.calls
+    assert first_key.endswith(':model') and repair_key.endswith(':repair')
+    assert repair.get('repair_hint') == expected_hint
+    assert first.get('expected_point') == {'rule_id': 'r', 'point_name': '交接'}
+    assert 'repair_hint' not in first
+
+
 def test_revocation_without_counter_requires_literal_old_source_and_can_repair_once():
     rules = [rule('r', ['服务投诉'])]
     parts = [segment(1, '温度舒适。')]

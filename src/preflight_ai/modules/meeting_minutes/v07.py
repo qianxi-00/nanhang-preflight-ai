@@ -296,8 +296,27 @@ def _validate_topics(topics: list[dict], items: list[tuple[dict | None, list[dic
     return issues
 
 
+def _unique_span(text: str, quote: str) -> tuple[int, int] | None:
+    start = text.find(quote)
+    if start < 0 or text.find(quote, start + 1) >= 0:
+        return None
+    return start, start + len(quote)
+
+
+def _disjoint_from_questions(ref: dict, questions: list[dict], sources: dict) -> bool:
+    text = sources[address(ref)]['text']
+    span = _unique_span(text, ref['quote'])
+    if span is None:
+        return False
+    for question in questions:
+        question_span = _unique_span(text, question['quote'])
+        if question_span is None or (span[0] < question_span[1] and question_span[0] < span[1]):
+            return False
+    return True
+
+
 def _extract_verified(topic: dict, candidates: list[dict], required: list[dict], sources: dict, *,
-                      contested_main: bool = False) -> dict:
+                      contested_main: bool = False, align_final_evidence: bool = False) -> dict:
     """Use literal excerpts if bounded repair still cannot render verified speech."""
     blocks = list(topic['blocks'])
     questions = _scanned_questions(candidates)
@@ -329,9 +348,10 @@ def _extract_verified(topic: dict, candidates: list[dict], required: list[dict],
     # The independent review can verify an anchor the minutes scan missed.
     # Preserve the literal passage without inferring its role in a dialogue.
     for ref in missing:
-        if ref['phase'] != 'main' or _covers_anchor(blocks, questions, ref):
+        if _covers_anchor(blocks, questions, ref) or (ref['phase'] != 'main' and not align_final_evidence):
             continue
-        if any(address(question) == address(ref) for question in questions):
+        nearby_questions = [question for question in questions if address(question) == address(ref)]
+        if nearby_questions and (not align_final_evidence or not _disjoint_from_questions(ref, nearby_questions, sources)):
             continue
         cite = normalize_evidence(ref, sources)
         blocks.append({'kind': 'paragraph', 'text': '原文摘录：' + cite['quote'],
@@ -537,13 +557,15 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         return 'repair' if state['repair_round'] < _ROUNDS else 'extract'
 
     def extract(state: _State):
-        key = f'{prefix}/extracted'
+        key = f'{prefix}/extracted-2' if align_final_evidence else f'{prefix}/extracted'
 
         def compute():
             bundle = load(state['draft_ref'])
             affected = {problem['topic'] for problem in load(state['check_ref'])}
             items = topics_for(state)
-            topics = [_extract_verified(topic, candidates, refs, sources, contested_main=(review_for(rule) or {}).get('main_source_disputed', False))
+            topics = [_extract_verified(topic, candidates, refs, sources,
+                                        contested_main=(review_for(rule) or {}).get('main_source_disputed', False),
+                                        align_final_evidence=align_final_evidence)
                       if index in affected else topic
                       for index, (topic, (rule, candidates, refs)) in enumerate(zip(bundle['topics'], items))]
             return {**bundle, 'topics': topics, 'remaining_issues': _validate_topics(topics, items)}
