@@ -595,7 +595,70 @@ def test_personnel_guidance_reaches_adjudicator_and_keeps_specific_handoff_quote
     assert reconcile(model, rules, parts, prior, final)['rules'][0]['evidence'] == [a, b]
 
 
-def test_shared_candidate_advertises_required_excerpts_for_every_check_and_repairs_omission():
+@pytest.mark.parametrize('malformed', [None, True, 0, -1, 1.0, '1', [1, 2]])
+def test_shared_candidate_rejects_malformed_numbered_excerpts(malformed):
+    _reconcile_shared_excerpt_failure(dict(examined_option=malformed), 'malformed structured review output')
+
+
+@pytest.mark.parametrize('variant,error', [
+    ('out_of_range', 'must index a quote'),
+    ('unshared_candidate', 'must index a quote'),
+    ('unknown_candidate', 'Unknown or repeated prior candidate ID'),
+    ('duplicate_candidate', 'Unknown or repeated prior candidate ID'),
+    ('no_candidate', 'malformed structured review output'),
+    ('both_forms', 'malformed structured review output'),
+    ('null_literal_with_option', 'malformed structured review output'),
+    ('outside_selected_chain', 'disposition contradicts the final judgment'),
+    ('no_later_correction', 'requires a later literal correction'),
+])
+def test_shared_candidate_rejects_invalid_numbered_dispositions(variant, error):
+    _reconcile_shared_excerpt_failure(variant, error)
+
+
+def _reconcile_shared_excerpt_failure(variant, error):
+    from preflight_ai.modules.sop_review.v07_review import ReviewError
+
+    rules = [rule('r', ['目标', '相邻'])]
+    parts = [segment(1, 'Shared first. Shared second.'), segment(2, 'Unique fixture.')]
+    first, second = [ref(parts[0], text) for text in ('Shared first.', 'Shared second.')]
+    unique = ref(parts[1])
+    prior = wire(rules, 'main', 2, {'目标': [first, unique], '相邻': [second]})
+    final = wire(rules, 'final', 2, {'相邻': [second]})
+
+    def adjudicate(payload):
+        shared, unshared = payload['prior_candidates']
+        action = dict(candidate_id=shared['candidate_id'], examined_option=1, disposition='supports',
+                      reason='原话确认目标。', counterevidence=[])
+        literal = dict(check(unique, '独立原话欠缺条件。'), candidate_id=unshared['candidate_id'])
+        if isinstance(variant, dict):
+            action.update(variant)
+        elif variant == 'out_of_range':
+            action['examined_option'] = 3
+        elif variant == 'unshared_candidate':
+            action['candidate_id'] = unshared['candidate_id']
+        elif variant == 'unknown_candidate':
+            action['candidate_id'] = 'bogus'
+        elif variant == 'duplicate_candidate':
+            literal = dict(action)
+        elif variant == 'no_candidate':
+            del action['candidate_id']
+        elif variant in ('both_forms', 'null_literal_with_option'):
+            action['examined'] = first if variant == 'both_forms' else None
+        elif variant == 'outside_selected_chain':
+            action['examined_option'] = 2
+        elif variant == 'no_later_correction':
+            action.update(disposition='superseded', examined_option=2)
+        return decision('目标', [action, literal], [first])
+
+    runtime = ModelDouble(adjudicate)
+    with pytest.raises(ReviewError, match=error) as exc:
+        reconcile(runtime, rules, parts, prior, final, findings=[finding('目标'), finding('相邻', [second])])
+    assert exc.value.code == 'MODEL_INVALID_OUTPUT'
+    assert [key.rsplit(':', 1)[-1] for key, _ in runtime.calls] == ['model', 'repair']
+    assert not runtime.artifacts
+
+
+def test_shared_candidate_advertises_alternatives_for_each_check_and_repairs_omission():
     rules = [rule('r', ['装具', '证照'])]
     parts = [segment(1, '装具已核对。证照在手。'), segment(2, '检查清单已打印。')]
     gear, cert = [ref(parts[0], text) for text in ('装具已核对。', '证照在手。')]
@@ -607,25 +670,35 @@ def test_shared_candidate_advertises_required_excerpts_for_every_check_and_repai
     class SharedExcerpts(ModelDouble):
         def call(self, key, prompt, payload, schema):
             contract = schema.model_json_schema()
-            row_ref = contract['properties']['old_checks']['items']['$ref'].rsplit('/', 1)[-1]
-            assert 'examined' in contract['$defs'][row_ref]['required']
-            assert '$ref' in contract['$defs'][row_ref]['properties']['examined']
+            branches = [contract['$defs'][ref['$ref'].rsplit('/', 1)[-1]]
+                        for ref in contract['properties']['old_checks']['items']['anyOf']]
+            literal, = [item for item in branches if 'examined' in item['required']]
+            numbered, = [item for item in branches if 'examined_option' in item['required']]
+            assert 'examined_option' not in literal['properties']
+            assert 'examined' not in numbered['properties']
+            assert 'candidate_id' in numbered['required']
+            option = numbered['properties']['examined_option']
+            assert option['type'] == 'integer' and option['minimum'] == 1
+            assert all(item['additionalProperties'] is False for item in branches)
+            assert all(field in prompt for field in ('examined_option', 'candidate_id', 'quote_options'))
             if self.calls:
                 initial_prompt = self.initial_prompt
                 assert prompt.startswith(initial_prompt)
                 repair = prompt[len(initial_prompt):]
-                assert all(field in repair for field in ('old_checks', 'examined', 'rule_id', 'point_name'))
+                assert all(field in repair for field in ('old_checks', 'examined_option', 'rule_id', 'point_name'))
             else:
                 self.initial_prompt = prompt
-            return super().call(key, prompt, payload, schema)
+            parsed = super().call(key, prompt, payload, schema)
+            return schema.model_validate_json(parsed.model_dump_json())
 
     def adjudicate(payload):
         shared, unique = payload['prior_candidates']
         assert 'quote_options' in shared and unique['quote'] == list_printed['quote']
         support = dict(check(gear, '原话明确核对。', 'supports'), candidate_id=shared['candidate_id'])
         insufficient = dict(check(list_printed, '打印清单未确认装具。'), candidate_id=unique['candidate_id'])
-        if len(runtime.calls) == 1:
-            del support['examined']
+        del support['examined']
+        if len(runtime.calls) == 2:
+            support['examined_option'] = 1
         return decision('装具', [support, insufficient], [gear])
 
     runtime = SharedExcerpts(adjudicate)
@@ -666,6 +739,40 @@ def test_shared_prior_pool_requires_one_reexamined_passage_per_address_without_a
     else:
         result = reconcile(runtime, rules, parts, prior, final, findings=findings)
         assert result['rules'][0]['evidence'] == [a, b]
+
+
+def test_shared_candidate_numbered_excerpts_match_literal_evidence_and_audit():
+    rules = [rule('r', ['相邻', '目标'])]
+    parts = [segment(1, 'First fixture. Second fixture.'), segment(2, 'Third fixture. Fourth fixture.')]
+    first, second = [ref(parts[0], text) for text in ('First fixture.', 'Second fixture.')]
+    third, fourth = [ref(parts[1], text) for text in ('Third fixture.', 'Fourth fixture.')]
+    prior = wire(rules, 'main', 2, {'目标': [first, third], '相邻': [second, fourth]})
+    final = wire(rules, 'final', 2, {'相邻': [second, fourth]})
+    findings = [finding('目标'), finding('相邻', [second, fourth])]
+    expected_checks = [check(first, '第一处明确确认。', 'supports'), check(third, '第二处明确确认。', 'supports')]
+
+    def run(numbered):
+        def adjudicate(payload):
+            a, b = payload['prior_candidates']
+            assert a['quote_options'] == ['Second fixture.', 'First fixture.']
+            assert b['quote_options'] == ['Fourth fixture.', 'Third fixture.']
+            actions = [dict(row, candidate_id=candidate['candidate_id'])
+                       for row, candidate in zip(expected_checks, (a, b))]
+            if numbered:
+                for row in actions:
+                    del row['examined']
+                    row['examined_option'] = 2
+            return decision('目标', actions, [first, third])
+
+        runtime = ModelDouble(adjudicate)
+        result = reconcile(runtime, rules, parts, prior, final, findings=findings)
+        assert len(runtime.calls) == 1
+        audit = next(iter(runtime.artifacts.values()))
+        assert audit['old_checks'] == expected_checks
+        assert result['rules'][0]['evidence'] == [second, fourth, first, third]
+        return result, audit
+
+    assert run(True) == run(False)
 
 
 def test_supported_old_passage_cannot_be_omitted_from_sole_supplement_chain():

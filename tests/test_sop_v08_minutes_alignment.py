@@ -184,6 +184,160 @@ def test_independent_supplement_anchor_is_retained_if_minutes_scan_and_repairs_m
     assert exc.value.code == 'INVALID_EVIDENCE'
 
 
+def test_literal_scan_mismatches_are_reread_once_with_their_original_candidate_addresses():
+    question = source('main', 1, '备用终端的位置是哪里？')
+    context = source('main', 2, '这里说的是备用终端。')
+    answer = source('main', 3, '在二号柜。')
+    other = source('main', 4, '散会后请关灯。')
+    work = data([rule('check', '备用终端')], [question, context, answer, other])
+    fixed_question = {**candidate('check', 'question', question), 'evidence': [ref(question), ref(context)]}
+    fixed_other = candidate(None, 'statement', other)
+    bad_quote = '转写里没有的引文'
+    valid_answer = candidate('check', 'answer', answer)
+
+    def respond(key, payload):
+        if '/scan/' in key:
+            return {'candidates': [
+                {**fixed_question, 'evidence': [ref(question, bad_quote), ref(context)]},
+                {**fixed_other, 'evidence': [ref(other, bad_quote)]}, valid_answer,
+            ]}
+        if '/scan-repair/' in key:
+            return {'candidates': [fixed_other, fixed_question]}
+        if '/draft/' in key:
+            if payload['rule'] is None:
+                return {'blocks': [paragraph(other)]}
+            first_turn = turn('question', question)
+            first_turn['evidence'].append(source_ref(context))
+            turns = [first_turn, turn('answer', answer)]
+            return {'blocks': [dict(phase='main', kind='qa', title='备用终端', source_mode='dialogue', turns=turns,
+                                    evidence=[source_ref(question), source_ref(context), source_ref(answer)])]}
+        return {'blocks': []}
+
+    runtime = Replay(respond)
+    document = generate(runtime=runtime, align_final_evidence=True, **work)
+    normal, = [payload for key, payload in runtime.calls if '/scan/' in key]
+    repair, = [payload for key, payload in runtime.calls if '/scan-repair/' in key]
+    assert repair['segments'] == [part for part in normal['segments'] if part['seq'] in (1, 2, 4)]
+    assert repair['problems'] == [
+        {'rule_id': 'check', 'kind': 'question', 'locations': [source_ref(question), source_ref(context)]},
+        {'rule_id': None, 'kind': 'statement', 'locations': [source_ref(other)]},
+    ]
+    assert not any('/repair/' in key for key, _ in runtime.calls)
+    block, = topic(document['sections'], 'check')['blocks']
+    assert block['turns'][0]['evidence'] == [ref(question), ref(context)]
+    assert block['turns'][1]['evidence'] == [ref(answer)]
+    block, = topic(document['sections'], None)['blocks']
+    assert block['evidence'] == [ref(other)]
+
+
+@pytest.mark.parametrize('change', [
+    'rule', 'kind', 'address', 'incomplete', 'quote', 'ambiguous', 'schema', 'context_limit', 'v07',
+])
+def test_invalid_scan_repair_keeps_question_issue_for_bounded_draft_repair(change):
+    question = source('main', 1, '备用终端的位置是哪里？')
+    context = source('main', 2, '这里说的是备用终端。')
+    other = source('main', 3, '明天再检查。')
+    work = data([rule('check', '备用终端')], [question, context, other])
+    initial = {**candidate('check', 'question', question), 'evidence': [ref(question, '凭空引文'), ref(context)]}
+    retry = {**initial, 'evidence': [ref(question), ref(context)]}
+    if change == 'rule':
+        retry['rule_id'] = None
+    elif change == 'kind':
+        retry['kind'] = 'statement'
+    elif change == 'address':
+        retry['evidence'] = [ref(other), ref(context)]
+    elif change == 'incomplete':
+        retry['evidence'].pop()
+    elif change == 'quote':
+        retry['evidence'][1] = ref(context, '再次凭空引文')
+    fixes = [retry, {**retry, 'evidence': [ref(question, '备用终端'), ref(context)]}] if change == 'ambiguous' else [retry]
+
+    def respond(key, payload):
+        if '/scan/' in key:
+            return {'candidates': [initial]}
+        if '/scan-repair/' in key:
+            return {'invalid': fixes} if change == 'schema' else {'candidates': fixes}
+        return {'blocks': [paragraph(question)]}
+
+    class ContextLimitedReplay(Replay):
+        def fits(self, prompt, payload, schema):
+            return not (schema.__name__ == 'ScanOutput' and 'problems' in payload) and super().fits(
+                prompt, payload, schema)
+
+    runtime = (ContextLimitedReplay if change == 'context_limit' else Replay)(respond)
+    with pytest.raises(MinutesError, match='after bounded repair') as exc:
+        generate(runtime=runtime, align_final_evidence=change != 'v07', **work)
+    assert exc.value.code == 'INVALID_EVIDENCE'
+    scan_repairs = [key for key, _ in runtime.calls if '/scan-repair/' in key]
+    assert len(scan_repairs) == (0 if change in ('context_limit', 'v07') else 1)
+    draft_repairs = [payload for key, payload in runtime.calls if '/repair/' in key]
+    assert len(draft_repairs) == (1 if scan_repairs else 2)
+    assert any(problem['kind'] == 'question' and problem['seq'] == 1
+               for payload in draft_repairs for problem in payload['problems'])
+
+
+def test_scan_reread_spends_one_task_round_and_three_locations_across_window_resume():
+    segments = [source('main', seq, f'合成发言 {seq}。') for seq in range(1, 9)]
+    work = data([rule('check', '备用终端')], segments)
+    interrupted = False
+
+    def respond(key, payload):
+        nonlocal interrupted
+        if '/scan/' in key:
+            indices = [part['seq'] for part in payload['segments']]
+            if 7 in indices and not interrupted:
+                interrupted = True
+                raise RuntimeError('offline resume test')
+            return {'candidates': [
+                {**candidate('check', 'statement', segments[seq - 1]),
+                 'evidence': [ref(segments[seq - 1], '凭空引文')]}
+                for seq in indices if seq == 7 or indices[0] == 1
+            ]}
+        if '/scan-repair/' in key:
+            return {'candidates': [candidate('check', 'statement', segments[seq - 1]) for seq in (1, 2, 3, 4)]}
+        return {'blocks': []}
+
+    runtime = Replay(respond, window_parts=4)
+    with pytest.raises(RuntimeError, match='offline resume test'):
+        generate(runtime=runtime, align_final_evidence=True, **work)
+    with pytest.raises(MinutesError, match='after bounded repair') as exc:
+        generate(runtime=runtime, align_final_evidence=True, **work)
+    assert exc.value.code == 'INVALID_EVIDENCE'
+    assert sum('/scan/0/0' in key for key, _ in runtime.calls) == 1
+    scan_repair, = [payload for key, payload in runtime.calls if '/scan-repair/' in key]
+    assert [part['seq'] for part in scan_repair['segments']] == [1, 2, 3]
+    draft_repair, = [(key, payload) for key, payload in runtime.calls if '/repair/' in key]
+    assert '/repair/2/' in draft_repair[0]
+    assert {problem['seq'] for problem in draft_repair[1]['problems']} == {4, 7}
+
+
+def test_scan_candidate_with_four_distinct_locations_is_not_partially_reread():
+    segments = [source('main', seq, f'合成发言 {seq}。') for seq in range(1, 5)]
+    work = data([rule('check', '备用终端')], segments)
+    initial = {**candidate('check', 'statement', segments[0]),
+               'evidence': [ref(segments[0], '凭空引文'), *(ref(segment) for segment in segments[1:])]}
+    runtime = Replay(lambda key, payload: {'candidates': [initial]} if '/scan/' in key else {'blocks': []})
+    with pytest.raises(MinutesError, match='after bounded repair') as exc:
+        generate(runtime=runtime, align_final_evidence=True, **work)
+    assert exc.value.code == 'INVALID_EVIDENCE'
+    assert not any('/scan-repair/' in key for key, _ in runtime.calls)
+    drafts = [payload for key, payload in runtime.calls if '/repair/' in key]
+    assert len(drafts) == 2
+    assert {problem['seq'] for payload in drafts for problem in payload['problems']} == {1, 2, 3, 4}
+
+
+def test_invalid_scan_address_fails_without_reread():
+    segment = source('main', 1, '请核对备用终端。')
+    missing = source('main', 2, '找不到这个段址。')
+    work = data([rule('check', '备用终端')], [segment])
+    runtime = Replay(lambda key, payload: {'candidates': [candidate('check', 'question', missing)]})
+    with pytest.raises(MinutesError, match='no valid location to repair') as exc:
+        generate(runtime=runtime, align_final_evidence=True, **work)
+    assert exc.value.code == 'INVALID_EVIDENCE'
+    key, = [key for key, _ in runtime.calls]
+    assert '/scan/' in key
+
+
 def test_withdrawn_old_confirmation_does_not_turn_a_main_request_into_a_completed_check():
     main = source('main', 1, '起飞前请查验电量。')
     rules = [rule('check', '移动终端查验')]
