@@ -2,21 +2,23 @@
 
 18117 的 FastAPI 入口同时承载 V0.8 新会议、历史会议和在线问答。问答按需启用，独立运行 QA Worker，使用自己的会话、入库、回调和事件表。业务后端仍负责 FAQ 管理、文档上传、权限和预览。SSE 帧在持久化后发送，业务可用相同请求体重新连接并从头读取原轮次。[问答契约](api.md) · [SOP 运行手册](../sop_review/demo-runbook.md)
 
-## 部署配置
+**本分支实现 QA 0.8.0**。业务主动推送 FAQ 和文件操作，算法维护可检索版本并向业务回传文件进度。18117 已知部署使用 0.7.3，存量切换和本机验证步骤见下。
+
+## 0.8.0 运行配置
 
 沿用 V0.7 的数据库、模型和 TLS 配置。通过部署维护者管理的环境文件设置下列参数，数据库连接需要建表权限。集成部署在每套环境内共用 PostgreSQL 和 `DATABASE_URL`。保持 `QA_DATABASE_URL` 未设置。Windows 集成工作区的本地环境连接 `127.0.0.1:15432/nanhang_preflight_dev`，服务器连接 Compose 的 `postgres` 服务。数据库已启用 `vector`，首版检索仍采用词项与精确余弦排序。
 
 | 配置来源 | 字段及用途 |
 |---|---|
 | `qa-api.env` | `QA_SERVICE_TOKEN` 用于后端调用算法问答接口。`QA_PROVIDER_TOKEN` 是独立的业务接口凭证，用于识别误传的凭证。`QA_FILE_ORIGIN` 指定 HTTPS 原件服务的源地址，不带路径。按需配置 `QA_TURN_TIMEOUT_SECONDS` |
-| `qa-worker.env` | `QA_PROVIDER_BASE_URL` 指向业务提供 FAQ 快照和接收状态通知的 HTTPS 源地址。填写 `QA_PROVIDER_TOKEN`、`QA_FILE_ORIGIN` 和按需使用的 `QA_FILE_TOKEN`，其中 `QA_PROVIDER_TOKEN` 和 `QA_FILE_ORIGIN` 与 API 侧配置一致 |
+| `qa-worker.env` | `QA_PROVIDER_BASE_URL` 指向业务接收文件状态通知的 HTTPS 源地址。填写 `QA_PROVIDER_TOKEN`、`QA_FILE_ORIGIN` 和按需使用的 `QA_FILE_TOKEN`，其中 `QA_PROVIDER_TOKEN` 和 `QA_FILE_ORIGIN` 与 API 侧配置一致 |
 | `qa-worker.env` | `QA_DOCREADER_ADDRESS` 使用 QA Worker 能访问的私网 gRPC `host:port`，`QA_DOCREADER_ENGINE` 选择已验证的解析引擎。PDF 解析器须返回物理页码，出入站服务由部署配置限制 |
 | `qa-worker.env` | 可选的 `QA_EMBEDDING_BASE_URL`、`QA_EMBEDDING_NAME` 和 `QA_EMBEDDING_API_KEY` 应配套填写，使用获准的 Embedding 服务。替换模型后重新索引文档版本 |
 | `model.env` | QA Worker 和 SOP Worker 使用同一套模型配置约定。连接、模型和推理选项按部署准备 |
 
 问答、SOP、业务提供方使用各自的 Bearer。预览引用沿用提交时保存的版本地址，应在引用保留期内可用。原件下载服务与业务回调服务分别鉴权。模型回答只接收必要的上下文、候选原文和分块 ID，引用地址与原件定位由算法组装。服务侧内网 CA 如有需要，可放入运行目录的 `qa-ca` 子目录，通过 `QA_PROVIDER_CA_FILE` 指定容器内 `/run/qa-ca` 下的文件。
 
-已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 在启动时建表，`qa-worker` 启动 FAQ、入库、问答和回调循环。DocReader 由部署环境提供。启用 PDF 入库前，用合成 PDF 验证 gRPC 返回物理页码。服务器现有 `WeKnora-docreader` 用合成 Word 验证通过，合成 PDF 缺少物理页码。[Compose 配置](../../../compose.qa.yaml)
+已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 调用 `--init-db` 建立新库所需的 QA 表，已有 0.7.3 数据的库须先执行下文的 003 迁移。`qa-worker` 运行入库、问答和回调循环。DocReader 由部署环境提供。启用 PDF 入库前，用合成 PDF 验证 gRPC 返回物理页码。服务器现有 `WeKnora-docreader` 用合成 Word 验证通过，合成 PDF 缺少物理页码。[Compose 配置](../../../compose.qa.yaml)
 
 ```bash
 runtime=/data/caoke/.nanhang-sop-v07
@@ -45,6 +47,57 @@ uv run --locked python -m preflight_ai.app.v07_worker
 
 - 检索使用 PostgreSQL 保存词项、原文定位和可选向量。首版对选定版本做词项匹配和精确余弦排序，暂无 `pgvector` 索引或独立 Reranker。词项与向量候选合并去重，每次最多返回 8 个分块。问答内最多追加一次检索。
 - TXT 和 Markdown 记录原始行号。Word 通过 DocReader 正文和原文摘录定位。PDF 缺少可验证的物理页码时报告解析失败。跨页表格、真实文档召回质量以及业务页面跳转需按验收样本核对。
-- 联调顺序为 FAQ 快照和联想、问答事件重放、文档提交及业务回调、引用定位和停用。真实业务测试需要业务后端提供有效快照、测试文件和可用的版本预览地址。
+- QA 专用 WeKnora v0.9.1 DocReader 可使用[物理页与 PDF 列表引文补丁](../../../tools/weknora-v0.9.1-qa-pdf.patch)。从干净的 WeKnora `71c32af9273482e0dad013d0e3bea2f4d719516c` 运行 `git apply --check <补丁绝对路径>`，再用 `git apply <补丁绝对路径>` 生成专用实例的解析器文件。本机验证的 OpenDataLoader PDF 版本为 `2.4.7`。软件保留页面映射，只在结构化正文能和整页内容对应时去除解析器多加的 `-` 列表标记。复杂页面沿用现有解析输出，需核对表格、嵌套列表与扫描件。
+- 可用 `QA_TEST_DOCREADER_ADDRESS=<本机 gRPC 地址> uv run --locked pytest -q tests/test_qa_weknora_pdf.py` 验证真实解析器。旧轮 SSE 按原样重放。已入库文档如需更新引文，由业务提交新的不可变版本并等待入库完成。
+- 联调顺序为 FAQ 与文件推送、存量对账、联想与标准答案、文件进度回传、文档问答、版本预览和停用后的历史重放。业务端需要准备同一时点的全量清单、按内容版本可访问的原件，以及接收进度的测试回调。
 
 全仓验证使用 `uv run --locked pytest -q`。设置 `QA_TEST_INDEX_DATABASE_URL` 可在允许创建临时 schema 的 PostgreSQL 上重跑知识与统一 API 用例。SOP 的 PostgreSQL 恢复测试使用 `SOP_V07_TEST_POSTGRES`。[实施与验证记录](../../ai-work/tasks/qa-stable-implementation.md)
+
+## 本机问答调试台
+
+在仓库根目录运行以下命令，然后打开 [本机调试台](http://127.0.0.1:18120/)。
+
+```bash
+uv sync --locked
+uv run --locked python -m tools.qa_workbench
+```
+
+直接输入问题并发送。服务先匹配标准 FAQ，未命中再检索本轮已启用且有可用内容版本的文档。输入时，页面从已载入的有效标准问题中筛选最多五个候选，点击候选即发送。问答内部在有指代或需要补查时才改写查询。回答附版本及引文，可点出处展开对应切片。每轮的 SSE 和重放操作在「技术详情」中。
+
+默认启动的是合成演示库。要使用已导入的本机资料，给服务端设置 `QA_WORKBENCH_LIBRARY_URL`，指向本机 QA 数据库和 schema。首页会自动从该库提问。「文档知识库」打开 `/library`，可查看文档和原文切片。问答复用正式检索、引文校验及 SSE 链路。本机摘录器只返回能从原文定位的回答。复杂推理、语义 FAQ 和生成质量需在获准的模型环境另验。问答会话保存在进程内，重启后清空，持久库中的文档和切片保留。
+
+要测试入库，再设置 `QA_WORKBENCH_UPLOAD_DIR` 为本机专用原件目录，`QA_WORKBENCH_DOCREADER_ADDRESS` 为本机 WeKnora DocReader 的回环地址。使用已初始化的 QA 0.8.0 库，PostgreSQL 连接要明确指定专用 schema。当前 18122 使用物理页解析器 `127.0.0.1:15122`。进入「文档知识库 → 新增文档」，选择文件并填写分类，保存后等列表显示「解析成功、已启用」，再回首页提问。支持 PDF、Word、TXT、Markdown，单件上限 20 MB。列表支持筛选、查看切片、改名及分类、替换、启用、停用、删除。只改元数据沿用原切片，换件按新的内容版本解析。解析与启停分栏显示，有文档在解析时列表会自动刷新。停用立即作用于新轮次。
+
+可在本机环境中设置 `QA_SERVICE_TOKEN` 后，运行 `uv run --locked python -m tools.qa_workbench --upstream <QA服务源地址>`。内部 CA 可用 `--ca-file <证书文件>`。联调模式只调用问答和联想。文档全量状态需从业务管理端或入库通知查看，调试台显示本轮检索回执，并用返回的版本预览地址定位 PDF 物理页。联调地址和凭证使用获准的测试环境。详见[调试台实施与验收记录](../../ai-work/tasks/qa-debug-workbench.md)。
+
+## QA 0.8.0 切换与验收
+
+### 新库首次发布
+
+1. 在新库执行上文的 `--init-db`，业务按同一截止时点推送 FAQ 和文件，逐条核对成功回执。两个推送入口默认接受最多 1 MiB 的 UTF-8 JSON（`QA_SYNC_MAX_BYTES`）。超限整批返回 `422 INVALID_REQUEST` 并在 `message` 给出字节上限。按 ID 保持顺序拆批即可重发。
+2. 业务准备对账清单。`faqs` 每项包含 `faq_id`、`content_version` 和布尔值 `enabled`。`documents` 每项包含 `document_id`、`content_version` 和 `enabled`。两组都包含停用项。比如文件 `create v1 → enable v2` 对账为 `content_version: v1`、`enabled: true`。
+3. 用 `uv run --locked python -m tools.qa_confirm_faq --postgres-schema <目标schema> --manifest <清单路径>` 核对 ID、内容版本及启停，连接从 `QA_MIGRATION_DATABASE_URL` 获取。核对通过后，在同一命令上加 `--confirm <返回的confirmation>` 发布。空 FAQ 清单还须加 `--confirm-empty`。首次确认前，联想返回 `503`，问答终帧给出 `KNOWLEDGE_NOT_READY`。SQLite 副本用 `--sqlite-copy <数据库路径>` 指定目标。
+
+### 从 0.7.3 迁移
+
+在仓库根目录运行 `tools.qa_migrate`，依次执行 `inventory`、`plan`、`apply` 和 `reconcile`。先在副本演练，每步核对同一清单和显式目标。[003 迁移命令与清单字段](migration-003.md)
+
+1. 双方约定同一业务时点。业务导出该时点的全量 FAQ、文件（含停用项）、真实启停状态、文件分类及固定版本原件地址，后续变更在业务事务中登记待发记录。算法盘点 FAQ 快照、各文档的内容版本和检索指针、在途作业、待确认回调及历史轮次引用。两端做可恢复的备份。
+2. 登记每个存量 ID 的起始操作版本、当前内容版本和旧内容版本到不可变原件／FAQ 的映射。保留轮次使用的 ETag 快照、切片、原件定位和 SSE 帧。预留所有已用于历史引用的版本号；即使旧版本不连续或格式不同，也不能映射到另一份内容。全新 ID 从 `create v1` 开始。存量先登记仅用于初始化的期望版本，起点取高于该 ID 所有已用数字版本的序号，并保留非数字历史版本的原值。业务为清单中的创建及按需启用操作预留连续版本，切换期间的第一条增量紧接其后。缺少业务确认的分类、原件版本或映射时列为差异，由业务补全。
+3. 关闭旧写入口。停止 0.7.3 的启动与定时快照写入、旧文档 PUT/DELETE 及旧 worker 的写入，核对已领未结作业和未确认回调，记录迁移后的承接版本及送达状态。对能证明内容一致且索引就绪的存量复用原切片和索引；新原件或缺少成功索引的待建内容按目标流程入队。旧轮次仍可从已保存的输入和事件恢复。
+4. 业务按清单分批推送，逐条核对 `ok`，按各 ID 的顺序恢复启停。按同一时点核对数量、ID、操作／内容版本、启停及可检索版本，双方显式登记初始化完成（空清单也要确认）。随后从清单时点按 ID 顺序补送业务 outbox 中的增量，遇 `retry` 先补期望版本，遇 `error` 纠正尚未受理的项。
+5. 用新请求验证新 FAQ／文档可见性，用切换前的原请求核对 SSE、内容版本和预览定位。对账有差异时暂停新推送出队，保留业务增量与两端回执，从最后确认的业务时点和各 ID 版本核对补齐。恢复任何旧写入前先停新写入，并对齐已确认的变更。
+
+### 目标联调用例
+
+使用合成 FAQ 和可按版本预览的测试文件。对下载、解析、切片、Embedding、索引作业及状态通知分别计数，比较操作前后的增量。
+
+| 场景 | 通过条件 |
+|---|---|
+| 逐条受理与并发重发 | 同一批 `create v1 → enable v2`、混入一项非法载荷，回执顺序与请求一致。并发同版同载只写一次，同版异载报 `error`。越号报 `retry` 及正确 `expected_version`，补齐后受理。重启再发旧成功项仍返回原 `ok` |
+| 文件元数据 | `create/update` 分别漏传或传全空白的 `file_name`、`file_url`、`category`，该项 `error` 且不占版本。对已完成文件分别只改名、只改分类、两者同改，三种更新均完整传这三个字段且 URL 相同。每次只推进操作版本，保留内容版本、切片 ID、检索指针和启停。新增下载、解析、切片、向量化、索引作业和进度通知次数**均为 0** |
+| 在途改名或改类 | 先启用文档，暂停在途解析，完整推送同一 URL 的元数据更新，再恢复原作业。作业数仍为 1，按原件实际格式处理，回调仍指向原内容版本。索引成功后，新问答引用该内容版本和更新后的展示名。重复回执和回调不触发新作业 |
+| 换件、启停和删除 | 更换 URL 后建立一个新内容版本，继承启停。验证成功原子切换、失败保留旧成功版、停用立即清空可见版本、再启用只取最新内容。停用后收到当前内容终态只更新解析状态；删除或再次换件后，迟到任务不能复活旧索引 |
+| 回调与历史引用 | 业务设置 `pending`，算法依内容版发送 `processing` 及 `completed` 或 `failed`。模拟回执丢失，重启后仅重发同一通知；终态后到达的 `processing`、重复／删除／已替换版本通知均获 `204` 且保留当前展示。改名、换件、停用或删除后，已完成轮次原请求仍逐帧重放原标题、引文和定位，业务按所引内容版授权预览 |
+
+0.8.0 的本机实测覆盖推送、问答、迁移、合成业务回调及真实 PDF 解析。真实业务的截止时点、下载鉴权、进度回写和授权预览需在服务端切换时联调。[本轮实施与验证记录](../../ai-work/tasks/qa-v08-runtime.md)

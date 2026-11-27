@@ -1,15 +1,19 @@
+import json
 from contextlib import contextmanager, nullcontext
+from hashlib import sha256
 from threading import RLock
 from time import time
 from uuid import uuid4
 
 from sqlalchemy import (
-    JSON, Column, Float, ForeignKey, Index, Integer, MetaData, String, Table,
-    create_engine, extract, func, or_, select, update,
+    JSON, Boolean, Column, Float, ForeignKey, Index, Integer, MetaData, String, Table,
+    create_engine, extract, func, inspect, or_, select, true, update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.pool import StaticPool
+
+from preflight_ai.platform import qa_sync_ledger
 
 
 class LeaseLost(Exception):
@@ -17,6 +21,7 @@ class LeaseLost(Exception):
 
 
 metadata = MetaData()
+qa_sync_ledger.prepare(metadata)
 faq_snapshots = Table(
     'qa_faq_snapshots', metadata,
     Column('etag', String, primary_key=True), Column('items', JSON, nullable=False),
@@ -26,6 +31,78 @@ faq_head = Table(
     Column('id', Integer, primary_key=True), Column('etag', String),
     Column('revision', Integer, nullable=False),
 )
+
+faq_current = Table(
+    'qa_faq_current', metadata, Column('faq_id', String(128), primary_key=True),
+    Column('content', JSON, nullable=False), Column('enabled', Boolean, nullable=False),
+)
+# Head 1 belongs to the legacy provider. Once present, head 2 is authoritative,
+# including its NULL ETag while the pushed inventory is being reconciled.
+_PUSH_HEAD = 2
+
+
+def _active_head(*columns):
+    return select(*columns).order_by(faq_head.c.id.desc()).limit(1)
+
+
+def begin_faq_sync(conn):
+    if not inspect(conn).has_table(faq_current.name):
+        raise ValueError('QA migration 003 required')
+    _ensure_push_head(conn)
+
+
+def _ensure_push_head(conn):
+    insert = pg_insert if conn.dialect.name == 'postgresql' else sqlite_insert
+    conn.execute(insert(faq_head).values(id=_PUSH_HEAD, revision=0).on_conflict_do_nothing())
+
+
+def _lock_push_head(conn):
+    _ensure_push_head(conn)
+    return conn.execute(select(faq_head.c.etag).where(faq_head.c.id == _PUSH_HEAD).with_for_update()).scalar_one()
+
+
+def _publish_faq(conn, previous_etag):
+    items = conn.scalars(select(faq_current.c.content).where(faq_current.c.enabled).order_by(faq_current.c.faq_id)).all()
+    data = json.dumps(items, sort_keys=True, separators=(',', ':')).encode('ascii')
+    # Unquoted internal keys cannot collide with the provider's strong ETags.
+    etag = 'push:' + sha256(data).hexdigest()
+    if etag != previous_etag:
+        insert = pg_insert if conn.dialect.name == 'postgresql' else sqlite_insert
+        conn.execute(insert(faq_snapshots).values(etag=etag, items=items).on_conflict_do_nothing())
+        conn.execute(update(faq_head).where(faq_head.c.id == _PUSH_HEAD).values(etag=etag, revision=faq_head.c.revision + 1))
+
+
+def _apply_faq(conn, item, previous_item):
+    # Different resource IDs can both change the single published snapshot.
+    # Lock its head before reading or modifying the enabled inventory.
+    etag = _lock_push_head(conn)
+    operation = item['operation']
+    faq_id = item['faq_id']
+    if operation in ('create', 'update'):
+        content = {key: value for key, value in item.items() if key != 'operation'}
+        if operation == 'create':
+            conn.execute(faq_current.insert().values(faq_id=faq_id, content=content, enabled=False))
+            return
+        enabled = conn.execute(faq_current.update().where(faq_current.c.faq_id == faq_id)
+                               .values(content=content).returning(faq_current.c.enabled)).scalar_one()
+        if not enabled:
+            return
+    else:
+        enabled = operation == 'enable'
+        conn.execute(faq_current.update().where(faq_current.c.faq_id == faq_id).values(enabled=enabled))
+    if etag is not None:
+        _publish_faq(conn, etag)
+
+
+def sync_faq_item(conn, item):
+    """Apply a validated push in the caller's transaction, including its receipt."""
+    return qa_sync_ledger.apply_item(conn, item, 'faq', _apply_faq)
+
+
+def complete_faq_sync(conn):
+    """Publish the reconciled inventory, even when it contains zero enabled FAQs."""
+    _publish_faq(conn, _lock_push_head(conn))
+
 
 sessions = Table(
     'qa_sessions', metadata, Column('id', String(36), primary_key=True),
@@ -75,14 +152,26 @@ class TurnStore:
                 conn.exec_driver_sql('BEGIN IMMEDIATE')
             yield conn
 
+    def sync_item(self, item):
+        with self._transaction() as conn:
+            return sync_faq_item(conn, item)
+
+    def begin_faq_sync(self):
+        with self._transaction() as conn:
+            begin_faq_sync(conn)
+
+    def complete_faq_sync(self):
+        with self._transaction() as conn:
+            complete_faq_sync(conn)
+
     def faq_head(self):
         with self._memory_lock, self.engine.connect() as conn:
-            return conn.execute(select(faq_head.c.etag, faq_head.c.revision).where(faq_head.c.id == 1)).one()
+            return conn.execute(_active_head(faq_head.c.etag, faq_head.c.revision)).one()
 
     def replace_faq(self, revision, etag, items):
         with self._transaction() as conn:
-            head = conn.execute(select(faq_head).where(faq_head.c.id == 1).with_for_update()).mappings().one()
-            if head['revision'] != revision:
+            head = conn.execute(_active_head(faq_head).with_for_update()).mappings().one()
+            if head['id'] == _PUSH_HEAD or head['revision'] != revision:
                 return False
             original = conn.scalar(select(faq_snapshots.c['items']).where(faq_snapshots.c.etag == etag))
             if original is None:
@@ -96,7 +185,9 @@ class TurnStore:
 
     def current_faq(self):
         with self._memory_lock, self.engine.connect() as conn:
-            return conn.scalar(select(faq_snapshots.c['items']).join(faq_head, faq_head.c.etag == faq_snapshots.c.etag))
+            return conn.scalar(select(faq_snapshots.c['items']).where(
+                faq_snapshots.c.etag == _active_head(faq_head.c.etag).scalar_subquery(),
+            ))
 
     def _now(self, conn):
         if self.postgres:
@@ -111,7 +202,7 @@ class TurnStore:
         with self._memory_lock, self.engine.connect() as conn:
             return conn.scalar(select(turns.c.question).where(self._key(session_id, request_id)))
 
-    def submit(self, session_id, request_id, question, inputs, timeout_seconds, timeout_frame):
+    def submit(self, session_id, request_id, question, inputs, timeout_seconds, timeout_frame, *, scope_query=None):
         with self._transaction() as conn:
             insert = pg_insert if self.postgres else sqlite_insert
             conn.execute(insert(sessions).values(id=session_id, position=0).on_conflict_do_nothing())
@@ -128,7 +219,17 @@ class TurnStore:
                 if running['deadline'] > now:
                     return 'CONVERSATION_BUSY'
                 self._complete(conn, running, [timeout_frame(running['request_id'])])
-            etag = conn.scalar(select(faq_head.c.etag).where(faq_head.c.id == 1))
+            if scope_query is None:
+                etag = conn.scalar(_active_head(faq_head.c.etag))
+            else:
+                # PostgreSQL READ COMMITTED gives each statement its own snapshot.
+                # A single LEFT JOIN pins the FAQ even when no document is visible.
+                head = _active_head(faq_head.c.etag).subquery()
+                scope = scope_query().subquery()
+                rows = conn.execute(select(head.c.etag, scope.c.document_id, scope.c.version, scope.c.file_name)
+                                    .select_from(head.outerjoin(scope, true())).order_by(scope.c.document_id)).all()
+                etag = rows[0].etag
+                inputs = {'scope': [list(row[1:]) for row in rows if row.document_id is not None] or None}
             conn.execute(turns.insert().values(
                 session_id=session_id, request_id=request_id, question=question, position=position + 1,
                 created_at=now, deadline=now + timeout_seconds, faq_etag=etag, inputs=inputs,

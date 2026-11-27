@@ -1,4 +1,6 @@
-# AI 智能问答接口说明（V0.7 评审稿）
+# AI 智能问答接口说明（0.8.0）
+
+本分支的算法实现按 0.8.0 契约受理业务推送。业务按同一时点完成存量同步和对账，再依次推送增量。18117 的已知部署仍为 0.7.3，切换步骤见[运行说明](runbook.md)。
 
 本说明面向业务后端，适用于在线调用。所有系统使用者共用一套由算法侧维护的文档知识库。算法服务负责标准 QA 匹配、语义联想、文档问答及会话上下文。业务侧负责页面交互、快捷词条和对话展示，点击快捷词条或联想候选时按所选 FAQ 展示对应标准答案。以下示例使用合成数据。 [OpenAPI 3.1 文件](openapi.json) · [Apifox 导入说明](https://docs.apifox.com/import-openapi-swagger)
 
@@ -6,10 +8,10 @@
 
 | 场景 | 方向 | 方法与路径 | 响应 |
 |---|---|---|---|
-| 定期同步标准 QA | 算法定时 → 业务 | `GET /api/v1/qa-provider/snapshot` | `200` 标准 QA 快照或 `304` |
-| 后台上传文件成功 | 业务 → 算法 | `PUT /api/v1/qa/documents/{document_id}/versions/{version}` | `202` 处理中或 `200` 已有终态 |
-| 文件入库完成或失败 | 算法 → 业务 | `POST /api/v1/qa-provider/document-status` | `204` 状态已接收 |
-| 后台禁用或删除文件 | 业务 → 算法 | `DELETE /api/v1/qa/documents/{document_id}/versions/{version}` | `204` 已停止检索 |
+| 后台变更标准问答 | 业务 → 算法 | `POST /api/v1/qa/sync/faqs` | `200` 逐条操作回执 |
+| 后台变更文件或分类 | 业务 → 算法 | `POST /api/v1/qa/sync/documents` | `200` 逐条操作回执 |
+| 获取已推送的固定版本原件 | 算法 → 业务文件服务 | `GET {file_url}`，地址由业务提供 | `200` 原件字节 |
+| 文件开始解析、成功或失败 | 算法 → 业务 | `POST /api/v1/qa-provider/document-status` | `204` 已接收 |
 | 在线输入时获取标准问题联想 | 业务 → 算法 | `POST /api/v1/qa/suggestions` | `200` 标准问题候选列表 |
 | 在线提交自由提问或接回中断的流 | 业务 → 算法 | `POST /api/v1/qa/ask` | `200` SSE |
 
@@ -146,7 +148,7 @@
 
 | 流内 `error.code` | 处理场景 |
 |---|---|
-| `KNOWLEDGE_NOT_READY` | 尚无成功同步的标准 QA 快照，或文档分支所需的共享索引尚未就绪 |
+| `KNOWLEDGE_NOT_READY` | 标准 QA 尚未完成初始化，或文档分支所需的共享索引尚未就绪 |
 | `FAQ_MATCH_FAILED` | 标准 QA 匹配服务故障 |
 | `RETRIEVAL_FAILED` | 文档查询、向量召回或重排服务故障 |
 | `GENERATION_FAILED` | 答案生成服务故障或结果格式无效 |
@@ -177,119 +179,83 @@
 }
 ```
 
-## 3. 拉取标准 QA 快照
+## 3. 后台推送知识变更
 
-`GET /api/v1/qa-provider/snapshot` 由业务后端提供。算法启动时拉取，之后默认每 5 分钟检查更新。业务端返回全部已启用的标准 QA。算法校验快照并将有效 FAQ 写入算法侧 PostgreSQL，提交后记录该 ETag。某条记录禁用或删除后，从下一份快照移除。
+算法提供 `POST /api/v1/qa/sync/faqs` 和 `POST /api/v1/qa/sync/documents`。业务将后台记录和待发送操作一起保存，提交后立即推送。`items` 至少包含一条操作，建议每批最多 100 条。单条变更放进长度为 1 的数组。对同一业务 ID 按操作版本顺序发送。
 
-| 字段 | 位置 | 中文说明 |
+### 请求字段
+
+| 字段 | 适用操作 | 约定 |
 |---|---|---|
-| `If-None-Match` | 请求头，选填 | 上一次成功提交的强 ETag，首次请求省略 |
-| `ETag` | `200`/`304` 响应头 | 当前完整快照的强 ETag，有效内容有变更时必须更换 |
-| `faqs` | 响应，必填 | 当前全部已启用的标准 QA，可为空 |
-| `faqs[].faq_id` | 响应，必填 | 标准 QA 稳定 ID，全快照唯一 |
-| `faqs[].version` | 响应，必填 | 标准问题、答案或参与匹配的元数据变更时更新 |
-| `faqs[].question` / `answer` | 响应，必填 | 后台维护的标准问题和标准答案原文 |
-| `faqs[].category` | 响应，选填 | 后台配置的问题分类 |
-| `faqs[].keywords` | 响应，选填 | 后台已有的关键词标签，用作候选召回线索 |
+| `faq_id` 或 `document_id` | 全部，必填 | 对应接口的稳定业务 ID。删除后重建分配新 ID |
+| `operation` | 全部，必填 | `create` 新增、`update` 修改、`enable` 启用、`disable` 停用、`delete` 删除 |
+| `version` | 全部，必填 | 该 ID 的操作版本。新记录从 `v1` 开始，每次加一，最多九位数字，超时重发沿用原值 |
+| `question`、`answer` | FAQ 新增、修改，必填 | 完整标准问题与标准答案。`category`、`keywords` 可选，表示 FAQ 分类与标签 |
+| `file_name`、`file_url` | 文件新增、修改，必填 | 展示文件名（含对应格式后缀）和固定版本 HTTPS 原件地址。支持 PDF、TXT、Markdown、DOCX 和 DOC |
+| `category` | **文件新增、修改，必填** | 后台当前文件分类，字符串。缺失、`null`、空串、纯空白均返回该条错误。修改时传修改后的完整值 |
 
-后续请求头示例为 `If-None-Match: "qa-demo-v7"`。快照未变时返回 `304` 及同一 ETag，响应体为空。变更时返回 `200`，下例响应头为 `ETag: "qa-demo-v8"`。
+启用、停用和删除只传 ID、`operation`、`version`。新增初始停用，保存时选择启用的记录可以同批按序发 `create` 和 `enable`。修改继承已有启停状态。FAQ 保存完整新内容，启用的 FAQ 在受理后即供新联想和问答使用。
 
 ```json
-{
-  "faqs": [
-    {
-      "faq_id": "faq-demo",
-      "version": "v3",
-      "question": "在哪里查看演示手册？",
-      "answer": "请在资料页打开演示手册。",
-      "category": "操作指导类",
-      "keywords": [
-        "演示手册"
-      ]
-    }
-  ]
-}
+{"items":[
+  {"faq_id":"faq-demo","operation":"create","version":"v1","question":"演示手册在哪里？","answer":"在资料页打开演示手册。"},
+  {"faq_id":"faq-demo","operation":"enable","version":"v2"}
+]}
 ```
 
-## 4. 提交知识文档入库
+### 文件改名、改分类和换件
 
-`PUT /api/v1/qa/documents/{document_id}/versions/{version}`。业务后端先保存上传原件及后台记录，再提交该文件版本。算法保存入库任务后返回 `202` 和 `processing`，业务据此展示「处理中」。算法 worker 随后下载原件、解析、分块并建立索引。
+文件服务为每份原件分配稳定的 `file_url`。同一地址始终返回同一份字节，替换原件必须分配新地址。对同一 `document_id`，算法将请求中的 `file_url` 与**最新受理的原件地址**比较。这里比较最新受理版本，即使该版本尚在解析、此前的旧版仍在服务。业务直接提供原件地址，下载凭证单独配置，不要求业务计算或传摘要。
 
-| 字段 | 位置 | 中文说明 |
+| 后台操作 | 同步处理 | 问答与状态 |
 |---|---|---|
-| `document_id` | 路径，必填 | 后台分配的稳定文档 ID，用于后台记录、算法索引和引用对账 |
-| `version` | 路径，必填 | 同一文档递增的不可变版本，格式为 `v1`、`v2` 等 |
-| `file_name` | 请求体，必填 | 原文件名，含 `.pdf`、`.txt`、`.md`、`.docx` 或 `.doc` 后缀 |
-| `file_url` | 请求体，必填 | 业务文件服务的内网 HTTPS 下载地址，须可读取该固定版本并在本次任务终态前保持有效 |
-| `sha256` | 请求体，必填 | 原件字节的 SHA-256 小写十六进制摘要，用于核对下载内容和幂等提交 |
+| 新增文件，或 `update` 带新原件地址 | 以这次操作版本登记新内容，入队下载、解析、切片并建立索引 | 已启用文档普通换件时继续用上一生效版，新版成功后一次切换。新版失败时上一生效版继续服务 |
+| `update` 沿用原件地址，仅改名、分类或两者一起改 | 事务内更新展示元数据和操作版本。保留内容版本、切片、物理页定位和向量。额外下载、解析、切片、向量化和索引作业均为零 | 保留该内容版本的解析进度与启停状态。后续新轮次使用更新后的适用标题，已完成轮次重放原回答、标题和来源 |
+| `enable` / `disable` | 启用当前内容版本的成功索引，内容仍在处理时等完成。停用立即移出新轮次检索范围 | 后到的解析回调只改变解析进度。重新启用时复用已有索引 |
+| `delete` | 移出新轮次检索范围，记录删除操作版本，阻止旧作业发布 | 已完成轮次按历史保留规则重放 |
 
-**请求示例** `PUT /api/v1/qa/documents/doc-demo/versions/v1`
-
-```json
-{
-  "file_name": "演示手册.pdf",
-  "file_url": "https://business.example.com/qa-files/doc-demo/v1",
-  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-}
-```
-
-**受理示例** `202 Accepted`
+**合成示例**：先新增 `v1`、启用 `v2`，之后同时改文件名和分类。后端发送以下 `v3`，沿用新增时的原件地址与文件格式。
 
 ```json
-{
-  "document_id": "doc-demo",
-  "version": "v1",
-  "status": "processing"
-}
+{"items":[{"document_id":"doc-demo","operation":"update","version":"v3","file_name":"资料使用说明.pdf","file_url":"https://files.example.com/qa/doc-demo/v1.pdf","category":"培训资料"}]}
 ```
 
-相同文档和版本按原请求重发时复用已有任务。仍在处理返回 `202`，该版本已经可检索或已处理失败返回 `200` 和对应状态。同版文件信息冲突、旧版本重新提交或同一文档已有另一版本正在处理时返回 `409`。业务更换原件或重新发起已失败的入库时提交下一版本。
+此时操作回执对应 `v3`，索引、预览与引文仍绑定内容 `v1`。如果 `v1` 正在解析，原作业继续，完成时回调 `v1`。随后使用新地址替换原件（例如 `v4`）才产生下一内容版本和新一轮解析。紧急撤回旧内容时先推停用，收到受理结果后换件。
 
-## 5. 回传文档入库结果
+### 逐条回执与重试
 
-`POST /api/v1/qa-provider/document-status` 由业务后端提供。算法在文档索引生效或最终失败后主动回调。处理中的初始状态取提交接口的回执。业务后端按 `document_id` 和 `version` 更新后台记录，持久化后返回 `204`。
+合法批次返回 `200`，`items` 与请求逐项、同序对应。`ok` 表示已持久化，需入库的任务也已登记。文件是否解析成功由状态回调报告。
 
-| 字段 | 位置 | 中文说明 |
+```json
+{"items":[{"document_id":"doc-demo","version":"v3","result":"ok"}]}
+```
+
+| `result` | 附加字段 | 业务处理 |
 |---|---|---|
-| `document_id` | JSON，必填 | 与提交该文件时一致的后台文档 ID |
-| `version` | JSON，必填 | 本次状态所属的文件版本 |
-| `status` | JSON，必填 | `processing` 处理中，`completed` 已完成且可以被问答检索，`failed` 处理失败。回调只发送后两种终态 |
-| `error.code` | JSON，失败时必填 | 故障阶段，取 `FILE_FETCH_FAILED`、`PARSE_FAILED` 或 `INDEX_FAILED` |
-| `error.message` | JSON，失败时必填 | 可在业务后台展示的简明中文原因 |
+| `ok` | 业务 ID、`version` | 结束本次发送。已受理的同版同内容请求重发返回原成功结果 |
+| `retry` | 业务 ID、`version`、`expected_version` | 有版本缺口。先补期望版本，再重发当前操作 |
+| `error` | `message`，合法可回显的 ID 和 `version` | 单条字段、生命周期或同版内容冲突。按位置定位错误，修正未受理项后用原待接收版本重发 |
 
-**完成回调**
+合法的其他项分别生效。整批响应丢失可原样重发，已受理的旧事件不会重写当前状态。只有本条操作受理后才推进其期望版本。
+
+## 4. 业务文件服务与状态回调
+
+**读取原件。** `GET {file_url}` 由业务文件服务提供。算法按配置的 HTTPS 文件服务和凭证获取固定版本字节，校验非空、大小及实际格式。文件名供展示，改名应保留原格式后缀。前端通过授权预览定位到问答引用的固定版本，PDF 使用物理页号。历史预览在引用保留期内可用。
+
+**回传进度。** `POST /api/v1/qa-provider/document-status` 由业务后端提供。解析进度与启停分别维护。业务新建原件或换件时将该内容版本置为 `pending`，算法发送后续三种状态。
+
+| 显示 | `status` | 落库时机 |
+|---|---|---|
+| 待同步 | `pending` | 业务已保存新原件，等待投递或 Worker 领取 |
+| 解析中 | `processing` | Worker 开始读取与处理该内容版本 |
+| 解析成功 | `completed` | 切片及索引持久化成功。只有当前已启用的就绪内容才向新问答发布 |
+| 解析失败 | `failed` | 终态失败，附 `error.code`（`FILE_FETCH_FAILED`、`PARSE_FAILED`、`INDEX_FAILED`）及可展示的 `error.message` |
 
 ```json
-{
-  "document_id": "doc-demo",
-  "version": "v1",
-  "status": "completed"
-}
+{"document_id":"doc-demo","version":"v1","status":"completed"}
 ```
 
-**失败回调**
-
-```json
-{
-  "document_id": "doc-demo",
-  "version": "v1",
-  "status": "failed",
-  "error": {
-    "code": "PARSE_FAILED",
-    "message": "未能从文件读取可用正文。"
-  }
-}
-```
-
-算法只有在合法分块和索引已写入、检索版本生效后才发送 `completed`。后台的「已启用」是业务管理状态，「已完成」是该版本的入库状态。回调超时或未收到 `204` 时，算法用原状态重试。业务接到重复回调、已淘汰版本回调或禁用、删除后的迟到回调时返回 `204`，保留当前记录。终态先于提交回执到达时，保留先收到的终态。
-
-## 6. 停用或删除文档
-
-`DELETE /api/v1/qa/documents/{document_id}/versions/{version}`。路径字段与提交一致，业务使用该文档当前最新版本。算法将该版本及其更早版本移出共享检索范围，作业仍在进行时阻止其发布。成功或重复通知返回 `204`，响应体为空。较早版本的迟到停用请求不会影响更新版。业务后台负责管理列表及上传原件，算法依据引用保留规则处理旧索引和已完成问答的出处。
-
-**请求示例** `DELETE /api/v1/qa/documents/doc-demo/versions/v1`
-
-现有安全管理手册作为首批已知原件。运行时通过同一入库流程接收后台后续上传的支持格式。 [入库设计](design.md)
+业务用 `document_id` 和**内容版本**更新解析状态。改名、改分类和启停本身均不触发解析状态回调。已收到终态时忽略迟到的 `processing`，重复通知、旧内容或已删除记录的通知也返回 `204`。回调成功确认或忽略后返回空体，未收到 `204` 时算法重试同一通知。
 
 ## HTTP 错误
 
@@ -300,10 +266,8 @@
 | `401` | `UNAUTHENTICATED` | 服务凭证缺失或无效 |
 | `403` | `FORBIDDEN` | 调用方凭证缺少相应的服务权限 |
 | `409` | `REQUEST_ID_CONFLICT` / `CONVERSATION_BUSY` | 同一轮次 ID 对应不同问题，或该会话有另一轮正在处理 |
-| `409` | `DOCUMENT_VERSION_CONFLICT` / `DOCUMENT_BUSY` | 文档版本冲突，或同一文档的另一版本正在处理 |
 | `422` | `INVALID_REQUEST` | 入参错误，例如会话 ID 格式无效或问题为空 |
-| `415` | `UNSUPPORTED_FILE_TYPE` | 提交的文件后缀超出当前支持范围 |
-| `503` | `SERVICE_UNAVAILABLE` | 受理、联想或快照读取所需的依赖暂不可用 |
+| `503` | `SERVICE_UNAVAILABLE` | 受理、联想或推送存储所需的依赖暂不可用 |
 
 ```json
 {

@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "航前协作智能问答接口",
-    "version": "0.7.3",
-    "description": "在线问答、后台标准 QA 同步及知识文档异步入库评审稿。问答检索算法侧共享知识库，按会话隔离上下文。"
+    "version": "0.8.0",
+    "description": "在线问答、标准问题联想、FAQ 与知识文件操作推送，以及业务提供的文件解析回调。双方通过 HTTPS 使用分方向的 Bearer 服务凭证。"
   },
   "servers": [
     {
@@ -18,7 +18,7 @@
     },
     {
       "name": "知识同步",
-      "description": "同步已启用的标准 QA，受理知识文档入库并回传状态。"
+      "description": "业务保存变更后推送 FAQ 或知识文件操作。算法按需下载固定版本原件，并向业务回传文件解析状态。"
     }
   ],
   "paths": {
@@ -325,163 +325,152 @@
         }
       }
     },
-    "/api/v1/qa-provider/snapshot": {
-      "get": {
+    "/api/v1/qa/sync/faqs": {
+      "post": {
         "security": [
           {
-            "ProviderBearer": []
-          }
-        ],
-        "servers": [
-          {
-            "url": "https://business.example.com",
-            "description": "业务快照提供方示例地址，联调时替换。"
+            "AlgorithmBearer": []
           }
         ],
         "tags": [
           "知识同步"
         ],
-        "summary": "拉取标准 QA 快照",
-        "operationId": "getQaSnapshot",
-        "description": "由业务后端提供，返回当前全部启用的标准 QA。支持使用强 ETag 的全量条件拉取。",
-        "parameters": [
-          {
-            "name": "If-None-Match",
-            "in": "header",
-            "required": false,
-            "description": "算法最近成功应用的快照强 ETag，首次请求省略。",
-            "schema": {
-              "type": "string",
-              "description": "带双引号的快照版本。",
-              "minLength": 1,
-              "pattern": "^\"[^\"\\r\\n]+\"$"
-            },
-            "example": "\"qa-demo-v7\""
+        "summary": "推送标准 FAQ操作",
+        "operationId": "syncQaFaqs",
+        "description": "新增初始停用，修改提交完整记录并继承启停状态。启用后参与新联想与问答，已启用记录修改时原子替换。停用或删除后退出新联想与问答。联想及来源返回实际选用的内容版本。按请求顺序逐条持久化并回执。同版本同内容重发返回原成功结果，旧版本不会覆盖新状态。跳号返回 retry 和 expected_version，先补缺版再重发。非法操作、字段缺失或同版本不同内容逐条返回 error 和 message，其他项继续处理。删除保留操作版本，重新创建使用新 ID。",
+        "requestBody": {
+          "required": true,
+          "description": "至少一条操作，建议每批 1 至 100 条。同一 ID 按操作版本顺序发送。",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FaqSyncRequest"
+              },
+              "examples": {
+                "publish": {
+                  "summary": "新增并立即启用",
+                  "value": {
+                    "items": [
+                      {
+                        "faq_id": "faq-demo",
+                        "operation": "create",
+                        "version": "v1",
+                        "question": "演示手册在哪里？",
+                        "answer": "在资料页打开演示手册。"
+                      },
+                      {
+                        "faq_id": "faq-demo",
+                        "operation": "enable",
+                        "version": "v2"
+                      }
+                    ]
+                  }
+                },
+                "revise": {
+                  "summary": "修改完整内容并保留启停状态",
+                  "value": {
+                    "items": [
+                      {
+                        "faq_id": "faq-demo",
+                        "operation": "update",
+                        "version": "v3",
+                        "question": "在哪里查看操作指南？",
+                        "answer": "在资料页打开操作指南。",
+                        "keywords": [
+                          "指南"
+                        ],
+                        "category": "操作指导"
+                      }
+                    ]
+                  }
+                },
+                "withdraw": {
+                  "summary": "先停用再删除",
+                  "value": {
+                    "items": [
+                      {
+                        "faq_id": "faq-demo",
+                        "operation": "disable",
+                        "version": "v4"
+                      },
+                      {
+                        "faq_id": "faq-demo",
+                        "operation": "delete",
+                        "version": "v5"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
           }
-        ],
+        },
         "responses": {
           "200": {
-            "description": "当前全部启用的标准 QA。",
+            "description": "批次已逐条处理。ok 表示变更及必要任务已持久化，文件进度另行回调。",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Snapshot"
+                  "$ref": "#/components/schemas/FaqSyncResponse"
                 },
-                "example": {
-                  "faqs": [
-                    {
-                      "faq_id": "faq-demo",
-                      "version": "v3",
-                      "question": "在哪里查看演示手册？",
-                      "answer": "请在资料页打开演示手册。",
-                      "category": "操作指导类",
-                      "keywords": [
-                        "演示手册"
+                "examples": {
+                  "accepted": {
+                    "summary": "已受理 v3",
+                    "value": {
+                      "items": [
+                        {
+                          "faq_id": "faq-demo",
+                          "version": "v3",
+                          "result": "ok"
+                        }
                       ]
                     }
-                  ]
+                  },
+                  "mixed": {
+                    "summary": "一批中依序返回成功、缺版重发及字段错误",
+                    "value": {
+                      "items": [
+                        {
+                          "faq_id": "faq-demo",
+                          "version": "v1",
+                          "result": "ok"
+                        },
+                        {
+                          "faq_id": "faq-demo",
+                          "version": "v3",
+                          "result": "retry",
+                          "expected_version": "v2"
+                        },
+                        {
+                          "faq_id": "faq-demo",
+                          "version": "v2",
+                          "result": "error",
+                          "message": "缺少本次修改必填字段。"
+                        }
+                      ]
+                    }
+                  }
                 }
-              }
-            },
-            "headers": {
-              "ETag": {
-                "description": "当前完整快照的强 ETag。304 时与请求的验证器一致。",
-                "required": true,
-                "schema": {
-                  "type": "string",
-                  "description": "带双引号的完整快照版本。",
-                  "minLength": 1,
-                  "pattern": "^\"[^\"\\r\\n]+\"$"
-                },
-                "example": "\"qa-demo-v8\""
-              }
-            }
-          },
-          "304": {
-            "description": "快照未变。响应只有头部，无响应体。",
-            "headers": {
-              "ETag": {
-                "description": "当前完整快照的强 ETag。304 时与请求的验证器一致。",
-                "required": true,
-                "schema": {
-                  "type": "string",
-                  "description": "带双引号的完整快照版本。",
-                  "minLength": 1,
-                  "pattern": "^\"[^\"\\r\\n]+\"$"
-                },
-                "example": "\"qa-demo-v7\""
               }
             }
           },
           "401": {
-            "description": "服务凭证缺失或无效。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpError"
-                },
-                "example": {
-                  "code": "UNAUTHENTICATED",
-                  "message": "服务凭证缺失或无效。"
-                }
-              }
-            }
+            "$ref": "#/components/responses/Unauthenticated"
           },
           "403": {
-            "description": "调用方凭证缺少相应的服务权限。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpError"
-                },
-                "example": {
-                  "code": "FORBIDDEN",
-                  "message": "无权访问该资源。"
-                }
-              }
-            }
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidSyncBatch"
           },
           "503": {
-            "description": "服务依赖暂不可用。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpError"
-                },
-                "example": {
-                  "code": "SERVICE_UNAVAILABLE",
-                  "message": "服务暂不可用，请稍后重试。"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ServiceUnavailable"
           }
         }
       }
     },
-    "/api/v1/qa/documents/{document_id}/versions/{version}": {
-      "parameters": [
-        {
-          "name": "document_id",
-          "in": "path",
-          "required": true,
-          "description": "后台分配的稳定文档 ID。",
-          "schema": {
-            "$ref": "#/components/schemas/Identifier"
-          },
-          "example": "doc-demo"
-        },
-        {
-          "name": "version",
-          "in": "path",
-          "required": true,
-          "description": "文档的递增不可变版本。",
-          "schema": {
-            "$ref": "#/components/schemas/DocumentVersion"
-          },
-          "example": "v1"
-        }
-      ],
-      "put": {
+    "/api/v1/qa/sync/documents": {
+      "post": {
         "security": [
           {
             "AlgorithmBearer": []
@@ -490,267 +479,164 @@
         "tags": [
           "知识同步"
         ],
-        "summary": "提交知识文档入库",
-        "operationId": "submitQaDocument",
-        "description": "后台上传文件成功后提交原件版本。算法持久化任务并返回状态，worker 下载原件后异步建索引。",
+        "summary": "推送知识文件操作",
+        "operationId": "syncQaDocuments",
+        "description": "QA 0.8.0 对接契约。新增初始停用并排队处理。业务先保存固定版本原件，算法仅从约定的 HTTPS 文件服务 GET file_url，校验类型、大小和非空原始字节。修改继承启停状态。相同 file_url 表示同一原件，只改 file_name、category 或两者属于元数据更新：递增操作版本，保留内容版本、启停状态和解析进度；成功切片及向量索引直接复用，不重新解析、切片或向量化。在途任务继续按原内容版本回调，新引用使用新标题，已完成问答按原答案与引用重放。更换原件须使用新 URL，操作版本成为新内容版本。已启用旧版继续服务至新索引成功后原子切换，解析失败继续使用旧版。停用立即撤下全部检索版本，再启用只面向最新内容；删除阻止在途作业重新发布。按请求顺序逐条持久化并回执。同版本同内容重发返回原成功结果，旧版本不会覆盖新状态。跳号返回 retry 和 expected_version，先补缺版再重发。非法操作、字段缺失或同版本不同内容逐条返回 error 和 message，其他项继续处理。删除保留操作版本，重新创建使用新 ID。",
         "requestBody": {
           "required": true,
-          "description": "待入库的文档原件信息。",
+          "description": "至少一条操作，建议每批 1 至 100 条。同一 ID 按操作版本顺序发送。",
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/DocumentSubmit"
+                "$ref": "#/components/schemas/DocumentSyncRequest"
               },
-              "example": {
-                "file_name": "演示手册.pdf",
-                "file_url": "https://business.example.com/qa-files/doc-demo/v1",
-                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              "examples": {
+                "publish": {
+                  "summary": "登记原件并启用，索引就绪后才参与检索",
+                  "value": {
+                    "items": [
+                      {
+                        "document_id": "doc-demo",
+                        "operation": "create",
+                        "version": "v1",
+                        "file_name": "演示手册.pdf",
+                        "file_url": "https://files.example.com/immutable/qa/a17",
+                        "category": "操作指导"
+                      },
+                      {
+                        "document_id": "doc-demo",
+                        "operation": "enable",
+                        "version": "v2"
+                      }
+                    ]
+                  }
+                },
+                "replace": {
+                  "summary": "换件，使用新原件的固定 URL",
+                  "value": {
+                    "items": [
+                      {
+                        "document_id": "doc-demo",
+                        "operation": "update",
+                        "version": "v3",
+                        "file_name": "演示手册.pdf",
+                        "file_url": "https://files.example.com/immutable/qa/b29",
+                        "category": "操作指导"
+                      }
+                    ]
+                  }
+                },
+                "metadata": {
+                  "summary": "同一原件改名并改分类，内容仍为 v3",
+                  "value": {
+                    "items": [
+                      {
+                        "document_id": "doc-demo",
+                        "operation": "update",
+                        "version": "v4",
+                        "file_name": "操作指南.pdf",
+                        "file_url": "https://files.example.com/immutable/qa/b29",
+                        "category": "工作手册"
+                      }
+                    ]
+                  }
+                },
+                "categoryOnly": {
+                  "summary": "只改分类，沿用 v4 的文件名与 URL，内容仍为 v3",
+                  "value": {
+                    "items": [
+                      {
+                        "document_id": "doc-demo",
+                        "operation": "update",
+                        "version": "v5",
+                        "file_name": "操作指南.pdf",
+                        "file_url": "https://files.example.com/immutable/qa/b29",
+                        "category": "岗位手册"
+                      }
+                    ]
+                  }
+                },
+                "withdraw": {
+                  "summary": "先停用再删除",
+                  "value": {
+                    "items": [
+                      {
+                        "document_id": "doc-demo",
+                        "operation": "disable",
+                        "version": "v6"
+                      },
+                      {
+                        "document_id": "doc-demo",
+                        "operation": "delete",
+                        "version": "v7"
+                      }
+                    ]
+                  }
+                }
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "该版本已具有终态。",
+            "description": "批次已逐条处理。ok 表示变更及必要任务已持久化，文件进度另行回调。",
             "content": {
               "application/json": {
                 "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/DocumentIngestStatus"
-                    },
-                    {
-                      "properties": {
-                        "status": {
-                          "enum": [
-                            "completed",
-                            "failed"
-                          ]
-                        }
-                      }
-                    }
-                  ]
+                  "$ref": "#/components/schemas/DocumentSyncResponse"
                 },
                 "examples": {
-                  "completed": {
-                    "summary": "当前版本已可检索",
+                  "accepted": {
+                    "summary": "已受理 v3",
                     "value": {
-                      "document_id": "doc-demo",
-                      "version": "v1",
-                      "status": "completed"
+                      "items": [
+                        {
+                          "document_id": "doc-demo",
+                          "version": "v3",
+                          "result": "ok"
+                        }
+                      ]
                     }
                   },
-                  "failed": {
-                    "summary": "该版本已处理失败",
+                  "mixed": {
+                    "summary": "一批中依序返回成功、缺版重发及字段错误",
                     "value": {
-                      "document_id": "doc-demo",
-                      "version": "v1",
-                      "status": "failed",
-                      "error": {
-                        "code": "PARSE_FAILED",
-                        "message": "未能从文件读取可用正文。"
-                      }
+                      "items": [
+                        {
+                          "document_id": "doc-demo",
+                          "version": "v1",
+                          "result": "ok"
+                        },
+                        {
+                          "document_id": "doc-demo",
+                          "version": "v3",
+                          "result": "retry",
+                          "expected_version": "v2"
+                        },
+                        {
+                          "document_id": "doc-demo",
+                          "version": "v2",
+                          "result": "error",
+                          "message": "缺少本次修改必填字段。"
+                        }
+                      ]
                     }
                   }
                 }
               }
             }
           },
-          "202": {
-            "description": "任务已受理或仍在处理。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/DocumentIngestStatus"
-                    },
-                    {
-                      "properties": {
-                        "status": {
-                          "const": "processing"
-                        }
-                      }
-                    }
-                  ]
-                },
-                "example": {
-                  "document_id": "doc-demo",
-                  "version": "v1",
-                  "status": "processing"
-                }
-              }
-            }
-          },
           "401": {
-            "description": "服务凭证缺失或无效。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpError"
-                },
-                "example": {
-                  "code": "UNAUTHENTICATED",
-                  "message": "服务凭证缺失或无效。"
-                }
-              }
-            }
+            "$ref": "#/components/responses/Unauthenticated"
           },
           "403": {
-            "description": "调用方凭证缺少相应的服务权限。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpError"
-                },
-                "example": {
-                  "code": "FORBIDDEN",
-                  "message": "无权访问该资源。"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "版本冲突或文档存在另一在途版本。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpError"
-                },
-                "examples": {
-                  "versionConflict": {
-                    "summary": "版本冲突",
-                    "value": {
-                      "code": "DOCUMENT_VERSION_CONFLICT",
-                      "message": "该版本已存在不同原件或已停用。"
-                    }
-                  },
-                  "busy": {
-                    "summary": "文档处理中",
-                    "value": {
-                      "code": "DOCUMENT_BUSY",
-                      "message": "该文档已有另一版本正在处理。"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "415": {
-            "description": "文件后缀超出支持范围。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpError"
-                },
-                "example": {
-                  "code": "UNSUPPORTED_FILE_TYPE",
-                  "message": "该文件格式暂不支持入库。"
-                }
-              }
-            }
+            "$ref": "#/components/responses/Forbidden"
           },
           "422": {
-            "description": "请求字段格式错误。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpError"
-                },
-                "example": {
-                  "code": "INVALID_REQUEST",
-                  "message": "文档文件版本或摘要格式无效。"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InvalidSyncBatch"
           },
           "503": {
-            "description": "服务依赖暂不可用。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpError"
-                },
-                "example": {
-                  "code": "SERVICE_UNAVAILABLE",
-                  "message": "服务暂不可用，请稍后重试。"
-                }
-              }
-            }
-          }
-        }
-      },
-      "delete": {
-        "security": [
-          {
-            "AlgorithmBearer": []
-          }
-        ],
-        "tags": [
-          "知识同步"
-        ],
-        "summary": "停用或删除知识文档",
-        "operationId": "deactivateQaDocument",
-        "description": "使用后台当前最新版本。移出指定版本及更早版本的检索资格，阻止在途作业重新发布。重复请求返回相同结果。",
-        "responses": {
-          "204": {
-            "description": "已停止检索。成功及重复请求均无响应体。"
-          },
-          "401": {
-            "description": "服务凭证缺失或无效。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpError"
-                },
-                "example": {
-                  "code": "UNAUTHENTICATED",
-                  "message": "服务凭证缺失或无效。"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "调用方凭证缺少相应的服务权限。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpError"
-                },
-                "example": {
-                  "code": "FORBIDDEN",
-                  "message": "无权访问该资源。"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "请求字段格式错误。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpError"
-                },
-                "example": {
-                  "code": "INVALID_REQUEST",
-                  "message": "文档版本格式无效。"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "服务依赖暂不可用。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpError"
-                },
-                "example": {
-                  "code": "SERVICE_UNAVAILABLE",
-                  "message": "服务暂不可用，请稍后重试。"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ServiceUnavailable"
           }
         }
       }
@@ -765,43 +651,37 @@
         "servers": [
           {
             "url": "https://business.example.com",
-            "description": "业务快照提供方示例地址，联调时替换。"
+            "description": "业务回调服务示例地址，联调时替换。"
           }
         ],
         "tags": [
           "知识同步"
         ],
-        "summary": "接收入库终态",
+        "summary": "接收文件解析进度与结果",
         "operationId": "receiveQaDocumentStatus",
-        "description": "业务后端接收算法主动发送的入库终态。版本实际生效后发送 completed，最终失败时发送 failed。按文档 ID 和版本更新记录。",
+        "description": "算法开始读取原件时发送 processing，切片及可用索引写入后发送 completed，确认失败发送 failed 并附 error。pending 由业务在保存新原件的待发送记录时设置。每次回调一条，按 document_id 与内容版本对账。文件即使后来改名、改分类或停用，在途任务仍回调原内容版本。业务持久化后返回 204，超时由算法重发。",
         "requestBody": {
           "required": true,
-          "description": "一份文档版本的入库终态。",
+          "description": "单份原件的内容版本与解析状态。",
           "content": {
             "application/json": {
               "schema": {
-                "allOf": [
-                  {
-                    "$ref": "#/components/schemas/DocumentIngestStatus"
-                  },
-                  {
-                    "properties": {
-                      "status": {
-                        "enum": [
-                          "completed",
-                          "failed"
-                        ]
-                      }
-                    }
-                  }
-                ]
+                "$ref": "#/components/schemas/DocumentIngestStatus"
               },
               "examples": {
-                "completed": {
-                  "summary": "已完成，可以检索",
+                "processing": {
+                  "summary": "开始处理 v3 原件",
                   "value": {
                     "document_id": "doc-demo",
-                    "version": "v1",
+                    "version": "v3",
+                    "status": "processing"
+                  }
+                },
+                "completed": {
+                  "summary": "v4 改名改分类、v5 再改分类后，v3 原件完成解析",
+                  "value": {
+                    "document_id": "doc-demo",
+                    "version": "v3",
                     "status": "completed"
                   }
                 },
@@ -809,7 +689,7 @@
                   "summary": "处理失败",
                   "value": {
                     "document_id": "doc-demo",
-                    "version": "v1",
+                    "version": "v3",
                     "status": "failed",
                     "error": {
                       "code": "PARSE_FAILED",
@@ -823,7 +703,7 @@
         },
         "responses": {
           "204": {
-            "description": "状态已接收。重复或被后续版本覆盖的回调也返回 204。"
+            "description": "业务已持久化状态。重复通知、终态后迟到的 processing、已删除记录或已被替换内容版本的通知也返回 204 并保留当前展示状态。解析完成不改变启停状态。"
           },
           "401": {
             "description": "服务凭证缺失或无效。",
@@ -862,7 +742,7 @@
                 },
                 "example": {
                   "code": "INVALID_REQUEST",
-                  "message": "回调缺少入库终态或失败原因。"
+                  "message": "回调缺少解析状态或失败原因。"
                 }
               }
             }
@@ -895,7 +775,7 @@
       "ProviderBearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "算法调用业务服务的独立凭证，用于读取标准 QA 和发送文档入库结果。"
+        "description": "算法调用约定的业务文件服务或业务解析状态回调时使用的服务凭证。"
       }
     },
     "schemas": {
@@ -1420,70 +1300,6 @@
           }
         }
       },
-      "FaqItem": {
-        "type": "object",
-        "description": "有效标准 QA 快照条目。",
-        "additionalProperties": false,
-        "required": [
-          "faq_id",
-          "version",
-          "question",
-          "answer"
-        ],
-        "properties": {
-          "faq_id": {
-            "description": "标准 QA 的业务稳定 ID。",
-            "$ref": "#/components/schemas/Identifier"
-          },
-          "version": {
-            "description": "标准问题、答案或匹配元数据的业务版本。",
-            "$ref": "#/components/schemas/Identifier"
-          },
-          "question": {
-            "type": "string",
-            "description": "后台维护的标准问题原文。",
-            "minLength": 1,
-            "pattern": "\\S"
-          },
-          "answer": {
-            "type": "string",
-            "description": "后台维护的标准答案原文，保留段落。",
-            "minLength": 1,
-            "pattern": "\\S"
-          },
-          "keywords": {
-            "type": "array",
-            "description": "后台可用的关键词标签，用于候选召回。",
-            "items": {
-              "type": "string",
-              "description": "一个关键词标签。",
-              "minLength": 1
-            }
-          },
-          "category": {
-            "type": "string",
-            "description": "后台配置的问题分类。",
-            "minLength": 1
-          }
-        }
-      },
-      "Snapshot": {
-        "type": "object",
-        "description": "当前全部已启用的标准 QA。",
-        "additionalProperties": false,
-        "required": [
-          "faqs"
-        ],
-        "properties": {
-          "faqs": {
-            "type": "array",
-            "description": "全部启用的标准 QA，ID 在快照内唯一。",
-            "items": {
-              "$ref": "#/components/schemas/FaqItem"
-            }
-          }
-        }
-      },
       "HttpError": {
         "type": "object",
         "description": "HTTP 请求未受理或普通接口调用失败。",
@@ -1522,36 +1338,6 @@
         "minLength": 1,
         "pattern": "^v[1-9][0-9]{0,8}$"
       },
-      "DocumentSubmit": {
-        "type": "object",
-        "description": "后台提交的固定版本原件。",
-        "additionalProperties": false,
-        "properties": {
-          "file_name": {
-            "type": "string",
-            "description": "带文件后缀的原始文件名。支持 PDF、TXT、Markdown、DOCX 和 DOC。",
-            "minLength": 1
-          },
-          "file_url": {
-            "type": "string",
-            "description": "业务文件服务的内网 HTTPS 下载地址，须在任务终态前可读取此版本。",
-            "minLength": 1,
-            "format": "uri",
-            "pattern": "^https://"
-          },
-          "sha256": {
-            "type": "string",
-            "description": "原件字节的 SHA-256 小写十六进制摘要。",
-            "minLength": 1,
-            "pattern": "^[a-f0-9]{64}$"
-          }
-        },
-        "required": [
-          "file_name",
-          "file_url",
-          "sha256"
-        ]
-      },
       "DocumentIngestError": {
         "type": "object",
         "description": "文档入库失败信息。",
@@ -1570,7 +1356,8 @@
           "message": {
             "type": "string",
             "description": "可在业务后台展示的简明中文错误原因。",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "\\S"
           }
         },
         "required": [
@@ -1580,7 +1367,7 @@
       },
       "DocumentIngestStatus": {
         "type": "object",
-        "description": "文档版本处理状态。",
+        "description": "一份固定原件的解析状态回调，pending 仅由业务维护。",
         "additionalProperties": false,
         "properties": {
           "document_id": {
@@ -1589,11 +1376,11 @@
           },
           "version": {
             "$ref": "#/components/schemas/DocumentVersion",
-            "description": "该文档对应的递增不可变版本。"
+            "description": "所解析原件的内容版本。后续元数据和启停操作继续沿用这一版。"
           },
           "status": {
             "type": "string",
-            "description": "processing 表示处理中，completed 表示已完成且可检索，failed 表示处理失败。",
+            "description": "processing 正在读取解析，completed 切片和索引已写入，failed 入库失败。是否可检索另由启停状态决定。",
             "minLength": 1,
             "enum": [
               "processing",
@@ -1634,6 +1421,474 @@
             }
           }
         ]
+      },
+      "SyncOperationVersion": {
+        "$ref": "#/components/schemas/DocumentVersion",
+        "description": "业务 ID 的操作版本，从 v1 起逐次加一，最多九位数字。重发使用原版本及原内容。"
+      },
+      "FaqContentOperation": {
+        "type": "object",
+        "description": "标准 FAQ新增或修改。",
+        "additionalProperties": false,
+        "required": [
+          "faq_id",
+          "operation",
+          "version",
+          "question",
+          "answer"
+        ],
+        "properties": {
+          "faq_id": {
+            "$ref": "#/components/schemas/Identifier",
+            "description": "标准 FAQ的业务稳定 ID。"
+          },
+          "operation": {
+            "type": "string",
+            "description": "提交完整记录的操作。",
+            "enum": [
+              "create",
+              "update"
+            ]
+          },
+          "version": {
+            "$ref": "#/components/schemas/SyncOperationVersion"
+          },
+          "question": {
+            "type": "string",
+            "description": "后台维护的标准问题原文。",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "answer": {
+            "type": "string",
+            "description": "后台维护的标准答案原文，保留段落。",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "keywords": {
+            "type": "array",
+            "description": "后台可用的关键词标签，用于候选召回。",
+            "items": {
+              "type": "string",
+              "description": "一个关键词标签。",
+              "minLength": 1
+            }
+          },
+          "category": {
+            "type": "string",
+            "description": "后台配置的问题分类。",
+            "minLength": 1
+          }
+        }
+      },
+      "FaqStateOperation": {
+        "type": "object",
+        "description": "标准 FAQ启用、停用或删除，仅携带业务 ID、操作和版本。",
+        "additionalProperties": false,
+        "required": [
+          "faq_id",
+          "operation",
+          "version"
+        ],
+        "properties": {
+          "faq_id": {
+            "$ref": "#/components/schemas/Identifier",
+            "description": "标准 FAQ的业务稳定 ID。"
+          },
+          "operation": {
+            "type": "string",
+            "description": "变更可用性或删除记录。",
+            "enum": [
+              "enable",
+              "disable",
+              "delete"
+            ]
+          },
+          "version": {
+            "$ref": "#/components/schemas/SyncOperationVersion"
+          }
+        }
+      },
+      "FaqSyncItem": {
+        "description": "一项标准 FAQ操作，两类请求字段互斥。",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/FaqContentOperation"
+          },
+          {
+            "$ref": "#/components/schemas/FaqStateOperation"
+          }
+        ]
+      },
+      "FaqSyncRequest": {
+        "type": "object",
+        "description": "标准 FAQ操作批次。",
+        "additionalProperties": false,
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "description": "至少一条操作，建议每批 1 至 100 条。同一 ID 按操作版本顺序发送。",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/FaqSyncItem"
+            }
+          }
+        }
+      },
+      "FaqSyncReceipt": {
+        "type": "object",
+        "description": "标准 FAQ单项回执。错误项仅在输入 ID、版本可识别时回显。",
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ],
+        "properties": {
+          "faq_id": {
+            "$ref": "#/components/schemas/Identifier",
+            "description": "标准 FAQ的业务稳定 ID。"
+          },
+          "version": {
+            "$ref": "#/components/schemas/SyncOperationVersion",
+            "description": "请求项的操作版本。"
+          },
+          "result": {
+            "type": "string",
+            "description": "ok 已持久化，retry 需先补版本，error 是该项未受理。",
+            "enum": [
+              "ok",
+              "retry",
+              "error"
+            ]
+          },
+          "expected_version": {
+            "$ref": "#/components/schemas/SyncOperationVersion",
+            "description": "仅 retry 返回算法下一条需要接收的操作版本。"
+          },
+          "message": {
+            "type": "string",
+            "description": "仅 error 返回，可供业务展示的原因。",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "const": "ok"
+              },
+              "message": false,
+              "expected_version": false
+            },
+            "required": [
+              "faq_id",
+              "version"
+            ]
+          },
+          {
+            "properties": {
+              "result": {
+                "const": "retry"
+              },
+              "message": false
+            },
+            "required": [
+              "faq_id",
+              "version",
+              "expected_version"
+            ]
+          },
+          {
+            "properties": {
+              "result": {
+                "const": "error"
+              },
+              "expected_version": false
+            },
+            "required": [
+              "message"
+            ]
+          }
+        ]
+      },
+      "FaqSyncResponse": {
+        "type": "object",
+        "description": "标准 FAQ逐条回执。",
+        "additionalProperties": false,
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "description": "与请求条数和顺序一一对应。ID 或版本缺失、无效时，错误项只回显可识别的字段，业务按位置对账。",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/FaqSyncReceipt"
+            }
+          }
+        }
+      },
+      "DocumentContentOperation": {
+        "type": "object",
+        "description": "知识文件新增或修改。",
+        "additionalProperties": false,
+        "required": [
+          "document_id",
+          "operation",
+          "version",
+          "file_name",
+          "file_url",
+          "category"
+        ],
+        "properties": {
+          "document_id": {
+            "$ref": "#/components/schemas/Identifier",
+            "description": "知识文件的业务稳定 ID。"
+          },
+          "operation": {
+            "type": "string",
+            "description": "提交完整记录的操作。",
+            "enum": [
+              "create",
+              "update"
+            ]
+          },
+          "version": {
+            "$ref": "#/components/schemas/SyncOperationVersion"
+          },
+          "file_name": {
+            "type": "string",
+            "description": "业务展示文件名，保留原格式后缀（.pdf、.txt、.md、.docx 或 .doc）。同一原件可改名，新引用展示新标题。",
+            "minLength": 1,
+            "pattern": "\\.(?:[Pp][Dd][Ff]|[Tt][Xx][Tt]|[Mm][Dd]|[Dd][Oo][Cc][Xx]?)$"
+          },
+          "file_url": {
+            "type": "string",
+            "description": "业务文件服务提供的固定版本 HTTPS 下载地址。算法按该 URL 原样 GET，业务返回 200 和原始字节。路径由业务决定，每个地址只绑定一个不可覆盖的原件，替换原件时分配新地址。",
+            "minLength": 1,
+            "format": "uri",
+            "pattern": "^https://[^/\\s?#]+(?:[/?#][^\\s]*)?$"
+          },
+          "category": {
+            "type": "string",
+            "description": "后台维护的文件分类，必填且至少含一个非空白字符。",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      "DocumentStateOperation": {
+        "type": "object",
+        "description": "知识文件启用、停用或删除，仅携带业务 ID、操作和版本。",
+        "additionalProperties": false,
+        "required": [
+          "document_id",
+          "operation",
+          "version"
+        ],
+        "properties": {
+          "document_id": {
+            "$ref": "#/components/schemas/Identifier",
+            "description": "知识文件的业务稳定 ID。"
+          },
+          "operation": {
+            "type": "string",
+            "description": "变更可用性或删除记录。",
+            "enum": [
+              "enable",
+              "disable",
+              "delete"
+            ]
+          },
+          "version": {
+            "$ref": "#/components/schemas/SyncOperationVersion"
+          }
+        }
+      },
+      "DocumentSyncItem": {
+        "description": "一项知识文件操作，两类请求字段互斥。",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/DocumentContentOperation"
+          },
+          {
+            "$ref": "#/components/schemas/DocumentStateOperation"
+          }
+        ]
+      },
+      "DocumentSyncRequest": {
+        "type": "object",
+        "description": "知识文件操作批次。",
+        "additionalProperties": false,
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "description": "至少一条操作，建议每批 1 至 100 条。同一 ID 按操作版本顺序发送。",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/DocumentSyncItem"
+            }
+          }
+        }
+      },
+      "DocumentSyncReceipt": {
+        "type": "object",
+        "description": "知识文件单项回执。错误项仅在输入 ID、版本可识别时回显。",
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ],
+        "properties": {
+          "document_id": {
+            "$ref": "#/components/schemas/Identifier",
+            "description": "知识文件的业务稳定 ID。"
+          },
+          "version": {
+            "$ref": "#/components/schemas/SyncOperationVersion",
+            "description": "请求项的操作版本。"
+          },
+          "result": {
+            "type": "string",
+            "description": "ok 已持久化，retry 需先补版本，error 是该项未受理。",
+            "enum": [
+              "ok",
+              "retry",
+              "error"
+            ]
+          },
+          "expected_version": {
+            "$ref": "#/components/schemas/SyncOperationVersion",
+            "description": "仅 retry 返回算法下一条需要接收的操作版本。"
+          },
+          "message": {
+            "type": "string",
+            "description": "仅 error 返回，可供业务展示的原因。",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "const": "ok"
+              },
+              "message": false,
+              "expected_version": false
+            },
+            "required": [
+              "document_id",
+              "version"
+            ]
+          },
+          {
+            "properties": {
+              "result": {
+                "const": "retry"
+              },
+              "message": false
+            },
+            "required": [
+              "document_id",
+              "version",
+              "expected_version"
+            ]
+          },
+          {
+            "properties": {
+              "result": {
+                "const": "error"
+              },
+              "expected_version": false
+            },
+            "required": [
+              "message"
+            ]
+          }
+        ]
+      },
+      "DocumentSyncResponse": {
+        "type": "object",
+        "description": "知识文件逐条回执。",
+        "additionalProperties": false,
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "description": "与请求条数和顺序一一对应。ID 或版本缺失、无效时，错误项只回显可识别的字段，业务按位置对账。",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/DocumentSyncReceipt"
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "Unauthenticated": {
+        "description": "服务凭证缺失或无效。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/HttpError"
+            },
+            "example": {
+              "code": "UNAUTHENTICATED",
+              "message": "服务凭证缺失或无效。"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "调用方凭证缺少相应的服务权限。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/HttpError"
+            },
+            "example": {
+              "code": "FORBIDDEN",
+              "message": "无权访问该资源。"
+            }
+          }
+        }
+      },
+      "ServiceUnavailable": {
+        "description": "服务依赖暂不可用。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/HttpError"
+            },
+            "example": {
+              "code": "SERVICE_UNAVAILABLE",
+              "message": "服务暂不可用，请稍后重试。"
+            }
+          }
+        }
+      },
+      "InvalidSyncBatch": {
+        "description": "整个请求无法作为批次处理，例如缺少 items 或 items 不是非空数组。批次内单项错误由 200 的逐项回执表达。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/HttpError"
+            },
+            "example": {
+              "code": "INVALID_REQUEST",
+              "message": "items 须为非空数组。"
+            }
+          }
+        }
       }
     }
   }

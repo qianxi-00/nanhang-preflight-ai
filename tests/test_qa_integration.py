@@ -1,6 +1,5 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
-from hashlib import sha256
 from os import getenv
 from threading import Event
 from time import monotonic, sleep
@@ -21,6 +20,7 @@ from preflight_ai.modules.qa.turns import Turns
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.qa_docreader import DocReader
 from preflight_ai.platform.qa_provider import QaProvider
+from test_qa_weknora_pdf import make_pdf
 from test_sop_v07_runtime import BASE, TOKEN, end, ingest, minutes, replay_model, source, start
 
 
@@ -58,7 +58,13 @@ def integration_db(tmp_path):
         admin.dispose()
 
 
-def test_registered_qa_worker_and_sop_minute_worker_use_same_http_app(integration_db):
+@pytest.mark.parametrize('fmt', ['txt', pytest.param('pdf', marks=pytest.mark.skipif(
+    not getenv('QA_TEST_DOCREADER_ADDRESS'), reason='QA_TEST_DOCREADER_ADDRESS selects real PDF integration'))])
+def test_registered_qa_worker_and_sop_minute_worker_use_same_http_app(integration_db, fmt):
+    is_pdf = fmt == 'pdf'
+    quote = '• Record the voltage.\n• Retain the signed receipt.' if is_pdf else 'sign and retain the verification record.'
+    question = 'Record the voltage' if is_pdf else 'verification record'
+    original = make_pdf(('Checklist:', *quote.splitlines())) if is_pdf else FILE
     settings = Settings(
         _env_file=None, database_url=integration_db,
         service_token=TOKEN['Authorization'].removeprefix('Bearer '), qa_enabled=True,
@@ -69,22 +75,21 @@ def test_registered_qa_worker_and_sop_minute_worker_use_same_http_app(integratio
     calls = []
 
     def business(req):
+        calls.append((req.method, req.url.path, req.content))
         if req.url.host == 'files.example':
             assert 'authorization' not in req.headers
-            return httpx.Response(200, content=FILE)
+            return httpx.Response(200, content=original)
         assert req.headers['Authorization'] == 'Bearer provider-demo'
-        calls.append((req.method, req.url.path, req.content))
-        if req.method == 'GET':
-            return httpx.Response(200, headers={'ETag': '"qa-one"'}, json={'faqs': [FAQ]})
+        assert req.method == 'POST' and req.url.path == '/api/v1/qa-provider/document-status'
         return httpx.Response(204)
 
     def model(operation, payload, schema):
         if operation == 'faq_match':
             return schema(faq_id=None)
         assert operation == 'answer'
-        evidence, = payload['evidence']
+        evidence = next(chunk for chunk in payload['evidence'] if quote in chunk['quote'])
         return schema(paragraphs=[{'text': 'Sign and retain the record.', 'citations': [
-            {'chunk_id': evidence['chunk_id'], 'quote': 'sign and retain the verification record.'},
+            {'chunk_id': evidence['chunk_id'], 'quote': quote},
         ]}], uncovered=[])
 
     qa = {'Authorization': 'Bearer qa-demo'}
@@ -94,7 +99,7 @@ def test_registered_qa_worker_and_sop_minute_worker_use_same_http_app(integratio
     api_turns.store.initialize()
     api_knowledge.store.initialize()
     worker_turns, worker_knowledge = api_services(settings)
-    reader = DocReader('127.0.0.1:1')
+    reader = DocReader(getenv('QA_TEST_DOCREADER_ADDRESS') if is_pdf else '127.0.0.1:1', engine='opendataloader', timeout=30)
     stop = Event()
     try:
         with httpx.Client(transport=httpx.MockTransport(business)) as business_client, \
@@ -102,9 +107,14 @@ def test_registered_qa_worker_and_sop_minute_worker_use_same_http_app(integratio
             provider = QaProvider(settings, client=business_client)
             knowledge = Knowledge(worker_knowledge.store, provider=provider, parser=reader)
             turns = Turns(worker_turns.store, knowledge=knowledge, model=model, turn_timeout_seconds=5)
-            turns.refresh_faq(provider)
-            task = runner.submit(serve, stop, turns=turns, knowledge=knowledge, provider=provider,
-                                 poll_seconds=0.01, faq_refresh_seconds=30)
+            def push(kind, *items):
+                response = client.post(f'{QA}/sync/{kind}', headers=qa, json={'items': items})
+                assert response.status_code == 200, response.text
+                assert [row['result'] for row in response.json()['items']] == ['ok'] * len(items)
+
+            push('faqs', FAQ | {'operation': 'create'}, {'faq_id': 'location', 'version': 'v2', 'operation': 'enable'})
+            turns.store.complete_faq_sync()
+            task = runner.submit(serve, stop, turns=turns, knowledge=knowledge, poll_seconds=0.01)
             try:
                 assert client.post(QA + '/suggestions', headers=qa, json={'query': '演示入口'}).json()['items'][0]['faq_id'] == 'location'
                 def ask(request_id, question):
@@ -113,24 +123,32 @@ def test_registered_qa_worker_and_sop_minute_worker_use_same_http_app(integratio
                     })
                 assert _events(ask('demo-1', FAQ['question']))[-1][1]['answer'] == FAQ['answer']
 
-                doc = QA + '/documents/checklist/versions/v1'
-                body = {'file_name': 'checklist.txt', 'file_url': 'https://files.example/v1.txt',
-                        'sha256': sha256(FILE).hexdigest()}
-                assert client.put(doc, headers=qa, json=body).status_code == 202
-                deadline = monotonic() + 4
-                while not any(method == 'POST' for method, _, _ in calls) and monotonic() < deadline:
+                doc = {'document_id': 'checklist'}
+                body = doc | {'version': 'v1', 'operation': 'create', 'file_name': f'checklist.{fmt}',
+                              'file_url': f'https://files.example/v1.{fmt}', 'category': '资料'}
+                push('documents', body, doc | {'operation': 'enable', 'version': 'v2'})
+                deadline = monotonic() + (40 if is_pdf else 8)
+                while len([m for m, _, _ in calls if m == 'POST']) < 2 and monotonic() < deadline:
                     sleep(0.01)
                 callback = [json.loads(content) for method, _, content in calls if method == 'POST']
-                assert callback == [{'document_id': 'checklist', 'version': 'v1', 'status': 'completed'}]
-                assert client.put(doc, headers=qa, json=body).status_code == 200
-                reply = _events(ask('demo-2', 'verification record'))
+                assert {notice['status'] for notice in callback} == {'processing', 'completed'}
+                assert all(notice['version'] == 'v1' and notice['document_id'] == 'checklist' for notice in callback)
+                push('documents', body)
+                reply = _events(ask('demo-2', question))
                 assert reply[-1][1]['status'] == 'supported'
                 citation, = reply[-1][1]['sources']
-                assert (citation['version'], citation['start_line'], citation['end_line']) == ('v1', 1, 1)
-                assert 'sign and retain the verification record.' in citation['quote']
-                assert client.delete(doc, headers=qa).status_code == 204
-                assert _events(ask('demo-2', 'verification record')) == reply
-                assert _events(ask('demo-3', 'verification record'))[-1][1]['error']['code'] == 'KNOWLEDGE_NOT_READY'
+                assert (citation['version'], citation['title'], citation['quote']) == ('v1', body['file_name'], quote)
+                if is_pdf:
+                    assert citation['page'] == 2
+                else:
+                    assert (citation['start_line'], citation['end_line']) == (1, 1)
+                push('documents', body | {'version': 'v3', 'operation': 'update', 'file_name': f'new-title.{fmt}', 'category': '新分类'})
+                renamed, = _events(ask('demo-renamed', question))[-1][1]['sources']
+                assert renamed == citation | {'title': f'new-title.{fmt}'}
+                assert [path for method, path, _ in calls if method == 'GET'] == [f'/v1.{fmt}']
+                push('documents', doc | {'operation': 'disable', 'version': 'v4'})
+                assert _events(ask('demo-2', question)) == reply
+                assert _events(ask('demo-3', question))[-1][1]['error']['code'] == 'KNOWLEDGE_NOT_READY'
 
                 client.headers.update(TOKEN)
                 meeting = 'integrated-sop-demo'

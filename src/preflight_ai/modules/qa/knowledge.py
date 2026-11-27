@@ -1,11 +1,16 @@
 from hashlib import sha256
 from heapq import nsmallest
+from io import BytesIO
 from math import hypot, isfinite
 import re
 from unicodedata import normalize
 from urllib.parse import urlsplit
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 from sqlalchemy.exc import SQLAlchemyError
+
+from preflight_ai.platform.qa_index_store import active_scope_query
 
 
 _FORMATS = {'pdf', 'txt', 'md', 'docx', 'doc'}
@@ -46,6 +51,38 @@ def _version(document_id, version):
 def _format(file_name):
     _, separator, suffix = file_name.rpartition('.')
     return suffix.lower() if separator else ''
+
+
+def _checked_format(name, data):
+    """Identify the original before passing bytes to a parser. TXT/MD share UTF-8 content."""
+    fmt = _format(name)
+    if data.startswith(b'%PDF-'):
+        actual = 'pdf' if re.match(rb'%PDF-[0-9]\.[0-9]', data) and b'%%EOF' in data[-1024:] else None
+    elif data.startswith(b'PK\x03\x04'):
+        with ZipFile(BytesIO(data)) as package:
+            # Generic ZIP, XLSX and PPTX all have the same magic number as DOCX.
+            manifest = package.getinfo('[Content_Types].xml')
+            if manifest.file_size > 1024 * 1024 or not package.getinfo('word/document.xml').file_size:
+                raise ValueError('invalid Word package')
+            types = ElementTree.fromstring(package.read(manifest))
+            overrides = types.findall('{http://schemas.openxmlformats.org/package/2006/content-types}Override')
+            main_type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'
+            actual = 'docx' if any(part.get('PartName') == '/word/document.xml' and
+                                   part.get('ContentType') == main_type for part in overrides) else None
+    elif data.startswith(b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1'):
+        # CFB directory entries are 128-byte aligned. Look for a WordDocument stream.
+        entry = 'WordDocument\0'.encode('utf-16le').ljust(64, b'\0') + b'\x1a\x00\x02'
+        pos = data.find(entry, 512)
+        actual = 'doc' if pos >= 512 and pos % 128 == 0 and data[28:30] == b'\xfe\xff' else None
+    else:
+        actual = None
+        if fmt in ('md', 'txt'):
+            text = data.decode('utf-8-sig')
+            if text.strip() and not re.search(r'[\x00-\x08\x0e-\x1f\x7f]', text):
+                actual = fmt
+    if actual != fmt:
+        raise ValueError('content does not match the original format')
+    return actual
 
 
 def _valid_url(url):
@@ -129,13 +166,13 @@ def _chunk_key(row):
     return row['document_id'], row['version'], row['position']
 
 
-def _evidence(row):
+def _evidence(row, titles):
     document_id, version, position = _chunk_key(row)
     return {
         'chunk_id': f'{document_id}/v{version}/{position + 1}',
         'document_id': document_id,
         'version': f'v{version}',
-        'file_name': row['body']['file_name'],
+        'file_name': titles.get((document_id, version), row['body']['file_name']),
         'preview_url': row['body']['file_url'],
         'quote': row['quote'],
         'locator': row['locator'],
@@ -143,6 +180,8 @@ def _evidence(row):
 
 
 class Knowledge:
+    snapshot_query = staticmethod(active_scope_query)
+
     def __init__(self, store, *, provider, parser, embed=None, lease_seconds=120, embedding_id='default'):
         if not isfinite(lease_seconds) or lease_seconds <= 0:
             raise ValueError('lease_seconds must be positive and finite')
@@ -154,6 +193,9 @@ class Knowledge:
         self.embed = embed
         self.embedding_id = embedding_id
         self.lease_seconds = lease_seconds
+
+    def sync_item(self, item, *, validate_new=None):
+        return self.store.sync_item(item, validate_new=validate_new)
 
     def submit(self, document_id, version, body):
         number = _version(document_id, version)
@@ -171,8 +213,8 @@ class Knowledge:
     def disable(self, document_id, version):
         self.store.disable(document_id, _version(document_id, version))
 
-    def _fail(self, claim, code):
-        self.store.finish(claim, error={'code': code, 'message': _ERROR_MESSAGES[code]})
+    def _fail(self, claim, code, fmt=None):
+        self.store.finish(claim, error={'code': code, 'message': _ERROR_MESSAGES[code]}, actual_format=fmt)
         return True
 
     def once(self):
@@ -181,19 +223,22 @@ class Knowledge:
             return False
         body = claim['body']
         try:
-            data = self.provider.file(body['file_url'], body['sha256'])
-            if not isinstance(data, bytes) or sha256(data).hexdigest() != body['sha256']:
+            data = self.provider.file(body['file_url'])
+            if not isinstance(data, bytes) or not data:
+                raise ValueError('empty file')
+            if 'sha256' in body and sha256(data).hexdigest() != body['sha256']:
                 raise ValueError('file digest mismatch')
         except Exception:
             return self._fail(claim, 'FILE_FETCH_FAILED')
+        fmt = None
         try:
+            fmt = _checked_format(body['file_name'], data)
             parsed = self.parser(body['file_name'], data)
             if not 0 < len(parsed) <= _MAX_CHUNKS:
                 raise ValueError('invalid number of parsed chunks')
-            fmt = _format(body['file_name'])
             records = [_record(chunk, fmt) for chunk in parsed]
         except Exception:
-            return self._fail(claim, 'PARSE_FAILED')
+            return self._fail(claim, 'PARSE_FAILED', fmt)
         dimensions = None
         if self.embed is not None:
             try:
@@ -206,12 +251,12 @@ class Knowledge:
                     for row, vector in zip(batch, vectors):
                         row['embedding'] = vector
             except Exception:
-                return self._fail(claim, 'INDEX_FAILED')
+                return self._fail(claim, 'INDEX_FAILED', fmt)
         try:
-            self.store.finish(claim, records=records, dimensions=dimensions,
+            self.store.finish(claim, records=records, dimensions=dimensions, actual_format=fmt,
                               embedding_id=self.embedding_id if dimensions is not None else None)
         except SQLAlchemyError:
-            return self._fail(claim, 'INDEX_FAILED')
+            return self._fail(claim, 'INDEX_FAILED', fmt)
         return True
 
     def notify_once(self):
@@ -234,6 +279,9 @@ class Knowledge:
             return []
         query = query[:2000]
         words = list(dict.fromkeys(_terms(query, query=True)))[:48]
+        # 0.7 scopes contained just the content key; their titles come from the immutable original.
+        titles = {(row[0], row[1]): row[2] for row in scope if len(row) == 3}
+        scope = [row[:2] for row in scope]
         lists = [self.store.lexical(scope, words, _MAX_RESULTS)]
         if self.embed is not None and self.store.has_vectors(scope, self.embedding_id):
             vector, = _unit_vectors(self.embed([query]), 1)
@@ -251,4 +299,4 @@ class Knowledge:
                 rows_by_key[key] = row
                 scores[key] = scores.get(key, 0) + 1 / (60 + rank)
         ordered = sorted(scores, key=lambda key: (-scores[key], key))[:_MAX_RESULTS]
-        return [_evidence(rows_by_key[key]) for key in ordered]
+        return [_evidence(rows_by_key[key], titles) for key in ordered]

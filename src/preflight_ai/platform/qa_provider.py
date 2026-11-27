@@ -62,6 +62,7 @@ class QaProvider:
         return base.copy_with(path='/api/v1/qa-provider/' + endpoint), {'Authorization': 'Bearer ' + token}
 
     def faq(self, etag):
+        """Read a legacy snapshot for migration only."""
         url, headers = self._endpoint('snapshot')
         if etag is not None:
             if not _STRONG_ETAG.fullmatch(etag):
@@ -93,8 +94,9 @@ class QaProvider:
             pass
         raise ProviderError('业务端未确认文档状态。')
 
-    def file(self, address, digest):
-        url = file_url(address, self.settings.qa_file_origin)
+    def file(self, url, digest=None):
+        """Fetch a fixed version. The optional digest supports migration callers."""
+        url = file_url(url, self.settings.qa_file_origin)
         token = self.settings.qa_file_token.get_secret_value()
         headers = {'Authorization': 'Bearer ' + token} if token else {}
         timeout = self.settings.qa_provider_timeout_seconds
@@ -104,7 +106,9 @@ class QaProvider:
                 if response.status_code != 200:
                     raise ProviderError('文档原件暂不可用。')
                 data = _body(response, self.settings.qa_file_max_bytes, deadline)
-                if not data or sha256(data).hexdigest() != digest:
+                if not data:
+                    raise ProviderError('文档原件为空。')
+                if digest is not None and sha256(data).hexdigest() != digest:
                     raise ProviderError('文档原件摘要不一致。')
                 return data
         except httpx.HTTPError:

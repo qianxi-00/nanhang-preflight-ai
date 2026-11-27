@@ -3,14 +3,16 @@ import json
 from secrets import compare_digest
 from time import monotonic
 
-from fastapi import Depends, FastAPI, Request, Response
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from preflight_ai.modules.qa.knowledge import KnowledgeError
+from preflight_ai.modules.qa.sync import receive_item
 from preflight_ai.modules.qa.turns import TurnError
-from preflight_ai.platform.qa_provider import ProviderError, file_url, https_url
+from preflight_ai.platform.qa_migration import check_runtime_schema
+from preflight_ai.platform.qa_provider import ProviderError, https_url
 
 
 PREFIX = '/api/v1/qa'
@@ -73,10 +75,11 @@ def create_qa_app(settings, turns, knowledge):
         return _problem(503, 'SERVICE_UNAVAILABLE')
 
     async def json_body(request: Request):
+        limit = settings.qa_sync_max_bytes if request.url.path.endswith(('/sync/faqs', '/sync/documents')) else settings.qa_request_max_bytes
         data = bytearray()
         async for chunk in request.stream():
-            if len(data) + len(chunk) > settings.qa_request_max_bytes:
-                raise _error(422, 'INVALID_REQUEST')
+            if len(data) + len(chunk) > limit:
+                raise TurnError(422, 'INVALID_REQUEST', f'请求正文超过 {limit} 字节。')
             data.extend(chunk)
         try:
             decoded = json.loads(data)
@@ -121,24 +124,24 @@ def create_qa_app(settings, turns, knowledge):
             raise _error(422, 'INVALID_REQUEST')
         return turns.suggest(body['query'])
 
-    @app.put('/documents/{document_id}/versions/{version}')
-    def submit(document_id: str, version: str, response: Response, body=Depends(json_body)):
-        if set(body) != {'file_url', 'file_name', 'sha256'} or any(type(value) is not str for value in body.values()):
+    def batch(body):
+        if set(body) != {'items'} or not isinstance(body['items'], list) or not body['items']:
             raise _error(422, 'INVALID_REQUEST')
         try:
-            https_url(settings.qa_file_origin)
+            check_runtime_schema(turns.store.engine, require_initialized=True)
+        except ValueError:
+            raise _error(503, 'SERVICE_UNAVAILABLE') from None
+        return body['items']
+
+    @app.post('/sync/faqs')
+    def sync_faqs(body=Depends(json_body)):
+        return {'items': [receive_item('faq', item, turns, None) for item in batch(body)]}
+
+    @app.post('/sync/documents')
+    def sync_documents(body=Depends(json_body)):
+        try:
+            return {'items': [receive_item('document', item, knowledge, settings.qa_file_origin) for item in batch(body)]}
         except ProviderError:
             raise _error(503, 'SERVICE_UNAVAILABLE') from None
-        try:
-            file_url(body['file_url'], settings.qa_file_origin)
-        except ProviderError:
-            raise _error(422, 'INVALID_REQUEST') from None
-        response.status_code, payload = knowledge.submit(document_id, version, body)
-        return payload
-
-    @app.delete('/documents/{document_id}/versions/{version}', status_code=204)
-    def disable(document_id: str, version: str):
-        knowledge.disable(document_id, version)
-        return Response(status_code=204)
 
     return app

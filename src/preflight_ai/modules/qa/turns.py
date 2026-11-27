@@ -275,14 +275,19 @@ def _document_answer(request_id, result, chunks):
 
 
 class Turns:
-    def __init__(self, store, *, knowledge, model, lease_seconds=30, turn_timeout_seconds=120):
+    def __init__(self, store, *, knowledge, model, lease_seconds=30, turn_timeout_seconds=120,
+                 check_new_work=None):
         if not all(isfinite(value) and value > 0 for value in (lease_seconds, turn_timeout_seconds)):
             raise ValueError('lease and turn timeouts must be positive and finite')
         self.store = store
         self.knowledge = knowledge
         self.model = model
+        self.check_new_work = check_new_work
         self.lease_seconds = lease_seconds
         self.turn_timeout_seconds = turn_timeout_seconds
+
+    def sync_item(self, item):
+        return self.store.sync_item(item)
 
     def refresh_faq(self, provider):
         try:
@@ -299,10 +304,18 @@ class Turns:
         except Exception:
             raise _unavailable() from None
 
+    def _require_ready(self):
+        if self.check_new_work is not None:
+            try:
+                self.check_new_work()
+            except ValueError:
+                raise _unavailable() from None
+
     def suggest(self, keyword):
         if not _text(keyword) or len(keyword) > 200:
             raise TurnError(422, 'INVALID_REQUEST', '联想关键词不能为空且最多 200 字。')
         try:
+            self._require_ready()
             items = self.store.current_faq()
         except SQLAlchemyError:
             raise _unavailable() from None
@@ -323,11 +336,16 @@ class Turns:
         try:
             existing = self.store.recorded_question(session_id, request_id)
             if existing is None:
-                try:
-                    pinned = {'scope': self.knowledge.snapshot()}
-                except Exception:
-                    pinned = {'error': 'RETRIEVAL_FAILED'}
-                problem = self.store.submit(session_id, request_id, question, pinned, self.turn_timeout_seconds, _timeout)
+                self._require_ready()
+                scope_query = getattr(self.knowledge, 'snapshot_query', None)
+                pinned = None
+                if scope_query is None:  # Non-SQL knowledge adapters supply their own snapshot.
+                    try:
+                        pinned = {'scope': self.knowledge.snapshot()}
+                    except Exception:
+                        pinned = {'error': 'RETRIEVAL_FAILED'}
+                problem = self.store.submit(session_id, request_id, question, pinned, self.turn_timeout_seconds, _timeout,
+                                            scope_query=scope_query)
             else:
                 problem = None if existing == question else 'REQUEST_ID_CONFLICT'
         except SQLAlchemyError:
