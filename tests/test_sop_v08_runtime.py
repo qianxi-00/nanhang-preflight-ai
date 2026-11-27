@@ -46,7 +46,7 @@ def test_callbacks_drive_minutes_and_match_get(tmp_path, route):
     import json
     from sqlalchemy import select
     from preflight_ai.app.v07_worker import Worker
-    from preflight_ai.platform.sop_v07_store import outbox
+    from preflight_ai.platform.sop_v07_store import outbox, tasks
 
     app = api(tmp_path)
     service = app.state.service
@@ -74,11 +74,19 @@ def test_callbacks_drive_minutes_and_match_get(tmp_path, route):
             live = ingest(client, meeting, [], phase='supplement', segments=[source(1, '已清点', 'supplement')]).json()
             assert client.post(path, json={'supplement_used': False}).status_code == 409
             final = ingest(client, meeting, [], phase='supplement', final=True).json()
+            assert get(live['review_task_id'])['status'] == 'queued'
+            assert get(final['review_task_id'])['status'] == 'queued'
             assert worker.run_one()
-            assert seen and 'MAIN_PRIVATE' not in json.dumps(seen, ensure_ascii=False)
+            assert len(seen) == 1 and 'MAIN_PRIVATE' not in json.dumps(seen, ensure_ascii=False)
+            assert get(final['review_task_id'])['status'] == 'queued'
             seen.clear()
             assert worker.run_one() and seen == []
             intermediate = get(live['review_task_id'])
+            assert intermediate['status'] == 'succeeded'
+            with service.store.engine.connect() as conn:
+                usage = dict(conn.execute(select(tasks.c.id, tasks.c.calls).where(
+                    tasks.c.id.in_([live['review_task_id'], final['review_task_id']]))).all())
+            assert usage == {live['review_task_id']: 1, final['review_task_id']: 0}
             assert 'coverage_rate' not in intermediate['result']
             sealed = get(final['review_task_id'])
             assert sealed['result']['coverage_rate'] == 1
@@ -106,6 +114,45 @@ def test_callbacks_drive_minutes_and_match_get(tmp_path, route):
         for seq, event in enumerate(events, 1):
             assert event['event_seq'] == seq and event['schema_version'] == '1'
             assert event['task'] == get(event['task']['task_id'])
+
+
+@pytest.mark.parametrize('target', ['main', 'minutes'])
+def test_failed_v08_operation_replay_keeps_original_terminal_task(tmp_path, target):
+    from sqlalchemy import select
+    from preflight_ai.app.v07_worker import Worker
+    from preflight_ai.platform.sop_v07_store import outbox, tasks
+
+    app = api(tmp_path)
+    service = app.state.service
+    worker = Worker(service, replay_model)
+    seal = dict(seqs=[1], final=True, batch='seal')
+    skip_path = f'{BASE}/meetings/failed/minutes/generate'
+    with TestClient(app, headers=TOKEN) as client:
+        assert open_meeting(client, 'failed').status_code == 201
+        receipt = ingest(client, 'failed', **seal).json()
+        task_id = receipt['review_task_id']
+        if target == 'minutes':
+            assert worker.run_one()
+            reply = client.post(skip_path, json={'supplement_used': False})
+            assert reply.status_code == 202
+            task_id = reply.json()['task_id']
+        claim = worker.queue.claim('failed')
+        assert claim['id'] == task_id
+        worker.queue.fail(claim, 'MODEL_TIMEOUT', True)
+        lookup = f'{BASE}/tasks/{task_id}'
+        terminal = client.get(lookup).json()
+        assert (terminal['status'], terminal['error_code'], terminal['retryable']) == ('failed', 'MODEL_TIMEOUT', True)
+        if target == 'main':
+            assert ingest(client, 'failed', **seal).json() == {**receipt, 'ack': 'duplicate'}
+        else:
+            reply = client.post(skip_path, json={'supplement_used': False})
+            assert reply.status_code == 200 and reply.json() == terminal
+        assert not worker.run_one()
+        assert client.get(lookup).json() == terminal
+        with service.store.engine.connect() as conn:
+            assert len(conn.scalars(select(tasks.c.id)).all()) == (1 if target == 'main' else 2)
+            event = conn.scalar(select(outbox.c.body).where(outbox.c.task_id == task_id))
+            assert event['task'] == terminal
 
 
 @pytest.mark.parametrize(('phase', 'mode'), [('main', 'all'), ('main', 'any'), ('supplement', 'all')])
