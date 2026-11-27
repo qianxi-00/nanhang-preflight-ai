@@ -1,7 +1,7 @@
 """Validate one pushed item before opening its database transaction."""
 import re
 
-from preflight_ai.platform.qa_provider import ProviderError, file_url, https_url
+from preflight_ai.platform.qa_provider import ProviderError, file_url, http_origin, http_url
 from preflight_ai.platform.qa_sync_ledger import InvalidChange
 
 
@@ -40,7 +40,7 @@ def validate_item(kind, item, origin):
 
 
 def _check_origin(item, origin):
-    file_url(origin, origin)  # Missing or invalid deployment configuration is a service error.
+    http_origin(origin)  # Missing or invalid deployment configuration is a service error.
     try:
         file_url(item['file_url'], origin)
     except ProviderError:
@@ -81,10 +81,7 @@ def _fields(kind, item):
         raise InvalidChange('文件名、原件地址和分类须含非空白文字。')
     if item['file_name'].rpartition('.')[2].lower() not in _FORMATS or '.' not in item['file_name']:
         raise InvalidChange('文件名须使用支持的原件格式后缀。')
-    address = item['file_url']
-    if not address.startswith('https://') or any(ch.isspace() or ord(ch) < 32 for ch in address) or '\\' in address:
-        raise InvalidChange('原件需要固定的 HTTPS 地址。')
     try:
-        https_url(address)
+        http_url(item['file_url'])
     except ProviderError:
-        raise InvalidChange('原件需要固定的 HTTPS 地址。') from None
+        raise InvalidChange('原件需要固定的 HTTP 或 HTTPS 地址。') from None

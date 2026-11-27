@@ -12,7 +12,7 @@ from preflight_ai.modules.qa.knowledge import KnowledgeError
 from preflight_ai.modules.qa.sync import receive_item
 from preflight_ai.modules.qa.turns import TurnError
 from preflight_ai.platform.qa_migration import check_runtime_schema
-from preflight_ai.platform.qa_provider import ProviderError, https_url
+from preflight_ai.platform.qa_provider import ProviderError
 
 
 PREFIX = '/api/v1/qa'

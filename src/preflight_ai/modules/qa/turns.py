@@ -3,11 +3,11 @@ from contextlib import contextmanager
 from math import isfinite
 from threading import Event, Thread
 from unicodedata import normalize
-from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import SQLAlchemyError
 
+from preflight_ai.platform.qa_provider import ProviderError, http_url
 from preflight_ai.platform.qa_turn_store import LeaseLost
 
 
@@ -216,10 +216,8 @@ def _public_chunk(citation, chunks):
     if not _text(chunk.get('file_name')) or not _text(chunk.get('preview_url')):
         raise _TurnFailure('SOURCE_VALIDATION_FAILED')
     try:
-        url = urlsplit(chunk['preview_url'])
-        if url.scheme != 'https' or not url.hostname or not chunk['preview_url'].startswith('https://'):
-            raise ValueError
-    except ValueError:
+        http_url(chunk['preview_url'])
+    except ProviderError:
         raise _TurnFailure('SOURCE_VALIDATION_FAILED') from None
 
     source = {

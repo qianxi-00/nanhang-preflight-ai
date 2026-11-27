@@ -3,11 +3,11 @@
   "info": {
     "title": "航前协作智能问答接口",
     "version": "0.8.0",
-    "description": "在线问答、标准问题联想、FAQ 与知识文件操作推送，以及业务提供的文件解析回调。双方通过 HTTPS 使用分方向的 Bearer 服务凭证。"
+    "description": "在线问答、标准问题联想、FAQ 与知识文件操作推送，以及业务提供的文件解析回调。联调内网使用 HTTP，兼容 HTTPS。双方使用分方向的 Bearer 服务凭证。"
   },
   "servers": [
     {
-      "url": "https://algorithm.example.com",
+      "url": "http://algorithm.example.com",
       "description": "算法服务示例地址，导入后替换成联调环境。"
     }
   ],
@@ -77,11 +77,11 @@
                 "examples": {
                   "partial": {
                     "summary": "部分覆盖",
-                    "value": "event: progress\ndata: {\"stage\":\"faq_match\"}\n\nevent: progress\ndata: {\"stage\":\"document_search\"}\n\nevent: progress\ndata: {\"stage\":\"answer_generation\"}\n\nevent: delta\ndata: {\"text\":\"进入演示记录页即可查看。[1]\"}\n\nevent: delta\ndata: {\"text\":\"\\n\\n资料未覆盖：演示记录能否导出。\"}\n\nevent: done\ndata: {\"request_id\":\"ask-demo-01\",\"status\":\"partially_supported\",\"answer\":\"进入演示记录页即可查看。[1]\\n\\n资料未覆盖：演示记录能否导出。\",\"sources\":[{\"type\":\"document\",\"document_id\":\"doc-demo\",\"version\":\"v1\",\"title\":\"演示手册.pdf\",\"section\":\"演示记录\",\"clause\":\"2.1\",\"page\":2,\"quote\":\"进入演示记录页即可查看。\",\"preview_url\":\"https://files.example.com/qa/doc-demo/v1.pdf\",\"format\":\"pdf\"}],\"uncovered\":[\"演示记录能否导出\"]}\n\n"
+                    "value": "event: progress\ndata: {\"stage\":\"faq_match\"}\n\nevent: progress\ndata: {\"stage\":\"document_search\"}\n\nevent: progress\ndata: {\"stage\":\"answer_generation\"}\n\nevent: delta\ndata: {\"text\":\"进入演示记录页即可查看。[1]\"}\n\nevent: delta\ndata: {\"text\":\"\\n\\n资料未覆盖：演示记录能否导出。\"}\n\nevent: done\ndata: {\"request_id\":\"ask-demo-01\",\"status\":\"partially_supported\",\"answer\":\"进入演示记录页即可查看。[1]\\n\\n资料未覆盖：演示记录能否导出。\",\"sources\":[{\"type\":\"document\",\"document_id\":\"doc-demo\",\"version\":\"v1\",\"title\":\"演示手册.pdf\",\"section\":\"演示记录\",\"clause\":\"2.1\",\"page\":2,\"quote\":\"进入演示记录页即可查看。\",\"preview_url\":\"http://files.example.com:8080/qa/doc-demo/v1.pdf\",\"format\":\"pdf\"}],\"uncovered\":[\"演示记录能否导出\"]}\n\n"
                   },
                   "supported": {
                     "summary": "完整回答",
-                    "value": "event: progress\ndata: {\"stage\":\"faq_match\"}\n\nevent: progress\ndata: {\"stage\":\"document_search\"}\n\nevent: progress\ndata: {\"stage\":\"answer_generation\"}\n\nevent: delta\ndata: {\"text\":\"进入演示记录页即可查看。[1]\"}\n\nevent: done\ndata: {\"request_id\":\"ask-demo-01\",\"status\":\"supported\",\"answer\":\"进入演示记录页即可查看。[1]\",\"sources\":[{\"type\":\"document\",\"document_id\":\"doc-demo\",\"version\":\"v1\",\"title\":\"演示手册.pdf\",\"section\":\"演示记录\",\"clause\":\"2.1\",\"page\":2,\"quote\":\"进入演示记录页即可查看。\",\"preview_url\":\"https://files.example.com/qa/doc-demo/v1.pdf\",\"format\":\"pdf\"}],\"uncovered\":[]}\n\n"
+                    "value": "event: progress\ndata: {\"stage\":\"faq_match\"}\n\nevent: progress\ndata: {\"stage\":\"document_search\"}\n\nevent: progress\ndata: {\"stage\":\"answer_generation\"}\n\nevent: delta\ndata: {\"text\":\"进入演示记录页即可查看。[1]\"}\n\nevent: done\ndata: {\"request_id\":\"ask-demo-01\",\"status\":\"supported\",\"answer\":\"进入演示记录页即可查看。[1]\",\"sources\":[{\"type\":\"document\",\"document_id\":\"doc-demo\",\"version\":\"v1\",\"title\":\"演示手册.pdf\",\"section\":\"演示记录\",\"clause\":\"2.1\",\"page\":2,\"quote\":\"进入演示记录页即可查看。\",\"preview_url\":\"http://files.example.com:8080/qa/doc-demo/v1.pdf\",\"format\":\"pdf\"}],\"uncovered\":[]}\n\n"
                   },
                   "faq": {
                     "summary": "标准 QA 命中",
@@ -97,7 +97,7 @@
                   },
                   "markdown": {
                     "summary": "Markdown 原文行号引用",
-                    "value": "event: progress\ndata: {\"stage\":\"faq_match\"}\n\nevent: progress\ndata: {\"stage\":\"document_search\"}\n\nevent: progress\ndata: {\"stage\":\"answer_generation\"}\n\nevent: delta\ndata: {\"text\":\"进入演示记录页即可查看。[1]\"}\n\nevent: done\ndata: {\"request_id\":\"ask-demo-05\",\"status\":\"supported\",\"answer\":\"进入演示记录页即可查看。[1]\",\"sources\":[{\"type\":\"document\",\"document_id\":\"doc-text-demo\",\"version\":\"v1\",\"title\":\"演示手册.md\",\"format\":\"md\",\"start_line\":18,\"end_line\":18,\"quote\":\"进入演示记录页即可查看。\",\"preview_url\":\"https://files.example.com/qa/doc-text-demo/v1.md\"}],\"uncovered\":[]}\n\n"
+                    "value": "event: progress\ndata: {\"stage\":\"faq_match\"}\n\nevent: progress\ndata: {\"stage\":\"document_search\"}\n\nevent: progress\ndata: {\"stage\":\"answer_generation\"}\n\nevent: delta\ndata: {\"text\":\"进入演示记录页即可查看。[1]\"}\n\nevent: done\ndata: {\"request_id\":\"ask-demo-05\",\"status\":\"supported\",\"answer\":\"进入演示记录页即可查看。[1]\",\"sources\":[{\"type\":\"document\",\"document_id\":\"doc-text-demo\",\"version\":\"v1\",\"title\":\"演示手册.md\",\"format\":\"md\",\"start_line\":18,\"end_line\":18,\"quote\":\"进入演示记录页即可查看。\",\"preview_url\":\"http://files.example.com:8080/qa/doc-text-demo/v1.md\"}],\"uncovered\":[]}\n\n"
                   }
                 },
                 "x-sse-events": {
@@ -481,7 +481,7 @@
         ],
         "summary": "推送知识文件操作",
         "operationId": "syncQaDocuments",
-        "description": "QA 0.8.0 对接契约。新增初始停用并排队处理。业务先保存固定版本原件，算法仅从约定的 HTTPS 文件服务 GET file_url，校验类型、大小和非空原始字节。修改继承启停状态。相同 file_url 表示同一原件，只改 file_name、category 或两者属于元数据更新：递增操作版本，保留内容版本、启停状态和解析进度；成功切片及向量索引直接复用，不重新解析、切片或向量化。在途任务继续按原内容版本回调，新引用使用新标题，已完成问答按原答案与引用重放。更换原件须使用新 URL，操作版本成为新内容版本。已启用旧版继续服务至新索引成功后原子切换，解析失败继续使用旧版。停用立即撤下全部检索版本，再启用只面向最新内容；删除阻止在途作业重新发布。按请求顺序逐条持久化并回执。同版本同内容重发返回原成功结果，旧版本不会覆盖新状态。跳号返回 retry 和 expected_version，先补缺版再重发。非法操作、字段缺失或同版本不同内容逐条返回 error 和 message，其他项继续处理。删除保留操作版本，重新创建使用新 ID。",
+        "description": "QA 0.8.0 对接契约。新增初始停用并排队处理。业务先保存固定版本原件，算法仅从配置的 HTTP 或 HTTPS 文件源 GET file_url，要求协议、主机和端口匹配，禁止跟随跳转，并校验类型、大小和非空原始字节。修改继承启停状态。相同 file_url 表示同一原件，只改 file_name、category 或两者属于元数据更新：递增操作版本，保留内容版本、启停状态和解析进度；成功切片及向量索引直接复用，不重新解析、切片或向量化。在途任务继续按原内容版本回调，新引用使用新标题，已完成问答按原答案与引用重放。更换原件须使用新 URL，操作版本成为新内容版本。已启用旧版继续服务至新索引成功后原子切换，解析失败继续使用旧版。停用立即撤下全部检索版本，再启用只面向最新内容；删除阻止在途作业重新发布。按请求顺序逐条持久化并回执。同版本同内容重发返回原成功结果，旧版本不会覆盖新状态。跳号返回 retry 和 expected_version，先补缺版再重发。非法操作、字段缺失或同版本不同内容逐条返回 error 和 message，其他项继续处理。删除保留操作版本，重新创建使用新 ID。",
         "requestBody": {
           "required": true,
           "description": "至少一条操作，建议每批 1 至 100 条。同一 ID 按操作版本顺序发送。",
@@ -500,7 +500,7 @@
                         "operation": "create",
                         "version": "v1",
                         "file_name": "演示手册.pdf",
-                        "file_url": "https://files.example.com/immutable/qa/a17",
+                        "file_url": "http://files.example.com:8080/immutable/qa/a17",
                         "category": "操作指导"
                       },
                       {
@@ -520,7 +520,7 @@
                         "operation": "update",
                         "version": "v3",
                         "file_name": "演示手册.pdf",
-                        "file_url": "https://files.example.com/immutable/qa/b29",
+                        "file_url": "http://files.example.com:8080/immutable/qa/b29",
                         "category": "操作指导"
                       }
                     ]
@@ -535,7 +535,7 @@
                         "operation": "update",
                         "version": "v4",
                         "file_name": "操作指南.pdf",
-                        "file_url": "https://files.example.com/immutable/qa/b29",
+                        "file_url": "http://files.example.com:8080/immutable/qa/b29",
                         "category": "工作手册"
                       }
                     ]
@@ -550,7 +550,7 @@
                         "operation": "update",
                         "version": "v5",
                         "file_name": "操作指南.pdf",
-                        "file_url": "https://files.example.com/immutable/qa/b29",
+                        "file_url": "http://files.example.com:8080/immutable/qa/b29",
                         "category": "岗位手册"
                       }
                     ]
@@ -650,8 +650,8 @@
         ],
         "servers": [
           {
-            "url": "https://business.example.com",
-            "description": "业务回调服务示例地址，联调时替换。"
+            "url": "http://business.example.com:8081",
+            "description": "业务回调服务的内网示例地址，联调时替换。"
           }
         ],
         "tags": [
@@ -931,9 +931,9 @@
           },
           "preview_url": {
             "type": "string",
-            "description": "由算法入库时登记的系统内只读原件预览地址，绑定引用版本。",
+            "description": "由算法入库时登记的系统内只读 HTTP 或 HTTPS 原件预览地址，绑定引用版本。",
             "format": "uri",
-            "pattern": "^https://"
+            "pattern": "^https?://[^/?#@\\\\\\s]+(?:[/?][^#\\\\\\s]*)?$"
           },
           "format": {
             "type": "string",
@@ -1668,10 +1668,10 @@
           },
           "file_url": {
             "type": "string",
-            "description": "业务文件服务提供的固定版本 HTTPS 下载地址。算法按该 URL 原样 GET，业务返回 200 和原始字节。路径由业务决定，每个地址只绑定一个不可覆盖的原件，替换原件时分配新地址。",
+            "description": "业务文件服务提供的固定版本 HTTP 或 HTTPS 下载地址。协议、主机和端口须与配置的文件源匹配，地址不能含用户信息或片段。算法按该 URL GET，业务直接返回 200 和原始字节。路径由业务决定，每个地址只绑定一个不可覆盖的原件，替换原件时分配新地址。",
             "minLength": 1,
             "format": "uri",
-            "pattern": "^https://[^/\\s?#]+(?:[/?#][^\\s]*)?$"
+            "pattern": "^https?://[^/?#@\\\\\\s]+(?:[/?][^#\\\\\\s]*)?$"
           },
           "category": {
             "type": "string",

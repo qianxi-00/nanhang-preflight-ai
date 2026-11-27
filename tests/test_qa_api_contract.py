@@ -96,7 +96,10 @@ def test_sync_operation_matrix(path, id_key, fields, operation):
     if writes_content and path == FAQS:
         batch.validate({'items': [item | {'keywords': ['手册'], 'category': '指导'}]})
     if writes_content and path == DOCUMENTS:
-        assert not batch.is_valid({'items': [item | {'file_url': 'http://files.example.com/123'}]})
+        batch.validate({'items': [item | {'file_url': 'http://files.example.com:8080/123?sig=sample'}]})
+        for url in ('ftp://files.example.com/123', 'http:///123', 'http://user@files.example.com/123',
+                    'http://files.example.com/123#page=2'):
+            assert not batch.is_valid({'items': [item | {'file_url': url}]}), url
     if not writes_content:
         for key, value in (fields | {'category': '指导', 'keywords': ['手册']}).items():
             assert not batch.is_valid({'items': [item | {key: value}]}), key

@@ -13,7 +13,7 @@ from preflight_ai.platform.config import Settings
 from preflight_ai.platform.qa_docreader import DocReader
 from preflight_ai.platform.qa_index_store import IndexStore
 from preflight_ai.platform.qa_migration import check_runtime_schema
-from preflight_ai.platform.qa_provider import QaProvider, file_url, https_url
+from preflight_ai.platform.qa_provider import QaProvider, http_origin, https_url
 from preflight_ai.platform.qa_turn_store import TurnStore
 from preflight_ai.platform.sop_v07_model import ExecutionError, StructuredModel, fit_input
 
@@ -104,8 +104,8 @@ def main():
             parser.error('QA_DOCREADER_ADDRESS and QA_DOCREADER_ENGINE are required.')
         if not settings.model_base_url or not settings.model_name or not settings.qa_provider_token.get_secret_value():
             parser.error('The model and the QA provider credential must be configured.')
-        https_url(settings.qa_provider_base_url)
-        file_url(settings.qa_file_origin, settings.qa_file_origin)
+        http_origin(settings.qa_provider_base_url)
+        http_origin(settings.qa_file_origin)
         embed, embedding_id = _embeddings(settings)
         provider = QaProvider(settings)
         model = StructuredModel(settings)

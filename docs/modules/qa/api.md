@@ -15,7 +15,7 @@
 | 在线输入时获取标准问题联想 | 业务 → 算法 | `POST /api/v1/qa/suggestions` | `200` 标准问题候选列表 |
 | 在线提交自由提问或接回中断的流 | 业务 → 算法 | `POST /api/v1/qa/ask` | `200` SSE |
 
-双向调用各用独立的 Bearer 服务凭证，使用 HTTPS 与 UTF-8。文档检索自动使用本轮开始时已启用且索引就绪的共享知识。iPad 断网时由业务侧处理已同步快捷问答及提示。在线问答与 SOP、录音、计时和纪要任务独立。
+联调内网使用 HTTP 与 UTF-8，双向调用各用独立的 Bearer 服务凭证。业务环境若已配置 HTTPS，也可沿用。文档检索自动使用本轮开始时已启用且索引就绪的共享知识。iPad 断网时由业务侧处理已同步快捷问答及提示。在线问答与 SOP、录音、计时和纪要任务独立。
 
 ## 1. 在线提问与重连
 
@@ -88,7 +88,7 @@
           "clause": "2.1",
           "page": 2,
           "quote": "进入演示记录页即可查看。",
-          "preview_url": "https://files.example.com/qa/doc-demo/v1.pdf"
+          "preview_url": "http://files.example.com:8080/qa/doc-demo/v1.pdf"
         }
       ],
       "uncovered": ["演示记录能否导出"]
@@ -191,7 +191,7 @@
 | `operation` | 全部，必填 | `create` 新增、`update` 修改、`enable` 启用、`disable` 停用、`delete` 删除 |
 | `version` | 全部，必填 | 该 ID 的操作版本。新记录从 `v1` 开始，每次加一，最多九位数字，超时重发沿用原值 |
 | `question`、`answer` | FAQ 新增、修改，必填 | 完整标准问题与标准答案。`category`、`keywords` 可选，表示 FAQ 分类与标签 |
-| `file_name`、`file_url` | 文件新增、修改，必填 | 展示文件名（含对应格式后缀）和固定版本 HTTPS 原件地址。支持 PDF、TXT、Markdown、DOCX 和 DOC |
+| `file_name`、`file_url` | 文件新增、修改，必填 | 展示文件名（含对应格式后缀）和固定版本 HTTP 或 HTTPS 原件地址。支持 PDF、TXT、Markdown、DOCX 和 DOC |
 | `category` | **文件新增、修改，必填** | 后台当前文件分类，字符串。缺失、`null`、空串、纯空白均返回该条错误。修改时传修改后的完整值 |
 
 启用、停用和删除只传 ID、`operation`、`version`。新增初始停用，保存时选择启用的记录可以同批按序发 `create` 和 `enable`。修改继承已有启停状态。FAQ 保存完整新内容，启用的 FAQ 在受理后即供新联想和问答使用。
@@ -217,7 +217,7 @@
 **合成示例**：先新增 `v1`、启用 `v2`，之后同时改文件名和分类。后端发送以下 `v3`，沿用新增时的原件地址与文件格式。
 
 ```json
-{"items":[{"document_id":"doc-demo","operation":"update","version":"v3","file_name":"资料使用说明.pdf","file_url":"https://files.example.com/qa/doc-demo/v1.pdf","category":"培训资料"}]}
+{"items":[{"document_id":"doc-demo","operation":"update","version":"v3","file_name":"资料使用说明.pdf","file_url":"http://files.example.com:8080/qa/doc-demo/v1.pdf","category":"培训资料"}]}
 ```
 
 此时操作回执对应 `v3`，索引、预览与引文仍绑定内容 `v1`。如果 `v1` 正在解析，原作业继续，完成时回调 `v1`。随后使用新地址替换原件（例如 `v4`）才产生下一内容版本和新一轮解析。紧急撤回旧内容时先推停用，收到受理结果后换件。
@@ -240,7 +240,7 @@
 
 ## 4. 业务文件服务与状态回调
 
-**读取原件。** `GET {file_url}` 由业务文件服务提供。算法按配置的 HTTPS 文件服务和凭证获取固定版本字节，校验非空、大小及实际格式。文件名供展示，改名应保留原格式后缀。前端通过授权预览定位到问答引用的固定版本，PDF 使用物理页号。历史预览在引用保留期内可用。
+**读取原件。** `GET {file_url}` 由业务文件服务提供。算法按配置的文件源和凭证获取固定版本字节，校验非空、大小及实际格式。提交地址的协议、主机和端口须匹配 `QA_FILE_ORIGIN`，支持携带查询参数，地址不能含用户信息或片段。下载和状态回调均不跟随跳转。文件名供展示，改名应保留原格式后缀。前端通过授权预览定位到问答引用的固定版本，PDF 使用物理页号。历史预览在引用保留期内可用。
 
 **回传进度。** `POST /api/v1/qa-provider/document-status` 由业务后端提供。解析进度与启停分别维护。业务新建原件或换件时将该内容版本置为 `pending`，算法发送后续三种状态。
 

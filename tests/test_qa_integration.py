@@ -58,9 +58,13 @@ def integration_db(tmp_path):
         admin.dispose()
 
 
-@pytest.mark.parametrize('fmt', ['txt', pytest.param('pdf', marks=pytest.mark.skipif(
-    not getenv('QA_TEST_DOCREADER_ADDRESS'), reason='QA_TEST_DOCREADER_ADDRESS selects real PDF integration'))])
-def test_registered_qa_worker_and_sop_minute_worker_use_same_http_app(integration_db, fmt):
+@pytest.mark.parametrize(('fmt', 'scheme'), [
+    ('txt', 'https'),
+    ('txt', 'http'),
+    pytest.param('pdf', 'http', marks=pytest.mark.skipif(
+        not getenv('QA_TEST_DOCREADER_ADDRESS'), reason='QA_TEST_DOCREADER_ADDRESS selects real PDF integration')),
+])
+def test_registered_qa_worker_and_sop_minute_worker_use_same_http_app(integration_db, fmt, scheme):
     is_pdf = fmt == 'pdf'
     quote = '• Record the voltage.\n• Retain the signed receipt.' if is_pdf else 'sign and retain the verification record.'
     question = 'Record the voltage' if is_pdf else 'verification record'
@@ -69,16 +73,18 @@ def test_registered_qa_worker_and_sop_minute_worker_use_same_http_app(integratio
         _env_file=None, database_url=integration_db,
         service_token=TOKEN['Authorization'].removeprefix('Bearer '), qa_enabled=True,
         qa_service_token='qa-demo', qa_provider_token='provider-demo', qa_poll_seconds=0.01,
-        qa_turn_timeout_seconds=5, qa_provider_base_url='https://business.example',
-        qa_file_origin='https://files.example',
+        qa_turn_timeout_seconds=5, qa_provider_base_url=f'{scheme}://business.example:8081',
+        qa_file_origin=f'{scheme}://files.example:8080',
     )
     calls = []
 
     def business(req):
         calls.append((req.method, req.url.path, req.content))
+        assert req.url.scheme == scheme
         if req.url.host == 'files.example':
-            assert 'authorization' not in req.headers
+            assert req.url.port == 8080 and 'authorization' not in req.headers
             return httpx.Response(200, content=original)
+        assert (req.url.host, req.url.port) == ('business.example', 8081)
         assert req.headers['Authorization'] == 'Bearer provider-demo'
         assert req.method == 'POST' and req.url.path == '/api/v1/qa-provider/document-status'
         return httpx.Response(204)
@@ -125,7 +131,15 @@ def test_registered_qa_worker_and_sop_minute_worker_use_same_http_app(integratio
 
                 doc = {'document_id': 'checklist'}
                 body = doc | {'version': 'v1', 'operation': 'create', 'file_name': f'checklist.{fmt}',
-                              'file_url': f'https://files.example/v1.{fmt}', 'category': '资料'}
+                              'file_url': f'{scheme}://files.example:8080/v1.{fmt}', 'category': '资料'}
+                if scheme == 'http':
+                    wrong_origin = ['https://files.example:8080', 'http://other.example:8080', 'http://files.example:8081']
+                    rejected = client.post(f'{QA}/sync/documents', headers=qa, json={'items': [
+                        body | {'file_url': origin + f'/v1.{fmt}'} for origin in wrong_origin
+                    ]})
+                    assert rejected.status_code == 200
+                    assert [row['result'] for row in rejected.json()['items']] == ['error'] * len(wrong_origin)
+                    assert calls == []
                 push('documents', body, doc | {'operation': 'enable', 'version': 'v2'})
                 deadline = monotonic() + (40 if is_pdf else 8)
                 while len([m for m, _, _ in calls if m == 'POST']) < 2 and monotonic() < deadline:
@@ -138,6 +152,7 @@ def test_registered_qa_worker_and_sop_minute_worker_use_same_http_app(integratio
                 assert reply[-1][1]['status'] == 'supported'
                 citation, = reply[-1][1]['sources']
                 assert (citation['version'], citation['title'], citation['quote']) == ('v1', body['file_name'], quote)
+                assert citation['preview_url'] == body['file_url']
                 if is_pdf:
                     assert citation['page'] == 2
                 else:
