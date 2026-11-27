@@ -134,6 +134,100 @@ def test_revocation_without_counter_requires_literal_old_source_and_can_repair_o
     assert len(runtime.calls) == 2
 
 
+@pytest.mark.parametrize('first_check', ['omitted', 'short', 'indexed_short'])
+def test_repair_names_exact_missing_passage_and_recovers_supported_chain(first_check):
+    rules = [rule('r', ['交接'])]
+    parts = [segment(1, '天气晴。轮椅旅客落地后和地服当面交接。')]
+    unrelated = ref(parts[0], '天气晴。')
+    supported = ref(parts[0], '轮椅旅客落地后和地服当面交接。')
+    prior = wire(rules, 'main', 1, {'交接': [unrelated, supported]})
+    final = wire(rules, 'final', 1, {})
+    checked = check(unrelated, '天气与交接无关。')
+    reason = '明确落地后的责任人与交接动作。'
+
+    def adjudicate(payload):
+        missing = payload.get('missing_prior_candidate_ids')
+        if not missing:
+            incomplete = [checked]
+            if first_check != 'omitted':
+                short = check(ref(parts[0], '轮椅旅客'), '未说清交接动作。')
+                if first_check == 'indexed_short':
+                    short['candidate_id'] = next(q['candidate_id'] for q in payload['prior_candidates']
+                                                 if q['quote'] == supported['quote'])
+                incomplete.append(short)
+            return decision('交接', incomplete)
+        (matched,) = [q for q in payload['prior_candidates'] if q['candidate_id'] in missing]
+        assert {k: v for k, v in matched.items() if k != 'candidate_id'} == supported
+        return decision('交接', [checked, dict(candidate_id=matched['candidate_id'], disposition='supports',
+                                               reason=reason, counterevidence=[])], [supported])
+
+    runtime = ModelDouble(adjudicate)
+    result = reconcile(runtime, rules, parts, prior, final)
+    assert result['rules'][0]['evidence'] == [supported]
+    assert result['coverage_rate'] == 1 and result['rules'][0]['covered_by'] == 'main'
+    audit = next(a for a in runtime.artifacts.values() if 'old_checks' in a)
+    assert audit['old_checks'] == [checked, check(supported, reason, 'supports')]
+    assert len(runtime.calls) == 2
+    assert reconcile(runtime, rules, parts, prior, final) == result and len(runtime.calls) == 2
+
+
+def test_explicit_candidate_id_cannot_examine_a_different_prior_passage():
+    from preflight_ai.modules.sop_review.v07_review import ReviewError
+
+    rules = [rule('r', ['交接'])]
+    parts = [segment(1, '今天。天气晴。轮椅旅客落地后和地服当面交接。')]
+    unrelated = ref(parts[0], '天气晴。')
+    supported = ref(parts[0], '轮椅旅客落地后和地服当面交接。')
+    prior = wire(rules, 'main', 1, {'交接': [unrelated, supported]})
+    final = wire(rules, 'final', 1, {})
+
+    def adjudicate(payload):
+        wrong_id = next(q['candidate_id'] for q in payload['prior_candidates'] if q['quote'] == supported['quote'])
+        return decision('交接', [dict(check(unrelated, '天气与交接无关。'), candidate_id=wrong_id),
+                                 check(ref(parts[0], '今天。天气晴。'), '天气与交接无关。'),
+                                 check(supported, '明确落地后的责任人与交接动作。', 'supports')], [supported])
+
+    runtime = ModelDouble(adjudicate)
+    with pytest.raises(ReviewError, match='Examined passage does not match its prior candidate ID'):
+        reconcile(runtime, rules, parts, prior, final)
+    assert len(runtime.calls) == 2
+    assert not any('old_checks' in a for a in runtime.artifacts.values())
+
+
+@pytest.mark.parametrize('outcome', ['legacy', 'still_ambiguous', 'repaired'])
+def test_mixed_disposition_cannot_use_one_quote_for_multiple_candidates(outcome):
+    from preflight_ai.modules.sop_review.v07_review import ReviewError
+
+    rules = [rule('r', ['交接'])]
+    parts = [segment(1, '天气晴。客舱温度舒适。'), segment(2, '核对证照。')]
+    a, b = [ref(parts[0], text) for text in ('天气晴。', '客舱温度舒适。')]
+    c = ref(parts[1])
+    prior = wire(rules, 'main', 2, {'交接': [a, b, c]})
+    final = wire(rules, 'final', 2, {})
+    reason = '没有明确旅客交接安排。'
+
+    def adjudicate(payload):
+        ids = {q['quote']: q['candidate_id'] for q in payload['prior_candidates']}
+        merged = check(ref(parts[0]), reason)
+        if outcome == 'legacy':
+            return decision('交接', [merged, check(c, reason)])
+        indexed = dict(candidate_id=ids[c['quote']], disposition='insufficient', reason=reason, counterevidence=[])
+        if 'missing_prior_candidate_ids' in payload:
+            assert payload['missing_prior_candidate_ids'] == [ids[a['quote']], ids[b['quote']]]
+            if outcome == 'repaired':
+                return decision('交接', [indexed, check(a, reason), check(b, reason)])
+        return decision('交接', [merged, indexed])
+
+    runtime = ModelDouble(adjudicate)
+    if outcome == 'still_ambiguous':
+        with pytest.raises(ReviewError, match='Missing disposition of a prior candidate passage'):
+            reconcile(runtime, rules, parts, prior, final)
+        assert not any('old_checks' in a for a in runtime.artifacts.values())
+    else:
+        assert reconcile(runtime, rules, parts, prior, final)['coverage_rate'] == 0
+    assert len(runtime.calls) == (1 if outcome == 'legacy' else 2)
+
+
 def finding(name, refs=(), counters=(), *, status=None, why='本轮扫描'):
     return dict(rule_id='r', point_name=name, status=status or ('covered' if refs else 'uncovered'),
                 explanation=why, evidence=list(refs), counterevidence=list(counters))
@@ -424,15 +518,33 @@ def test_personnel_guidance_reaches_adjudicator_and_keeps_specific_handoff_quote
     assert reconcile(model, rules, parts, prior, final)['rules'][0]['evidence'] == [a, b]
 
 
-def test_shared_prior_pool_requires_one_reexamined_passage_per_address_without_assigning_sibling_quote():
+@pytest.mark.parametrize('has_examined', [True, False])
+def test_shared_prior_pool_requires_one_reexamined_passage_per_address_without_assigning_sibling_quote(has_examined):
+    from preflight_ai.modules.sop_review.v07_review import ReviewError
+
     rules = [rule('r', ['装具', '证照'])]
     parts = [segment(1, '装具已核对。证照在手。')]
     a, b = [ref(parts[0], text) for text in ('装具已核对。', '证照在手。')]
     prior = wire(rules, 'main', 1, {'装具': [a], '证照': [b]})
     final = wire(rules, 'final', 1, {'证照': [b]})
-    result = reconcile(ModelDouble(lambda p: decision('装具', [check(a, '原话明确核对。', 'supports')], [a])),
-                       rules, parts, prior, final, findings=[finding('装具'), finding('证照', [b])])
-    assert result['rules'][0]['evidence'] == [a, b]
+    findings = [finding('装具'), finding('证照', [b])]
+
+    def adjudicate(payload):
+        candidate, = payload['prior_candidates']
+        assert candidate['quote_options'] == [a['quote'], b['quote']]
+        action = dict(check(a, '原话明确核对。', 'supports'), candidate_id=candidate['candidate_id'])
+        if not has_examined:
+            del action['examined']
+        return decision('装具', [action], [a])
+
+    runtime = ModelDouble(adjudicate)
+    if not has_examined:
+        with pytest.raises(ReviewError, match='Disposition requires a literal examined passage'):
+            reconcile(runtime, rules, parts, prior, final, findings=findings)
+        assert len(runtime.calls) == 2
+    else:
+        result = reconcile(runtime, rules, parts, prior, final, findings=findings)
+        assert result['rules'][0]['evidence'] == [a, b]
 
 
 def test_supported_old_passage_cannot_be_omitted_from_sole_supplement_chain():
