@@ -1,9 +1,14 @@
+import logging
 from uuid import uuid4
 
 from sqlalchemy import and_, func, insert, or_, select, text, update
+from sqlalchemy.exc import SQLAlchemyError
 
 from preflight_ai.modules.sop_review.v07_service import ACTIVE, MAIN_FINAL, MINUTES, MAIN_LIVE, active_tasks
 from preflight_ai.platform.sop_v07_store import LeaseLost, attempts, outbox, tasks
+
+
+log = logging.getLogger('sop.v08.queue')
 
 
 class Queue:
@@ -66,29 +71,33 @@ class Queue:
             task = ordered[0]
             now = self.store.now(conn)
             recoveries = task['recoveries']
+            error_code = None
             if task['status'] == 'running':
                 if task['lease_until'] > now:
                     return None
                 self._end_attempt(conn, task, now, 'LEASE_EXPIRED')
                 expired = now >= task['started_at'] + task['plan']['deadline_seconds']
                 if expired or recoveries >= self.settings.v07_max_recoveries:
-                    code = 'TASK_DEADLINE' if expired else 'TASK_LEASE_EXHAUSTED'
-                    self._finish(conn, meeting, task, now, error_code=code, retryable=True)
-                    return None
-                recoveries += 1
+                    error_code = 'TASK_DEADLINE' if expired else 'TASK_LEASE_EXHAUSTED'
+                else:
+                    recoveries += 1
             elif task['ready_at'] > now:
                 return None
-            lease = uuid4().hex
-            plan = task['plan'] or self._plan(meeting, task)
-            started = task['started_at'] if task['started_at'] is not None else now
-            values = {
-                'lease': lease, 'lease_until': min(now + self.settings.v07_lease_seconds,
-                                                 started + plan['deadline_seconds']), 'status': 'running',
-                'started_at': started, 'recoveries': recoveries, 'plan': plan,
-            }
-            conn.execute(insert(attempts).values(lease=lease, task_id=task['id'], started_at=now))
-            self.store.save_task(conn, task['id'], **values)
-        return {**task, **values}
+            if error_code is None:
+                lease = uuid4().hex
+                plan = task['plan'] or self._plan(meeting, task)
+                started = task['started_at'] if task['started_at'] is not None else now
+                values = {
+                    'lease': lease, 'lease_until': min(now + self.settings.v07_lease_seconds,
+                                                      started + plan['deadline_seconds']), 'status': 'running',
+                    'started_at': started, 'recoveries': recoveries, 'plan': plan,
+                }
+                conn.execute(insert(attempts).values(lease=lease, task_id=task['id'], started_at=now))
+                self.store.save_task(conn, task['id'], **values)
+                return {**task, **values}
+            published = self._finish(conn, meeting, task, now, error_code=error_code, retryable=True)
+        self._notify_published(published)
+        return None
 
     @staticmethod
     def _end_attempt(conn, task, now, outcome):
@@ -124,12 +133,14 @@ class Queue:
         status = 'failed' if error_code else 'succeeded'
         self.store.save_task(conn, task_id, status=status, ended_at=now, lease=None, lease_until=None,
                              result=result, error_code=error_code, retryable=int(retryable))
-        if state.get('protocol') == '0.8.0' and task['kind'] != MAIN_LIVE:
+        published = state.get('protocol') == '0.8.0' and task['kind'] != MAIN_LIVE
+        if published:
             self._publish(conn, state, task, now)
         self._end_attempt(conn, task, now, error_code or status)
         if phase != 'final':
             self.service.schedule_live(conn, meeting['id'], state, phase, now)
         self.store.save_state(conn, meeting['id'], state)
+        return published
 
     def _publish(self, conn, state, task, now):
         task = self.store.task(conn, task['id'])
@@ -147,18 +158,28 @@ class Queue:
         envelope = dict(schema_version='1', event_id=event_id, event_seq=seq, event_type=event_type, task=body)
         conn.execute(insert(outbox).values(id=event_id, task_id=task['id'], meeting_id=task['meeting_id'],
                                            event_seq=seq, body=envelope, status='pending', ready_at=now))
-        if self.store.postgres:
-            conn.execute(text("SELECT pg_notify('sop_v08_result', '')"))
+
+    def _notify_published(self, published):
+        # Called only after settlement commits; the sender scans the outbox if this wakeup fails.
+        if not published or not self.store.postgres:
+            return
+        try:
+            with self.store.engine.begin() as conn:
+                conn.execute(text("SELECT pg_notify('sop_v08_result', '')"))
+        except SQLAlchemyError as exc:
+            log.warning('outbox_notify_failed error=%s', type(exc).__name__)
 
     def complete(self, claim, result):
         with self.store.fenced(claim) as (conn, task, now):
             meeting = self.store.meeting(conn, task['meeting_id'])
             if now >= task['started_at'] + task['plan']['deadline_seconds']:
-                self._finish(conn, meeting, task, now, error_code='TASK_DEADLINE', retryable=True)
-                return
-            self._finish(conn, meeting, task, now, result=result)
+                published = self._finish(conn, meeting, task, now, error_code='TASK_DEADLINE', retryable=True)
+            else:
+                published = self._finish(conn, meeting, task, now, result=result)
+        self._notify_published(published)
 
     def fail(self, claim, code, retryable):
         with self.store.fenced(claim) as (conn, task, now):
             meeting = self.store.meeting(conn, task['meeting_id'])
-            self._finish(conn, meeting, task, now, error_code=code, retryable=retryable)
+            published = self._finish(conn, meeting, task, now, error_code=code, retryable=retryable)
+        self._notify_published(published)

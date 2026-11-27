@@ -189,7 +189,15 @@ def replay_model(key, prompt, payload, schema, **limits):
         matches = []
         for rule in payload['rules']:
             for point in rule['recognitionPoints']:
-                evidence = [citation(seg) for seg in payload['segments'] if point['name'] in seg['text']]
+                scope = next((row for row in payload.get('point_context', [])
+                              if (row['rule_id'], row['point_name']) == (rule['id'], point['name'])), None)
+                if scope and 'segments' in scope:
+                    parts = scope['segments']
+                elif scope:
+                    parts = [payload['segments'][i] for i in scope['segment_indexes']]
+                else:
+                    parts = payload['segments']
+                evidence = [citation(seg) for seg in parts if point['name'] in seg['text']]
                 matches.append({'rule_id': rule['id'], 'point_name': point['name'],
                                 'status': 'covered' if evidence else 'uncovered', 'explanation': '合成示例判定。',
                                 'evidence': evidence, 'counterevidence': []})

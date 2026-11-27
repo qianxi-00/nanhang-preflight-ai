@@ -3,14 +3,27 @@
 import argparse
 import json
 import os
+import re
 import ssl
 import time
 from urllib.error import HTTPError
-from urllib.request import ProxyHandler, HTTPSHandler, Request, build_opener
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 
 BASE = '/api/v1/sop'
+APPROVED_URL_ENV = 'SOP_REPLAY_APPROVED_URL'
+_ORIGIN = re.compile(r'https?://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?/?')
+_API_PATH = re.compile(
+    rf'{BASE}/(?:meetings/start|transcripts|tasks/[A-Za-z0-9_-]+|'
+    r'meetings/[A-Za-z0-9_-]+/(?:main/end|minutes/generate))'
+)
+
+
+class _RejectRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def rule(rule_id, name, stage, mode, points):
@@ -29,24 +42,44 @@ def segment(phase, seq, speaker, text):
 
 
 class Client:
-    def __init__(self, url, ca, token, wait_seconds):
-        self.url = url.rstrip('/')
+    def __init__(self, url, ca, token, wait_seconds, *, local_synthetic=False):
+        if not _ORIGIN.fullmatch(url):
+            raise ValueError('Require a bare replay origin without credentials, path, query or fragment')
+        origin = urlsplit(url)
+        if origin.port == 0:
+            raise ValueError('Invalid replay port')
+        self._url = url.rstrip('/')
+        handlers = [ProxyHandler({}), _RejectRedirects()]
+        if local_synthetic:
+            if origin.scheme != 'http' or origin.hostname not in ('127.0.0.1', '::1'):
+                raise ValueError('Local synthetic mode requires a numeric loopback HTTP origin')
+        else:
+            approved = os.environ.get(APPROVED_URL_ENV, '').removesuffix('/')
+            if origin.scheme != 'https' or self._url != approved or not ca:
+                raise ValueError(f'Require HTTPS matching {APPROVED_URL_ENV} and an explicit CA bundle')
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations(cafile=ca)
+            handlers.append(HTTPSHandler(context=context))
         self.token = token
         self.wait_seconds = wait_seconds
-        self.opener = build_opener(ProxyHandler({}), HTTPSHandler(context=ssl.create_default_context(cafile=ca)))
+        self._opener = build_opener(*handlers)
 
     def request(self, method, path, expected, body=None, *, authorized=True):
+        if path != '/healthz' and not _API_PATH.fullmatch(path):
+            raise ValueError('Request path is outside the replay API')
         headers = {'Authorization': f'Bearer {self.token}'} if authorized else {}
         data = None
         if body is not None:
             headers['Content-Type'] = 'application/json'
             data = json.dumps(body, ensure_ascii=False).encode('utf-8')
-        request = Request(self.url + path, method=method, headers=headers, data=data)
+        request = Request(self._url + path, method=method, headers=headers, data=data)
         try:
-            response = self.opener.open(request, timeout=10)
+            response = self._opener.open(request, timeout=10)
         except HTTPError as exc:
             response = exc
         with response:
+            if 300 <= response.status < 400:
+                raise RuntimeError(f'{method} {path} returned {response.status}; redirects are forbidden')
             value = json.load(response)
             if response.status != expected:
                 raise RuntimeError(f'{method} {path} returned {response.status} {value.get("code", "")}; expected {expected}')
@@ -153,15 +186,19 @@ def run_meeting(client, supplement_used):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--url', required=True)
-    parser.add_argument('--ca', required=True)
+    parser.add_argument('--url', required=True, help=f'HTTPS origin configured in {APPROVED_URL_ENV}')
+    parser.add_argument('--ca', help='CA bundle required for HTTPS')
+    parser.add_argument('--local-synthetic', action='store_true', help='Send synthetic meetings over loopback HTTP')
     parser.add_argument('--wait-seconds', type=int, default=660)
     parser.add_argument('--meeting', choices=('both', 'main', 'supplement'), default='both')
     args = parser.parse_args()
     token = os.environ.get('SERVICE_TOKEN')
-    if not args.url.startswith('https://') or not token:
-        parser.error('an HTTPS URL and the SERVICE_TOKEN environment variable are required')
-    client = Client(args.url, args.ca, token, args.wait_seconds)
+    if not token:
+        parser.error('the SERVICE_TOKEN environment variable is required')
+    try:
+        client = Client(args.url, args.ca, token, args.wait_seconds, local_synthetic=args.local_synthetic)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
     client.request('GET', '/healthz', 200)
     client.request('GET', f'{BASE}/tasks/unauthorized-check', 401, authorized=False)
     for value in {'both': [False, True], 'main': [False], 'supplement': [True]}[args.meeting]:

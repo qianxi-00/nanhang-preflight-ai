@@ -35,7 +35,7 @@ class ProbeResult(BaseModel):
 
 
 class StructuredModel:
-    def __init__(self, settings):
+    def __init__(self, settings, *, http_client=None):
         self.settings = settings
         self.method = None
         self.lock = Lock()
@@ -45,9 +45,12 @@ class StructuredModel:
             request.headers.pop('authorization', None)
 
         socket = settings.v07_model_unix_socket
-        transport = httpx.HTTPTransport(uds=socket) if socket else None
-        self.http = httpx.Client(transport=transport, trust_env=not socket,
-                                 event_hooks={'request': [remove_dummy_key]} if not key else None)
+        if http_client is None:
+            transport = httpx.HTTPTransport(uds=socket) if socket else None
+            http_client = httpx.Client(transport=transport, trust_env=not socket)
+        self.http = http_client
+        if not key:
+            self.http.event_hooks['request'].append(remove_dummy_key)
         self.key = key or 'no-key-configured'
 
     def close(self):

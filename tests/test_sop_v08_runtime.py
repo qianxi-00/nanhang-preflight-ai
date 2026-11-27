@@ -11,9 +11,9 @@ from test_sop_v07_runtime import BASE, RULE, TOKEN, ingest, source, replay_model
 INFO = {'flight_no': 'SYN01', 'flight_date': '2026-11-26'}
 
 
-def api(tmp_path):
+def api(tmp_path, **settings):
     return create_app(Settings(_env_file=None, database_url=f'sqlite:///{tmp_path / "v08.db"}',
-                               service_token='integration-token'), protocol='0.8.0')
+                               service_token='integration-token', **settings), protocol='0.8.0')
 
 
 def open_meeting(client, meeting, rules=None, info=None):
@@ -46,7 +46,7 @@ def test_callbacks_drive_minutes_and_match_get(tmp_path, route):
     import json
     from sqlalchemy import select
     from preflight_ai.app.v07_worker import Worker
-    from preflight_ai.platform.sop_v07_store import outbox
+    from preflight_ai.platform.sop_v07_store import outbox, tasks
 
     app = api(tmp_path)
     service = app.state.service
@@ -74,11 +74,19 @@ def test_callbacks_drive_minutes_and_match_get(tmp_path, route):
             live = ingest(client, meeting, [], phase='supplement', segments=[source(1, '已清点', 'supplement')]).json()
             assert client.post(path, json={'supplement_used': False}).status_code == 409
             final = ingest(client, meeting, [], phase='supplement', final=True).json()
+            assert get(live['review_task_id'])['status'] == 'queued'
+            assert get(final['review_task_id'])['status'] == 'queued'
             assert worker.run_one()
-            assert seen and 'MAIN_PRIVATE' not in json.dumps(seen, ensure_ascii=False)
+            assert len(seen) == 1 and 'MAIN_PRIVATE' not in json.dumps(seen, ensure_ascii=False)
+            assert get(final['review_task_id'])['status'] == 'queued'
             seen.clear()
             assert worker.run_one() and seen == []
             intermediate = get(live['review_task_id'])
+            assert intermediate['status'] == 'succeeded'
+            with service.store.engine.connect() as conn:
+                usage = dict(conn.execute(select(tasks.c.id, tasks.c.calls).where(
+                    tasks.c.id.in_([live['review_task_id'], final['review_task_id']]))).all())
+            assert usage == {live['review_task_id']: 1, final['review_task_id']: 0}
             assert 'coverage_rate' not in intermediate['result']
             sealed = get(final['review_task_id'])
             assert sealed['result']['coverage_rate'] == 1
@@ -106,3 +114,142 @@ def test_callbacks_drive_minutes_and_match_get(tmp_path, route):
         for seq, event in enumerate(events, 1):
             assert event['event_seq'] == seq and event['schema_version'] == '1'
             assert event['task'] == get(event['task']['task_id'])
+
+
+@pytest.mark.parametrize('target', ['main', 'minutes'])
+def test_failed_v08_operation_replay_keeps_original_terminal_task(tmp_path, target):
+    from sqlalchemy import select
+    from preflight_ai.app.v07_worker import Worker
+    from preflight_ai.platform.sop_v07_store import outbox, tasks
+
+    app = api(tmp_path)
+    service = app.state.service
+    worker = Worker(service, replay_model)
+    seal = dict(seqs=[1], final=True, batch='seal')
+    skip_path = f'{BASE}/meetings/failed/minutes/generate'
+    with TestClient(app, headers=TOKEN) as client:
+        assert open_meeting(client, 'failed').status_code == 201
+        receipt = ingest(client, 'failed', **seal).json()
+        task_id = receipt['review_task_id']
+        if target == 'minutes':
+            assert worker.run_one()
+            reply = client.post(skip_path, json={'supplement_used': False})
+            assert reply.status_code == 202
+            task_id = reply.json()['task_id']
+        claim = worker.queue.claim('failed')
+        assert claim['id'] == task_id
+        worker.queue.fail(claim, 'MODEL_TIMEOUT', True)
+        lookup = f'{BASE}/tasks/{task_id}'
+        terminal = client.get(lookup).json()
+        assert (terminal['status'], terminal['error_code'], terminal['retryable']) == ('failed', 'MODEL_TIMEOUT', True)
+        if target == 'main':
+            assert ingest(client, 'failed', **seal).json() == {**receipt, 'ack': 'duplicate'}
+        else:
+            reply = client.post(skip_path, json={'supplement_used': False})
+            assert reply.status_code == 200 and reply.json() == terminal
+        assert not worker.run_one()
+        assert client.get(lookup).json() == terminal
+        with service.store.engine.connect() as conn:
+            assert len(conn.scalars(select(tasks.c.id)).all()) == (1 if target == 'main' else 2)
+            event = conn.scalar(select(outbox.c.body).where(outbox.c.task_id == task_id))
+            assert event['task'] == terminal
+
+
+@pytest.mark.parametrize(('phase', 'mode'), [('main', 'all'), ('main', 'any'), ('supplement', 'all')])
+def test_same_cursor_seal_rechecks_pending_points(tmp_path, phase, mode):
+    assert_same_cursor_seal(api(tmp_path, main_review_min_segments=2, supplement_review_min_segments=2), phase, mode)
+
+
+def assert_same_cursor_seal(app, phase, mode):
+    import json
+    import httpx
+    from preflight_ai.app.v07_worker import Worker
+    from preflight_ai.app.v08_sender import Sender
+
+    meeting = f'same-cursor-{phase}-{mode}'
+    rule = {**RULE, 'coverageMode': mode, 'recognitionPoints': [
+        *RULE['recognitionPoints'], {'name': '清点', 'description': '确认已清点'},
+    ]}
+    scans = []
+    running_live = False
+
+    def model(key, prompt, payload, schema, **limits):
+        result = replay_model(key, prompt, payload, schema, **limits)
+        if payload.get('operation') != 'scan':
+            return result
+        scans.append(payload)
+        if running_live:
+            # Simulate the live model missing a point whose evidence is already present.
+            response = result.model_dump()
+            for row in response['points']:
+                if row['point_name'] == '清点':
+                    row.update(status='uncovered', evidence=[])
+            return schema.model_validate(response)
+        return result
+
+    worker = Worker(app.state.service, model)
+    first = '已确认核对岗位。已清点。' if phase == 'main' else '补录确认已清点。'
+    sources = [source(1, first, phase), source(2, '进入下一项。', phase)]
+    with TestClient(app, headers=TOKEN) as client:
+        assert open_meeting(client, meeting, [rule]).status_code == 201
+        if phase == 'supplement':
+            main = ingest(client, meeting, [], final=True, segments=[source(1, '主会已确认核对岗位。')])
+            assert main.status_code == 200 and worker.run_one()
+            initial = client.get(f"{BASE}/tasks/{main.json()['review_task_id']}").json()
+            assert initial['result']['omitted_rule_ids'] == ['r1']
+            assert 'next_minutes_task_id' not in initial
+        scans.clear()
+        running_live = True
+        response = ingest(client, meeting, [], phase=phase, segments=sources)
+        assert response.status_code == 200 and worker.run_one()
+        live = response.json()
+        assert len(scans) == 1 and scans[0]['phase'] == phase
+        if phase == 'supplement':
+            live_task = client.get(f"{BASE}/tasks/{live['review_task_id']}").json()
+            assert live_task['result']['rules'][0]['missing_points'] == ['清点']
+            assert 'coverage_rate' not in live_task['result']
+        scans.clear()
+        running_live = False
+        response = ingest(client, meeting, [], phase=phase, final=True, batch='seal')
+        assert response.status_code == 200 and worker.run_one()
+        seal = response.json()
+        assert seal['received_count'] == 0 and seal['through_seq'] == live['through_seq'] == 2
+        task_url = f"{BASE}/tasks/{seal['review_task_id']}"
+        task = client.get(task_url).json()
+        assert task['status'] == 'succeeded', task
+        row = task['result']['rules'][0]
+        assert row['missing_points'] == [], row
+        assert task['result']['coverage_rate'] == 1
+        assert len(scans) == 1
+        assert [[point['name'] for point in rule['recognitionPoints']] for rule in scans[0]['rules']] == [['清点']]
+        assert [(part['phase'], part['seq'], part['text']) for part in scans[0]['segments']] == [
+            (phase, part['seq'], part['text']) for part in sources
+        ]
+        assert {ref['phase'] for ref in row['evidence']} == ({'main', 'supplement'} if phase == 'supplement' else {'main'})
+        assert ingest(client, meeting, [], phase=phase, final=True, batch='seal').json() == {**seal, 'ack': 'duplicate'}
+        assert client.get(task_url).json() == task
+        assert worker.run_one()
+        minutes = client.get(f"{BASE}/tasks/{task['next_minutes_task_id']}").json()
+        assert minutes['status'] == 'succeeded', minutes
+        assert not worker.run_one()
+
+        events = []
+
+        def receive(request):
+            assert request.method == 'POST'
+            events.append(json.loads(request.content))
+            return httpx.Response(204)
+
+        with httpx.Client(transport=httpx.MockTransport(receive)) as receiver:
+            sender = Sender(app.state.service.store, receiver, 'https://127.0.0.1/sop-results', 'synthetic-callback')
+            kinds = ['main.final']
+            if phase == 'supplement':
+                kinds.extend(['supplement.live', 'supplement.final'])
+            kinds.append('minutes.final')
+            for kind in kinds:
+                assert sender.once()
+                assert events[-1]['event_type'] == kind
+            assert not sender.once()
+        for seq, event in enumerate(events, 1):
+            assert event['event_seq'] == seq
+            assert event['task'] == client.get(f"{BASE}/tasks/{event['task']['task_id']}").json()

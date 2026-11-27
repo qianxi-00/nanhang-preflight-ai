@@ -10,9 +10,9 @@ from preflight_ai.modules.sop_review.v07_windows import WindowBudgetError, trans
 
 from ._v07_content import (
     DRAFT_PROMPT, REPAIR_PROMPT, SCAN_PROMPT, DraftOutput, MinutesError, Presented, ScanOutput,
-    address, covers, normalize_evidence, order, public_block, quote_key,
+    address, align_block, covers, normalize_evidence, order, public_block, quote_key,
 )
-from ._v07_coverage import locked_sources, review_anchors
+from ._v07_coverage import final_contexts, locked_sources, review_anchors
 
 _PREFIX = 'minutes/v07'
 _OTHER = '其他会议事项'
@@ -164,7 +164,7 @@ def _issue(code: str, ref: dict, *, detail: str, kind: str | None = None) -> dic
 
 def _draft_topic(runtime, key: str, rule: dict | None, candidates: list[dict], required: list[dict],
                  sources: dict, by_position: dict, *, problems: list[dict] | None = None,
-                 prior_questions: list[dict] | None = None) -> dict:
+                 prior_questions: list[dict] | None = None, final_review: dict | None = None) -> dict:
     prior_questions = prior_questions or []
     supplement = any(cite['phase'] == 'supplement' for cite in required)
     refs = [*required, *(cite for item in candidates for cite in item['evidence'])]
@@ -185,6 +185,11 @@ def _draft_topic(runtime, key: str, rule: dict | None, candidates: list[dict], r
         return {'blocks': [], 'issues': [], 'dropped_optional': []}
 
     prompt = REPAIR_PROMPT if problems is not None else DRAFT_PROMPT
+    if final_review is not None:
+        payload['final_review'] = final_review
+        prompt += ('\n以 final_review 为当前判断。主会旧依据已撤销或有补录来源竞争时（main_source_disputed），'
+                   '主会仅记录实际发言。该主会和引用终审依据的主会正文/轮次须逐字呈现完整原段或该条终审引文。'
+                   '补录只取对应的终审引文。每项单独成段，不得借同段其他事项、风险名称或补录事实推断主会结论。')
     reading = _source_reads(runtime, prompt, payload, refs, sources, by_position)
     payload['segments'] = reading
     try:
@@ -197,7 +202,7 @@ def _draft_topic(runtime, key: str, rule: dict | None, candidates: list[dict], r
         return {'blocks': [], 'issues': issues, 'dropped_optional': []}
     # Existing questions can anchor a new turn without re-reading their original segments.
     carried = [ref for turn in prior_questions for ref in turn['evidence']]
-    presented = Presented(reading + [{**ref, 'text': ref['quote']} for ref in carried], sources)
+    presented = Presented(reading, sources, carried_questions=carried)
     questions = carried + [ref for item in candidates if item['kind'] == 'question' for ref in item['evidence']]
     question_sites = {address(problem) for problem in problems or [] if problem['kind'] == 'question'}
     valid, issues, dropped = [], [], []
@@ -206,6 +211,9 @@ def _draft_topic(runtime, key: str, rule: dict | None, candidates: list[dict], r
             continue
         try:
             public = public_block(block, presented)
+            if final_review is not None:
+                public = align_block(public, literal=final_review['main_source_disputed'] or block.phase == 'supplement',
+                                     anchors=required, sources=sources, title=rule['name'])
             if block.phase == 'supplement' and not any(
                 ref['phase'] == 'supplement' and _covers_anchor([public], questions, ref) for ref in required
             ):
@@ -237,9 +245,10 @@ def _draft_topic(runtime, key: str, rule: dict | None, candidates: list[dict], r
 def _fact_evidence(block: dict) -> list[dict]:
     if block.get('_verified_question') or block.get('_verified_anchor'):
         return []
-    if 'text' in block:
+    if 'text' in block and '_prose_evidence' not in block:
         return block['evidence']
-    return [ref for turn in block['turns'] if turn['role'] == 'answer' for ref in turn['evidence']]
+    return block.get('_prose_evidence', []) + [
+        ref for turn in block['turns'] if turn['role'] == 'answer' for ref in turn['evidence']]
 
 
 def _question_evidence(blocks: list[dict]) -> list[dict]:
@@ -287,7 +296,8 @@ def _validate_topics(topics: list[dict], items: list[tuple[dict | None, list[dic
     return issues
 
 
-def _extract_verified(topic: dict, candidates: list[dict], required: list[dict], sources: dict) -> dict:
+def _extract_verified(topic: dict, candidates: list[dict], required: list[dict], sources: dict, *,
+                      contested_main: bool = False) -> dict:
     """Use literal excerpts if bounded repair still cannot render verified speech."""
     blocks = list(topic['blocks'])
     questions = _scanned_questions(candidates)
@@ -303,13 +313,19 @@ def _extract_verified(topic: dict, candidates: list[dict], required: list[dict],
             main_speech = ref['phase'] == 'main' and kind != 'case'
             if not supports_anchor and not main_speech:
                 continue
-            cite = normalize_evidence(ref, sources)
-            label = '提问原文：' if kind == 'question' else '原文摘录：'
-            block = {'kind': 'paragraph', 'text': label + cite['quote'], 'evidence': [cite]}
-            if kind == 'question':
-                block['_verified_question'] = True
-            if block not in blocks:
-                blocks.append(block)
+            if contested_main and main_speech:
+                # A scan excerpt may have clipped a condition or negation in this disputed passage.
+                ref = {**ref, 'quote': sources[address(ref)]['text']}
+            excerpts = ([anchor for anchor in missing if covers([ref], anchor)]
+                        if contested_main and ref['phase'] == 'supplement' else [ref])
+            for excerpt in excerpts:
+                cite = normalize_evidence(excerpt, sources)
+                label = '提问原文：' if kind == 'question' else '原文摘录：'
+                block = {'kind': 'paragraph', 'text': label + cite['quote'], 'evidence': [cite]}
+                if kind == 'question':
+                    block['_verified_question'] = True
+                if block not in blocks:
+                    blocks.append(block)
     # The independent review can verify an anchor the minutes scan missed.
     # Preserve the literal passage without inferring its role in a dialogue.
     for ref in missing:
@@ -358,7 +374,7 @@ def _assemble(items: list[tuple[dict | None, list[dict], list[dict]]], topics: l
         if rule is None and phase == 'supplement':
             continue
         stage = rule['sopStage'] if rule is not None else _OTHER
-        blocks = [{key: value for key, value in block.items() if key not in ('_verified_question', '_verified_anchor')}
+        blocks = [{key: value for key, value in block.items() if key not in ('_verified_question', '_verified_anchor', '_prose_evidence')}
                   for block in topic['blocks'] if block['evidence'][0]['phase'] == phase]
         unique = []
         for block in sorted(blocks, key=lambda block: order(block['evidence'][0])):
@@ -388,7 +404,7 @@ def _resolves(problem: dict, blocks: list[dict]) -> bool:
 
 
 def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: dict,
-             main_baseline: dict, final_coverage: dict) -> dict:
+             main_baseline: dict, final_coverage: dict, align_final_evidence: bool = False) -> dict:
     """Generate a V0.7 MinutesDocument from locked data and an independent final review."""
     try:
         MeetingInfo.model_validate(meeting_info)
@@ -400,6 +416,12 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     sources, through = locked_sources(segments, supplement_used)
     required = review_anchors(rules, sources, through, main_baseline=main_baseline,
                               final_coverage=final_coverage, supplement_used=supplement_used)
+
+    prefix = 'minutes/v08/aligned-1' if align_final_evidence else _PREFIX
+    contexts = final_contexts(main_baseline, final_coverage) if align_final_evidence else {}
+
+    def review_for(rule):
+        return contexts.get(rule['id']) if rule else None
 
     speakers = {}
     inputs = []
@@ -413,7 +435,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         return runtime.memo(key, _missing_work)
 
     def scan(_state: _State):
-        key = f'{_PREFIX}/scanned'
+        key = f'{prefix}/scanned'
 
         def compute():
             all_candidates, problems, dropped = [], {}, 0
@@ -422,7 +444,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                 for group, (batch, include_other, windows) in enumerate(plans):
                     _verify_scan_ranges(windows, sources)
                     for index, window in enumerate(windows):
-                        window_key = f'{_PREFIX}/scan/{group}/{index}'
+                        window_key = f'{prefix}/scan/{group}/{index}'
                         result = runtime.memo(window_key, lambda: _scan_window(
                             runtime, window_key, batch, include_other, window, sources))
                         all_candidates.extend(result['candidates'])
@@ -441,7 +463,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
             (None, candidates.get(None, []), [])]
 
     def draft(state: _State):
-        key = f'{_PREFIX}/drafted'
+        key = f'{prefix}/drafted'
 
         def compute():
             scan_issues = defaultdict(list)
@@ -450,9 +472,9 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
             topics = []
             for index, (rule, candidates, refs) in enumerate(topics_for(state)):
                 ident = rule['id'] if rule is not None else None
-                work = f'{_PREFIX}/draft/{index}'
+                work = f'{prefix}/draft/{index}'
                 topic = runtime.memo(work, lambda: _draft_topic(
-                    runtime, work, rule, candidates, refs, sources, by_position))
+                    runtime, work, rule, candidates, refs, sources, by_position, final_review=review_for(rule)))
                 required_positions = {address(ref) for ref in refs}
                 topic['issues'] += [problem for problem in scan_issues[ident]
                                     if (problem['phase'] == 'main' or address(problem) in required_positions)
@@ -464,14 +486,14 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         return {'draft_ref': key}
 
     def check(state: _State):
-        key = f"{_PREFIX}/checked/{state['repair_round']}"
+        key = f"{prefix}/checked/{state['repair_round']}"
         bundle = load(state['draft_ref'])
         issues = runtime.memo(key, lambda: _validate_topics(bundle['topics'], topics_for(state)))
         return {'check_ref': key, 'remaining': len(issues)}
 
     def repair(state: _State):
         round_no = state['repair_round'] + 1
-        key = f'{_PREFIX}/repaired/{round_no}'
+        key = f'{prefix}/repaired/{round_no}'
 
         def compute():
             bundle = load(state['draft_ref'])
@@ -494,9 +516,10 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                 previous = updated[index]
                 questions = [block['turns'][0] for block in previous['blocks']
                              if block.get('source_mode') == 'dialogue' and block['evidence'][0]['phase'] in phases]
-                work = f'{_PREFIX}/repair/{round_no}/{index}'
+                work = f'{prefix}/repair/{round_no}/{index}'
                 fixed = runtime.memo(work, lambda: _draft_topic(
-                    runtime, work, rule, focused, refs, sources, by_position, problems=problems, prior_questions=questions))
+                    runtime, work, rule, focused, refs, sources, by_position, problems=problems,
+                    prior_questions=questions, final_review=review_for(rule)))
                 updated[index] = {
                     'blocks': _merge_dialogues(previous['blocks'] + fixed['blocks']),
                     'issues': [problem for problem in previous['issues'] if not _resolves(problem, fixed['blocks'])]
@@ -514,14 +537,15 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         return 'repair' if state['repair_round'] < _ROUNDS else 'extract'
 
     def extract(state: _State):
-        key = f'{_PREFIX}/extracted'
+        key = f'{prefix}/extracted'
 
         def compute():
             bundle = load(state['draft_ref'])
             affected = {problem['topic'] for problem in load(state['check_ref'])}
             items = topics_for(state)
-            topics = [_extract_verified(topic, candidates, refs, sources) if index in affected else topic
-                      for index, (topic, (_, candidates, refs)) in enumerate(zip(bundle['topics'], items))]
+            topics = [_extract_verified(topic, candidates, refs, sources, contested_main=(review_for(rule) or {}).get('main_source_disputed', False))
+                      if index in affected else topic
+                      for index, (topic, (rule, candidates, refs)) in enumerate(zip(bundle['topics'], items))]
             return {**bundle, 'topics': topics, 'remaining_issues': _validate_topics(topics, items)}
 
         issues = runtime.memo(key, compute)['remaining_issues']
@@ -531,7 +555,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         return {'draft_ref': key}
 
     def assemble(state: _State):
-        key = f'{_PREFIX}/document'
+        key = f'{prefix}/document'
 
         def compute():
             topics = load(state['draft_ref'])['topics']
@@ -561,5 +585,5 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     graph.add_edge('repair', 'check')
     graph.add_edge('extract', 'assemble')
     graph.add_edge('assemble', END)
-    completed = runtime.run_graph(_PREFIX, graph, {'repair_round': 0})
+    completed = runtime.run_graph(prefix, graph, {'repair_round': 0})
     return load(completed['result_ref'])

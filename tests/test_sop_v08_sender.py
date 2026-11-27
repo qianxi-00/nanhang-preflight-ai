@@ -1,4 +1,5 @@
 import httpx
+import pytest
 from sqlalchemy import select
 
 from preflight_ai.modules.sop_review.v07_queue import Queue
@@ -7,7 +8,11 @@ from test_sop_v08_runtime import api, open_meeting, ingest, TOKEN
 from fastapi.testclient import TestClient
 
 
-def test_delivery_retries_after_lost_ack_and_survives_restart(tmp_path):
+@pytest.mark.parametrize('receiver_url', [
+    'https://receiver.test/results',
+    'http://192.168.16.102:8088/api/v1/sop-provider/task-results',
+])
+def test_delivery_retries_after_lost_ack_and_survives_restart(tmp_path, receiver_url):
     from preflight_ai.app.v08_sender import Sender
 
     app = api(tmp_path)
@@ -24,12 +29,13 @@ def test_delivery_retries_after_lost_ack_and_survives_restart(tmp_path):
     accepted = []
     def receive(req):
         assert req.headers['authorization'] == 'Bearer outgoing-test'
+        assert str(req.url) == receiver_url
         accepted.append(req.content)
         if len(accepted) == 1:
             raise httpx.ReadTimeout('ack lost')
         return httpx.Response(204)
     with httpx.Client(transport=httpx.MockTransport(receive)) as http:
-        sender = Sender(store, http, 'https://receiver.test/results', 'outgoing-test')
+        sender = Sender(store, http, receiver_url, 'outgoing-test')
         assert sender.once()
         clock[0] += 100
         assert Sender(store, http, sender.url, 'outgoing-test').once()
@@ -39,3 +45,15 @@ def test_delivery_retries_after_lost_ack_and_survives_restart(tmp_path):
         row = conn.execute(select(outbox)).mappings().one()
         assert row['status'] == 'confirmed' and row['attempt_count'] == 2
         assert row['body']['event_type'] == 'main.final' and row['body']['task']['error_code'] == 'MODEL_TIMEOUT'
+
+
+@pytest.mark.parametrize('url', [
+    'http://192.168.16.103:8088/api/v1/sop-provider/task-results',
+    'http://192.168.16.102:8088/other',
+    'http://192.168.16.102:8088/api/v1/sop-provider/task-results?redirect=1',
+])
+def test_sender_rejects_other_plaintext_receivers(url):
+    from preflight_ai.app.v08_sender import Sender
+
+    with pytest.raises(ValueError, match='fixed'):
+        Sender(None, None, url, 'outgoing-test')

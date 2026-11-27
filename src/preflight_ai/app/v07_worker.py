@@ -13,6 +13,7 @@ from preflight_ai.modules.meeting_minutes.v07 import MinutesError, generate
 from preflight_ai.modules.sop_review.v07_queue import Queue
 from preflight_ai.modules.sop_review.v07_review import ReviewError, review
 from preflight_ai.modules.sop_review.v07_service import MINUTES, SopService
+from preflight_ai.modules.sop_review.v08_final_evidence import reconcile_final, validate_stage_prior
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.sop_v07_model import ExecutionError, StructuredModel
 from preflight_ai.platform.sop_v07_runtime import ModelSlots, TaskRuntime
@@ -38,6 +39,24 @@ def reconciliation(prior, final):
         if before[rule_id] != after:
             changes.append({'rule_id': rule_id, 'before': before[rule_id], 'after': after})
     return changes
+
+
+def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_seq=0, previous=None,
+                    main_baseline=None, supplement_baseline=None, phase_final=True, phase_seal=False):
+    """Resolve the sealed V0.8 evidence before either the audit or the minutes consume it."""
+    adjudicate = phase == 'final' and phase_seal
+    prior = supplement_baseline if supplement_baseline is not None else main_baseline
+    if adjudicate:
+        validate_stage_prior(rules, segments, prior, supplement=supplement_baseline is not None)
+    evidence = {}
+    coverage = review(runtime=runtime, rules=rules, segments=segments, phase=phase, through_seq=through_seq,
+                      reviewed_seq=reviewed_seq, previous=previous, main_baseline=main_baseline,
+                      phase_final=phase_final, phase_seal=phase_seal,
+                      **({'final_candidates': evidence} if adjudicate else {}))
+    if not adjudicate:
+        return coverage
+    return reconcile_final(runtime=runtime, rules=rules, segments=segments, prior=prior, final=coverage,
+                           candidates=evidence['scans'], findings=evidence['findings'])
 
 
 class Worker:
@@ -76,15 +95,16 @@ class Worker:
             raise ExecutionError('MODEL_CONFIGURATION_CHANGED', retryable=True)
         runtime = TaskRuntime(self.store, claim, self.slots, self.model)
         rules, sources, main, previous, supplement = self.store.execution_inputs(claim)
-        coverage = review(
+        coverage = review_coverage(
             runtime=runtime, rules=rules, segments=sources, phase=claim['phase'], through_seq=claim['target'],
-            reviewed_seq=plan['reviewed_seq'], previous=previous, main_baseline=main,
+            reviewed_seq=plan['reviewed_seq'], previous=previous, main_baseline=main, supplement_baseline=supplement,
             phase_final=bool(claim['phase_final']), phase_seal=plan.get('protocol') == '0.8.0',
         )
         if claim['kind'] != MINUTES:
             return coverage
         minutes = generate(runtime=runtime, rules=rules, segments=sources, meeting_info=plan['meeting_info'],
-                           main_baseline=main, final_coverage=coverage)
+                           main_baseline=main, final_coverage=coverage,
+                           align_final_evidence=plan.get('protocol') == '0.8.0')
         runtime.memo('coverage_reconciliation', lambda: {
             'main_task_id': plan['main_baseline'], 'main_changes': reconciliation(main, coverage),
             'supplement_task_id': plan['supplement_baseline'], 'supplement_changes': reconciliation(supplement, coverage),

@@ -124,19 +124,26 @@ def normalize_evidence(ref: dict, sources: dict) -> dict:
 class Presented:
     """Only text actually presented to the model is eligible for its citations."""
 
-    def __init__(self, segments: list[dict], sources: dict):
+    def __init__(self, segments: list[dict], sources: dict, *, carried_questions: list[dict] | None = None):
         self.parts = {}
         for segment in segments:
             self.parts.setdefault(address(segment), []).append(segment['text'])
+        self.carried_questions = {}
+        for ref in carried_questions or []:
+            self.carried_questions.setdefault(address(ref), []).append(ref['quote'])
         self.sources = sources
 
-    def evidence(self, citations: list[SourceRef], phase: str | None = None) -> list[dict]:
+    def evidence(self, citations: list[SourceRef], phase: str | None = None, *,
+                 question_addresses: set[tuple[str, str, int]] | None = None) -> list[dict]:
         unique = {}
         for citation in citations:
             ref = citation.model_dump()
             key = address(ref)
             source = self.sources.get(key)
-            parts = [part for part in self.parts.get(key, ())
+            parts = self.parts.get(key, [])
+            if question_addresses and key in question_addresses:
+                parts = parts + self.carried_questions.get(key, [])
+            parts = [part for part in parts
                      if source is not None and isinstance(part, str) and part and part in source.get('text', '')]
             if (phase is not None and citation.phase != phase) or not parts:
                 raise MinutesError('INVALID_EVIDENCE', 'Citation is outside the presented passage', retryable=True)
@@ -157,7 +164,12 @@ def public_block(block: Block, presented: Presented) -> dict:
     def invalid():
         return MinutesError('MODEL_INVALID_OUTPUT', 'Invalid minutes block structure', retryable=True)
 
-    spans = presented.evidence(block.evidence, block.phase)
+    question_addresses = None
+    if block.kind == 'qa' and block.source_mode == 'dialogue':
+        # Carried passages can only cite this block's own real question.
+        question_addresses = {address(cite.model_dump()) for turn in block.turns or []
+                              if turn.role == 'question' for cite in turn.evidence}
+    spans = presented.evidence(block.evidence, block.phase, question_addresses=question_addresses)
     result = {'kind': block.kind, 'evidence': spans}
     if block.kind == 'paragraph':
         # Metadata from the shared draft schema has no meaning in a public paragraph.
@@ -172,8 +184,9 @@ def public_block(block: Block, presented: Presented) -> dict:
     for turn in block.turns or []:
         if not turn.text.strip():
             raise invalid()
+        allowed_questions = question_addresses if turn.role == 'question' else None
         turns.append({'role': turn.role, 'text': turn.text.strip(),
-                      'evidence': presented.evidence(turn.evidence, block.phase)})
+                      'evidence': presented.evidence(turn.evidence, block.phase, question_addresses=allowed_questions)})
     if block.kind == 'qa':
         questions = [turn for turn in turns if turn['role'] == 'question']
         answers = [turn for turn in turns if turn['role'] == 'answer']
@@ -198,6 +211,39 @@ def public_block(block: Block, presented: Presented) -> dict:
         unique.update((quote_key(cite), cite) for turn in turns for cite in turn['evidence'])
         result['evidence'] = sorted(unique.values(), key=order)
     return result
+
+
+def align_block(block: dict, *, literal: bool, anchors: list[dict], sources: dict, title: str) -> dict:
+    """Bind each disputed fact (paragraph, case text or turn) to the source it renders."""
+    if not literal and not any(covers(block['evidence'], anchor) for anchor in anchors):
+        return block
+
+    def grounded(text: str, citations: list[dict]) -> list[dict]:
+        if not literal and not any(covers(citations, anchor) for anchor in anchors):
+            return citations
+        # The model selects addresses, not quotes. A whole VAD segment can contain unrelated facts.
+        proof = [cite for cite in citations if cite['phase'] == 'main'
+                 and text == cite['quote'].strip() == sources[address(cite)]['text'].strip()]
+        proof.extend(anchor for anchor in anchors if text == anchor['quote'].strip() and covers(citations, anchor))
+        if not proof:
+            raise MinutesError('INVALID_EVIDENCE', 'Rendered fact needs its own verbatim source', retryable=True)
+        return list({quote_key(ref): ref for ref in proof}.values())
+
+    spans = []
+    if 'text' in block:
+        spans = grounded(block['text'], block['evidence'])
+        if literal and spans[0]['phase'] == 'main' and not any(covers(spans, anchor) for anchor in anchors):
+            block['text'] = '主会发言摘录（非终审结论）：' + block['text']
+    if 'text' in block and 'turns' in block:
+        # The public union also includes question turns, which cannot establish a factual claim.
+        block['_prose_evidence'] = spans.copy()
+    for turn in block.get('turns', []):
+        turn['evidence'] = grounded(turn['text'], turn['evidence'])
+        spans.extend(turn['evidence'])
+    block['evidence'] = sorted({quote_key(ref): ref for ref in spans}.values(), key=order)
+    if 'title' in block and (literal or any(covers(block['evidence'], anchor) for anchor in anchors)):
+        block['title'] = title
+    return block
 
 
 def _turn_order(turn: dict) -> tuple[bool, int]:
