@@ -197,7 +197,7 @@ def _draft_topic(runtime, key: str, rule: dict | None, candidates: list[dict], r
         return {'blocks': [], 'issues': issues, 'dropped_optional': []}
     # Existing questions can anchor a new turn without re-reading their original segments.
     carried = [ref for turn in prior_questions for ref in turn['evidence']]
-    presented = Presented(reading + [{**ref, 'text': ref['quote']} for ref in carried], sources)
+    presented = Presented(reading, sources, carried_questions=carried)
     questions = carried + [ref for item in candidates if item['kind'] == 'question' for ref in item['evidence']]
     question_sites = {address(problem) for problem in problems or [] if problem['kind'] == 'question'}
     valid, issues, dropped = [], [], []
