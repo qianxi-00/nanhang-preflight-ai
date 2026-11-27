@@ -184,6 +184,87 @@ def test_independent_supplement_anchor_is_retained_if_minutes_scan_and_repairs_m
     assert exc.value.code == 'INVALID_EVIDENCE'
 
 
+def test_scan_clause_ranges_preserve_separate_question_and_fact_in_one_source():
+    question = '谁来跟进投诉？'
+    fact = '到站后，由二号位跟进。'
+    main = source('main', 1, question + '设备已经归位。' + fact)
+    work = data([rule('service', '服务投诉交接')], [main],
+                claims={('service', '确认'): [main]}, origins={'service': 'main'})
+    work['final_coverage']['rules'][0]['evidence'] = [ref(main, fact)]
+
+    def respond(key, payload):
+        if '/scan/' in key:
+            return {'candidates': [
+                {**candidate('service', 'question', main),
+                 'evidence': [dict(source_ref(main), source_start=0, first_clause=1, last_clause=1)]},
+                {**candidate('service', 'answer', main),
+                 'evidence': [dict(source_ref(main), source_start=0, first_clause=3, last_clause=4)]},
+            ]}
+        return {'blocks': []}
+
+    runtime = Replay(respond)
+    document = generate(runtime=runtime, align_final_evidence=True, **work)
+    blocks = topic(document['sections'], 'service')['blocks']
+    assert [block['evidence'] for block in blocks] == [[ref(main, question)], [ref(main, fact)]]
+    scan, = [payload for key, payload in runtime.calls if '/scan/' in key]
+    part, = scan['segments']
+    assert part['text'] == main['text']
+    assert part['clause_ends'] == [7, 14, 18, 25]
+    assert not any('/scan-repair/' in key for key, _ in runtime.calls)
+
+
+@pytest.mark.parametrize('source_start,first,last', [(8, 1, 1), (0, 0, 1), (0, 2, 1), (0, 1, 3)])
+def test_invalid_clause_ranges_keep_whole_candidate_pending(source_start, first, last):
+    main = source('main', 1, '必要事项。补充说明。')
+    second = source('main', 2, '同样需要记录。')
+    work = data([rule('service', '服务投诉交接')], [main, second])
+    bad = dict(source_ref(main), source_start=source_start, first_clause=first, last_clause=last)
+    item = {**candidate(None, 'answer', main), 'evidence': [bad, ref(second)]}
+
+    def respond(key, payload):
+        if '/scan/' in key or '/scan-repair/' in key:
+            return {'candidates': [item]}
+        if '/draft/' in key:
+            pytest.fail('A candidate with an invalid span must not reach initial drafting')
+        return {'blocks': []}
+
+    runtime = Replay(respond)
+    with pytest.raises(MinutesError, match='after bounded repair') as exc:
+        generate(runtime=runtime, align_final_evidence=True, **work)
+    assert exc.value.code == 'INVALID_EVIDENCE'
+    repair, = [payload for key, payload in runtime.calls if '/scan-repair/' in key]
+    assert repair['problems'][0]['locations'] == [source_ref(main), source_ref(second)]
+    draft_repair, = [payload for key, payload in runtime.calls if '/repair/' in key]
+    assert draft_repair['candidates'] == []
+    assert {problem['seq'] for problem in draft_repair['problems']} == {1, 2}
+
+
+def test_scan_span_cannot_select_unseen_part_of_a_locked_source():
+    main = source('main', 1, '合成一。合成二。合成三。合成四。')
+    work = data([rule('service', '服务投诉交接')], [main])
+    hidden = dict(source_ref(main), source_start=12, first_clause=1, last_clause=1)
+    item = {**candidate(None, 'answer', main), 'evidence': [hidden]}
+
+    class SizedReplay(Replay):
+        def fits(self, prompt, payload, schema):
+            if 'include_other' in payload:
+                assert all('clause_ends' in part for part in payload['segments'])
+                return all(len(part['text']) <= 4 for part in payload['segments']) and len(payload['segments']) <= 3
+            return super().fits(prompt, payload, schema)
+
+    def respond(key, payload):
+        if '/scan/0/0' in key or '/scan-repair/' in key:
+            return {'candidates': [item]}
+        return {'candidates': []} if '/scan/' in key else {'blocks': []}
+
+    runtime = SizedReplay(respond)
+    with pytest.raises(MinutesError, match='after bounded repair') as exc:
+        generate(runtime=runtime, align_final_evidence=True, **work)
+    assert exc.value.code == 'INVALID_EVIDENCE'
+    repair, = [payload for key, payload in runtime.calls if '/scan-repair/' in key]
+    assert [part['source_start'] for part in repair['segments']] == [0, 4, 8]
+
+
 def test_literal_scan_mismatches_are_reread_once_with_their_original_candidate_addresses():
     question = source('main', 1, '备用终端的位置是哪里？')
     context = source('main', 2, '这里说的是备用终端。')
@@ -202,7 +283,9 @@ def test_literal_scan_mismatches_are_reread_once_with_their_original_candidate_a
                 {**fixed_other, 'evidence': [ref(other, bad_quote)]}, valid_answer,
             ]}
         if '/scan-repair/' in key:
-            return {'candidates': [fixed_other, fixed_question]}
+            selected_other = {**fixed_other,
+                              'evidence': [dict(source_ref(other), source_start=0, first_clause=1, last_clause=1)]}
+            return {'candidates': [selected_other, fixed_question]}
         if '/draft/' in key:
             if payload['rule'] is None:
                 return {'blocks': [paragraph(other)]}
@@ -261,8 +344,7 @@ def test_invalid_scan_repair_keeps_question_issue_for_bounded_draft_repair(chang
 
     class ContextLimitedReplay(Replay):
         def fits(self, prompt, payload, schema):
-            return not (schema.__name__ == 'ScanOutput' and 'problems' in payload) and super().fits(
-                prompt, payload, schema)
+            return not ('include_other' in payload and 'problems' in payload) and super().fits(prompt, payload, schema)
 
     runtime = (ContextLimitedReplay if change == 'context_limit' else Replay)(respond)
     with pytest.raises(MinutesError, match='after bounded repair') as exc:

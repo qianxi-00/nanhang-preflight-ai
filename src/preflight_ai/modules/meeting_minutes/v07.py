@@ -1,5 +1,6 @@
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+import re
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -9,8 +10,8 @@ from preflight_ai.contracts.sop_v07 import MeetingInfo
 from preflight_ai.modules.sop_review.v07_windows import WindowBudgetError, transcript_windows
 
 from ._v07_content import (
-    DRAFT_PROMPT, REPAIR_PROMPT, SCAN_PROMPT, Candidate, DraftOutput, MinutesError, Presented, ScanOutput, SourceRef,
-    address, align_block, covers, normalize_evidence, order, public_block, quote_key,
+    DRAFT_PROMPT, REPAIR_PROMPT, SCAN_PROMPT, SPAN_SCAN_PROMPT, Candidate, DraftOutput, MinutesError, Presented,
+    ScanOutput, SourceRef, SpanScanOutput, address, align_block, covers, normalize_evidence, order, public_block, quote_key,
 )
 from ._v07_coverage import final_contexts, locked_sources, review_anchors
 
@@ -18,8 +19,9 @@ _PREFIX = 'minutes/v07'
 _OTHER = '其他会议事项'
 _ROUNDS = 2
 _LOCATIONS = 3
-_SCAN_REPAIR_PROMPT = SCAN_PROMPT + '''
-本次仅定向回读 problems，跳过常规窗口遍历。每项保留原 rule_id、kind 和全部 locations，逐段改为窗口内连续逐字引文。
+_CLAUSE_BREAK = re.compile(r'[，,。！？!?；;\r\n]+')
+_SCAN_REPAIR_PROMPT = SPAN_SCAN_PROMPT + '''
+本次仅定向回读 problems，跳过常规窗口遍历。每项保留原 rule_id、kind 和全部 locations，优先用分句范围取证。
 不得调换段址或增加其他候选。若无法确认某项的事实或发言，无需返回该项。'''
 
 
@@ -40,12 +42,21 @@ def _missing_work():
     raise MinutesError('MINUTES_WORK_MISSING', 'A minutes work reference is unavailable')
 
 
-def _scan_payload(rules: list[dict], include_other: bool, window: list[dict]) -> dict:
-    return {'rules': rules, 'include_other': include_other, 'segments': window}
+def _clause_ends(text: str) -> list[int]:
+    ends = [match.end() for match in _CLAUSE_BREAK.finditer(text)]
+    if not ends or ends[-1] != len(text):
+        ends.append(len(text))
+    return ends
 
 
-def _scan_plan(runtime, rules: list[dict], segments: list[dict], *, include_other: bool = True):
-    fits = lambda window: runtime.fits(SCAN_PROMPT, _scan_payload(rules, include_other, window), ScanOutput)
+def _scan_payload(rules: list[dict], include_other: bool, window: list[dict], *, spans: bool) -> dict:
+    segments = [dict(part, clause_ends=_clause_ends(part['text'])) for part in window] if spans else window
+    return {'rules': rules, 'include_other': include_other, 'segments': segments}
+
+
+def _scan_plan(runtime, rules: list[dict], segments: list[dict], *, spans: bool, include_other: bool = True):
+    prompt, schema = (SPAN_SCAN_PROMPT, SpanScanOutput) if spans else (SCAN_PROMPT, ScanOutput)
+    fits = lambda window: runtime.fits(prompt, _scan_payload(rules, include_other, window, spans=spans), schema)
     if fits([]):
         try:
             return [(rules, include_other, transcript_windows(segments, fits))]
@@ -53,11 +64,11 @@ def _scan_plan(runtime, rules: list[dict], segments: list[dict], *, include_othe
             pass
     if len(rules) > 1:
         middle = len(rules) // 2
-        return (_scan_plan(runtime, rules[:middle], segments, include_other=include_other)
-                + _scan_plan(runtime, rules[middle:], segments, include_other=False))
+        return (_scan_plan(runtime, rules[:middle], segments, spans=spans, include_other=include_other)
+                + _scan_plan(runtime, rules[middle:], segments, spans=spans, include_other=False))
     if rules and include_other:
-        return (_scan_plan(runtime, rules, segments, include_other=False)
-                + _scan_plan(runtime, [], segments, include_other=True))
+        return (_scan_plan(runtime, rules, segments, spans=spans, include_other=False)
+                + _scan_plan(runtime, [], segments, spans=spans, include_other=True))
     raise _context_limit()
 
 
@@ -87,10 +98,10 @@ def _scan_identity(candidate: Candidate) -> tuple:
 def _reread_scan(runtime, key: str, payload: dict, targets: dict, positions: set, sources: dict) -> dict | None:
     slices = [part for part in payload['segments'] if address(part) in positions]
     repair_payload = {**payload, 'segments': slices, 'problems': list(targets.values())}
-    if not runtime.fits(_SCAN_REPAIR_PROMPT, repair_payload, ScanOutput):
+    if not runtime.fits(_SCAN_REPAIR_PROMPT, repair_payload, SpanScanOutput):
         return None
     try:
-        output = runtime.call(key, _SCAN_REPAIR_PROMPT, repair_payload, ScanOutput)
+        output = runtime.call(key, _SCAN_REPAIR_PROMPT, repair_payload, SpanScanOutput)
     except Exception as exc:
         if not isinstance(exc, ValidationError) and getattr(exc, 'code', None) != 'MODEL_INVALID_OUTPUT':
             raise
@@ -107,7 +118,7 @@ def _reread_scan(runtime, key: str, payload: dict, targets: dict, positions: set
             continue
         candidate = options[0]
         try:
-            cites = presented.evidence(candidate.evidence, 'main' if candidate.rule_id is None else None)
+            cites = presented.scan_evidence(candidate.evidence, 'main' if candidate.rule_id is None else None)
         except ValueError:
             continue
         fixed[identity] = {**candidate.model_dump(exclude={'evidence'}), 'evidence': cites}
@@ -115,15 +126,16 @@ def _reread_scan(runtime, key: str, payload: dict, targets: dict, positions: set
 
 
 def _scan_window(runtime, work_key: str, rules: list[dict], include_other: bool, window: list[dict], sources: dict,
-                 *, repair_key: str | None = None):
-    payload = _scan_payload(rules, include_other, window)
-    if not runtime.fits(SCAN_PROMPT, payload, ScanOutput):
+                 *, spans: bool, repair_key: str | None = None):
+    payload = _scan_payload(rules, include_other, window, spans=spans)
+    prompt, schema = (SPAN_SCAN_PROMPT, SpanScanOutput) if spans else (SCAN_PROMPT, ScanOutput)
+    if not runtime.fits(prompt, payload, schema):
         raise _context_limit()
     allowed = {rule['id'] for rule in rules}
     if include_other:
         allowed.add(None)
-    output = runtime.call(work_key, SCAN_PROMPT, payload, ScanOutput)
-    presented = Presented(window, sources)
+    output = runtime.call(work_key, prompt, payload, schema)
+    presented = Presented(payload['segments'], sources)
     identities = Counter(_scan_identity(candidate) for candidate in output.candidates) if repair_key else {}
     candidates, rejected, targets = [], [], {}
     target_positions = set()
@@ -134,12 +146,12 @@ def _scan_window(runtime, work_key: str, rules: list[dict], include_other: bool,
                                retryable=True)
         phase = 'main' if candidate.rule_id is None else None
         try:
-            cites = presented.evidence(candidate.evidence, phase)
+            cites = presented.scan_evidence(candidate.evidence, phase)
         except ValueError:
             if candidate.kind == 'case':
                 dropped += 1
                 continue
-            refs = [ref.model_dump(exclude={'quote'}) for ref in candidate.evidence]
+            refs = [ref.model_dump(include={'phase', 'segment_id', 'seq'}) for ref in candidate.evidence]
             if not refs or any(address(ref) not in presented.parts for ref in refs):
                 raise MinutesError('INVALID_EVIDENCE', 'A scan candidate has no valid location to repair',
                                    retryable=True) from None
@@ -153,7 +165,7 @@ def _scan_window(runtime, work_key: str, rules: list[dict], include_other: bool,
                 positions = target_positions | {address(ref) for ref in refs}
                 if len(positions) > _LOCATIONS:
                     continue
-                # Recheck the addresses without model-supplied quotes. Only literal mismatches qualify.
+                # Recheck locations independently of the rejected quote or span.
                 try:
                     presented.evidence([SourceRef(**ref) for ref in refs], phase)
                 except ValueError:
@@ -500,7 +512,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     required = review_anchors(rules, sources, through, main_baseline=main_baseline,
                               final_coverage=final_coverage, supplement_used=supplement_used)
 
-    prefix = 'minutes/v08/aligned-2' if align_final_evidence else _PREFIX
+    prefix = 'minutes/v08/aligned-3' if align_final_evidence else _PREFIX
     contexts = final_contexts(main_baseline, final_coverage) if align_final_evidence else {}
 
     def review_for(rule):
@@ -524,7 +536,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
             all_candidates, problems, dropped = [], {}, 0
             scan_repair_used = False
             if inputs:
-                plans = _scan_plan(runtime, rules, inputs)
+                plans = _scan_plan(runtime, rules, inputs, spans=align_final_evidence)
                 for group, (batch, include_other, windows) in enumerate(plans):
                     _verify_scan_ranges(windows, sources)
                     for index, window in enumerate(windows):
@@ -532,7 +544,8 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                         repair_key = (f'{prefix}/scan-repair/{group}/{index}'
                                       if align_final_evidence and not scan_repair_used else None)
                         result = runtime.memo(window_key, lambda: _scan_window(
-                            runtime, window_key, batch, include_other, window, sources, repair_key=repair_key))
+                            runtime, window_key, batch, include_other, window, sources,
+                            spans=align_final_evidence, repair_key=repair_key))
                         # Rebuild the spent round from memoized windows when the scan node resumes.
                         scan_repair_used |= result.get('scan_repair_used', False)
                         all_candidates.extend(result['candidates'])

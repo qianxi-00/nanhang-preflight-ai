@@ -171,6 +171,92 @@ def test_final_evidence_repair_targets_the_exact_contract_conflict(bad, expected
     assert 'repair_hint' not in first
 
 
+def test_additional_evidence_materializes_only_selected_prior_passages_in_order():
+    rules = [rule('r', ['交接'])]
+    parts = [segment(1, '先明确交接人。'), segment(2, '确认交接地点。'), segment(3, '工具已归位。'),
+             segment(4, '最后签收。'), segment(5, '记录签收时间。')]
+    person, place, irrelevant, receipt, time = map(ref, parts)
+    prior = wire(rules, 'main', 5, {'交接': [place, irrelevant, person]})
+    final = wire(rules, 'final', 5, {})
+    checks = [dict(candidate_id='P1', disposition='supports', reason='确认交接地点。', counterevidence=[]),
+              dict(candidate_id='P2', disposition='insufficient', reason='工具归位没有确认交接安排。', counterevidence=[]),
+              dict(candidate_id='P3', disposition='supports', reason='明确交接人。', counterevidence=[])]
+    reply = decision('交接', checks, [time, receipt])
+    reply['additional_evidence'] = reply.pop('evidence')
+
+    class JsonMode(ModelDouble):
+        def call(self, key, prompt, payload, schema):
+            contract = schema.model_json_schema(mode='validation')
+            assert contract['oneOf'] == [{'required': ['additional_evidence']}, {'required': ['evidence']}]
+            for name in ('additional_evidence', 'evidence'):
+                field = contract['properties'][name]
+                assert field['type'] == 'array' and 'default' not in field
+            result = super().call(key, prompt, payload, schema)
+            return schema.model_validate_json(result.model_dump_json())
+
+    runtime = JsonMode(lambda _: reply)
+    result = reconcile(runtime, rules, parts, prior, final)
+
+    assert [key.rsplit(':', 1)[-1] for key, _ in runtime.calls] == ['model']
+    assert result['rules'][0]['evidence'] == [time, receipt, person, place]
+    assert result['rules'][0]['point_results'][0]['evidence_segment_ids'] == ['main-5', 'main-4', 'main-1', 'main-2']
+    audit = next(iter(runtime.artifacts.values()))
+    assert audit['old_checks'] == [check(place, '确认交接地点。', 'supports'),
+                                   check(irrelevant, '工具归位没有确认交接安排。'),
+                                   check(person, '明确交接人。', 'supports')]
+    assert 'additional_evidence' not in audit
+
+
+@pytest.mark.parametrize('defect, message', [
+    ('both', 'Model returned malformed structured review output'),
+    ('both_with_null', 'Model returned malformed structured review output'),
+    ('neither', 'Model returned malformed structured review output'),
+    ('null', 'Model returned malformed structured review output'),
+    ('uncovered_with_support', 'Final judgment and sufficient evidence chain disagree'),
+    ('covered_without_evidence', 'Final judgment and sufficient evidence chain disagree'),
+    ('duplicate', 'Additional evidence repeats a selected prior passage'),
+    ('insufficient_in_additional', 'Prior evidence disposition contradicts the final judgment'),
+    ('superseded_in_additional', 'Superseded evidence requires a later literal correction'),
+    ('nonliteral', 'Evidence does not match a source segment'),
+])
+def test_additional_evidence_invalid_replies_cannot_publish_after_one_repair(defect, message):
+    from preflight_ai.modules.sop_review.v07_review import ReviewError
+
+    rules = [rule('r', ['交接'])]
+    parts = [segment(1, '原定甲交接。'), segment(2, '更正为乙交接。')]
+    previous, correction = map(ref, parts)
+    prior = wire(rules, 'main', 2, {'交接': [previous]})
+    final = wire(rules, 'final', 2, {})
+    action = dict(candidate_id='P1', disposition='supports', reason='明确交接人。', counterevidence=[])
+    reply = decision('交接', [action])
+    del reply['evidence']
+    reply.update(status='covered', additional_evidence=[])
+    if defect in ('both', 'both_with_null'):
+        reply['evidence'] = [] if defect == 'both' else None
+    elif defect == 'neither':
+        del reply['additional_evidence']
+    elif defect == 'null':
+        reply['additional_evidence'] = None
+    elif defect == 'uncovered_with_support':
+        reply['status'] = 'uncovered'
+    elif defect == 'covered_without_evidence':
+        action.update(disposition='insufficient', reason='只说明原定安排。')
+    elif defect in ('duplicate', 'insufficient_in_additional', 'superseded_in_additional'):
+        reply['additional_evidence'] = [previous]
+        if defect == 'insufficient_in_additional':
+            action.update(disposition='insufficient', reason='只说明原定安排。')
+        elif defect == 'superseded_in_additional':
+            action.update(disposition='superseded', reason='后续已更正交接人。', counterevidence=[correction])
+    else:
+        reply['additional_evidence'] = [ref(parts[1], '更正为丙交接。')]
+
+    runtime = ModelDouble(lambda _: reply)
+    with pytest.raises(ReviewError, match=message):
+        reconcile(runtime, rules, parts, prior, final)
+    assert [key.rsplit(':', 1)[-1] for key, _ in runtime.calls] == ['model', 'repair']
+    assert not runtime.artifacts
+
+
 def test_revocation_without_counter_requires_literal_old_source_and_can_repair_once():
     rules = [rule('r', ['服务投诉'])]
     parts = [segment(1, '温度舒适。')]
@@ -492,7 +578,8 @@ def test_irrelevant_equipment_criteria_do_not_change_the_judgment(equipment):
     assert len(rt.calls) == 1
 
 
-def test_equipment_chain_requires_literal_support_for_both_criteria():
+@pytest.mark.parametrize('composed', [False, True], ids=['complete', 'composed'])
+def test_equipment_chain_requires_literal_support_for_both_criteria(composed):
     rules = [frozen_rule('sop-base-01', '飞行装具检查')]
     parts = [segment(i, f'补充说明{i}', phase='supplement') for i in range(1, 13)]
     parts[-2]['text'], parts[-1]['text'] = '手表和装具检查合格。', '飞行全程要保持好。'
@@ -502,11 +589,16 @@ def test_equipment_chain_requires_literal_support_for_both_criteria():
     checks = [check(inspection, '检查已确认，须同时读下一段。', 'supports')]
     one = [dict(criterion='inspection', evidence=[inspection])]
     both = [*one, dict(criterion='throughout', evidence=[throughout])]
-    attempts = iter([decision('飞行装具检查', checks, [inspection], criteria=one, rid='sop-base-01'),
-                     decision('飞行装具检查', checks, [inspection, throughout], criteria=both, rid='sop-base-01')])
+    first = decision('飞行装具检查', checks, [inspection], criteria=one, rid='sop-base-01')
+    repaired = decision('飞行装具检查', checks, [inspection, throughout], criteria=both, rid='sop-base-01')
+    if composed:
+        del first['evidence'], repaired['evidence']
+        first['additional_evidence'] = []
+        repaired['additional_evidence'] = [throughout]
+    attempts = iter([first, repaired])
     rt = ModelDouble(lambda p: next(attempts))
     result = reconcile(rt, rules, parts, prior, final)
-    assert result['rules'][0]['evidence'] == [inspection, throughout]
+    assert result['rules'][0]['evidence'] == ([throughout, inspection] if composed else [inspection, throughout])
     assert len(rt.calls) == 2
 
 
@@ -751,7 +843,7 @@ def test_shared_candidate_numbered_excerpts_match_literal_evidence_and_audit():
     findings = [finding('目标'), finding('相邻', [second, fourth])]
     expected_checks = [check(first, '第一处明确确认。', 'supports'), check(third, '第二处明确确认。', 'supports')]
 
-    def run(numbered):
+    def run(numbered, composed=False):
         def adjudicate(payload):
             a, b = payload['prior_candidates']
             assert a['quote_options'] == ['Second fixture.', 'First fixture.']
@@ -762,7 +854,11 @@ def test_shared_candidate_numbered_excerpts_match_literal_evidence_and_audit():
                 for row in actions:
                     del row['examined']
                     row['examined_option'] = 2
-            return decision('目标', actions, [first, third])
+            reply = decision('目标', actions, [first, third])
+            if composed:
+                del reply['evidence']
+                reply['additional_evidence'] = []
+            return reply
 
         runtime = ModelDouble(adjudicate)
         result = reconcile(runtime, rules, parts, prior, final, findings=findings)
@@ -772,7 +868,7 @@ def test_shared_candidate_numbered_excerpts_match_literal_evidence_and_audit():
         assert result['rules'][0]['evidence'] == [second, fourth, first, third]
         return result, audit
 
-    assert run(True) == run(False)
+    assert run(True, composed=True) == run(True) == run(False)
 
 
 def test_supported_old_passage_cannot_be_omitted_from_sole_supplement_chain():
