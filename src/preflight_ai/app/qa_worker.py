@@ -3,7 +3,6 @@ import logging
 import signal
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from time import monotonic
 
 from langchain_openai import OpenAIEmbeddings
 from langsmith import tracing_context
@@ -13,6 +12,7 @@ from preflight_ai.modules.qa.turns import PROMPTS, Turns
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.qa_docreader import DocReader
 from preflight_ai.platform.qa_index_store import IndexStore
+from preflight_ai.platform.qa_migration import check_runtime_schema
 from preflight_ai.platform.qa_provider import QaProvider, file_url, https_url
 from preflight_ai.platform.qa_turn_store import TurnStore
 from preflight_ai.platform.sop_v07_model import ExecutionError, StructuredModel, fit_input
@@ -30,6 +30,7 @@ def api_services(settings):
     turn_store, index_store = _stores(settings)
     knowledge = Knowledge(index_store, provider=None, parser=None)
     turns = Turns(turn_store, knowledge=knowledge, model=None,
+                  check_new_work=lambda: check_runtime_schema(turn_store.engine, require_initialized=True),
                   lease_seconds=settings.qa_lease_seconds, turn_timeout_seconds=settings.qa_turn_timeout_seconds)
     return turns, knowledge
 
@@ -76,23 +77,8 @@ def _loop(stop, interval, step, name):
         stop.wait(interval)
 
 
-def serve(stop, *, turns, knowledge, provider, poll_seconds, faq_refresh_seconds):
-    next_refresh = 0.0
-
-    def refresh():
-        nonlocal next_refresh
-        if monotonic() < next_refresh:
-            return False
-        try:
-            turns.refresh_faq(provider)
-        finally:
-            next_refresh = monotonic() + faq_refresh_seconds
-        return False
-
-    jobs = [
-        (turns.once, 'turn'), (knowledge.once, 'index'),
-        (knowledge.notify_once, 'callback'), (refresh, 'faq'),
-    ]
+def serve(stop, *, turns, knowledge, poll_seconds):
+    jobs = [(turns.once, 'turn'), (knowledge.once, 'index'), (knowledge.notify_once, 'callback')]
     with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix='qa') as pool:
         futures = [pool.submit(_loop, stop, poll_seconds, step, name) for step, name in jobs]
         for future in futures:
@@ -109,6 +95,7 @@ def main():
     settings = Settings()
     turn_store, index_store = _stores(settings)
     try:
+        check_runtime_schema(turn_store.engine, require_initialized=not args.init_db)
         if args.init_db:
             turn_store.initialize()
             index_store.initialize()
@@ -132,8 +119,7 @@ def main():
             stop = Event()
             for signum in (signal.SIGINT, signal.SIGTERM):
                 signal.signal(signum, lambda *_: stop.set())
-            serve(stop, turns=turns, knowledge=knowledge, provider=provider, poll_seconds=settings.qa_poll_seconds,
-                  faq_refresh_seconds=settings.qa_faq_refresh_seconds)
+            serve(stop, turns=turns, knowledge=knowledge, poll_seconds=settings.qa_poll_seconds)
         finally:
             reader.close()
             model.close()

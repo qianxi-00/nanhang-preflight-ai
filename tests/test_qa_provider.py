@@ -35,6 +35,34 @@ def test_business_snapshot_and_callback_use_provider_credential_only():
     ]
 
 
+def test_digest_free_download_uses_file_credential_and_requires_nonempty_200():
+    observed = []
+
+    def handler(request):
+        observed.append((request.method, request.url.host, request.url.path, request.headers['authorization']))
+        if request.url.path == '/empty':
+            return httpx.Response(200, content=b'')
+        if request.url.path == '/partial':
+            return httpx.Response(206, content=b'doc')
+        if request.url.path == '/fixed-v1':
+            return httpx.Response(200, content=b'doc')
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        provider = QaProvider(settings(qa_file_token='file-only', qa_file_max_bytes=3), client=client)
+        assert provider.file(url='https://files.example/fixed-v1') == b'doc'
+        for path in ('/empty', '/partial'):
+            with pytest.raises(ProviderError):
+                provider.file('https://files.example' + path)
+        provider.document_status({'document_id': 'doc', 'version': 'v1', 'status': 'completed'})
+    assert observed == [
+        ('GET', 'files.example', '/fixed-v1', 'Bearer file-only'),
+        ('GET', 'files.example', '/empty', 'Bearer file-only'),
+        ('GET', 'files.example', '/partial', 'Bearer file-only'),
+        ('POST', 'business.example', '/api/v1/qa-provider/document-status', 'Bearer provider-only'),
+    ]
+
+
 def test_file_origin_hash_redirect_and_download_bounds():
     requests = []
 
@@ -50,11 +78,12 @@ def test_file_origin_hash_redirect_and_download_bounds():
     with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
         provider = QaProvider(settings(qa_file_max_bytes=8), client=client)
         assert provider.file(known + '/ok', good) == b'doc'
-        for url, digest in [(known + '/ok', '0' * 64), (known + '/large', good), (known + '/redirect', good),
-                            ('https://other.example/ok', good), ('http://files.example/ok', good),
-                            ('https://u@files.example/ok', good), ('https://files.example:8443/ok', good)]:
+        with pytest.raises(ProviderError):
+            provider.file(known + '/ok', '0' * 64)
+        for url in [known + '/large', known + '/redirect', 'https://other.example/ok',
+                    'http://files.example/ok', 'https://u@files.example/ok', 'https://files.example:8443/ok']:
             with pytest.raises(ProviderError):
-                provider.file(url, digest)
+                provider.file(url)
     assert len(requests) == 4
     assert all('authorization' not in request.headers for request in requests)
 

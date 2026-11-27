@@ -52,11 +52,11 @@ class Settings(BaseSettings):
     qa_file_token: SecretStr = SecretStr('')
     qa_file_max_bytes: int = Field(20_000_000, ge=1, le=100_000_000)
     qa_provider_timeout_seconds: float = Field(15, gt=0, le=60)
-    qa_faq_refresh_seconds: float = Field(300, gt=0)
     qa_poll_seconds: float = Field(0.25, gt=0, le=5)
     qa_lease_seconds: float = Field(180, gt=0)
     qa_turn_timeout_seconds: float = Field(90, gt=0)
     qa_request_max_bytes: int = Field(32_768, ge=8192)
+    qa_sync_max_bytes: int = Field(1_048_576, ge=8192, le=16_777_216)
     qa_docreader_address: str = ''
     qa_docreader_engine: str = ''
     qa_docreader_timeout_seconds: float = Field(45, gt=0, le=120)

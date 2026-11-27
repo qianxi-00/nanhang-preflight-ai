@@ -4,28 +4,36 @@ from time import time
 from uuid import uuid4
 
 from sqlalchemy import (
-    JSON, Column, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, MetaData,
-    String, Table, Text, case, create_engine, extract, func, insert, or_, select, tuple_, update,
+    JSON, Boolean, Column, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, MetaData,
+    String, Table, Text, case, create_engine, extract, false, func, insert, or_, select, true, tuple_, update,
 )
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.pool import StaticPool
 
+from preflight_ai.platform import qa_sync_ledger
+
 
 metadata = MetaData()
+qa_sync_ledger.prepare(metadata)
 documents = Table(
     'qa_index_documents', metadata,
     Column('document_id', String(128), primary_key=True),
     Column('latest_version', Integer, nullable=False),
     Column('disabled_through', Integer, nullable=False),
     Column('active_version', Integer),
+    Column('enabled', Boolean, nullable=False, server_default=true()),
+    Column('deleted', Boolean, nullable=False, server_default=false()),
 )
 versions = Table(
     'qa_index_versions', metadata,
     Column('document_id', ForeignKey(documents.c.document_id), primary_key=True),
     Column('version', Integer, primary_key=True),
-    Column('body', JSON, nullable=False),
+    Column('body', JSON, nullable=False),  # Immutable original name, URL and optional legacy digest.
+    Column('display_name', Text),
+    Column('category', Text),
+    Column('actual_format', String(8)),
     Column('status', String(16), nullable=False),
     Column('error', JSON),
     Column('queued_at', Float, nullable=False),
@@ -50,6 +58,7 @@ outbox = Table(
     'qa_index_outbox', metadata,
     Column('document_id', String(128), primary_key=True),
     Column('version', Integer, primary_key=True),
+    Column('status', String(16), primary_key=True),
     Column('payload', JSON, nullable=False),
     Column('ready_at', Float),
     Column('attempts', Integer, nullable=False),
@@ -60,12 +69,20 @@ outbox = Table(
 Index('ix_qa_index_outbox_ready', outbox.c.ready_at)
 
 
+def active_scope_query():
+    """Composable so a turn freezes document titles and the active FAQ set in one read."""
+    title = func.coalesce(versions.c.display_name, versions.c.body['file_name'].as_string()).label('file_name')
+    return select(versions.c.document_id, versions.c.version, title).join(documents).where(
+        documents.c.active_version == versions.c.version, documents.c.enabled, ~documents.c.deleted,
+    ).order_by(versions.c.document_id)
+
+
 def _key(table, document_id, version):
     return (table.c.document_id == document_id, table.c.version == version)
 
 
 def _version_key(table, row):
-    return _key(table, row['document_id'], row['version'])
+    return [col == row[col.name] for col in table.primary_key.columns]
 
 
 class IndexStore:
@@ -110,6 +127,57 @@ class IndexStore:
         return conn.execute(select(documents).where(documents.c.document_id == document_id)
                             .with_for_update()).mappings().one()
 
+    def sync_item(self, item, *, validate_new=None):
+        try:
+            with self._transaction() as conn:
+                return qa_sync_ledger.apply_item(conn, item, 'document', self._apply_item, validate_new=validate_new)
+        except qa_sync_ledger.InvalidChange as exc:
+            return {'document_id': item['document_id'], 'version': item['version'],
+                    'result': 'error', 'message': str(exc)}
+
+    def _apply_item(self, conn, item, previous_item):
+        document_id = item['document_id']
+        operation = item['operation']
+        version = int(item['version'][1:])
+        document = documents.update().where(documents.c.document_id == document_id)
+        if operation == 'create':
+            existing = conn.scalar(select(documents.c.document_id).where(documents.c.document_id == document_id))
+            if existing is not None:
+                raise qa_sync_ledger.InvalidChange('存量文档需要先完成迁移。')
+            conn.execute(insert(documents).values(document_id=document_id, latest_version=version,
+                                                   disabled_through=0, enabled=False))
+        else:
+            head = self._document(conn, document_id)
+            key = _key(versions, document_id, head['latest_version'])
+            latest = conn.execute(select(versions).where(*key)).mappings().one()
+            if operation == 'enable':
+                # A redundant enable during replacement keeps the already-visible fallback.
+                active = head['latest_version'] if latest['status'] == 'completed' else head['active_version']
+                conn.execute(document.values(enabled=True, active_version=active))
+                return
+            if operation in ('disable', 'delete'):
+                conn.execute(document.values(enabled=False, deleted=operation == 'delete', active_version=None))
+                if operation == 'delete':
+                    self._supersede(conn, key)
+                return
+            if item['file_url'] == latest['body']['file_url']:
+                original_format = latest['body']['file_name'].rsplit('.', 1)[-1].lower()
+                if item['file_name'].rsplit('.', 1)[-1].lower() != original_format:
+                    raise qa_sync_ledger.InvalidChange('同一原件改名须保留原格式后缀。')
+                conn.execute(update(versions).where(*key).values(display_name=item['file_name'], category=item['category']))
+                return
+            self._supersede(conn, key)
+            conn.execute(document.values(latest_version=version))
+        conn.execute(insert(versions).values(
+            document_id=document_id, version=version, body={k: item[k] for k in ('file_url', 'file_name')},
+            display_name=item['file_name'], category=item['category'], status='pending', queued_at=self._now(conn),
+        ))
+
+    @staticmethod
+    def _supersede(conn, key):
+        conn.execute(update(versions).where(*key, versions.c.status.in_(('pending', 'processing')))
+                     .values(status='superseded', lease=None, lease_until=None))
+
     def submit(self, document_id, version, body):
         with self._transaction() as conn:
             head = self._document(conn, document_id, create=True)
@@ -153,12 +221,16 @@ class IndexStore:
             if row is None:
                 return None
             lease = uuid4().hex
-            conn.execute(update(table).where(*_version_key(table, row))
-                         .values(lease=lease, lease_until=self._now(conn) + lease_seconds))
-            return dict(row, lease=lease)
+            values = {'lease': lease, 'lease_until': now + lease_seconds}
+            if table is versions:
+                values['status'] = 'processing'
+                if row['category'] is not None:  # Legacy submissions expect only a terminal notification.
+                    self._queue_notice(conn, row, 'processing', now)
+            conn.execute(update(table).where(*_version_key(table, row)).values(**values))
+            return dict(row, **values)
 
     def claim(self, lease_seconds):
-        return self._claim(versions, lambda _: versions.c.status == 'processing', versions.c.queued_at,
+        return self._claim(versions, lambda _: versions.c.status.in_(('pending', 'processing')), versions.c.queued_at,
                            lease_seconds)
 
     def claim_notice(self, lease_seconds):
@@ -172,28 +244,35 @@ class IndexStore:
             return None, now
         return row, now
 
-    def finish(self, claim, *, records=(), error=None, embedding_id=None, dimensions=None):
+    def _queue_notice(self, conn, row, status, now, error=None):
+        doc, version = row['document_id'], row['version']
+        payload = {'document_id': doc, 'version': f'v{version}', 'status': status}
+        if error:
+            payload['error'] = error
+        statement = (postgres_insert if self.postgres else sqlite_insert)(outbox)
+        conn.execute(statement.values(document_id=doc, version=version, status=status, payload=payload,
+                                      ready_at=now, attempts=0).on_conflict_do_nothing())
+
+    def finish(self, claim, *, records=(), error=None, embedding_id=None, dimensions=None, actual_format=None):
         document_id, version = claim['document_id'], claim['version']
         with self._transaction() as conn:
             head = self._document(conn, document_id)
             row, now = self._leased_row(conn, versions, claim)
-            if row is None or row['status'] != 'processing' or version <= head['disabled_through']:
+            if (row is None or row['status'] != 'processing' or head['deleted'] or version != head['latest_version']
+                    or (row['category'] is None and version <= head['disabled_through'])):
                 return
             status = 'failed' if error else 'completed'
             if not error:
                 conn.execute(insert(chunks), [dict(record, document_id=document_id, version=version,
                                                   position=position) for position, record in enumerate(records)])
-                conn.execute(update(documents).where(documents.c.document_id == document_id)
-                             .values(active_version=version))
+                if head['enabled']:
+                    conn.execute(update(documents).where(documents.c.document_id == document_id)
+                                 .values(active_version=version))
             conn.execute(update(versions).where(*_version_key(versions, row)).values(
                 status=status, error=error, lease=None, lease_until=None,
-                embedding_id=embedding_id, dimensions=dimensions,
+                embedding_id=embedding_id, dimensions=dimensions, actual_format=actual_format,
             ))
-            payload = {'document_id': document_id, 'version': f'v{version}', 'status': status}
-            if error:
-                payload['error'] = error
-            conn.execute(insert(outbox).values(document_id=document_id, version=version, payload=payload,
-                                               ready_at=now, attempts=0))
+            self._queue_notice(conn, row, status, now, error)
 
     def finish_notice(self, claim, *, delivered):
         with self._transaction() as conn:
@@ -208,10 +287,7 @@ class IndexStore:
 
     def snapshot(self):
         with self._connection_lock, self.engine.connect() as conn:
-            rows = conn.execute(select(documents.c.document_id, documents.c.active_version)
-                                .where(documents.c.active_version.is_not(None))
-                                .order_by(documents.c.document_id))
-            return [list(row) for row in rows] or None
+            return [list(row) for row in conn.execute(active_scope_query())] or None
 
     @staticmethod
     def _scoped_chunks(scope):

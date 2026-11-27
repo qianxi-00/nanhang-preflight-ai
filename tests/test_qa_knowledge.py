@@ -26,7 +26,7 @@ class Provider:
         self.files[url] = data
         return {'file_name': name, 'file_url': url, 'sha256': digest}
 
-    def file(self, url, digest):
+    def file(self, url):
         return self.files[url]
 
     def document_status(self, payload):
@@ -264,7 +264,7 @@ def test_query_can_find_verifiable_pdf_clause_and_page(index):
         return [{'quote': data.decode(), 'locator': {'page': 5, 'section': '应急处置', 'clause': '6.1.2'}}]
 
     qa = make_knowledge(index, provider, parser=parse_pdf)
-    qa.submit('guide', 'v1', provider.publish('Use a dedicated form.', name='guide.PDF'))
+    qa.submit('guide', 'v1', provider.publish('%PDF-1.4\nUse a dedicated form.\n%%EOF', name='guide.PDF'))
     assert qa.once()
     hits = qa.search(qa.snapshot(), '6.1.2在哪里？')
     assert [r['locator'] for r in hits] == [{'format': 'pdf', 'page': 5, 'section': '应急处置', 'clause': '6.1.2'}]
@@ -274,7 +274,7 @@ def test_query_can_find_verifiable_pdf_clause_and_page(index):
 def test_bad_locator_and_embedding_are_reported_by_stage(index):
     provider = Provider()
     qa = make_knowledge(index, provider, embed=lambda texts: [[float('nan')]] * len(texts))
-    body = provider.publish('Guide', name='guide.pdf')
+    body = provider.publish('%PDF-1.4\nGuide\n%%EOF', name='guide.pdf')
     qa.submit('guide', 'v1', body)
     assert qa.once()
     assert qa.notify_once()

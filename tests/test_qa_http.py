@@ -21,18 +21,10 @@ class Turns:
         return {'items': []}
 
 
-class Knowledge:
-    def submit(self, document_id, version, body):
-        return 202, {'document_id': document_id, 'version': version, 'status': 'processing'}
-
-    def disable(self, document_id, version):
-        self.disabled = (document_id, version)
-
-
 def test_qa_endpoints_share_app_with_independent_auth_and_sse(tmp_path):
     settings = Settings(_env_file=None, database_url=f'sqlite:///{tmp_path / "sop.db"}', service_token='sop', qa_enabled=True,
                         qa_service_token='qa', qa_provider_token='provider', qa_file_origin='https://files.example')
-    turns, knowledge = Turns(), Knowledge()
+    turns, knowledge = Turns(), None
     with TestClient(create_app(settings, qa=(turns, knowledge))) as client:
         qa = {'Authorization': 'Bearer qa'}
         blocked = client.post('/api/v1/qa/suggestions', headers={'Authorization': 'Bearer sop'}, json={'query': '演示'})
@@ -47,10 +39,13 @@ def test_qa_endpoints_share_app_with_independent_auth_and_sse(tmp_path):
         assert json.loads(frames[-1][1].removeprefix('data: '))['answer'] == '演示'
         assert client.post('/api/v1/qa/suggestions', headers=qa, json={'query': '演示'}).json() == {'items': []}
         version = '/api/v1/qa/documents/doc-demo/versions/v1'
-        submission = {'file_url': 'https://files.example/demo.txt', 'file_name': 'demo.txt', 'sha256': 'a' * 64}
-        assert client.put(version, headers=qa, json=submission).status_code == 202
-        assert client.delete(version, headers=qa).status_code == 204
-        assert knowledge.disabled == ('doc-demo', 'v1')
+        assert client.put(version, headers=qa, json={}).status_code == 404
+        assert client.delete(version, headers=qa).status_code == 404
+        for route in ('/sync/faqs', '/sync/documents'):
+            sync = '/api/v1/qa' + route
+            assert client.post(sync, json={}).status_code == 401
+            assert client.post(sync, headers={'Authorization': 'Bearer provider'}, json={}).status_code == 403
+            assert client.post(sync, headers=qa, json={'items': []}).status_code == 422
         assert client.post('/api/v1/qa/ask', headers=qa, json={'invalid': True}).status_code == 422
         assert client.post('/api/v1/qa/suggestions', headers=qa, content=b' ' * 40000).status_code == 422
         assert client.get('/api/v1/sop/tasks/missing', headers=qa).json()['code'] == 'UNAUTHORIZED'
