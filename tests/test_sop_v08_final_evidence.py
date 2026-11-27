@@ -415,6 +415,30 @@ def test_locator_only_failure_with_exact_quote_uses_repair_for_semantic_disposit
     assert result['coverage_rate'] == 0 and len(rt.calls) == 2
 
 
+@pytest.mark.parametrize('equipment', [False, True], ids=['covered-other-point', 'uncovered-equipment'])
+def test_irrelevant_equipment_criteria_do_not_change_the_judgment(equipment):
+    rid, point = ('sop-base-01', '飞行装具检查') if equipment else ('r', '交接')
+    rules = [frozen_rule(rid, point) if equipment else rule(rid, [point])]
+    parts = [segment(1, '已检查手表。' if equipment else '落地后我和地服交接轮椅旅客。')]
+    prior_quote = ref(parts[0])
+    prior = wire(rules, 'main', 1, {point: [prior_quote]})
+    final = wire(rules, 'final', 1, {})
+    checks = [check(prior_quote, '未说明全程保持。' if equipment else '明确了交接安排。',
+                    'insufficient' if equipment else 'supports')]
+    evidence = [] if equipment else [prior_quote]
+    criteria = [dict(criterion='inspection', evidence=[prior_quote])]
+    rt = ModelDouble(lambda _: decision(point, checks, evidence, criteria=criteria, rid=rid))
+
+    result = reconcile(rt, rules, parts, prior, final)
+
+    row, = result['rules']
+    assert row['status'] == ('uncovered' if equipment else 'covered')
+    assert row['evidence'] == evidence
+    audit = next(row for row in rt.artifacts.values() if 'old_checks' in row)
+    assert audit['criteria'] == [] and audit['old_checks'] == checks
+    assert len(rt.calls) == 1
+
+
 def test_equipment_chain_requires_literal_support_for_both_criteria():
     rules = [frozen_rule('sop-base-01', '飞行装具检查')]
     parts = [segment(i, f'补充说明{i}', phase='supplement') for i in range(1, 13)]
