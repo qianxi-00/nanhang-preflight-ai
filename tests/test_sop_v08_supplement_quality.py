@@ -1,7 +1,7 @@
 import pytest
 
 from preflight_ai.modules.sop_review.v07_review import ReviewError, review
-from test_sop_v07_review import ModelDouble, answer_each, judgment, literal_match, ref, rule, segment
+from test_sop_v07_review import ModelDouble, answer_each, judgment, literal_match, ref, rule, segment, sent_segment_count
 
 
 def main_result(rules, segments, *, v08=True):
@@ -125,7 +125,7 @@ def test_reread_context_survives_budget_split_with_per_point_transcript_scope():
 
     def budget(payload):
         count = sum(len(item['recognitionPoints']) for item in payload['rules'])
-        return len(payload['segments']) + 2 * count + 2 * len(payload.get('main_context', {})) <= 10
+        return sent_segment_count(payload) + 2 * count + 2 * len(payload.get('main_context', {})) <= 10
 
     def answer(payload):
         def finding(name):

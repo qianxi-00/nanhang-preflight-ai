@@ -111,10 +111,23 @@ def judgment(evidence=(), *, status=None, counterevidence=(), explanation='合�
             'explanation': explanation, 'evidence': list(evidence), 'counterevidence': list(counterevidence)}
 
 
+def sent_segment_count(payload):
+    if 'segments' in payload:
+        return len(payload['segments'])
+    return sum(len(scope['segments']) for scope in payload['point_context'])
+
+
 def literal_match(payload):
-    return answer_each(payload, lambda name: judgment([
-        ref(part, name) for part in payload['segments'] if name in part['text']
-    ]))
+    scopes = {(scope['rule_id'], scope['point_name']): scope['segments']
+              for scope in payload.get('point_context', []) if 'segments' in scope}
+    rows = []
+    for rule in payload['rules']:
+        for point in rule['recognitionPoints']:
+            name = point['name']
+            parts = scopes.get((rule['id'], name), payload.get('segments', []))
+            refs = [ref(part, name) for part in parts if name in part['text']]
+            rows.append(dict(rule_id=rule['id'], point_name=name, **judgment(refs)))
+    return {'points': rows}
 
 
 def test_increment_keeps_any_covered_points_and_sends_only_missing_points():
@@ -296,7 +309,7 @@ def test_v08_main_seal_rereads_points_separately_when_combined_context_exceeds_b
             return judgment(anchors if name == '装备' else [])
         return answer_each(payload, finding)
 
-    runtime = ModelDouble(answer, budget=lambda value: len(value['segments']) <= 3)
+    runtime = ModelDouble(answer, budget=lambda value: sent_segment_count(value) <= 3)
     result = review(runtime=runtime, rules=rules, segments=segments, phase='main', through_seq=7,
                     phase_final=True, phase_seal=True)
     reads = [payload for _, payload in runtime.calls if payload['operation'] == 'reread']
@@ -553,7 +566,8 @@ def test_same_stage_rereads_resolve_each_point_in_one_shared_call(phase):
 
 
 @pytest.mark.parametrize('field', ['evidence', 'counterevidence'])
-def test_batched_reread_repairs_only_the_point_citing_another_points_context(field):
+@pytest.mark.parametrize('v08', [False, True])
+def test_batched_reread_repairs_only_the_point_citing_another_points_context(field, v08):
     from preflight_ai.modules.sop_review.v07_review import review
 
     original = [segment(i, text) for i, text in enumerate([
@@ -569,7 +583,7 @@ def test_batched_reread_repairs_only_the_point_citing_another_points_context(fie
 
     runtime = ModelDouble(answer)
     result = review(runtime=runtime, rules=[rule('r', list(anchors), mode='all')], segments=original,
-                    phase='final', through_seq=5)
+                    phase='final', through_seq=5, phase_seal=v08)
 
     assert [point['evidence_segment_ids'] for point in result['rules'][0]['point_results']] == [
         ['main-1'], ['main-5'],
@@ -580,14 +594,15 @@ def test_batched_reread_repairs_only_the_point_citing_another_points_context(fie
     assert [part['seq'] for part in repair['segments']] == [1, 2]
 
 
-def test_oversized_reread_group_uses_fitting_subgroups_without_an_extra_model_call():
+@pytest.mark.parametrize('v08', [False, True])
+def test_oversized_reread_group_uses_fitting_subgroups_without_an_extra_model_call(v08):
     from preflight_ai.modules.sop_review.v07_review import review
 
     rules = [rule('r', ['装备', '清单', '分工', '资料'], mode='all')]
     runtime = ModelDouble(literal_match, budget=lambda payload: payload['operation'] != 'reread'
                           or len(payload['rules'][0]['recognitionPoints']) <= 2)
     result = review(runtime=runtime, rules=rules, segments=[segment(1, '确认装备、清单、分工、资料。')],
-                    phase='final', through_seq=1)
+                    phase='final', through_seq=1, phase_seal=v08)
 
     assert result['coverage_rate'] == 1
     assert [[point['name'] for point in payload['rules'][0]['recognitionPoints']]
@@ -597,7 +612,8 @@ def test_oversized_reread_group_uses_fitting_subgroups_without_an_extra_model_ca
 
 
 @pytest.mark.parametrize('failure', ['duplicate', 'malformed', 'output_limit'])
-def test_invalid_reread_group_is_bisected_without_losing_individual_judgments(failure):
+@pytest.mark.parametrize('v08', [False, True])
+def test_invalid_reread_group_is_bisected_without_losing_individual_judgments(failure, v08):
     from preflight_ai.modules.sop_review.v07_review import review
     from preflight_ai.platform.sop_v07_model import ExecutionError
 
@@ -616,7 +632,7 @@ def test_invalid_reread_group_is_bisected_without_losing_individual_judgments(fa
 
     runtime = ModelDouble(answer)
     result = review(runtime=runtime, rules=rules, segments=[segment(1, '确认装备、清单、分工、资料。')],
-                    phase='final', through_seq=1)
+                    phase='final', through_seq=1, phase_seal=v08)
 
     assert [item['quote'] for item in result['rules'][0]['evidence']] == ['装备', '清单', '分工', '资料']
     assert [len(payload['rules'][0]['recognitionPoints']) for _, payload in runtime.calls
