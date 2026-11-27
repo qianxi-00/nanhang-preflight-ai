@@ -9,7 +9,7 @@ import sqlite3
 import time
 from uuid import uuid4
 
-from v07_smoke import BASE, Client, check_evidence
+from v07_smoke import APPROVED_URL_ENV, BASE, Client, check_evidence
 from v07_vad_replay import validate_coverage
 
 
@@ -125,8 +125,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ('first', 'alternate', 'rules', 'inbox', 'output'):
         parser.add_argument('--'+field, type=Path, required=True)
-    parser.add_argument('--url', required=True)
-    parser.add_argument('--ca', required=True)
+    parser.add_argument('--url', required=True, help=f'HTTPS algorithm origin matching {APPROVED_URL_ENV}')
+    parser.add_argument('--ca', required=True, help='CA bundle used to verify the algorithm ingress')
     parser.add_argument('--timeout', type=int, default=1200)
     parser.add_argument('--routes', default='ABC', choices=['A','B','C','ABC'])
     args = parser.parse_args()

@@ -1,0 +1,102 @@
+"""Small authored V0.8 controls. The oracle checks plumbing, not model accuracy."""
+
+
+def segment(phase, seq, text):
+    return {'segment_id': f'{phase}-{seq}', 'seq': seq, 'speaker_id': None, 'text': text}
+
+
+def cite(phase, part):
+    return {key: part[key] for key in ('segment_id', 'seq')} | {'phase': phase, 'quote': part['text']}
+
+
+def make_case(route, rule_mode):
+    names = ['岗位', '清点']
+    rule = {
+        'id': 'r', 'name': '岗位与清点', 'sopStage': '协作确认', 'itemCategory': '协作确认',
+        'ruleType': 'base', 'slot': '强制必讲', 'riskLevel': '中', 'coverageMode': rule_mode,
+        'recognitionPoints': [{'name': key, 'description': f'明确确认{key}'} for key in names],
+        'recognitionPrompt': '核对明确确认', 'source': '合成', 'schemaVersion': 'sop-v3', 'enabled': True,
+    }
+    main = [segment('main', 1, '岗位已确认。'), segment('main', 2, '清点已完成。' if route == 'all'
+                                                         else '如果清点完成再确认，目前未完成。')]
+    supplement = [segment('supplement', 1, '第二项也已完成。'), segment('supplement', 2, '补充完毕。')]
+    main_refs = [cite('main', part) for part in main]
+    supplement_ref = cite('supplement', supplement[0])
+
+    def gold_and_frozen(scope, refs):
+        point_labels = [dict(rule_id='r', point_name=name, status='covered' if ref else 'uncovered',
+                             **({'evidence': [[ref]]} if ref else {})) for name, ref in zip(names, refs)]
+        fully = (any if rule_mode == 'any' else all)(refs)
+        covered_by = None if not fully else 'supplement' if refs[1] == supplement_ref else 'main'
+        labels = {'points': point_labels, 'rules': [dict(rule_id='r', status='covered' if fully else 'uncovered',
+                                                        covered_by=covered_by)]}
+        row = {**labels['rules'][0], 'rule_name': rule['name'], 'risk_level': rule['riskLevel'],
+               'sop_stage': rule['sopStage'], 'coverage_mode': rule_mode, 'explanation': '合成金标',
+               'point_results': [dict(point_name=name, point_description=f'明确确认{name}', status=label['status'],
+                                      evidence_segment_ids=[ref['segment_id']] if ref else [])
+                                 for name, ref, label in zip(names, refs, point_labels)],
+               'missing_points': [name for name, ref in zip(names, refs) if ref is None],
+               'evidence': [ref for ref in refs if ref]}
+        frozen = dict(phase_scope=scope, through_seq=2, phase_final=True, covered_rule_count=int(fully),
+                      total_rule_count=1, coverage_rate=int(fully), omitted_rule_ids=[] if fully else ['r'], rules=[row])
+        return labels, frozen
+
+    main_labels, main_frozen = gold_and_frozen('main', [main_refs[0], main_refs[1] if route == 'all' else None])
+    final_refs = [main_refs[0], supplement_ref if route == 'supplement' else main_refs[1] if route == 'all' else None]
+    final_labels, final_frozen = gold_and_frozen('final', final_refs)
+    final_labels['facts'] = [dict(id=name, phase=ref['phase'], role='paragraph', contains=[ref['quote']],
+                                  evidence=[[ref]], critical=True) for name, ref in zip(names, final_refs) if ref]
+    if route != 'all':
+        final_labels['facts'].append(dict(id='false-affirmation', phase='main', role='answer',
+                                          contains=['清点已完成'], forbidden=True))
+
+    def batches(parts):
+        return [dict(segments=parts, is_final=False), dict(segments=[], is_final=True)]
+
+    sample = dict(id=f'{route}-{rule_mode}', route=route, rules=[rule],
+                  meeting_info={'flight_no': 'SYN01', 'flight_date': '2026-11-27'},
+                  batches={'main': batches(main)}, gold={'main.final': main_labels, 'minutes.final': final_labels},
+                  fixed={'main.final': main_frozen, 'minutes.final': final_frozen})
+    if route == 'supplement':
+        sample['batches']['supplement'] = batches(supplement)
+        sample['gold']['supplement.final'] = gold_and_frozen('main_and_supplement', final_refs)[0]
+    return sample
+
+
+def fixtures():
+    return {'version': 1, 'samples': [make_case('all', 'any'), make_case('skip', 'all'),
+                                     make_case('supplement', 'all')]}
+
+
+def oracle(key, prompt, payload, schema, **limits):
+    if payload.get('operation') in ('scan', 'reread'):
+        positive = {'岗位': ('岗位已确认。',), '清点': ('清点已完成。',)}
+        rows = []
+        for rule in payload['rules']:
+            for point in rule['recognitionPoints']:
+                name = point['name']
+                explicit = positive[name]
+                if name == '清点' and (payload['phase'] == 'final' or rule['id'] in payload.get('main_context', {})):
+                    explicit += ('第二项也已完成。',)
+                refs = [cite(part['phase'], part) for part in payload['segments'] if part['text'] in explicit]
+                # Exercise seal/realtime differencing without a real model call.
+                if payload['operation'] == 'scan' and payload['phase'] != 'final' and name == '清点':
+                    refs = [ref for ref in refs if not any(part['segment_id'] == ref['segment_id']
+                            and part.get('context') == 'increment' for part in payload['segments'])]
+                rows.append(dict(rule_id=rule['id'], point_name=name, status='covered' if refs else 'uncovered',
+                                 explanation='合成判定', evidence=refs, counterevidence=[]))
+        return schema.model_validate({'points': rows})
+    if 'include_other' in payload:
+        return schema.model_validate({'candidates': [
+            dict(rule_id='r', kind='statement', evidence=[cite('main', part)])
+            for part in payload['segments'] if payload['rules'] and part['text'] == '岗位已确认。'
+        ]})
+    if 'coverage_evidence' in payload:
+        refs = payload['coverage_evidence'] + [ref for item in payload['candidates'] for ref in item['evidence']]
+        unique = {(ref['phase'], ref['segment_id'], ref['seq']): ref for ref in refs}
+        return schema.model_validate({'blocks': [
+            dict(phase=ref['phase'], kind='paragraph', text=ref['quote'],
+                 evidence=[{key: ref[key] for key in ('phase', 'seq', 'segment_id')}])
+            for ref in unique.values()
+        ]})
+    raise AssertionError('Unexpected synthetic model call')

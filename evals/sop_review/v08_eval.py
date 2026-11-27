@@ -1,0 +1,243 @@
+"""Run paired local V0.8 algorithm evaluations with the real API and worker."""
+import argparse
+from contextlib import nullcontext
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import ssl
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
+from unittest.mock import patch
+from uuid import uuid4
+
+import httpx
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from evals.sop_review.v08_eval_score import compare_pairs, score, summarize_by_stage
+from preflight_ai.app import v07_worker
+from preflight_ai.app.v07_api import PREFIX, create_app
+from preflight_ai.platform.config import Settings
+from preflight_ai.platform.sop_v07_model import StructuredModel
+from preflight_ai.platform.sop_v07_store import outbox, tasks
+
+
+STAGES = ('main.final', 'supplement.final', 'minutes.final')
+
+
+def digest(value):
+    return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def approved_model_client(settings, approved, ca_file=None):
+    base_value = settings.model_base_url.rstrip('/')
+    base = urlsplit(base_value)
+    if (base_value != (approved or '').rstrip('/') or base.scheme != 'https' or not base.hostname
+            or base.username is not None or base.password is not None or '?' in base_value or '#' in base_value
+            or settings.v07_model_unix_socket):
+        raise ValueError('Manifest replay requires the exact approved HTTPS model base URL')
+    endpoint = httpx.URL(base_value + '/chat/completions')
+
+    def check_destination(request):
+        if request.url != endpoint or request.method != 'POST':
+            raise httpx.RequestError('Model request is outside the approved endpoint', request=request)
+
+    return httpx.Client(verify=ssl.create_default_context(cafile=ca_file), trust_env=False, follow_redirects=False,
+                        event_hooks={'request': [check_destination]})
+
+
+def run_case(sample, settings, model, directory, *, mode='flow', repeat=1):
+    ident = sample['id']
+    route = sample['route']
+    if route not in ('all', 'skip', 'supplement') or mode not in ('flow', 'fixed'):
+        raise ValueError('Invalid evaluation route or mode')
+    fixed = sample.get('fixed', {}) if mode == 'fixed' else {}
+    if mode == 'fixed' and not {'main.final', 'minutes.final'} <= fixed.keys():
+        raise ValueError('Fixed mode requires frozen main and independent final coverage')
+    gold = sample['gold']
+    expected = [stage for stage in STAGES if stage != 'supplement.final' or route == 'supplement']
+    if set(gold) != set(expected):
+        raise ValueError('Gold stages must match the declared route')
+    session_token = uuid4().hex
+    settings = settings.model_copy(update={
+        'database_url': f'sqlite:///{(directory / "eval.sqlite").as_posix()}', 'service_token': session_token,
+        'qa_enabled': False,
+    })
+    # Avoid depending on the environment for the test ingress credential.
+    settings = Settings.model_validate(settings.model_dump())
+    app = create_app(settings, protocol='0.8.0')
+    worker = v07_worker.Worker(app.state.service, model)
+    store = worker.store
+    meeting = str(uuid4())
+    segments = []
+    review = v07_worker.review
+
+    def freeze_review(**kwargs):
+        phase = kwargs['phase']
+        if phase == 'main' and kwargs['phase_final'] and 'main.final' in fixed:
+            return fixed['main.final']
+        if phase == 'final' and 'minutes.final' in fixed:
+            return fixed['minutes.final']
+        return review(**kwargs)
+
+    def drain():
+        while worker.run_one():
+            pass
+
+    def request(response):
+        body = response.json()
+        if not response.is_success:
+            raise RuntimeError(f"Local evaluation API error {response.status_code}: {body.get('code', 'UNKNOWN')}")
+        return body
+
+    def feed(client, phase):
+        batches = sample['batches'][phase]
+        for idx, batch in enumerate(batches):
+            parts = batch['segments']
+            segments.extend(dict(part, phase=phase) for part in parts)
+            request(client.post(PREFIX + '/transcripts', json={
+                'meeting_id': meeting, 'phase': phase, 'batch_id': f'{phase}-{idx}',
+                'is_final': batch['is_final'], 'segments': parts,
+            }))
+            if not batch['is_final'] and batch.get('run_live', True):
+                drain()
+        drain()
+
+    def event_rows():
+        with store.engine.connect() as conn:
+            query = (select(outbox.c.event_seq, outbox.c.body, tasks.c.calls, tasks.c.tokens)
+                     .join(tasks, tasks.c.id == outbox.c.task_id).where(outbox.c.meeting_id == meeting)
+                     .order_by(outbox.c.event_seq))
+            return conn.execute(query).mappings().all()
+
+    try:
+        with TestClient(app, headers={'Authorization': f'Bearer {session_token}'}) as client:
+            request(client.post(PREFIX + '/meetings/start', json={
+                'meeting_id': meeting, 'rules': sample['rules'], 'meeting_info': sample['meeting_info'],
+            }))
+            with patch.object(v07_worker, 'review', freeze_review) if fixed else nullcontext():
+                feed(client, 'main')
+                main_events = event_rows()
+                if not main_events:
+                    raise RuntimeError('Missing main final event')
+                main = main_events[0]['body']['task']
+                if main['status'] == 'succeeded' and 'next_minutes_task_id' not in main:
+                    if route == 'supplement':
+                        feed(client, 'supplement')
+                    elif route == 'skip':
+                        request(client.post(f'{PREFIX}/meetings/{meeting}/minutes/generate',
+                                            json={'supplement_used': False}))
+                        drain()
+            events = event_rows()
+            for seq, event in enumerate(events, 1):
+                task = event['body']['task']
+                if event['event_seq'] != seq or request(client.get(f"{PREFIX}/tasks/{task['task_id']}")) != task:
+                    raise RuntimeError('Callback snapshot differs from GET or is out of order')
+    finally:
+        store.engine.dispose()
+
+    by_stage = {row['body']['event_type']: row for row in events}
+    input_fingerprint = digest(sample)
+    config = {key: value for key, value in settings.model_dump().items()
+              if key.startswith(('v07_', 'main_review_', 'supplement_review_', 'model_')) and key != 'model_api_key'}
+    config_fingerprint = digest(config)
+    actual_route = ('supplement' if 'supplement.final' in by_stage else 'all'
+                    if 'next_minutes_task_id' in main else 'skip' if 'minutes.final' in by_stage else 'failed')
+    records = []
+    for stage in expected:
+        row = by_stage.get(stage)
+        task = row['body']['task'] if row else {}
+        record = dict(sample=ident, mode=mode, stage=stage, repeat=repeat,
+                      input_sha256=input_fingerprint, config_sha256=config_fingerprint,
+                      expected_route=route, actual_route=actual_route, status=task.get('status', 'missing'),
+                      frozen_inputs=bool(fixed and stage != 'main.final'))
+        scored = not (fixed and stage == 'main.final')
+        if row is not None and scored:
+            record.update(model_calls=row['calls'], reserved_tokens=row['tokens'],
+                          duration_ms=task['processing_duration_ms'])
+        if task.get('status') == 'failed':
+            record['error_code'] = task['error_code']
+        elif task.get('status') == 'succeeded' and scored:
+            result = task['result']
+            stage_sources = [item for item in segments if stage != 'main.final' or item['phase'] == 'main']
+            record['score'] = score(gold[stage], result.get('final_sop_coverage', result), stage_sources,
+                                    minutes=result.get('minutes'))
+        records.append(record)
+    return records
+
+
+def run_manifest(manifest, settings, model, *, mode, repeats, directory):
+    if manifest['version'] != 1 or repeats < 1:
+        raise ValueError('Evaluation requires a version 1 manifest and at least one repetition')
+    ids = [sample['id'] for sample in manifest['samples']]
+    if not ids or len(ids) != len(set(ids)):
+        raise ValueError('Sample IDs must be unique and nonempty')
+    records = []
+    for repeat in range(1, repeats + 1):
+        for sample in manifest['samples']:
+            modes = ['flow', 'fixed'] if mode == 'both' else [mode]
+            for kind in modes:
+                with TemporaryDirectory(prefix='sop-eval-', dir=directory) as tmp:
+                    records.extend(run_case(sample, settings, model, Path(tmp), mode=kind, repeat=repeat))
+    return records
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding='utf-8-sig'))
+
+
+def main():
+    from evals.sop_review.v08_eval_synthetic import fixtures, oracle
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--manifest', type=Path)
+    parser.add_argument('--approved-model-base', default=os.environ.get('SOP_EVAL_APPROVED_MODEL_BASE'))
+    parser.add_argument('--model-ca', default=os.environ.get('SOP_EVAL_MODEL_CA'))
+    parser.add_argument('--mode', choices=['flow', 'fixed', 'both'], default='both')
+    parser.add_argument('--repeats', type=int, default=1)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--scratch', type=Path, default=Path('.runtime'))
+    parser.add_argument('--compare', type=Path, nargs=2, metavar=('BASELINE', 'CANDIDATE'))
+    parser.add_argument('--revision', help='Algorithm revision label for the report')
+    args = parser.parse_args()
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    if args.compare:
+        before, after = map(read_json, args.compare)
+        if before['provenance'] != after['provenance']:
+            parser.error('Baseline and candidate need the same evaluation provenance')
+        report = {'baseline': before['revision'], 'candidate': after['revision'], 'provenance': before['provenance'],
+                  'pairs': compare_pairs(before['records'], after['records']),
+                  'baseline_by_stage': summarize_by_stage(before['records']),
+                  'candidate_by_stage': summarize_by_stage(after['records'])}
+    else:
+        args.scratch.mkdir(parents=True, exist_ok=True)
+        if args.manifest:
+            settings = Settings()
+            try:
+                transport = approved_model_client(settings, args.approved_model_base, args.model_ca)
+            except (ValueError, OSError):
+                parser.error('Manifest replay requires the exact approved HTTPS model base URL and valid CA settings')
+            provenance = 'approved_model'
+        else:
+            transport = nullcontext()
+        with transport as client:
+            if args.manifest:
+                manifest = read_json(args.manifest)
+                model = StructuredModel(settings, http_client=client)
+            else:
+                manifest = fixtures()
+                settings = Settings(_env_file=None, model_name='synthetic-oracle-v1', main_review_min_segments=2,
+                                    supplement_review_min_segments=2)
+                model = oracle
+                provenance = 'synthetic'
+            report = {'revision': args.revision, 'provenance': provenance,
+                      'records': run_manifest(manifest, settings, model, mode=args.mode, repeats=args.repeats,
+                                              directory=args.scratch)}
+    with args.output.open('x', encoding='utf-8') as target:
+        json.dump(report, target, ensure_ascii=False, indent=2)
+        target.write('\n')
+
+
+if __name__ == '__main__':
+    main()
