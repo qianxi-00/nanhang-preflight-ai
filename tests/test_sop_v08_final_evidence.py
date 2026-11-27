@@ -603,7 +603,7 @@ def test_locator_only_failure_with_exact_quote_uses_repair_for_semantic_disposit
 
 
 @pytest.mark.parametrize('equipment', [False, True], ids=['covered-other-point', 'uncovered-equipment'])
-def test_irrelevant_equipment_criteria_do_not_change_the_judgment(equipment):
+def test_criteria_outside_positive_equipment_require_repair(equipment):
     rid, point = ('sop-base-01', '飞行装具检查') if equipment else ('r', '交接')
     rules = [frozen_rule(rid, point) if equipment else rule(rid, [point])]
     parts = [segment(1, '已检查手表。' if equipment else '落地后我和地服交接轮椅旅客。')]
@@ -614,7 +614,13 @@ def test_irrelevant_equipment_criteria_do_not_change_the_judgment(equipment):
                     'insufficient' if equipment else 'supports')]
     evidence = [] if equipment else [prior_quote]
     criteria = [dict(criterion='inspection', evidence=[prior_quote])]
-    rt = ModelDouble(lambda p: decision(p, checks, evidence, criteria=criteria))
+    def respond(p):
+        reply = decision(p, checks, evidence)
+        if 'repair_hint' not in p:
+            reply['verdict']['criteria'] = criteria
+        return reply
+
+    rt = ModelDouble(respond)
 
     result = reconcile(rt, rules, parts, prior, final)
 
@@ -623,7 +629,7 @@ def test_irrelevant_equipment_criteria_do_not_change_the_judgment(equipment):
     assert row['evidence'] == evidence
     audit = next(row for row in rt.artifacts.values() if 'old_checks' in row)
     assert audit['criteria'] == [] and audit['old_checks'] == checks
-    assert len(rt.calls) == 1
+    assert len(rt.calls) == 2
 
 
 @pytest.mark.parametrize('composed', [False, True], ids=['complete', 'composed'])
@@ -810,9 +816,12 @@ def test_shared_candidate_rejects_invalid_passages(variant, error):
     ('uncovered', 'omitted', False), ('uncovered', 'omitted', True), ('covered', 'null', False),
     ('covered', 'null', True), ('uncovered', 'evidence', False), ('covered', 'legacy_list', False),
     ('covered', 'cross_group', False), ('covered', 'cross_group', True),
+    ('covered', 'empty_chain', False), ('covered', 'empty_chain', True),
+    ('covered', 'non_equipment_criteria', False), ('covered', 'non_equipment_criteria', True),
 ])
-def test_json_mode_enforces_verdict_and_focuses_shared_passage_retry(status, malformed, corrected):
+def test_json_mode_enforces_verdict_and_focused_repair(status, malformed, corrected):
     import httpx
+    from jsonschema import Draft202012Validator
 
     from preflight_ai.platform.config import Settings
     from preflight_ai.platform.sop_v07_model import ExecutionError, StructuredModel
@@ -835,7 +844,9 @@ def test_json_mode_enforces_verdict_and_focuses_shared_passage_retry(status, mal
         sent.append(raw)
         messages = {message['role']: message['content'] for message in raw['messages']}
         payload = json.loads(messages['user'])
-        schema = json.loads(messages['system'].split('符合以下结构：\n', 1)[1])
+        prompt, contract = messages['system'].split('符合以下结构：\n', 1)
+        assert 'criteria' not in prompt
+        schema = json.loads(contract)
         assert set(schema['properties']) == {'verdict'}
         branch = schema['properties']['verdict']
         assert branch['discriminator']['propertyName'] == 'status'
@@ -852,14 +863,26 @@ def test_json_mode_enforces_verdict_and_focuses_shared_passage_retry(status, mal
                     assert action_schema['properties']['option_id']['enum'] == options
                 else:
                     assert 'option_id' not in action_schema['properties']
-            assert 'evidence' not in shape['properties']
+            assert {'criteria', 'evidence'}.isdisjoint(shape['properties'])
         assert [candidate['candidate_id'] for candidate in payload['prior_candidates']] == ['P1', 'P2', 'P3']
         reason = '原文未确认交接人。'
         negative = dict(disposition='insufficient', reason=reason, counterevidence=[])
         action = dict(negative, option_id='P1.4')
         reply = response(status, {'P1': action, 'P2': dict(negative, option_id='P2.2'), 'P3': negative}, additional=[new])
+        schema_validator = Draft202012Validator(schema)
+        assert schema_validator.is_valid(reply)
+        if status == 'covered':
+            empty = dict(reply['verdict'], additional_evidence=[])
+            assert not schema_validator.is_valid({'verdict': empty})
+            for group_id in ('P1', 'P2', 'P3'):
+                supported = dict(empty['old_checks'], **{group_id: dict(empty['old_checks'][group_id], disposition='supports')})
+                assert schema_validator.is_valid({'verdict': dict(empty, old_checks=supported)})
         if len(sent) == 2:
-            assert payload['repair_hint'] == {'kind': 'check_prior_groups', 'candidate_ids': ['P1', 'P2', 'P3']}
+            if malformed == 'empty_chain':
+                assert payload['repair_hint'] == {'kind': 'status_evidence_mismatch', 'status': 'covered', 'evidence_count': 0}
+                assert '选出充分的逐字证据链' in prompt and '返回 uncovered' in prompt
+            else:
+                assert payload['repair_hint'] == {'kind': 'check_prior_groups', 'candidate_ids': ['P1', 'P2', 'P3']}
         if len(sent) == 1 or not corrected:
             if malformed == 'omitted':
                 del reply['verdict']['old_checks']['P1']
@@ -867,6 +890,10 @@ def test_json_mode_enforces_verdict_and_focuses_shared_passage_retry(status, mal
                 action['option_id'] = None
             elif malformed == 'cross_group':
                 action['option_id'] = 'P2.2'
+            elif malformed == 'empty_chain':
+                reply['verdict']['additional_evidence'] = []
+            elif malformed == 'non_equipment_criteria':
+                reply['verdict']['criteria'] = [dict(criterion='inspection', evidence=[new])]
             elif malformed == 'legacy_list':
                 old_options = ['P1.1', 'P1.2', 'P1.3', 'P1.4', 'P2.1', 'P2.2', 'P3']
                 reply['verdict']['old_checks'] = [dict(negative, candidate_id=option) for option in old_options]
