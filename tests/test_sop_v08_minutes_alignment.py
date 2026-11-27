@@ -156,6 +156,28 @@ def test_independent_anchor_and_scanned_question_can_share_a_main_segment(relati
             generate(runtime=Replay(respond), **work)
 
 
+def test_independent_anchor_keeps_a_complete_question_in_literal_context_without_inventing_an_answer():
+    question = '谁来跟进投诉？'
+    instruction = '到站后安排交接。'
+    excerpt = question + instruction
+    main = source('main', 1, '其他事项先暂停。' + excerpt)
+    work = data([rule('service', '服务投诉交接')], [main],
+                claims={('service', '确认'): [main]}, origins={'service': 'main'})
+    work['final_coverage']['rules'][0]['evidence'] = [ref(main, excerpt)]
+
+    def respond(key, payload):
+        if '/scan/' in key:
+            return {'candidates': [{**candidate('service', 'question', main), 'evidence': [ref(main, question)]}]}
+        return {'blocks': []}
+
+    runtime = Replay(respond)
+    document = generate(runtime=runtime, align_final_evidence=True, **work)
+    blocks = topic(document['sections'], 'service')['blocks']
+    assert [(block['text'], block['evidence']) for block in blocks] == [
+        ('提问原文：' + question, [ref(main, question)]), ('原文摘录：' + excerpt, [ref(main, excerpt)])]
+    assert [key.split('/')[-2] for key, _ in runtime.calls if '/repair/' in key] == ['1', '2']
+
+
 def test_independent_supplement_anchor_is_retained_if_minutes_scan_and_repairs_miss_it():
     fact = '由二号位跟进投诉。'
     supplement = source('supplement', 1, '箱体归位。' + fact)

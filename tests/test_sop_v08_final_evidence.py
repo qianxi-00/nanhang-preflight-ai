@@ -63,8 +63,12 @@ def decision(payload, checks, evidence=(), *, criteria=(), why='已按本点条�
             candidate, = [p for p in payload['prior_candidates']
                           if all(p[k] == quote[k] for k in ('phase', 'segment_id', 'seq'))
                           and ('quote_options' in p or p['quote'] in quote['quote'])]
-            action.update(candidate_id=candidate['candidate_id'],
-                          passage=None if candidate.get('quote') == quote['quote'] else quote['quote'])
+            options = candidate.get('quote_options', [candidate])
+            option = next((option for option in options if option['quote'] == quote['quote']), None)
+            if option is None:
+                option = next(option for option in options if option['quote'] in quote['quote'])
+                action['passage'] = quote['quote']
+            action['candidate_id'] = option['candidate_id']
         actions.append(action)
     if covered is None:
         covered = bool(evidence)
@@ -723,7 +727,7 @@ def test_personnel_guidance_reaches_adjudicator_and_keeps_specific_handoff_quote
 
 
 @pytest.mark.parametrize('variant, error', [
-    (None, 'requires a literal examined passage'),
+    ('bare_group', 'malformed structured review output'),
     (True, 'malformed structured review output'),
     (0, 'malformed structured review output'),
     (-1, 'malformed structured review output'),
@@ -731,10 +735,12 @@ def test_personnel_guidance_reaches_adjudicator_and_keeps_specific_handoff_quote
     ([1, 2], 'malformed structured review output'),
     ('Shared first', 'does not match its prior candidate ID'),
     ('0', 'does not match a source segment'),
-    ('out_of_range', 'must index a quote'),
-    ('unshared_candidate', 'must index a quote'),
-    ('unknown_candidate', 'Unknown or repeated prior candidate ID'),
+    ('out_of_range', 'malformed structured review output'),
+    ('unshared_candidate', 'malformed structured review output'),
+    ('unknown_candidate', 'malformed structured review output'),
     ('duplicate_candidate', 'Unknown or repeated prior candidate ID'),
+    ('missing_group', 'Missing disposition of a prior candidate passage'),
+    ('sibling_literal', 'does not match its prior candidate ID'),
     ('no_candidate', 'malformed structured review output'),
     ('legacy_field', 'malformed structured review output'),
     ('selected_but_insufficient', 'disposition contradicts the final judgment'),
@@ -752,18 +758,24 @@ def test_shared_candidate_rejects_invalid_passages(variant, error):
 
     def adjudicate(payload):
         shared, unshared = payload['prior_candidates']
-        action = dict(candidate_id=shared['candidate_id'], passage=1, disposition='supports',
+        action = dict(candidate_id=shared['quote_options'][0]['candidate_id'], disposition='supports',
                       reason='原话确认目标。', counterevidence=[])
         other = dict(candidate_id=unshared['candidate_id'], passage=None, disposition='insufficient',
                      reason='独立原话欠缺条件。', counterevidence=[])
-        if variant == 'out_of_range':
-            action['passage'] = 3
+        if variant == 'bare_group':
+            action.update(candidate_id=shared['candidate_id'], passage=None)
+        elif variant == 'out_of_range':
+            action['candidate_id'] = 'P1.3'
         elif variant == 'unshared_candidate':
             other['passage'] = 1
         elif variant == 'unknown_candidate':
             action['candidate_id'] = 'bogus'
         elif variant == 'duplicate_candidate':
-            other = dict(action)
+            other = dict(action, candidate_id=shared['quote_options'][1]['candidate_id'])
+        elif variant == 'missing_group':
+            return response('covered', [other], additional=[first])
+        elif variant == 'sibling_literal':
+            action['passage'] = second['quote']
         elif variant == 'no_candidate':
             del action['candidate_id']
         elif variant == 'legacy_field':
@@ -815,24 +827,23 @@ def test_json_mode_enforces_verdict_and_focuses_shared_passage_retry(status, mal
         for refpath in branch['discriminator']['mapping'].values():
             shape = schema['$defs'][refpath.rsplit('/', 1)[-1]]
             actions = schema['$defs'][shape['properties']['old_checks']['items']['$ref'].rsplit('/', 1)[-1]]
-            assert {'candidate_id', 'passage'} <= set(actions['required'])
+            assert 'candidate_id' in actions['required'] and 'passage' not in actions['required']
+            assert actions['properties']['candidate_id']['enum'] == ['P1.1', 'P1.2']
             assert 'examined' not in actions['properties']
             assert 'evidence' not in shape['properties']
         candidate, = payload['prior_candidates']
-        assert candidate['quote_options'] == [sibling['quote'], old['quote']]
-        action = dict(candidate_id=candidate['candidate_id'], passage=2, disposition='insufficient',
+        assert candidate['quote_options'] == [dict(candidate_id='P1.1', quote=sibling['quote']),
+                                             dict(candidate_id='P1.2', quote=old['quote'])]
+        action = dict(candidate_id='P1.2', disposition='insufficient',
                       reason='原文未确认交接人。', counterevidence=[])
         reply = response(status, [action], additional=[new])
-        if len(sent) == 2:
-            if malformed == 'omitted':
-                assert payload['repair_hint'] == {'kind': 'check_shared_passages', 'candidate_ids': ['P1']}
-            elif malformed == 'null':
-                assert payload['repair_hint'] == {'kind': 'missing_shared_passages', 'candidate_ids': ['P1']}
+        if len(sent) == 2 and malformed in ('omitted', 'null'):
+            assert payload['repair_hint'] == {'kind': 'check_shared_options', 'candidate_ids': ['P1']}
         if len(sent) == 1 or not corrected:
             if malformed == 'omitted':
-                del action['passage']
+                del action['candidate_id']
             elif malformed == 'null':
-                action['passage'] = None
+                action.update(candidate_id='P1', passage=None)
             else:
                 reply['verdict']['additional_evidence'] = [new]
         return httpx.Response(200, json={'id': 'test', 'model': 'test-model', 'choices': [
@@ -867,7 +878,7 @@ def test_json_mode_enforces_verdict_and_focuses_shared_passage_retry(status, mal
     assert all(item['response_format'] == {'type': 'json_object'} for item in sent)
 
 
-@pytest.mark.parametrize('passage', [2, '手表已核对。装具上机。'])
+@pytest.mark.parametrize('passage', [None, '手表已核对。装具上机。'])
 def test_shared_candidate_selector_resolves_second_option_or_literal_expansion(passage):
     rules = [rule('r', ['相邻', '目标'])]
     parts = [segment(1, '证照在手。手表已核对。装具上机。'), segment(2, '独立证据。')]
@@ -875,14 +886,16 @@ def test_shared_candidate_selector_resolves_second_option_or_literal_expansion(p
     unique = ref(parts[1])
     prior = wire(rules, 'main', 2, {'相邻': [sibling], '目标': [selected, unique]})
     final = wire(rules, 'final', 2, {'相邻': [sibling]})
-    expected = selected if isinstance(passage, int) else ref(parts[0], passage)
+    expected = selected if passage is None else ref(parts[0], passage)
 
     def adjudicate(payload):
         shared, unshared = payload['prior_candidates']
-        assert shared['quote_options'] == [sibling['quote'], selected['quote']]
-        selected_action = dict(candidate_id=shared['candidate_id'], passage=passage, disposition='supports',
-                               reason='原话确认目标。', counterevidence=[])
-        other = dict(candidate_id=unshared['candidate_id'], passage=None, disposition='supports',
+        assert shared['quote_options'] == [dict(candidate_id='P1.1', quote=sibling['quote']),
+                                          dict(candidate_id='P1.2', quote=selected['quote'])]
+        selected_action = dict(candidate_id='P1.2', disposition='supports', reason='原话确认目标。', counterevidence=[])
+        if passage is not None:
+            selected_action['passage'] = passage
+        other = dict(candidate_id=unshared['candidate_id'], disposition='supports',
                      reason='独立原话确认目标。', counterevidence=[])
         return response('covered', [selected_action, other])
 

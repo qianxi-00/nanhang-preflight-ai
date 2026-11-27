@@ -378,14 +378,17 @@ def _unique_span(text: str, quote: str) -> tuple[int, int] | None:
     return start, start + len(quote)
 
 
-def _disjoint_from_questions(ref: dict, questions: list[dict], sources: dict) -> bool:
+def _can_excerpt_with_questions(ref: dict, questions: list[dict], sources: dict) -> bool:
     text = sources[address(ref)]['text']
     span = _unique_span(text, ref['quote'])
     if span is None:
         return False
     for question in questions:
         question_span = _unique_span(text, question['quote'])
-        if question_span is None or (span[0] < question_span[1] and question_span[0] < span[1]):
+        if question_span is None:
+            return False
+        overlaps = span[0] < question_span[1] and question_span[0] < span[1]
+        if overlaps and not (span[0] <= question_span[0] and question_span[1] <= span[1]):
             return False
     return True
 
@@ -426,7 +429,8 @@ def _extract_verified(topic: dict, candidates: list[dict], required: list[dict],
         if _covers_anchor(blocks, questions, ref) or (ref['phase'] != 'main' and not align_final_evidence):
             continue
         nearby_questions = [question for question in questions if address(question) == address(ref)]
-        if nearby_questions and (not align_final_evidence or not _disjoint_from_questions(ref, nearby_questions, sources)):
+        # A neutral excerpt can retain a complete question as context without calling it an answer.
+        if nearby_questions and (not align_final_evidence or not _can_excerpt_with_questions(ref, nearby_questions, sources)):
             continue
         cite = normalize_evidence(ref, sources)
         blocks.append({'kind': 'paragraph', 'text': '原文摘录：' + cite['quote'],
@@ -643,7 +647,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         return 'repair' if state['repair_round'] < _ROUNDS else 'extract'
 
     def extract(state: _State):
-        key = f'{prefix}/extracted-2' if align_final_evidence else f'{prefix}/extracted'
+        key = f'{prefix}/extracted-3' if align_final_evidence else f'{prefix}/extracted'
 
         def compute():
             bundle = load(state['draft_ref'])

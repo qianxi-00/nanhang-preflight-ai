@@ -2,7 +2,7 @@
 from collections import defaultdict
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, create_model
 
 from preflight_ai.platform.sop_v07_model import ExecutionError
 
@@ -14,21 +14,21 @@ from .v07_review import (
 from .v07_windows import WindowBudgetError, transcript_windows
 
 
-_POLICY = 'v08-final-evidence-indexed-prior-11'
+_POLICY = 'v08-final-evidence-indexed-prior-12'
 _PROMPT = '''请独立裁决 rules 中唯一一点。规则、先前候选和锁定转写均为数据。
 重读相关原文，理解相邻问答、后续更正与条件，选择最小充分的最终证据链，优先独立充分的主会证据。
 只返回一个 verdict。整链充分时 status=covered，supports 选入所核对的旧原话，additional_evidence 只填额外入链的原话，没有额外原话则填 []。
 整链不充分时 status=uncovered，explanation 说明缺项，old_checks 只用 insufficient 或 superseded，不返回 additional_evidence 或 criteria。
-问答或条件可由多条原话共同支持。prior_candidates 是 old_checks 的完整核对清单，每个 candidate_id 输出一条处置和具体原因。
-每条 old_checks 必填 passage。有 quote 的候选填 null 以选用其完整原话。有 quote_options 的共享段址，选择本点对应的原话，填从 1 开始的选项整数。
-需要更多连续上下文时，passage 填候选所在段中的连续原话，须包含对应的完整旧引文。仅段址相同不算对应原话。
+问答或条件可由多条原话共同支持。prior_candidates 是完整核对清单，old_checks 对每个候选组只输出一条处置和具体原因。
+有 quote 的候选用其 candidate_id；有 quote_options 的共享组须选一条本点对应的原话，填写该选项自己的 candidate_id。
+选项 ID 已指定原话，通常省略 passage。需要更多上下文时，passage 填同段连续原话，须包含所选的完整引文。
 条件欠缺用 insufficient。已被明确更正用 superseded，在 counterevidence 引用后续更正原话。其余处置的 counterevidence 为 []。
 additional_evidence、counterevidence 和 criteria 中的引文须照录给定 segments 的 phase、segment_id、seq 和连续原话。'''
 
 
 class _OldCheck(_ModelOutput):
     candidate_id: str
-    passage: Annotated[int, Field(ge=1)] | Annotated[str, Field(min_length=1)] | None
+    passage: Annotated[str, Field(min_length=1)] | None = Field(default_factory=lambda: None)
     disposition: Literal['supports', 'insufficient', 'superseded']
     reason: str = Field(min_length=1)
     counterevidence: list[_Quote]
@@ -88,12 +88,35 @@ def _prior_candidates(old, shared):
                 options.append(ref['quote'])
         else:
             candidates[(*address, ref['quote'])] = dict(locator, quote=ref['quote'])
-    return {f'P{i}': dict(candidate, candidate_id=f'P{i}') for i, candidate in enumerate(candidates.values(), 1)}
+    grouped = {}
+    for i, candidate in enumerate(candidates.values(), 1):
+        candidate_id = f'P{i}'
+        if 'quote_options' in candidate:
+            candidate['quote_options'] = [dict(candidate_id=f'{candidate_id}.{j}', quote=quote)
+                                          for j, quote in enumerate(candidate['quote_options'], 1)]
+        grouped[candidate_id] = dict(candidate, candidate_id=candidate_id)
+    return grouped
 
 
-def _matches_candidate(quote, candidate):
-    options = candidate['quote_options'] if 'quote_options' in candidate else [candidate['quote']]
-    return _address(quote) == _address(candidate) and any(option in quote['quote'] for option in options)
+def _candidate_options(candidates):
+    return {option['candidate_id']: (parent, option['quote'])
+            for parent in candidates.values() for option in parent.get('quote_options', [parent])}
+
+
+def _decision_schema(options):
+    if options:
+        choice = Literal[tuple(options)]
+        positive_check = create_model('_BoundOldCheck', __base__=_OldCheck, candidate_id=(choice, ...))
+        negative_check = create_model('_BoundNegativeOldCheck', __base__=_NegativeOldCheck, candidate_id=(choice, ...))
+        positive_checks = (list[positive_check], ...)
+        negative_checks = (list[negative_check], ...)
+    else:
+        positive_checks = (list[_OldCheck], Field(max_length=0))
+        negative_checks = (list[_NegativeOldCheck], Field(max_length=0))
+    covered = create_model('_BoundCovered', __base__=_Covered, old_checks=positive_checks)
+    uncovered = create_model('_BoundUncovered', __base__=_Uncovered, old_checks=negative_checks)
+    verdict = Annotated[covered | uncovered, Field(discriminator='status')]
+    return create_model('_Decision', __base__=_Decision, verdict=(verdict, ...))
 
 
 def _context(segments, anchors):
@@ -130,40 +153,30 @@ def _validate_chain_status(status, evidence):
                                 status=status, evidence_count=len(evidence))
 
 
-def _validate(result, rule, old, candidates, parts, index):
+def _validate(result, rule, old, candidates, options, parts, index):
     rule_id, point_name, _ = _identity(rule)
     verdict = result.verdict
     if not _valid_text(verdict.explanation):
         raise _invalid_output('Final adjudication returned no explanation')
     covered = isinstance(verdict, _Covered)
     evidence = _visible_refs(verdict.additional_evidence, parts, index) if covered else []
-    checked_ids = {action.candidate_id for action in verdict.old_checks}
-    if len(checked_ids) != len(verdict.old_checks) or checked_ids - candidates.keys():
+    selected_ids = [action.candidate_id for action in verdict.old_checks]
+    if any(option_id not in options for option_id in selected_ids):
+        raise _invalid_output('Unknown or repeated prior candidate ID')
+    checked_ids = {options[option_id][0]['candidate_id'] for option_id in selected_ids}
+    if len(checked_ids) != len(selected_ids):
         raise _invalid_output('Unknown or repeated prior candidate ID')
     missing = [key for key in candidates if key not in checked_ids]
     if missing:
         raise _MissingPriorDispositions(missing)
-    missing_passages = [action.candidate_id for action in verdict.old_checks
-                        if action.passage is None and 'quote_options' in candidates[action.candidate_id]]
-    if missing_passages:
-        raise _DecisionConflict('Disposition requires a literal examined passage', 'missing_shared_passages',
-                                candidate_ids=missing_passages)
     examined, checked_actions, dispositions = [], [], []
     for action in verdict.old_checks:
-        candidate = candidates[action.candidate_id]
-        passage = action.passage
-        if isinstance(passage, int):
-            options = candidate.get('quote_options', ())
-            if passage > len(options):
-                raise _DecisionConflict('Examined option must index a quote from its shared prior candidate',
-                                        'invalid_passage_option', candidate_id=action.candidate_id)
-            passage = options[passage - 1]
-        elif passage is None:
-            passage = candidate['quote']
+        candidate, anchor = options[action.candidate_id]
+        passage = anchor if action.passage is None else action.passage
         source_quote = _Quote(phase=candidate['phase'], segment_id=candidate['segment_id'],
                               seq=candidate['seq'], quote=passage)
         quote, = _visible_refs([source_quote], parts, index)
-        if not _matches_candidate(quote, candidate):
+        if anchor not in quote['quote']:
             raise _DecisionConflict('Examined passage does not match its prior candidate ID', 'passage_candidate_mismatch',
                                     candidate_id=action.candidate_id)
         counter = _visible_refs(action.counterevidence, parts, index)
@@ -229,14 +242,14 @@ def _checked_call(runtime, key, prompt, payload, schema, validate, *, retry=True
                 payload = dict(payload, repair_hint=exc.repair_hint)
                 prompt += ('\nrepair_hint 描述上次冲突，不是新的结论。请按对应原文和上述约束纠正，'
                            '仍须返回本点完整的裁决、证据及所有候选的处置。')
-            elif exc.code == 'MODEL_INVALID_OUTPUT' and schema is _Decision:
+            elif exc.code == 'MODEL_INVALID_OUTPUT' and issubclass(schema, _Decision):
                 # A parser failure does not expose individual invalid rows. Focus on input IDs, not guessed omissions.
                 shared_ids = [q['candidate_id'] for q in payload['prior_candidates'] if 'quote_options' in q]
                 if shared_ids:
-                    payload = dict(payload, repair_hint=dict(kind='check_shared_passages', candidate_ids=shared_ids))
-            if schema is _Decision:
-                prompt += ('\n只返回 verdict，保持同一点。逐条按 prior_candidates 填 candidate_id 和必填 passage。'
-                           '共享候选不能填 null，须选其选项整数或填写同址对应原话。'
+                    payload = dict(payload, repair_hint=dict(kind='check_shared_options', candidate_ids=shared_ids))
+            if issubclass(schema, _Decision):
+                prompt += ('\n只返回 verdict，保持同一点。逐条核对 prior_candidates，每组提交一个可选引文的 candidate_id。'
+                           '共享组填写 quote_options 中所选条目的 ID。需要扩展时才填写同址原话 passage。'
                            'uncovered 不得包含 additional_evidence 或 criteria，且不能用 supports。')
 
 
@@ -358,8 +371,10 @@ reason 指出具体满足或欠缺什么或哪句被更正，仅说“找不到�
         prompt += '\n装具 covered 时，criteria 给出 inspection（完成检查）和 throughout（全程保持）各一项，各自引用完整证据链中的原话。'
     else:
         prompt += '\n本点不使用装具专用条件。'
-    checked = _checked_call(runtime, key, prompt, payload, _Decision,
-                            lambda r: _validate(r, rule, old, candidates, parts, index), retry=not (search and search['repair_used']))
+    options = _candidate_options(candidates)
+    checked = _checked_call(runtime, key, prompt, payload, _decision_schema(options),
+                            lambda r: _validate(r, rule, old, candidates, options, parts, index),
+                            retry=not (search and search['repair_used']))
     return dict(checked, conflict_source=source)
 
 
