@@ -542,6 +542,48 @@ def test_personnel_guidance_reaches_adjudicator_and_keeps_specific_handoff_quote
     assert reconcile(model, rules, parts, prior, final)['rules'][0]['evidence'] == [a, b]
 
 
+def test_shared_candidate_advertises_required_excerpts_for_every_check_and_repairs_omission():
+    rules = [rule('r', ['装具', '证照'])]
+    parts = [segment(1, '装具已核对。证照在手。'), segment(2, '检查清单已打印。')]
+    gear, cert = [ref(parts[0], text) for text in ('装具已核对。', '证照在手。')]
+    list_printed = ref(parts[1])
+    prior = wire(rules, 'main', 2, {'装具': [gear, list_printed], '证照': [cert]})
+    final = wire(rules, 'final', 2, {'证照': [cert]})
+    findings = [finding('装具'), finding('证照', [cert])]
+
+    class SharedExcerpts(ModelDouble):
+        def call(self, key, prompt, payload, schema):
+            contract = schema.model_json_schema()
+            row_ref = contract['properties']['old_checks']['items']['$ref'].rsplit('/', 1)[-1]
+            assert 'examined' in contract['$defs'][row_ref]['required']
+            assert '$ref' in contract['$defs'][row_ref]['properties']['examined']
+            if self.calls:
+                initial_prompt = self.initial_prompt
+                assert prompt.startswith(initial_prompt)
+                repair = prompt[len(initial_prompt):]
+                assert all(field in repair for field in ('old_checks', 'examined', 'rule_id', 'point_name'))
+            else:
+                self.initial_prompt = prompt
+            return super().call(key, prompt, payload, schema)
+
+    def adjudicate(payload):
+        shared, unique = payload['prior_candidates']
+        assert 'quote_options' in shared and unique['quote'] == list_printed['quote']
+        support = dict(check(gear, '原话明确核对。', 'supports'), candidate_id=shared['candidate_id'])
+        insufficient = dict(check(list_printed, '打印清单未确认装具。'), candidate_id=unique['candidate_id'])
+        if len(runtime.calls) == 1:
+            del support['examined']
+        return decision('装具', [support, insufficient], [gear])
+
+    runtime = SharedExcerpts(adjudicate)
+    result = reconcile(runtime, rules, parts, prior, final, findings=findings)
+
+    assert result['rules'][0]['evidence'] == [gear, cert]
+    assert len(runtime.calls) == 2
+    audit = next(row for row in runtime.artifacts.values() if 'old_checks' in row)
+    assert [row['examined'] for row in audit['old_checks']] == [gear, list_printed]
+
+
 @pytest.mark.parametrize('has_examined', [True, False])
 def test_shared_prior_pool_requires_one_reexamined_passage_per_address_without_assigning_sibling_quote(has_examined):
     from preflight_ai.modules.sop_review.v07_review import ReviewError
@@ -563,9 +605,11 @@ def test_shared_prior_pool_requires_one_reexamined_passage_per_address_without_a
 
     runtime = ModelDouble(adjudicate)
     if not has_examined:
-        with pytest.raises(ReviewError, match='Disposition requires a literal examined passage'):
+        with pytest.raises(ReviewError) as exc:
             reconcile(runtime, rules, parts, prior, final, findings=findings)
+        assert exc.value.code == 'MODEL_INVALID_OUTPUT'
         assert len(runtime.calls) == 2
+        assert not any('old_checks' in row for row in runtime.artifacts.values())
     else:
         result = reconcile(runtime, rules, parts, prior, final, findings=findings)
         assert result['rules'][0]['evidence'] == [a, b]
