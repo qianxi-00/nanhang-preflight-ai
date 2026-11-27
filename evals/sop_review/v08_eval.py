@@ -71,7 +71,9 @@ def run_case(sample, settings, model, directory, *, mode='flow', repeat=1):
     store = worker.store
     meeting = str(uuid4())
     segments = []
-    review = v07_worker.review
+    # Old baselines expose only review. Freeze the complete pre-minutes decision in either version.
+    review_name = 'review_coverage' if hasattr(v07_worker, 'review_coverage') else 'review'
+    review = getattr(v07_worker, review_name)
 
     def freeze_review(**kwargs):
         phase = kwargs['phase']
@@ -116,7 +118,7 @@ def run_case(sample, settings, model, directory, *, mode='flow', repeat=1):
             request(client.post(PREFIX + '/meetings/start', json={
                 'meeting_id': meeting, 'rules': sample['rules'], 'meeting_info': sample['meeting_info'],
             }))
-            with patch.object(v07_worker, 'review', freeze_review) if fixed else nullcontext():
+            with patch.object(v07_worker, review_name, freeze_review) if fixed else nullcontext():
                 feed(client, 'main')
                 main_events = event_rows()
                 if not main_events:

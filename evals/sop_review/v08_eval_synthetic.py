@@ -59,13 +59,24 @@ def make_case(route, rule_mode):
                   fixed={'main.final': main_frozen, 'minutes.final': final_frozen})
     if route == 'supplement':
         sample['batches']['supplement'] = batches(supplement)
-        sample['gold']['supplement.final'] = gold_and_frozen('main_and_supplement', final_refs)[0]
+        sample['gold']['supplement.final'], sample['fixed']['supplement.final'] = gold_and_frozen(
+            'main_and_supplement', final_refs)
     return sample
 
 
 def fixtures():
     return {'version': 1, 'samples': [make_case('all', 'any'), make_case('skip', 'all'),
                                      make_case('supplement', 'all')]}
+
+
+def point_segments(payload, rule_id, point_name):
+    if not payload.get('point_context'):
+        return payload['segments']
+    scope = next(scope for scope in payload['point_context']
+                 if (scope['rule_id'], scope['point_name']) == (rule_id, point_name))
+    if 'segments' in scope:
+        return scope['segments']
+    return [payload['segments'][index] for index in scope['segment_indexes']]
 
 
 def oracle(key, prompt, payload, schema, **limits):
@@ -78,7 +89,8 @@ def oracle(key, prompt, payload, schema, **limits):
                 explicit = positive[name]
                 if name == '清点' and (payload['phase'] == 'final' or rule['id'] in payload.get('main_context', {})):
                     explicit += ('第二项也已完成。',)
-                refs = [cite(part['phase'], part) for part in payload['segments'] if part['text'] in explicit]
+                parts = point_segments(payload, rule['id'], name)
+                refs = [cite(part['phase'], part) for part in parts if part['text'] in explicit]
                 # Exercise seal/realtime differencing without a real model call.
                 if payload['operation'] == 'scan' and payload['phase'] != 'final' and name == '清点':
                     refs = [ref for ref in refs if not any(part['segment_id'] == ref['segment_id']
