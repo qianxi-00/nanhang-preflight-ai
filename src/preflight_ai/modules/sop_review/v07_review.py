@@ -705,13 +705,6 @@ def review(*, runtime, rules: list[dict], segments: list[dict],
         eligible = set(main_baseline['omitted_rule_ids'])
         if previous is None:
             baseline = original
-    if previous is not None and reviewed_seq == through_seq:
-        result = {**previous, 'phase_final': phase_final}
-        if phase_seal and phase_final:
-            result['coverage_rate'] = result['covered_rule_count'] / result['total_rule_count']
-        return result
-    baseline_result = previous if previous is not None else main_baseline if phase == 'supplement' else None
-
     candidates = []
     for rule in rules:
         if rule['id'] not in eligible:
@@ -720,6 +713,15 @@ def review(*, runtime, rules: list[dict], segments: list[dict],
                    if baseline.get((rule['id'], point['name']), {}).get('status') != 'covered']
         if pending:
             candidates.append({**rule, 'recognitionPoints': pending})
+
+    recheck_at_seal = phase_seal and phase_final and bool(candidates)
+    if previous is not None and reviewed_seq == through_seq and not recheck_at_seal:
+        result = {**previous, 'phase_final': phase_final}
+        if phase_seal and phase_final:
+            result['coverage_rate'] = result['covered_rule_count'] / result['total_rule_count']
+        return result
+    baseline_result = previous if previous is not None else main_baseline if phase == 'supplement' else None
+
     marked = [dict(segment, context='history' if phase != 'final' and (
         segment['phase'] != target or segment['seq'] <= reviewed_seq) else 'increment') for segment in segments]
     seed = _digest([rules, segments, phase, through_seq, reviewed_seq, phase_final, previous, main_baseline])

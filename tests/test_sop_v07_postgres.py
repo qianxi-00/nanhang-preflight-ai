@@ -195,3 +195,12 @@ def test_postgres_workers_resume_persisted_graph_without_stale_publish(postgres_
                     worker.kill()
                     worker.join(10)
             events.close()
+
+
+@pytest.mark.parametrize(('phase', 'mode'), [('main', 'all'), ('supplement', 'all')])
+def test_postgres_v08_same_cursor_seal(postgres_store, phase, mode):
+    from test_sop_v08_runtime import assert_same_cursor_seal
+
+    settings, store = postgres_store
+    settings = settings.model_copy(update={'supplement_review_min_segments': 2})
+    assert_same_cursor_seal(create_app(settings, store=store, protocol='0.8.0'), phase, mode)

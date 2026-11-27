@@ -11,9 +11,9 @@ from test_sop_v07_runtime import BASE, RULE, TOKEN, ingest, source, replay_model
 INFO = {'flight_no': 'SYN01', 'flight_date': '2026-11-26'}
 
 
-def api(tmp_path):
+def api(tmp_path, **settings):
     return create_app(Settings(_env_file=None, database_url=f'sqlite:///{tmp_path / "v08.db"}',
-                               service_token='integration-token'), protocol='0.8.0')
+                               service_token='integration-token', **settings), protocol='0.8.0')
 
 
 def open_meeting(client, meeting, rules=None, info=None):
@@ -106,3 +106,103 @@ def test_callbacks_drive_minutes_and_match_get(tmp_path, route):
         for seq, event in enumerate(events, 1):
             assert event['event_seq'] == seq and event['schema_version'] == '1'
             assert event['task'] == get(event['task']['task_id'])
+
+
+@pytest.mark.parametrize(('phase', 'mode'), [('main', 'all'), ('main', 'any'), ('supplement', 'all')])
+def test_same_cursor_seal_rechecks_pending_points(tmp_path, phase, mode):
+    assert_same_cursor_seal(api(tmp_path, main_review_min_segments=2, supplement_review_min_segments=2), phase, mode)
+
+
+def assert_same_cursor_seal(app, phase, mode):
+    import json
+    import httpx
+    from preflight_ai.app.v07_worker import Worker
+    from preflight_ai.app.v08_sender import Sender
+
+    meeting = f'same-cursor-{phase}-{mode}'
+    rule = {**RULE, 'coverageMode': mode, 'recognitionPoints': [
+        *RULE['recognitionPoints'], {'name': '清点', 'description': '确认已清点'},
+    ]}
+    scans = []
+    running_live = False
+
+    def model(key, prompt, payload, schema, **limits):
+        result = replay_model(key, prompt, payload, schema, **limits)
+        if payload.get('operation') != 'scan':
+            return result
+        scans.append(payload)
+        if running_live:
+            # Simulate the live model missing a point whose evidence is already present.
+            response = result.model_dump()
+            for row in response['points']:
+                if row['point_name'] == '清点':
+                    row.update(status='uncovered', evidence=[])
+            return schema.model_validate(response)
+        return result
+
+    worker = Worker(app.state.service, model)
+    first = '已确认核对岗位。已清点。' if phase == 'main' else '补录确认已清点。'
+    sources = [source(1, first, phase), source(2, '进入下一项。', phase)]
+    with TestClient(app, headers=TOKEN) as client:
+        assert open_meeting(client, meeting, [rule]).status_code == 201
+        if phase == 'supplement':
+            main = ingest(client, meeting, [], final=True, segments=[source(1, '主会已确认核对岗位。')])
+            assert main.status_code == 200 and worker.run_one()
+            initial = client.get(f"{BASE}/tasks/{main.json()['review_task_id']}").json()
+            assert initial['result']['omitted_rule_ids'] == ['r1']
+            assert 'next_minutes_task_id' not in initial
+        scans.clear()
+        running_live = True
+        response = ingest(client, meeting, [], phase=phase, segments=sources)
+        assert response.status_code == 200 and worker.run_one()
+        live = response.json()
+        assert len(scans) == 1 and scans[0]['phase'] == phase
+        if phase == 'supplement':
+            live_task = client.get(f"{BASE}/tasks/{live['review_task_id']}").json()
+            assert live_task['result']['rules'][0]['missing_points'] == ['清点']
+            assert 'coverage_rate' not in live_task['result']
+        scans.clear()
+        running_live = False
+        response = ingest(client, meeting, [], phase=phase, final=True, batch='seal')
+        assert response.status_code == 200 and worker.run_one()
+        seal = response.json()
+        assert seal['received_count'] == 0 and seal['through_seq'] == live['through_seq'] == 2
+        task_url = f"{BASE}/tasks/{seal['review_task_id']}"
+        task = client.get(task_url).json()
+        assert task['status'] == 'succeeded', task
+        row = task['result']['rules'][0]
+        assert row['missing_points'] == [], row
+        assert task['result']['coverage_rate'] == 1
+        assert len(scans) == 1
+        assert [[point['name'] for point in rule['recognitionPoints']] for rule in scans[0]['rules']] == [['清点']]
+        assert [(part['phase'], part['seq'], part['text']) for part in scans[0]['segments']] == [
+            (phase, part['seq'], part['text']) for part in sources
+        ]
+        assert {ref['phase'] for ref in row['evidence']} == ({'main', 'supplement'} if phase == 'supplement' else {'main'})
+        assert ingest(client, meeting, [], phase=phase, final=True, batch='seal').json() == {**seal, 'ack': 'duplicate'}
+        assert client.get(task_url).json() == task
+        assert worker.run_one()
+        minutes = client.get(f"{BASE}/tasks/{task['next_minutes_task_id']}").json()
+        assert minutes['status'] == 'succeeded', minutes
+        assert not worker.run_one()
+
+        events = []
+
+        def receive(request):
+            assert request.method == 'POST'
+            events.append(json.loads(request.content))
+            return httpx.Response(204)
+
+        with httpx.Client(transport=httpx.MockTransport(receive)) as receiver:
+            sender = Sender(app.state.service.store, receiver, 'https://127.0.0.1/sop-results', 'synthetic-callback')
+            kinds = ['main.final']
+            if phase == 'supplement':
+                kinds.extend(['supplement.live', 'supplement.final'])
+            kinds.append('minutes.final')
+            for kind in kinds:
+                assert sender.once()
+                assert events[-1]['event_type'] == kind
+            assert not sender.once()
+        for seq, event in enumerate(events, 1):
+            assert event['event_seq'] == seq
+            assert event['task'] == client.get(f"{BASE}/tasks/{event['task']['task_id']}").json()
