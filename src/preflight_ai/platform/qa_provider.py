@@ -25,9 +25,28 @@ def https_url(value: str) -> httpx.URL:
     raise ProviderError('需要有效的 HTTPS 地址。')
 
 
+def http_url(value: str) -> httpx.URL:
+    # Reject ambiguous spellings before httpx normalizes the URL.
+    if re.fullmatch(r'https?://[^/?#@\\\s\x00-\x1f\x7f]+(?:[/?][^#\\\s\x00-\x1f\x7f]*)?', value):
+        try:
+            url = httpx.URL(value)
+            if url.host and (url.port is None or 0 < url.port <= 65535):
+                return url
+        except (httpx.InvalidURL, ValueError):
+            pass
+    raise ProviderError('需要有效的 HTTP 或 HTTPS 地址。')
+
+
+def http_origin(value: str) -> httpx.URL:
+    origin = http_url(value)
+    if not re.fullmatch(r'https?://[^/?]+/?', value):
+        raise ProviderError('服务源地址只能包含协议、主机和端口。')
+    return origin
+
+
 def file_url(value: str, allowed_origin: str) -> httpx.URL:
-    url, origin = https_url(value), https_url(allowed_origin)
-    if origin.path != '/' or origin.query or (url.host, url.port) != (origin.host, origin.port):
+    url, origin = http_url(value), http_origin(allowed_origin)
+    if (url.scheme, url.host, url.port) != (origin.scheme, origin.host, origin.port):
         raise ProviderError('原件不在配置的文件服务范围内。')
     return url
 
@@ -55,9 +74,9 @@ class QaProvider:
             self.client.close()
 
     def _endpoint(self, endpoint):
-        base = https_url(self.settings.qa_provider_base_url)
+        base = http_origin(self.settings.qa_provider_base_url)
         token = self.settings.qa_provider_token.get_secret_value()
-        if base.path != '/' or base.query or not token:
+        if not token:
             raise ProviderError('业务端地址或凭证尚未配置。')
         return base.copy_with(path='/api/v1/qa-provider/' + endpoint), {'Authorization': 'Bearer ' + token}
 

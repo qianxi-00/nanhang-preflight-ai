@@ -33,5 +33,8 @@ test('opens a PDF at its physical page without changing the signed query', () =>
     'https://example.test/v1/manual.pdf?sig=sample#page=12');
   equal(previewHref({ preview_url: 'https://example.test/v1/manual.txt', format: 'txt', start_line: 3 }),
     'https://example.test/v1/manual.txt');
-  equal(previewHref({ preview_url: 'http://example.test/v1/manual.pdf', format: 'pdf', page: 2 }), null);
+  equal(previewHref({ preview_url: 'http://example.test:8080/v1/manual.pdf?sig=sample', format: 'pdf', page: 2 }),
+    'http://example.test:8080/v1/manual.pdf?sig=sample#page=2');
+  equal(previewHref({ preview_url: 'ftp://example.test/v1/manual.pdf', format: 'pdf', page: 2 }), null);
+  equal(previewHref({ preview_url: 'http://user@example.test/v1/manual.pdf', format: 'pdf', page: 2 }), null);
 });

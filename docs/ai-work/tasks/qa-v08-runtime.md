@@ -24,6 +24,15 @@
 | `uv run --locked pytest -q tests/test_qa_v08_sync.py` | 中文批量及字节上限、混合回执、配置轮换和历史重发，4 通过 |
 | `node --check tools/qa_workbench/web/app.mjs`、`node --test tools/qa_workbench/sse.test.mjs` 与本机浏览器 | 3 项前端测试通过。合成文档经 `create v1 → enable v2` 就绪，改名改类操作 `v3` 仍引用内容 `v1`，停用 `v4`、启用 `v5` 后恢复同一切片 |
 
+## 内网 HTTP 联调
+
+2026-11-27 确认后端与算法在联调内网使用 HTTP。独立分支 `agent/qa-next` 完成文件推送、固定版本原件下载、业务状态回调、SSE 引用和调试台 HTTP 预览。部署可继续使用 HTTPS。`QA_FILE_ORIGIN` 按协议、主机和端口匹配，`QA_PROVIDER_BASE_URL` 单独配置，下载和回调均禁止跟随跳转。双向 Bearer 各自配置。业务可用 Nacos 注入算法地址和凭证，算法进程从环境变量读取源地址与凭证。
+
+- 先复现 HTTP 文件推送返回 `503`、文件创建和更新的契约校验失败，以及调试台拒绝 HTTP PDF 预览。修复后覆盖精确 FAQ、HTTP 文件入库、处理和完成回调、物理页引用、同 URL 改名、停用与旧轮重放。HTTPS TXT 仍有回归覆盖。
+- `uv sync --locked` 成功。`uv run --locked pytest -q -rs --tb=line` 得到 342 通过、5 跳过，已包含真实回环 HTTP 下载和回调。`node --test tools/qa_workbench/*.test.mjs` 得到 17 通过。
+- 同一套 pytest 启用 `QA_TEST_INDEX_DATABASE_URL`、`SOP_V07_TEST_POSTGRES` 和 `QA_TEST_DOCREADER_ADDRESS`，使用本机隔离 PostgreSQL schema 及 WeKnora v0.9.1 DocReader，347 通过、0 跳过，耗时 138.69 秒。正式接口到 Worker 的合成 PDF 场景覆盖 HTTP 下载、进度回调、第二页引文、停用与重放，并回归同一入口下的 SOP 和纪要。该场景使用业务与模型替身。真实回环 HTTP 的原件下载和状态回调由 `test_http_provider_uses_loopback_and_does_not_follow_redirects` 独立验证。
+- [正式 API](../../modules/qa/api.md)、[OpenAPI](../../modules/qa/openapi.json)和[本地 dev 集成交接](../handoffs/qa-local-dev.md)已更新。待集成 Agent 合并本地 `dev`，项目方实际测试后再安排服务器更新和 A08 契约同步。
+
 ## 联调交接
 
-调试台可通过 `uv run --locked python -m tools.qa_workbench --port 18122` 使用。浏览知识库、逐帧问答和新旧标题对照使用合成样本。服务端 18117 的已知版本为 0.7.3。后续按切换指示，在授权环境核对业务真实存量、原件下载、物理页解析、进度落库与历史版本授权预览。真实模型召回质量和既有无词项重叠的同义 FAQ 漏召回仍待单独评测。本轮沿用已发布到 Apifox A08 分支的 QA 0.8.0 接口和示例。
+调试台可通过 `uv run --locked python -m tools.qa_workbench --port 18122` 使用。浏览知识库、逐帧问答和新旧标题对照使用合成样本。服务端 18117 的已知版本为 0.7.3。后续按切换指示，在授权环境核对业务真实存量、原件下载、物理页解析、进度落库与历史版本授权预览。真实模型召回质量和既有无词项重叠的同义 FAQ 漏召回仍待单独评测。内网 HTTP 示例以本分支的 [OpenAPI](../../modules/qa/openapi.json) 为准。

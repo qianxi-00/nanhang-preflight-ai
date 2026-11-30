@@ -1,4 +1,6 @@
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 
 import httpx
 import pytest
@@ -86,6 +88,54 @@ def test_file_origin_hash_redirect_and_download_bounds():
                 provider.file(url)
     assert len(requests) == 4
     assert all('authorization' not in request.headers for request in requests)
+
+
+def test_http_provider_uses_loopback_and_does_not_follow_redirects():
+    requests = []
+
+    class Business(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.command, self.path, self.headers.get('Authorization')))
+            if self.path == '/moved':
+                self.send_response(302)
+                self.send_header('Location', '/v1?sig=sample')
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'doc')
+
+        def do_POST(self):
+            requests.append((self.command, self.path, self.headers.get('Authorization')))
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Business) as server:
+        origin = f'http://127.0.0.1:{server.server_port}'
+        provider = QaProvider(Settings(_env_file=None, qa_file_origin=origin, qa_provider_base_url=origin,
+                                       qa_file_token='file-only', qa_provider_token='provider-only'))
+        thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+        thread.start()
+        try:
+            assert provider.file(origin + '/v1?sig=sample') == b'doc'
+            with pytest.raises(ProviderError):
+                provider.file(origin + '/moved')
+            with pytest.raises(ProviderError):
+                provider.file(origin.replace('http:', 'https:') + '/v1')
+            provider.document_status({'document_id': 'doc', 'version': 'v1', 'status': 'completed'})
+        finally:
+            provider.close()
+            server.shutdown()
+            thread.join()
+    assert requests == [
+        ('GET', '/v1?sig=sample', 'Bearer file-only'),
+        ('GET', '/moved', 'Bearer file-only'),
+        ('POST', '/api/v1/qa-provider/document-status', 'Bearer provider-only'),
+    ]
 
 
 def test_snapshot_rejects_weak_or_changed_etag_and_callback_requires_204():

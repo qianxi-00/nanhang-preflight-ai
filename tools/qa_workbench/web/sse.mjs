@@ -46,7 +46,7 @@ export async function readSse(body, onEvent) {
 export function previewHref(source) {
   try {
     const url = new URL(source.preview_url);
-    if (url.protocol !== 'https:' || url.username || url.password) return null;
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
     if (source.format === 'pdf' && Number.isInteger(source.page) && source.page > 0) {
       url.hash = `page=${source.page}`;
     }
