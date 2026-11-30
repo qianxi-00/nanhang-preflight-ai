@@ -51,3 +51,20 @@ def test_qa_endpoints_share_app_with_independent_auth_and_sse(tmp_path):
         assert client.get('/api/v1/sop/tasks/missing', headers=qa).json()['code'] == 'UNAUTHORIZED'
         assert client.get('/healthz').json() == {'status': 'ok'}
         assert client.get('/api/v1/qa-provider/snapshot', headers=qa).status_code == 404
+
+
+def test_shared_ingress_accepts_only_sop_token_when_enabled(tmp_path, monkeypatch):
+    monkeypatch.setenv('QA_SHARE_SOP_INGRESS_TOKEN', 'true')
+    settings = Settings(_env_file=None, database_url=f'sqlite:///{tmp_path / "sop.db"}',
+                        service_token='sop', qa_enabled=True, qa_service_token='old-qa',
+                        qa_provider_token='provider')
+    with TestClient(create_app(settings, qa=(Turns(), None))) as client:
+        shared = {'Authorization': 'Bearer sop'}
+        assert client.get('/api/v1/sop/tasks/missing', headers=shared).json()['code'] == 'TASK_NOT_FOUND'
+        path = '/api/v1/qa/suggestions'
+        body = {'query': '演示'}
+        assert client.post(path, headers=shared, json=body).status_code == 200
+        assert client.post(path, headers={'Authorization': 'Bearer old-qa'}, json=body).status_code == 401
+        assert client.post(path, headers={'Authorization': 'Bearer provider'}, json=body).status_code == 403
+        assert client.post(path, headers=[*shared.items(), *shared.items()], json=body).status_code == 401
+        assert client.post(path, json=body).status_code == 401

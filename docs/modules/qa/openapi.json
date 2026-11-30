@@ -3,7 +3,7 @@
   "info": {
     "title": "航前协作智能问答接口",
     "version": "0.8.0",
-    "description": "在线问答、标准问题联想、FAQ 与知识文件操作推送，以及业务提供的文件解析回调。联调内网使用 HTTP，兼容 HTTPS。双方使用分方向的 Bearer 服务凭证。"
+    "description": "在线问答、标准问题联想、FAQ 与知识文件操作推送，以及业务提供的文件解析回调。联调内网使用 HTTP，兼容 HTTPS。QA 与 SOP 入站默认使用分方向的 Bearer 服务凭证；受控部署可复用同一个 SERVICE_TOKEN。QA 出站回调使用独立的 ProviderBearer。"
   },
   "servers": [
     {

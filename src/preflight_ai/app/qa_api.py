@@ -36,7 +36,9 @@ def _error(status, code):
 class _Ingress:
     def __init__(self, app, settings):
         self.app = app
-        self.token = settings.qa_service_token.get_secret_value().encode()
+        self.share_sop_token = settings.qa_share_sop_ingress_token
+        ingress_token = settings.service_token if self.share_sop_token else settings.qa_service_token
+        self.token = ingress_token.get_secret_value().encode()
         self.provider_token = settings.qa_provider_token.get_secret_value().encode()
         self.sop_token = settings.service_token.get_secret_value().encode()
 
@@ -45,7 +47,8 @@ class _Ingress:
             await self.app(scope, receive, send)
             return
         auth = [value for name, value in scope['headers'] if name == b'authorization']
-        if not self.token or self.token in (self.provider_token, self.sop_token):
+        if (not self.token or self.token == self.provider_token or
+                (not self.share_sop_token and self.token == self.sop_token)):
             response = _problem(503, 'SERVICE_UNAVAILABLE')
         elif len(auth) == 1 and compare_digest(auth[0], b'Bearer ' + self.token):
             await self.app(scope, receive, send)

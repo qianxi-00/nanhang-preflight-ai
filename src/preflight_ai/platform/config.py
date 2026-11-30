@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     qa_enabled: bool = False
     qa_database_url: str = ''
     qa_service_token: SecretStr = SecretStr('')
+    qa_share_sop_ingress_token: bool = False
     qa_provider_base_url: str = ''
     qa_provider_token: SecretStr = SecretStr('')
     qa_provider_ca_file: str = ''
