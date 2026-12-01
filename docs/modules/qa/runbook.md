@@ -2,7 +2,7 @@
 
 18117 的 FastAPI 入口同时承载 V0.8 新会议、历史会议和在线问答。问答按需启用，独立运行 QA Worker，使用自己的会话、入库、回调和事件表。业务后端仍负责 FAQ 管理、文档上传、权限和预览。SSE 帧在持久化后发送，业务可用相同请求体重新连接并从头读取原轮次。[问答契约](api.md) · [SOP 运行手册](../sop_review/demo-runbook.md)
 
-**本分支实现 QA 0.8.0**。业务主动推送 FAQ 和文件操作，算法维护可检索版本并向业务回传文件进度。18117 已知部署使用 0.7.3，存量切换和本机验证步骤见下。
+**本分支实现 QA 0.8.0**。业务主动推送 FAQ 和文件操作，算法维护可检索版本并向业务回传文件进度。18117 自 2026-11-30 起运行 QA 0.8.0（`1f9ca2c`），问答与 SOP 共用入站凭证（`f3755a6`），同一端口接受 HTTP 和 HTTPS。存量切换和本机验证步骤见下。
 
 ## 0.8.0 运行配置
 
@@ -20,14 +20,14 @@
 
 已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 调用 `--init-db` 建立新库所需的 QA 表，已有 0.7.3 数据的库须先执行下文的 003 迁移。`qa-worker` 运行入库、问答和回调循环。DocReader 由部署环境提供。启用 PDF 入库前，用合成 PDF 验证 gRPC 返回物理页码。服务器现有 `WeKnora-docreader` 用合成 Word 验证通过，合成 PDF 缺少物理页码。[Compose 配置](../../../compose.qa.yaml)
 
+18117 使用运行目录里的部署脚本，它固定了 Compose 文件组合、发布层镜像标签和环境文件，各层说明见 [SOP 运行手册](../sop_review/demo-runbook.md#服务器部署)。
+
 ```bash
-runtime=/data/caoke/.nanhang-sop-v07
-. "$runtime/primary-overlay.env"
-compose=(docker compose --env-file "$runtime/deploy.env" -f compose.v07.yaml -f compose.pgvector.yaml -f compose.qa.yaml -f compose.primary.yaml)
-"${compose[@]}" ps api worker sender
+D=/data/caoke/.nanhang-sop-v07/deploy.sh
+$D ps api worker sender qa-worker ingress
 # 配齐业务后端、文件服务和 DocReader 后启动问答 Worker。
-"${compose[@]}" up -d qa-worker
-"${compose[@]}" ps -a
+$D up -d --no-deps qa-worker
+$D ps -a
 ```
 
 在本地直接启动时，先执行 `uv sync --locked`，再在加载部署配置的终端执行以下命令。API、QA Worker 和 SOP Worker 分别运行。`GET /healthz` 反映 SOP 数据库状态。问答可用状态通过实际联想及问答轮次确认。
