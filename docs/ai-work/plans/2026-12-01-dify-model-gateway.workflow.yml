@@ -1,0 +1,198 @@
+# 方案附件：仅供导入用户自部署的 Dify；尚未在真实实例导入或发布。
+# 基准：Dify 1.20.0 / graphon 0.8.0 / DSL 0.7.0。
+# 导入后在 LLM 节点选择已获准的 provider/model，设置 gateway_profile_id，
+# 验证 max_tokens 变量映射、finish_reason 和中文长输入后才能发布使用。
+# 此文件不含 API Key、模型凭据、业务数据或可执行代码节点。
+app:
+  description: '航前算法模型中间层：动态 JSON Schema 由调用方随系统提示词传入，结果由调用方校验。'
+  icon: '🤖'
+  icon_background: '#E4FBCC'
+  icon_type: emoji
+  mode: workflow
+  name: 'NanHang 模型中间层（审批草稿）'
+  use_icon_as_answer_icon: false
+dependencies: []
+kind: app
+version: '0.7.0'
+workflow:
+  conversation_variables: []
+  environment_variables:
+    - id: 'b6d406e8-b15a-448b-b7d6-f0285eb71598'
+      name: gateway_contract_version
+      description: '公开的协议版本声明，不是密钥。'
+      value_type: string
+      value: 'nanhang-model-v1'
+    - id: '74e87227-5b6a-4bb5-b968-005d582beb66'
+      name: gateway_profile_id
+      description: '发布前替换为与算法侧配置一致的模型配置版本标识；换模型或参数须换标识。'
+      value_type: string
+      value: '__SET_PROFILE_ID_BEFORE_PUBLISH__'
+  features:
+    file_upload:
+      enabled: false
+    opening_statement: ''
+    retriever_resource:
+      enabled: false
+    sensitive_word_avoidance:
+      enabled: false
+    speech_to_text:
+      enabled: false
+    suggested_questions: []
+    suggested_questions_after_answer:
+      enabled: false
+    text_to_speech:
+      enabled: false
+  graph:
+    edges:
+      - id: 'start-to-llm'
+        type: custom
+        source: '1810000000000'
+        sourceHandle: source
+        target: '1810000000001'
+        targetHandle: target
+        data:
+          sourceType: start
+          targetType: llm
+          isInIteration: false
+          isInLoop: false
+        zIndex: 0
+      - id: 'llm-to-end'
+        type: custom
+        source: '1810000000001'
+        sourceHandle: source
+        target: '1810000000002'
+        targetHandle: target
+        data:
+          sourceType: llm
+          targetType: end
+          isInIteration: false
+          isInLoop: false
+        zIndex: 0
+    nodes:
+      - id: '1810000000000'
+        type: custom
+        data:
+          type: start
+          title: '开始：接收独立调用'
+          desc: '只接收系统提示词、用户载荷文本和本次输出上限，不启用会话记忆。'
+          selected: false
+          variables:
+            - variable: system_prompt
+              label: '系统提示词（含本次 JSON Schema）'
+              type: paragraph
+              required: true
+              options: []
+            - variable: user_content
+              label: '用户载荷（JSON 文本）'
+              type: paragraph
+              required: true
+              options: []
+            - variable: output_tokens
+              label: '本次最大输出 token 数（提供商实际支持的范围内）'
+              type: number
+              required: true
+              options: []
+        position:
+          x: 40
+          y: 240
+        positionAbsolute:
+          x: 40
+          y: 240
+        width: 244
+        height: 156
+        selected: false
+        sourcePosition: right
+        targetPosition: left
+      - id: '1810000000001'
+        type: custom
+        data:
+          type: llm
+          title: 'LLM：仅生成正文'
+          desc: '导入后选择本实例中已获准的模型，并核验 max_tokens 变量映射；不启用原生静态 Schema 或节点重试。'
+          selected: false
+          model:
+            provider: '__SELECT_PROVIDER_IN_DIFY__'
+            name: '__SELECT_APPROVED_MODEL_IN_DIFY__'
+            mode: chat
+            completion_params:
+              temperature: 0
+              max_tokens: '{{#1810000000000.output_tokens#}}'
+          prompt_template:
+            - id: 'b1c8e297-e2ec-4c7d-a372-ef881e0297a5'
+              role: system
+              text: '{{#1810000000000.system_prompt#}}'
+            - id: '4eff7a1a-dfd6-4ba4-a805-de1974575751'
+              role: user
+              text: '{{#1810000000000.user_content#}}'
+          context:
+            enabled: false
+            variable_selector: []
+          vision:
+            enabled: false
+          reasoning_format: separated
+          structured_output_switch_on: false
+          structured_output: null
+          retry_config:
+            retry_enabled: false
+            max_retries: 0
+            retry_interval: 0
+        position:
+          x: 364
+          y: 240
+        positionAbsolute:
+          x: 364
+          y: 240
+        width: 244
+        height: 156
+        selected: false
+        sourcePosition: right
+        targetPosition: left
+      - id: '1810000000002'
+        type: custom
+        data:
+          type: end
+          title: '结束：输出正文与运行元数据'
+          desc: 'finish_reason 必须由 LLM 节点提供；契约和 profile 是平台部署声明。'
+          selected: false
+          outputs:
+            - variable: text
+              value_type: string
+              value_selector:
+                - '1810000000001'
+                - text
+            - variable: finish_reason
+              value_type: string
+              value_selector:
+                - '1810000000001'
+                - finish_reason
+            - variable: usage
+              value_type: object
+              value_selector:
+                - '1810000000001'
+                - usage
+            - variable: contract_version
+              value_type: string
+              value_selector:
+                - env
+                - gateway_contract_version
+            - variable: profile_id
+              value_type: string
+              value_selector:
+                - env
+                - gateway_profile_id
+        position:
+          x: 688
+          y: 240
+        positionAbsolute:
+          x: 688
+          y: 240
+        width: 244
+        height: 208
+        selected: false
+        sourcePosition: right
+        targetPosition: left
+    viewport:
+      x: 0
+      y: 0
+      zoom: 0.8
+  rag_pipeline_variables: []
