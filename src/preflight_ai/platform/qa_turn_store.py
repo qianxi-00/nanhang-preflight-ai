@@ -1,5 +1,6 @@
 import json
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from hashlib import sha256
 from threading import RLock
 from time import time
@@ -7,10 +8,11 @@ from uuid import uuid4
 
 from sqlalchemy import (
     JSON, Boolean, Column, Float, ForeignKey, Index, Integer, MetaData, String, Table,
-    create_engine, extract, func, inspect, or_, select, true, update,
+    create_engine, exists, extract, func, inspect, or_, select, true, update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
 from preflight_ai.platform import qa_sync_ledger
@@ -70,9 +72,27 @@ def _publish_faq(conn, previous_etag):
         insert = pg_insert if conn.dialect.name == 'postgresql' else sqlite_insert
         conn.execute(insert(faq_snapshots).values(etag=etag, items=items).on_conflict_do_nothing())
         conn.execute(update(faq_head).where(faq_head.c.id == _PUSH_HEAD).values(etag=etag, revision=faq_head.c.revision + 1))
+        _collect_snapshots(conn, etag, previous_etag)
 
 
-def _apply_faq(conn, item, previous_item):
+def _collect_snapshots(conn, *keep):
+    """Delete pushed snapshots that no head or turn references. Legacy provider snapshots stay for the 003 audit.
+
+    The replaced snapshot stays as well: a turn being submitted right now may have read it as the head.
+    """
+    unused = faq_snapshots.delete().where(
+        faq_snapshots.c.etag.startswith('push:'), faq_snapshots.c.etag.not_in([etag for etag in keep if etag is not None]),
+        ~exists().where(faq_head.c.etag == faq_snapshots.c.etag),
+        ~exists().where(turns.c.faq_etag == faq_snapshots.c.etag),
+    )
+    try:
+        with conn.begin_nested():
+            conn.execute(unused)
+    except IntegrityError:
+        pass  # A concurrent turn pinned one of them. A later publish collects the rest.
+
+
+def _apply_faq(conn, item, previous_item, *, publish=True):
     # Different resource IDs can both change the single published snapshot.
     # Lock its head before reading or modifying the enabled inventory.
     etag = _lock_push_head(conn)
@@ -90,13 +110,16 @@ def _apply_faq(conn, item, previous_item):
     else:
         enabled = operation == 'enable'
         conn.execute(faq_current.update().where(faq_current.c.faq_id == faq_id).values(enabled=enabled))
-    if etag is not None:
+    if publish and etag is not None:
         _publish_faq(conn, etag)
 
 
-def sync_faq_item(conn, item):
-    """Apply a validated push in the caller's transaction, including its receipt."""
-    return qa_sync_ledger.apply_item(conn, item, 'faq', _apply_faq)
+def sync_faq_item(conn, item, *, publish=True):
+    """Apply a validated push in the caller's transaction, including its receipt.
+
+    With publish=False the caller publishes once after its batch, see TurnStore.publish_faq.
+    """
+    return qa_sync_ledger.apply_item(conn, item, 'faq', partial(_apply_faq, publish=publish))
 
 
 def complete_faq_sync(conn):
@@ -127,6 +150,7 @@ class TurnStore:
         self.engine = create_engine(database_url, pool_pre_ping=True, hide_parameters=True)
         self.postgres = self.engine.dialect.name == 'postgresql'
         self._memory_lock = nullcontext()
+        self._faq_cache = None
         if self.engine.dialect.name == 'sqlite' and self.engine.url.database in (None, '', ':memory:'):
             self.engine.dispose()
             self.engine = create_engine(database_url, poolclass=StaticPool, hide_parameters=True,
@@ -152,9 +176,17 @@ class TurnStore:
                 conn.exec_driver_sql('BEGIN IMMEDIATE')
             yield conn
 
-    def sync_item(self, item):
+    def sync_item(self, item, *, publish=True):
         with self._transaction() as conn:
-            return sync_faq_item(conn, item)
+            return sync_faq_item(conn, item, publish=publish)
+
+    def publish_faq(self):
+        """Publish the pushed inventory after a deferred batch. Nothing is published before the first confirmation."""
+        with self._transaction() as conn:
+            etag = conn.execute(select(faq_head.c.etag).where(faq_head.c.id == _PUSH_HEAD)
+                                .with_for_update()).scalar_one_or_none()
+            if etag is not None:
+                _publish_faq(conn, etag)
 
     def begin_faq_sync(self):
         with self._transaction() as conn:
@@ -184,10 +216,16 @@ class TurnStore:
         return True
 
     def current_faq(self):
+        """Items of the published snapshot. Content never changes under an ETag, so parsed items are reused."""
         with self._memory_lock, self.engine.connect() as conn:
-            return conn.scalar(select(faq_snapshots.c['items']).where(
-                faq_snapshots.c.etag == _active_head(faq_head.c.etag).scalar_subquery(),
-            ))
+            etag = conn.scalar(_active_head(faq_head.c.etag))
+            cached = self._faq_cache
+            if cached is not None and cached[0] == etag:
+                return cached[1]
+            items = conn.scalar(select(faq_snapshots.c['items']).where(faq_snapshots.c.etag == etag))
+        if items is not None:
+            self._faq_cache = (etag, items)
+        return items
 
     def _now(self, conn):
         if self.postgres:

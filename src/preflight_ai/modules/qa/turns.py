@@ -286,8 +286,12 @@ class Turns:
         self.lease_seconds = lease_seconds
         self.turn_timeout_seconds = turn_timeout_seconds
 
-    def sync_item(self, item):
-        return self.store.sync_item(item)
+    def sync_item(self, item, *, publish=True):
+        return self.store.sync_item(item, publish=publish)
+
+    def publish_faq(self):
+        """Publish the inventory once after a batch applied with publish=False."""
+        self.store.publish_faq()
 
     def refresh_faq(self, provider):
         try:

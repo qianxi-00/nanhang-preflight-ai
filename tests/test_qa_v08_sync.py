@@ -2,10 +2,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from preflight_ai.app.qa_worker import api_services
 from preflight_ai.app.v07_api import create_app
 from preflight_ai.platform.config import Settings
+from preflight_ai.platform.qa_turn_store import faq_snapshots
 
 
 @pytest.fixture
@@ -99,3 +101,51 @@ def test_sync_accepts_recommended_chinese_batch_and_rejects_oversize_before_writ
     over = api.post(path, content=boundary + b' ')
     assert over.status_code == 422 and over.json()['code'] == 'INVALID_REQUEST'
     assert '1048576' in over.json()['message']
+
+
+def test_faq_batch_publishes_once_and_keeps_only_referenced_snapshots(tmp_path):
+    settings = Settings(_env_file=None, database_url=f'sqlite:///{tmp_path / "faq.db"}', qa_enabled=True,
+                        qa_service_token='sync-api', qa_provider_token='sync-provider', qa_file_origin='https://file.example')
+    turns, knowledge = api_services(settings)
+    turns.store.initialize()
+    knowledge.store.initialize()
+    turns.store.complete_faq_sync()
+    empty = turns.store.faq_head()[0]
+
+    def stored():
+        with turns.store.engine.connect() as conn:
+            return set(conn.scalars(select(faq_snapshots.c.etag)))
+
+    def change(i, operation, version, **fields):
+        return dict(faq_id=f'faq-{i}', operation=operation, version=version, **fields)
+
+    try:
+        with TestClient(create_app(settings, qa=(turns, knowledge)), headers={'Authorization': 'Bearer sync-api'}) as api:
+            def push(*items):
+                response = api.post('/api/v1/qa/sync/faqs', json={'items': list(items)})
+                assert [r['result'] for r in response.json()['items']] == ['ok'] * len(items)
+                return turns.store.faq_head()[0]
+
+            first = push(*[change(i, 'create', 'v1', question=f'合成问题{i}？', answer='合成答案。') for i in range(3)],
+                         *[change(i, 'enable', 'v2') for i in range(3)])
+            # One publish for the whole batch: the snapshot it replaced is still the previous one.
+            assert stored() == {empty, first}
+            items = turns.store.current_faq()
+            assert [item['faq_id'] for item in items] == ['faq-0', 'faq-1', 'faq-2']
+            assert turns.store.current_faq() is items
+            assert len(api.post('/api/v1/qa/suggestions', json={'query': '合成问题'}).json()['items']) == 3
+
+            turns.submit({'session_id': 'c2dabdf0-42fb-4e77-8edf-31100da5d800', 'request_id': 'pins-first',
+                          'question': '合成问题？'})
+            second = push(change(0, 'disable', 'v3'))
+            assert stored() == {first, second}
+            assert [item['faq_id'] for item in turns.store.current_faq()] == ['faq-1', 'faq-2']
+            third = push(change(1, 'disable', 'v3'))
+            assert stored() == {first, second, third}
+            # The emptied inventory has the original content again. The turn still pins the first snapshot.
+            assert push(change(2, 'disable', 'v3')) == empty
+            assert stored() == {first, third, empty}
+            assert turns.store.current_faq() == []
+    finally:
+        turns.store.close()
+        knowledge.store.close()

@@ -1,7 +1,9 @@
 import asyncio
+from functools import partial
 import json
 from secrets import compare_digest
 from time import monotonic
+from types import SimpleNamespace
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -138,7 +140,12 @@ def create_qa_app(settings, turns, knowledge):
 
     @app.post('/sync/faqs')
     def sync_faqs(body=Depends(json_body)):
-        return {'items': [receive_item('faq', item, turns, None) for item in batch(body)]}
+        items = batch(body)
+        # Each enabled change would otherwise store a full copy of the inventory. Publish once per batch.
+        deferred = SimpleNamespace(sync_item=partial(turns.sync_item, publish=False))
+        receipts = [receive_item('faq', item, deferred, None) for item in items]
+        turns.publish_faq()
+        return {'items': receipts}
 
     @app.post('/sync/documents')
     def sync_documents(body=Depends(json_body)):
