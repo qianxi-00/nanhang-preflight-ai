@@ -3,7 +3,9 @@ import json
 import logging
 import signal
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from threading import Event
+from time import monotonic
 
 import httpx
 from langchain_openai import OpenAIEmbeddings
@@ -22,6 +24,7 @@ from preflight_ai.platform.sop_v07_model import ExecutionError, StructuredModel,
 
 
 log = logging.getLogger(__name__)
+_SCHEMA_RECHECK_SECONDS = 10
 
 
 def _stores(settings):
@@ -29,11 +32,25 @@ def _stores(settings):
     return TurnStore(url), IndexStore(url)
 
 
+def _recent_check(check, seconds):
+    """Rerun a passed check only after `seconds`. A failure is never reused."""
+    passed = [None]
+
+    def recheck():
+        if passed[0] is None or monotonic() - passed[0] >= seconds:
+            check()
+            passed[0] = monotonic()
+
+    return recheck
+
+
 def api_services(settings):
     turn_store, index_store = _stores(settings)
     knowledge = Knowledge(index_store, provider=None, parser=None)
+    # Suggestions run on every debounced keystroke, and the full catalog check costs a dozen queries.
+    schema = partial(check_runtime_schema, turn_store.engine, require_initialized=True)
     turns = Turns(turn_store, knowledge=knowledge, model=None,
-                  check_new_work=lambda: check_runtime_schema(turn_store.engine, require_initialized=True),
+                  check_new_work=_recent_check(schema, _SCHEMA_RECHECK_SECONDS),
                   lease_seconds=settings.qa_lease_seconds, turn_timeout_seconds=settings.qa_turn_timeout_seconds)
     return turns, knowledge
 

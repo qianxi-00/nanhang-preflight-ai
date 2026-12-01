@@ -5,6 +5,7 @@ from contextlib import closing
 import pytest
 from fastapi.testclient import TestClient
 
+from preflight_ai.app import qa_worker
 from preflight_ai.app.qa_api import create_qa_app
 from preflight_ai.app.qa_worker import api_services
 from preflight_ai.platform.config import Settings
@@ -77,3 +78,25 @@ def test_incomplete_schema_rejects_new_work_and_history_still_replays(tmp_path, 
     finally:
         knowledge.store.close()
         turns.store.close()
+
+
+def test_readiness_check_reuses_a_pass_briefly_and_never_a_failure(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(qa_worker, 'monotonic', lambda: now[0])
+    calls = []
+
+    def check():
+        calls.append(now[0])
+        if len(calls) == 2:
+            raise ValueError('QA migration 003 required')
+
+    recheck = qa_worker._recent_check(check, 10)
+    recheck()
+    now[0] += 9
+    recheck()
+    assert calls == [100.0]
+    now[0] += 1
+    with pytest.raises(ValueError):
+        recheck()
+    recheck()
+    assert calls == [100.0, 110.0, 110.0]
