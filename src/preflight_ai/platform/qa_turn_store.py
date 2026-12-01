@@ -288,8 +288,9 @@ class TurnStore:
             if row['deadline'] <= self._now(conn):
                 self._complete(conn, row, [timeout_frame(row['request_id'])])
                 return {}
-            claim = dict(row, lease=uuid4().hex)
-            lease_until = min(self._now(conn) + lease_seconds, row['deadline'])
+            now = self._now(conn)
+            claim = dict(row, lease=uuid4().hex, remaining=row['deadline'] - now)
+            lease_until = min(now + lease_seconds, row['deadline'])
             conn.execute(update(turns).where(self._key(row['session_id'], row['request_id'])).values(
                 lease=claim['lease'], lease_until=lease_until,
             ))

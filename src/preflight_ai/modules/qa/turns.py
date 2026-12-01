@@ -1,7 +1,9 @@
 import re
 from contextlib import contextmanager
+from contextvars import ContextVar
 from math import isfinite
 from threading import Event, Thread
+from time import monotonic
 from unicodedata import normalize
 
 from pydantic import BaseModel, ConfigDict
@@ -51,6 +53,24 @@ _POINT_ENDINGS = '。．.；;，,、？?！!：:…'
 _HISTORY_TURNS = 4
 _HISTORY_CHARS = 6000
 _FAQ_CANDIDATES = 8
+
+
+_deadline = ContextVar('qa_turn_deadline', default=None)
+
+
+@contextmanager
+def _turn_deadline(seconds):
+    token = _deadline.set(None if seconds is None else monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _deadline.reset(token)
+
+
+def remaining_seconds():
+    """Seconds left until the deadline of the turn running in this thread, or None outside a turn."""
+    deadline = _deadline.get()
+    return None if deadline is None else max(0.0, deadline - monotonic())
 
 
 class TurnError(Exception):
@@ -369,7 +389,7 @@ class Turns:
             return False
         if claim:
             try:
-                with self._heartbeat(claim):
+                with _turn_deadline(claim.get('remaining')), self._heartbeat(claim):
                     try:
                         frames = self._process(claim)
                     except _TurnFailure as failure:

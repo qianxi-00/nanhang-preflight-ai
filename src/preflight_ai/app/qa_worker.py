@@ -12,7 +12,7 @@ from langchain_openai import OpenAIEmbeddings
 from langsmith import tracing_context
 
 from preflight_ai.modules.qa.knowledge import Knowledge
-from preflight_ai.modules.qa.turns import PROMPTS, Turns
+from preflight_ai.modules.qa.turns import PROMPTS, Turns, remaining_seconds
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.qa_docreader import DocReader
 from preflight_ai.platform.qa_index_store import IndexStore
@@ -60,8 +60,11 @@ def _model_adapter(model, settings):
         prompt = PROMPTS[operation]
         if fit_input(prompt, payload, schema) > settings.v07_model_context_tokens:
             raise ExecutionError('INPUT_BUDGET_EXCEEDED')
+        # A reply after the turn deadline is discarded, so stop waiting there and free the turn loop.
+        left = remaining_seconds()
+        timeout = settings.model_timeout_seconds if left is None else max(1.0, min(settings.model_timeout_seconds, left))
         return model('qa:' + operation, prompt, payload, schema,
-                     timeout=settings.model_timeout_seconds, output_tokens=settings.v07_model_output_tokens)
+                     timeout=timeout, output_tokens=settings.v07_model_output_tokens)
 
     return invoke
 
@@ -120,8 +123,9 @@ def _loop(stop, interval, step, name):
         stop.wait(interval)
 
 
-def serve(stop, *, turns, knowledge, poll_seconds):
-    jobs = [(turns.once, 'turn'), (knowledge.once, 'index'), (knowledge.notify_once, 'callback')]
+def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1):
+    # A turn mostly waits on the model. The loops share the queue through SKIP LOCKED claims and leases.
+    jobs = [(turns.once, 'turn')] * turn_threads + [(knowledge.once, 'index'), (knowledge.notify_once, 'callback')]
     with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix='qa') as pool:
         futures = [pool.submit(_loop, stop, poll_seconds, step, name) for step, name in jobs]
         for future in futures:
@@ -175,7 +179,8 @@ def main():
             stop = Event()
             for signum in (signal.SIGINT, signal.SIGTERM):
                 signal.signal(signum, lambda *_: stop.set())
-            serve(stop, turns=turns, knowledge=knowledge, poll_seconds=settings.qa_poll_seconds)
+            serve(stop, turns=turns, knowledge=knowledge, poll_seconds=settings.qa_poll_seconds,
+                  turn_threads=settings.qa_turn_concurrency)
         finally:
             reader.close()
             model.close()
