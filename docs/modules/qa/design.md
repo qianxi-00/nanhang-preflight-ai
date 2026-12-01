@@ -1,6 +1,6 @@
 # AI 智能问答架构与实现
 
-本文对应 `agent/qa-next` 的 QA 0.8.0 源码，核对基线 `5e0ba7a`。接口字段、状态码及样例见[问答接口](api.md)与 [OpenAPI](openapi.json)，启动配置和版本切换见[运行说明](runbook.md)与[迁移 003](migration-003.md)。
+本文对应 `agent/qa-next` 的 QA 0.8.0 源码，核对基线 `5e0ba7a`。可选向量降级与重排部分按[接入记录](../../ai-work/tasks/qa-embedding-rerank.md)核对源码。接口字段、状态码及样例见[问答接口](api.md)与 [OpenAPI](openapi.json)，启动配置和版本切换见[运行说明](runbook.md)与[迁移 003](migration-003.md)。
 
 ## 1. 组件与职责
 
@@ -26,12 +26,13 @@ flowchart LR
     K -->|"gRPC Read · PDF 或 Word"| D["WeKnora DocReader v0.9.1"]
     Q -->|"FAQ 判同义、改写、生成"| M["获准的结构化模型服务"]
     Q -->|"可选 · 查询向量"| E["Embedding 服务"]
+    Q -->|"可选 · 候选重排"| RR["Reranker 服务"]
     K -->|"可选 · 切片向量"| E
 ```
 
-- `QA_ENABLED` 控制在统一 FastAPI 入口挂载 `/api/v1/qa`。API 负责鉴权、请求校验、同步受理及从库读取 SSE。生产启动使用独立 Worker 执行模型、下载、解析与回调。它以三个线程分别运行问答、索引、通知循环。QA 与 SOP／纪要可共用 PostgreSQL，QA 使用自己的表、任务和凭证，也可用 `QA_DATABASE_URL` 单独指定库。SQLite 用于本机样例和测试。[API 装配](../../../src/preflight_ai/app/v07_api.py#L159) · [QA HTTP](../../../src/preflight_ai/app/qa_api.py) · [Worker 装配](../../../src/preflight_ai/app/qa_worker.py#L24)
-- `QA_SERVICE_TOKEN` 用于业务请求算法。回调使用 `QA_PROVIDER_TOKEN`，原件按需使用 `QA_FILE_TOKEN`。业务内网支持 HTTP，也可配置 HTTPS。下载要求协议、主机、端口与 `QA_FILE_ORIGIN` 一致，回调固定发往 `QA_PROVIDER_BASE_URL`，两者均禁止跟随跳转。内网 HTTP 传输中的 Bearer 依赖联调网络的访问隔离。Embedding 地址仍要求 HTTPS。[业务客户端](../../../src/preflight_ai/platform/qa_provider.py) · [集中配置](../../../src/preflight_ai/platform/config.py#L45)
-- 结构化模型复用 `StructuredModel`，对 `faq_match`、`rewrite`、`answer` 分别提供提示词和 Pydantic 结果结构，调用前检查输入预算。可选向量支路通过 `OpenAIEmbeddings` 接入，索引版本按端点和模型标识及维度筛选兼容向量。[模型适配](../../../src/preflight_ai/app/qa_worker.py#L38) · [提示词和结构](../../../src/preflight_ai/modules/qa/turns.py#L14)
+- `QA_ENABLED` 控制在统一 FastAPI 入口挂载 `/api/v1/qa`。API 负责鉴权、请求校验、同步受理及从库读取 SSE。生产启动使用独立 Worker 执行模型、下载、解析与回调。它以三个线程分别运行问答、索引、通知循环。QA 与 SOP／纪要可共用 PostgreSQL，QA 使用自己的表、任务和凭证，也可用 `QA_DATABASE_URL` 单独指定库。SQLite 用于本机样例和测试。[API 装配](../../../src/preflight_ai/app/v07_api.py#L159) · [QA HTTP](../../../src/preflight_ai/app/qa_api.py) · [Worker 装配](../../../src/preflight_ai/app/qa_worker.py#L27)
+- `QA_SERVICE_TOKEN` 用于业务请求算法。回调使用 `QA_PROVIDER_TOKEN`，原件按需使用 `QA_FILE_TOKEN`。业务内网支持 HTTP，也可配置 HTTPS。下载要求协议、主机、端口与 `QA_FILE_ORIGIN` 一致，回调固定发往 `QA_PROVIDER_BASE_URL`，两者均禁止跟随跳转。内网 HTTP 传输中的 Bearer 依赖联调网络的访问隔离。Embedding 与 Reranker 地址同样可用 HTTP 或 HTTPS，客户端直连、不读代理变量。[业务客户端](../../../src/preflight_ai/platform/qa_provider.py) · [集中配置](../../../src/preflight_ai/platform/config.py#L45)
+- 结构化模型复用 `StructuredModel`，对 `faq_match`、`rewrite`、`answer` 分别提供提示词和 Pydantic 结果结构，调用前检查输入预算。可选向量支路通过 `OpenAIEmbeddings` 接入，可指定输出维度。索引版本按端点、模型标识及维度筛选兼容向量。可选重排通过 `/rerank` 适配器接入。两者均可降级，生产环境不保证提供。[模型适配](../../../src/preflight_ai/app/qa_worker.py#L41) · [重排适配](../../../src/preflight_ai/platform/qa_rerank.py) · [提示词和结构](../../../src/preflight_ai/modules/qa/turns.py#L14)
 
 ## 2. 知识同步与版本管理
 
@@ -99,7 +100,7 @@ flowchart TD
 
 - 同 URL 的 `update` 对比**最新受理内容**，允许修改展示名和分类，文件名必须保留原格式后缀。`v1` 创建、`v2` 启用、`v3` 改类时，`v3` 仍引用内容 `v1`，切片、作业及回调继续使用 `v1`。
 - 已启用文档换件时，旧成功版可以继续服务，新版完成后原子切换，失败则保留旧成功版。先停用可立即撤出旧版。停用期间正在处理的最新内容仍能完成入库和回调，再启用时只发布已成功的最新内容。换件中重复启用可保留已经可见的旧成功版。删除清除指针，作废最新未完成任务并阻止该业务 ID 重建。
-- 已受理问答保持原检索范围及标题，旧索引和出处得以保留。业务侧按来源的 `document_id`、内容 `version` 和权限打开正确的原件。上述状态图展示主要分支，启停和解析状态在库中分别保存。[文档状态与指针](../../../src/preflight_ai/platform/qa_index_store.py#L138) · [原子完成索引](../../../src/preflight_ai/platform/qa_index_store.py#L256)
+- 已受理问答保持原检索范围及标题，旧索引和出处得以保留。业务侧按来源的 `document_id`、内容 `version` 和权限打开正确的原件。上述状态图展示主要分支，启停和解析状态在库中分别保存。[文档状态与指针](../../../src/preflight_ai/platform/qa_index_store.py#L139) · [原子完成索引](../../../src/preflight_ai/platform/qa_index_store.py#L257)
 
 ## 3. 文件入库、解析与通知
 
@@ -135,10 +136,10 @@ sequenceDiagram
     Note over P,N: processing 与 completed / failed 分开入列，业务按内容版本处理重复或晚到通知
 ```
 
-- **下载和格式。** 直连固定源，要求 `200`、非空和大小上限。PDF 查文件签名及尾部标记，DOCX 查 Word 包结构，DOC 查复合文件头及 Word 流，TXT／Markdown 校验 UTF-8 文本。新推送不传摘要，迁移保留的旧内容按已登记摘要核对。下载、解析和向量请求在事务外运行。[下载实现](../../../src/preflight_ai/platform/qa_provider.py#L118) · [格式与入库校验](../../../src/preflight_ai/modules/qa/knowledge.py#L56)
+- **下载和格式。** 直连固定源，要求 `200`、非空和大小上限。PDF 查文件签名及尾部标记，DOCX 查 Word 包结构，DOC 查复合文件头及 Word 流，TXT／Markdown 校验 UTF-8 文本。新推送不传摘要，迁移保留的旧内容按已登记摘要核对。下载、解析和向量请求在事务外运行。[下载实现](../../../src/preflight_ai/platform/qa_provider.py#L108) · [格式与入库校验](../../../src/preflight_ai/modules/qa/knowledge.py#L59)
 - **实际分块。** TXT／Markdown 由 Python 按原件行号处理，Markdown 识别标题。PDF 经 WeKnora DocReader gRPC `Read` 返回正文和 `source_blocks`，每个块校验无重叠的字符范围和正整数物理页，再在该页内切分。Word 取解析正文切片，以格式及摘录定位。通用切片上限 1,200 字符，长段优先在后半窗的换行断开。PDF 缺可用页定位时解析失败。跨页表格结构重建仍属专项评测。[解析适配与切块](../../../src/preflight_ai/platform/qa_docreader.py#L43)
 - **PDF 保真。** 仓库提供对应 WeKnora v0.9.1 的 OpenDataLoader 补丁，以页标记生成物理页块，并在结构化同源内容能证明时修复部分 Markdown 列表外加符号。源码通过 `source_blocks` 消费页信息，部署需使用带相应物理页能力的 DocReader。[解析补丁](../../../tools/weknora-v0.9.1-qa-pdf.patch) · [解析回归](../../../tests/test_qa_weknora_pdf.py)
-- **提交与回调。** 认领使用租约，终态事务重新检查租约、最新内容及墓碑。成功原子提交切片、索引元数据、必要的检索指针及回调；失败保留旧成功指针，登记 `FILE_FETCH_FAILED`、`PARSE_FAILED` 或 `INDEX_FAILED`。通知按 `(document_id, 内容版本, status)` 唯一记录，收到 `204` 确认，否则按指数退避重发，上限 60 秒。业务持久化后再确认，忽略过时状态对最新内容的覆盖。[入库及通知循环](../../../src/preflight_ai/modules/qa/knowledge.py#L220) · [作业与通知租约](../../../src/preflight_ai/platform/qa_index_store.py#L214)
+- **提交与回调。** 认领使用租约，终态事务重新检查租约、最新内容及墓碑。成功原子提交切片、索引元数据、必要的检索指针及回调；失败保留旧成功指针，登记 `FILE_FETCH_FAILED`、`PARSE_FAILED` 或 `INDEX_FAILED`。通知按 `(document_id, 内容版本, status)` 唯一记录，收到 `204` 确认，否则按指数退避重发，上限 60 秒。业务持久化后再确认，忽略过时状态对最新内容的覆盖。[入库及通知循环](../../../src/preflight_ai/modules/qa/knowledge.py#L245) · [作业与通知租约](../../../src/preflight_ai/platform/qa_index_store.py#L215)
 
 ## 4. 在线问答、出处与重放
 
@@ -193,10 +194,11 @@ flowchart TD
     S -->|否| F
     S -->|是| R["原问题检索，或按历史指代先改写"]
     R --> L["SQL 词项命中计分"]
-    R --> V["可选 · 兼容向量精确余弦"]
-    L --> B["RRF 按排名融合，取至多 8 块"]
+    R --> V["可选 · 兼容向量精确余弦，向量服务故障时跳过"]
+    L --> B["RRF 按排名融合"]
     V --> B
-    B --> E{"有证据？"}
+    B --> K["可选 · 重排融合前 24 块取 8，失败或未配置取融合前 8"]
+    K --> E{"有证据？"}
     E -->|"首次无证据且尚未改写"| W["改写确有变化时再搜一次"]
     W --> G{"补查取得证据？"}
     G -->|否| U["unsupported"]
@@ -217,10 +219,11 @@ flowchart TD
 | 输入联想 | `/suggestions` 对当前启用 FAQ 的标准问及关键词做子串和词项匹配，最多返回 5 项 ID、版本和问题。该接口可按需用于客户端展示。调试台也可使用已加载的标题在浏览器本地过滤 |
 | FAQ 精确与同义 | 精确匹配做 NFC、首尾空白及尾部问号处理，唯一命中直接返回原答案。没有精确命中时按中文双字词、拉丁词项和关键词召回最多 8 条，交模型判定是否完全同义。无词项重叠时可能无法进入候选。模型选中的 ID 必须属于候选，候选规范化问题须唯一 |
 | 文档词项检索 | NFKC 后生成中文词项和字母数字词项，保留条款号。每次查询最多取 48 个词项，在数据库按带边界的词项匹配次数排序，限定冻结版本及 `completed` 内容 |
-| 文档向量检索 | 可选 Embedding。切片向量归一化后存入 SQLAlchemy JSON 列。数据库流式读取同模型、同维度的兼容向量，Python 计算精确余弦并取正分候选。每路最多 8 块，以 `1/(60 + rank)` 做 RRF 融合和去重 |
+| 文档向量检索 | 可选 Embedding。切片向量归一化后存入 SQLAlchemy JSON 列。数据库流式读取同标识、同维度的兼容向量，Python 计算精确余弦并取正分候选。未配置重排时每路最多 8 块，以 `1/(60 + rank)` 做 RRF 融合和去重。入库时向量失败按纯词项完成，可用 `--backfill-embeddings` 补齐；查询时向量失败只用词项路 |
+| 可选重排 | 配置 Reranker 时每路取 24 块，融合后的前 24 块交重排服务打分，按分数取 8 块，同分保持融合顺序。服务故障或返回不完整时取每路前 8 块的融合结果，与未配置一致 |
 | 内部查询与补查 | 有历史指代时可先生成独立查询。首次无证据且尚未改写时可再搜一次。首次生成若无段落或有未覆盖项，且模型给出不同查询，剩余检索额度可用于补证，再次生成需要找到新块。每次认领执行最多发起两次文档检索。租约到期后重新认领仍沿用该轮冻结的版本范围 |
 
-结构化模型的异常按 FAQ 匹配、检索改写和答案生成分别记录为 `FAQ_MATCH_FAILED`、`RETRIEVAL_FAILED`、`GENERATION_FAILED`；轮次到期为 `TURN_TIMEOUT`。FAQ 未发布或文档分支缺少任何可检索版本时为 `KNOWLEDGE_NOT_READY`。具备文档范围并完成检索或生成后确定无依据时为 `unsupported`。[FAQ 排序和问答编排](../../../src/preflight_ai/modules/qa/turns.py#L404) · [融合与向量计算](../../../src/preflight_ai/modules/qa/knowledge.py#L277) · [SQL 检索](../../../src/preflight_ai/platform/qa_index_store.py#L292)
+结构化模型的异常按 FAQ 匹配、检索改写和答案生成分别记录为 `FAQ_MATCH_FAILED`、`RETRIEVAL_FAILED`、`GENERATION_FAILED`；文档检索的数据库故障也记为 `RETRIEVAL_FAILED`，可选向量和重排服务故障只降级、不报错。轮次到期为 `TURN_TIMEOUT`。FAQ 未发布或文档分支缺少任何可检索版本时为 `KNOWLEDGE_NOT_READY`。具备文档范围并完成检索或生成后确定无依据时为 `unsupported`。[FAQ 排序和问答编排](../../../src/preflight_ai/modules/qa/turns.py#L404) · [融合与向量计算](../../../src/preflight_ai/modules/qa/knowledge.py#L300) · [SQL 检索](../../../src/preflight_ai/platform/qa_index_store.py#L293)
 
 ### 4.2 引文校验与 SSE
 
@@ -243,7 +246,7 @@ erDiagram
     qa_turns }o..o{ qa_index_versions : "inputs JSON 冻结引用范围"
 ```
 
-虚线表示逻辑关系，实线表示对应的 FK 关系。文档表保存 `latest_version`、`active_version` 与启停、删除状态。版本表保存原件、元数据、格式、解析状态、作业租约及向量参数。切片按 `(document_id, version, position)` 定位，证据 ID 形如 `document_id/v1/1`。`qa_turns` 以 `(session_id, request_id)` 唯一，`inputs` 冻结文档范围，`events` 保存帧序列。账本受理、索引完成和轮次终态分别在短事务内落库，外部调用由 Worker 在事务外执行。PostgreSQL 任务认领采用行锁和 `SKIP LOCKED`，SQLite 测试路径使用 `BEGIN IMMEDIATE` 串行写入。[账本表](../../../src/preflight_ai/platform/qa_sync_ledger.py#L7) · [轮次表](../../../src/preflight_ai/platform/qa_turn_store.py#L107) · [索引表](../../../src/preflight_ai/platform/qa_index_store.py#L18)
+虚线表示逻辑关系，实线表示对应的 FK 关系。文档表保存 `latest_version`、`active_version` 与启停、删除状态。版本表保存原件、元数据、格式、解析状态、作业租约及向量参数。切片按 `(document_id, version, position)` 定位，证据 ID 形如 `document_id/v1/1`。`qa_turns` 以 `(session_id, request_id)` 唯一，`inputs` 冻结文档范围，`events` 保存帧序列。账本受理、索引完成和轮次终态分别在短事务内落库，外部调用由 Worker 在事务外执行。PostgreSQL 任务认领采用行锁和 `SKIP LOCKED`，SQLite 测试路径使用 `BEGIN IMMEDIATE` 串行写入。[账本表](../../../src/preflight_ai/platform/qa_sync_ledger.py#L7) · [轮次表](../../../src/preflight_ai/platform/qa_turn_store.py#L107) · [索引表](../../../src/preflight_ai/platform/qa_index_store.py#L19)
 
 新库先初始化 QA 表，再推全量并确认 FAQ 发布。旧库按 003 盘点、预演、执行及对账，保留历史帧、合法原件索引、在途任务和回调状态。迁移已受理操作可凭回执重发，历史版本水位用于阻止重用旧编号。新业务推送、联想、新问答及 Worker 启动有数据库结构门禁，已保存轮次可走原样重放路径。[结构门禁与迁移](../../../src/preflight_ai/platform/qa_migration.py) · [迁移步骤](migration-003.md)
 
@@ -257,6 +260,6 @@ erDiagram
 
 调试台和真实业务服务的路由与数据边界各自独立。浏览器在同一提问入口发问，按当前模式呈现帧、结果和来源。实际上传记录及解析结果在工作台文档管理中核对。[调试台服务](../../../tools/qa_workbench/server.py) · [本机问答](../../../tools/qa_workbench/library_chat.py) · [本机文件管理](../../../tools/qa_workbench/uploads.py) · [调试台验收记录](../../ai-work/tasks/qa-debug-workbench.md)
 
-本分支运行时直接复用 WeKnora v0.9.1 DocReader，应用侧由 Python 实现切片、双路召回、有限补查及引用组织。仓库现有 PostgreSQL 环境可带 `pgvector` 扩展，当前 QA 索引的物理列仍是 JSON 向量和文本词项。WeKnora 原生 Agent、向量索引（如 HNSW）、独立重排器以及跨页表格重建是独立评测候选。采用前需要用同组样本对照召回、答案引用、时延和调用成本，验证内容版本切换及原件定位。[上游版本](https://github.com/Tencent/WeKnora/releases/tag/v0.9.1) · [上游 DocReader IDL](https://github.com/Tencent/WeKnora/blob/v0.9.1/docreader/proto/docreader.proto) · [早期设计与选型](../../ai-work/tasks/qa-agentic-rag.md)
+本分支运行时直接复用 WeKnora v0.9.1 DocReader，应用侧由 Python 实现切片、双路召回、可选重排、有限补查及引用组织。仓库现有 PostgreSQL 环境可带 `pgvector` 扩展，当前 QA 索引的物理列仍是 JSON 向量和文本词项。可选 Embedding 与 Reranker 只在获准的 dev 和测试环境使用。WeKnora 原生 Agent、向量索引（如 HNSW）、PageIndex 类目录检索以及跨页表格重建是独立评测候选。采用前需要用同组样本对照召回、答案引用、时延和调用成本，验证内容版本切换及原件定位。[上游版本](https://github.com/Tencent/WeKnora/releases/tag/v0.9.1) · [上游 DocReader IDL](https://github.com/Tencent/WeKnora/blob/v0.9.1/docreader/proto/docreader.proto) · [早期设计与选型](../../ai-work/tasks/qa-agentic-rag.md)
 
 已有自动回归覆盖同步回执、启停和索引切换、引文、SSE 重放、迁移及与 SOP／纪要同入口。真实 PDF 解析的本机验收使用隔离 PostgreSQL 和 WeKnora，业务与模型使用替身。业务验收需另行核对实际原件下载、状态落库、版本预览授权及真实模型效果。18117 的 0.7.3 是历史联调记录，当前部署状态以环境核验为准。[合成与真实解析器测试](../../../tests/test_qa_integration.py) · [运行回归记录](../../ai-work/tasks/qa-v08-runtime.md) · [本地 dev 集成交接](../../ai-work/handoffs/qa-local-dev.md)

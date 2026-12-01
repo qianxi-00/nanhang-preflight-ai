@@ -1,9 +1,11 @@
 import argparse
+import json
 import logging
 import signal
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
+import httpx
 from langchain_openai import OpenAIEmbeddings
 from langsmith import tracing_context
 
@@ -13,7 +15,8 @@ from preflight_ai.platform.config import Settings
 from preflight_ai.platform.qa_docreader import DocReader
 from preflight_ai.platform.qa_index_store import IndexStore
 from preflight_ai.platform.qa_migration import check_runtime_schema
-from preflight_ai.platform.qa_provider import QaProvider, http_origin, https_url
+from preflight_ai.platform.qa_provider import QaProvider, http_origin, http_url
+from preflight_ai.platform.qa_rerank import Reranker
 from preflight_ai.platform.qa_turn_store import TurnStore
 from preflight_ai.platform.sop_v07_model import ExecutionError, StructuredModel, fit_input
 
@@ -46,24 +49,47 @@ def _model_adapter(model, settings):
     return invoke
 
 
-def _embeddings(settings):
-    if not settings.qa_embedding_name:
-        if settings.qa_embedding_base_url or settings.qa_embedding_api_key.get_secret_value():
-            raise ValueError('QA_EMBEDDING_NAME is required when configuring embeddings.')
-        return None, 'lexical'
-    url = https_url(settings.qa_embedding_base_url)
-    key = settings.qa_embedding_api_key.get_secret_value()
+def _service_key(label, url, name, key):
+    """None when an optional model service is off, otherwise its API key. The three settings go together."""
+    key = key.get_secret_value()
+    if not name:
+        if url or key:
+            raise ValueError(f'QA_{label}_NAME is required when configuring QA_{label}_*.')
+        return None
     if not key:
-        raise ValueError('QA_EMBEDDING_API_KEY is required when configuring embeddings.')
+        raise ValueError(f'QA_{label}_API_KEY is required when configuring QA_{label}_*.')
+    return key
+
+
+def _embeddings(settings):
+    key = _service_key('EMBEDDING', settings.qa_embedding_base_url, settings.qa_embedding_name,
+                       settings.qa_embedding_api_key)
+    if key is None:
+        return None, 'lexical'
+    url = http_url(settings.qa_embedding_base_url)
+    dimensions = settings.qa_embedding_dimensions
+    # Connect directly: proxy variables in the environment are ignored and redirects are not followed.
     client = OpenAIEmbeddings(model=settings.qa_embedding_name, base_url=str(url), api_key=key,
-                              max_retries=0, request_timeout=settings.model_timeout_seconds,
+                              dimensions=dimensions, http_client=httpx.Client(trust_env=False),
+                              max_retries=0, request_timeout=settings.qa_embedding_timeout_seconds,
                               check_embedding_ctx_length=False)
 
     def embed(texts):
         with tracing_context(enabled=False):
-            return client.embed_documents(texts)
+            vectors = client.embed_documents(texts)
+        if dimensions is not None and any(len(vector) != dimensions for vector in vectors):
+            raise ValueError('embedding size differs from QA_EMBEDDING_DIMENSIONS')
+        return vectors
 
-    return embed, str(url) + '|' + settings.qa_embedding_name
+    # Stored vectors are compatible only with the same endpoint, model and requested size.
+    return embed, '|'.join([str(url), settings.qa_embedding_name, *([str(dimensions)] if dimensions else [])])
+
+
+def _reranker(settings):
+    key = _service_key('RERANK', settings.qa_rerank_base_url, settings.qa_rerank_name, settings.qa_rerank_api_key)
+    if key is None:
+        return None
+    return Reranker(settings.qa_rerank_base_url, settings.qa_rerank_name, key, timeout=settings.qa_rerank_timeout_seconds)
 
 
 def _loop(stop, interval, step, name):
@@ -87,7 +113,10 @@ def serve(stop, *, turns, knowledge, poll_seconds):
 
 def main():
     parser = argparse.ArgumentParser(description='运行问答、文档入库和回调处理。')
-    parser.add_argument('--init-db', action='store_true')
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument('--init-db', action='store_true')
+    actions.add_argument('--backfill-embeddings', action='store_true',
+                         help='为可检索但缺少当前向量的已完成版本补算向量后退出，不改切片、解析状态和回调。')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
     for name in ('httpx', 'openai'):
@@ -100,19 +129,29 @@ def main():
             turn_store.initialize()
             index_store.initialize()
             return
+        embed, embedding_id = _embeddings(settings)
+        if args.backfill_embeddings:
+            if embed is None:
+                parser.error('QA_EMBEDDING_* must be configured to backfill embeddings.')
+            knowledge = Knowledge(index_store, provider=None, parser=None, embed=embed, embedding_id=embedding_id)
+            result = knowledge.backfill_embeddings()
+            print(json.dumps(result, ensure_ascii=False))
+            if result['failed']:
+                raise SystemExit(1)
+            return
         if not settings.qa_docreader_address or not settings.qa_docreader_engine:
             parser.error('QA_DOCREADER_ADDRESS and QA_DOCREADER_ENGINE are required.')
         if not settings.model_base_url or not settings.model_name or not settings.qa_provider_token.get_secret_value():
             parser.error('The model and the QA provider credential must be configured.')
         http_origin(settings.qa_provider_base_url)
         http_origin(settings.qa_file_origin)
-        embed, embedding_id = _embeddings(settings)
+        reranker = _reranker(settings)
         provider = QaProvider(settings)
         model = StructuredModel(settings)
         reader = DocReader(settings.qa_docreader_address, engine=settings.qa_docreader_engine,
                            timeout=settings.qa_docreader_timeout_seconds)
         try:
-            knowledge = Knowledge(index_store, provider=provider, parser=reader, embed=embed,
+            knowledge = Knowledge(index_store, provider=provider, parser=reader, embed=embed, rerank=reranker,
                                   lease_seconds=settings.qa_lease_seconds, embedding_id=embedding_id)
             turns = Turns(turn_store, knowledge=knowledge, model=_model_adapter(model, settings),
                           lease_seconds=settings.qa_lease_seconds, turn_timeout_seconds=settings.qa_turn_timeout_seconds)
@@ -124,6 +163,8 @@ def main():
             reader.close()
             model.close()
             provider.close()
+            if reranker is not None:
+                reranker.close()
     finally:
         index_store.close()
         turn_store.close()

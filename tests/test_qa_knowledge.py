@@ -6,12 +6,12 @@ from threading import Barrier
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from preflight_ai.modules.qa.knowledge import Knowledge, KnowledgeError
-from preflight_ai.platform.qa_index_store import IndexStore
+from preflight_ai.platform.qa_index_store import IndexStore, documents, versions
 
 
 class Provider:
@@ -271,9 +271,9 @@ def test_query_can_find_verifiable_pdf_clause_and_page(index):
     qa.store.close()
 
 
-def test_bad_locator_and_embedding_are_reported_by_stage(index):
+def test_bad_locator_fails_parsing_but_bad_embeddings_keep_the_lexical_index(index):
     provider = Provider()
-    qa = make_knowledge(index, provider, embed=lambda texts: [[float('nan')]] * len(texts))
+    qa = make_knowledge(index, provider, embed=lambda texts: [[float('nan')]] * len(texts), embedding_id='model-a')
     body = provider.publish('%PDF-1.4\nGuide\n%%EOF', name='guide.pdf')
     qa.submit('guide', 'v1', body)
     assert qa.once()
@@ -283,9 +283,97 @@ def test_bad_locator_and_embedding_are_reported_by_stage(index):
     qa.submit('guide', 'v2', body)
     assert qa.once()
     assert qa.notify_once()
-    assert provider.notifications[-1]['error']['code'] == 'INDEX_FAILED'
-    assert qa.snapshot() is None
+    assert provider.notifications[-1] == {'document_id': 'guide', 'version': 'v2', 'status': 'completed'}
+    with qa.store.engine.connect() as conn:
+        assert tuple(conn.execute(select(versions.c.embedding_id, versions.c.dimensions)
+                                  .where(versions.c.version == 2)).one()) == (None, None)
+    assert [hit['quote'] for hit in qa.search(qa.snapshot(), 'guide')] == ['Guide']
     qa.store.close()
+
+
+def test_query_embedding_failure_falls_back_to_lexical_hits(index):
+    provider = Provider()
+    qa = make_knowledge(index, provider, embed=lambda texts: [[1.0, 0.0]] * len(texts), embedding_id='model-a')
+    qa.submit('guide', 'v1', provider.publish('release checklist\noxygen mask'))
+    assert qa.once()
+    scope = qa.snapshot()
+    assert len(qa.search(scope, 'checklist')) == 2  # the vector route also returns the other chunk
+
+    def offline(texts):
+        raise RuntimeError('embedding service unavailable')
+
+    qa.embed = offline
+    assert [hit['quote'] for hit in qa.search(scope, 'checklist')] == ['release checklist']
+    qa.store.close()
+
+
+def test_reranker_orders_a_wider_pool_and_failures_keep_the_fused_ranks(index):
+    provider = Provider()
+    published = make_knowledge(index, provider)
+    published.submit('guide', 'v1', provider.publish('\n'.join(f'checklist item {i}' for i in range(30))))
+    assert published.once()
+    scope = published.snapshot()
+    baseline = published.search(scope, 'checklist')
+    assert [hit['quote'] for hit in baseline] == [f'checklist item {i}' for i in range(8)]
+    calls = []
+
+    def rerank(query, documents):
+        calls.append((query, documents))
+        return [float(i) for i in range(len(documents))]  # later candidates score higher
+
+    qa = make_knowledge(index, provider, initialize=False, rerank=rerank)
+    hits = qa.search(scope, 'checklist')
+    (query, documents), = calls
+    assert query == 'checklist' and documents == [f'checklist item {i}' for i in range(24)]
+    assert [hit['quote'] for hit in hits] == [f'checklist item {i}' for i in range(23, 15, -1)]
+    assert qa.search(scope, 'unrelated') == [] and len(calls) == 1
+    for broken in (lambda query, documents: 1 / 0, lambda query, documents: [1.0],
+                   lambda query, documents: [float('nan')] * len(documents)):
+        qa.rerank = broken
+        assert qa.search(scope, 'checklist') == baseline
+    qa.store.close()
+    published.store.close()
+
+
+def test_backfill_embeds_searchable_versions_once_without_new_work(index):
+    provider = Provider()
+    lexical = make_knowledge(index, provider)
+    for document_id, version, text in [('gone', 'v1', 'gone checklist'), ('guide', 'v1', 'old checklist'),
+                                       ('guide', 'v2', 'guide checklist\nshared line')]:
+        lexical.submit(document_id, version, provider.publish(text))
+        assert lexical.once()
+    with lexical.store.engine.begin() as conn:
+        conn.execute(update(documents).where(documents.c.document_id == 'gone')
+                     .values(deleted=True, enabled=False, active_version=None))
+    while lexical.notify_once():
+        pass
+    notices = list(provider.notifications)
+    batches = []
+
+    def embed(texts):
+        batches.append(list(texts))
+        return [[1.0, float(i)] for i in range(len(texts))]
+
+    qa = make_knowledge(index, provider, initialize=False, embed=embed, embedding_id='model-a')
+    assert [hit['quote'] for hit in qa.search(qa.snapshot(), 'shared')] == ['shared line'] and batches == []
+    assert qa.backfill_embeddings() == {'embedded': 1, 'skipped': 0, 'failed': []}
+    assert batches == [['guide checklist', 'shared line']]
+    assert qa.backfill_embeddings() == {'embedded': 0, 'skipped': 0, 'failed': []}
+    assert qa.store.set_embeddings('guide', 2, None, 'model-b', [(0, [1.0]), (1, [1.0])]) is False
+    with qa.store.engine.connect() as conn:
+        rows = conn.execute(select(versions.c.document_id, versions.c.version, versions.c.status,
+                                   versions.c.embedding_id, versions.c.dimensions)
+                            .order_by(versions.c.document_id, versions.c.version)).all()
+    assert [tuple(row) for row in rows] == [('gone', 1, 'completed', None, None), ('guide', 1, 'completed', None, None),
+                                            ('guide', 2, 'completed', 'model-a', 2)]
+    # The query vector [1, 0] now also finds the first chunk; text, locators and callbacks are unchanged.
+    assert [hit['quote'] for hit in qa.search(qa.snapshot(), 'shared')] == ['shared line', 'guide checklist']
+    assert provider.notifications == notices and not qa.once() and not qa.notify_once()
+
+    broken = make_knowledge(index, provider, initialize=False, embed=lambda texts: 1 / 0, embedding_id='model-b')
+    assert broken.backfill_embeddings() == {'embedded': 0, 'skipped': 0, 'failed': ['guide/v2']}
+    for store in (broken.store, qa.store, lexical.store):
+        store.close()
 
 
 def test_hybrid_search_merges_and_bounds_hits_without_cross_model_scoring(index):

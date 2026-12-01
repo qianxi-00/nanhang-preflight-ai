@@ -5,7 +5,8 @@ from uuid import uuid4
 
 from sqlalchemy import (
     JSON, Boolean, Column, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, MetaData,
-    String, Table, Text, case, create_engine, extract, false, func, insert, or_, select, true, tuple_, update,
+    String, Table, Text, bindparam, case, create_engine, extract, false, func, insert, or_, select, true, tuple_,
+    update,
 )
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -322,3 +323,33 @@ class IndexStore:
         )
         with self._connection_lock, self.engine.connect() as conn:
             yield conn.execution_options(yield_per=64).execute(query).mappings()
+
+    def embedding_backlog(self, embedding_id):
+        """Completed versions that new turns may search but that lack vectors from this embedding model."""
+        query = select(versions.c.document_id, versions.c.version, versions.c.embedding_id).join(documents).where(
+            versions.c.status == 'completed', ~documents.c.deleted,
+            or_(versions.c.version == documents.c.active_version, versions.c.version == documents.c.latest_version),
+            or_(versions.c.embedding_id.is_(None), versions.c.embedding_id != embedding_id),
+        ).order_by(versions.c.document_id, versions.c.version)
+        with self._connection_lock, self.engine.connect() as conn:
+            return [tuple(row) for row in conn.execute(query)]
+
+    def chunk_quotes(self, document_id, version):
+        query = select(chunks.c.position, chunks.c.quote).where(*_key(chunks, document_id, version)).order_by(
+            chunks.c.position)
+        with self._connection_lock, self.engine.connect() as conn:
+            return [tuple(row) for row in conn.execute(query)]
+
+    def set_embeddings(self, document_id, version, previous, embedding_id, vectors):
+        """Swap the vectors of an immutable completed version. Text, parse state and callbacks stay unchanged."""
+        with self._transaction() as conn:
+            row = conn.execute(select(versions.c.status, versions.c.embedding_id).where(
+                *_key(versions, document_id, version)).with_for_update()).first()
+            if row is None or row.status != 'completed' or row.embedding_id != previous:
+                return False
+            conn.execute(update(chunks).where(*_key(chunks, document_id, version), chunks.c.position == bindparam('p'))
+                         .values(embedding=bindparam('vector', type_=JSON)),
+                         [{'p': position, 'vector': vector} for position, vector in vectors])
+            conn.execute(update(versions).where(*_key(versions, document_id, version)).values(
+                embedding_id=embedding_id, dimensions=len(vectors[0][1])))
+            return True

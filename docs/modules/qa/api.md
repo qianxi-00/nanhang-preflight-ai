@@ -150,7 +150,7 @@
 |---|---|
 | `KNOWLEDGE_NOT_READY` | 标准 QA 尚未完成初始化，或文档分支所需的共享索引尚未就绪 |
 | `FAQ_MATCH_FAILED` | 标准 QA 匹配服务故障 |
-| `RETRIEVAL_FAILED` | 文档查询、向量召回或重排服务故障 |
+| `RETRIEVAL_FAILED` | 文档检索或查询改写失败。可选的向量召回和重排服务故障时自动降级，不单独报错 |
 | `GENERATION_FAILED` | 答案生成服务故障或结果格式无效 |
 | `SOURCE_VALIDATION_FAILED` | 实际引文无法定位或与来源不一致 |
 | `TURN_TIMEOUT` | 已受理轮次超过服务端时限 |

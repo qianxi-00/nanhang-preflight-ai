@@ -1,6 +1,7 @@
 from hashlib import sha256
 from heapq import nsmallest
 from io import BytesIO
+import logging
 from math import hypot, isfinite
 import re
 from unicodedata import normalize
@@ -13,6 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from preflight_ai.platform.qa_index_store import active_scope_query
 
 
+log = logging.getLogger(__name__)
 _FORMATS = {'pdf', 'txt', 'md', 'docx', 'doc'}
 _DOCUMENT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}')
 _VERSION = re.compile(r'v[1-9][0-9]{0,8}')
@@ -26,6 +28,7 @@ _ERROR_MESSAGES = {
 _MAX_CHUNKS = 4096
 _MAX_QUOTE = 4000
 _MAX_RESULTS = 8
+_RERANK_CANDIDATES = 24
 _EMBED_BATCH = 32
 
 
@@ -166,6 +169,16 @@ def _chunk_key(row):
     return row['document_id'], row['version'], row['position']
 
 
+def _fused(lists, depth):
+    """Reciprocal rank fusion of each route's first hits. Ranks need no common score scale."""
+    scores = {}
+    for results in lists:
+        for rank, row in enumerate(results[:depth], 1):
+            key = _chunk_key(row)
+            scores[key] = scores.get(key, 0) + 1 / (60 + rank)
+    return sorted(scores, key=lambda key: (-scores[key], key))[:depth]
+
+
 def _evidence(row, titles):
     document_id, version, position = _chunk_key(row)
     return {
@@ -182,7 +195,8 @@ def _evidence(row, titles):
 class Knowledge:
     snapshot_query = staticmethod(active_scope_query)
 
-    def __init__(self, store, *, provider, parser, embed=None, lease_seconds=120, embedding_id='default'):
+    def __init__(self, store, *, provider, parser, embed=None, rerank=None, lease_seconds=120,
+                 embedding_id='default'):
         if not isfinite(lease_seconds) or lease_seconds <= 0:
             raise ValueError('lease_seconds must be positive and finite')
         if embed is not None and (not isinstance(embedding_id, str) or not embedding_id.strip()):
@@ -191,8 +205,19 @@ class Knowledge:
         self.provider = provider
         self.parser = parser
         self.embed = embed
+        self.rerank = rerank
         self.embedding_id = embedding_id
         self.lease_seconds = lease_seconds
+
+    def _vectors(self, texts):
+        """Unit vectors for one version or query, all or nothing across embedding batches."""
+        vectors = []
+        for offset in range(0, len(texts), _EMBED_BATCH):
+            batch = texts[offset:offset + _EMBED_BATCH]
+            vectors += _unit_vectors(self.embed(batch), len(batch))
+            if len(vectors[-1]) != len(vectors[0]):
+                raise ValueError('embedding dimensions changed between batches')
+        return vectors
 
     def sync_item(self, item, *, validate_new=None):
         return self.store.sync_item(item, validate_new=validate_new)
@@ -242,16 +267,14 @@ class Knowledge:
         dimensions = None
         if self.embed is not None:
             try:
-                for offset in range(0, len(records), _EMBED_BATCH):
-                    batch = records[offset:offset + _EMBED_BATCH]
-                    vectors = _unit_vectors(self.embed([row['quote'] for row in batch]), len(batch))
-                    if dimensions is not None and len(vectors[0]) != dimensions:
-                        raise ValueError('embedding dimensions changed between batches')
-                    dimensions = len(vectors[0])
-                    for row, vector in zip(batch, vectors):
-                        row['embedding'] = vector
+                vectors = self._vectors([row['quote'] for row in records])
             except Exception:
-                return self._fail(claim, 'INDEX_FAILED', fmt)
+                # Vectors are optional. Publish the lexical index; --backfill-embeddings can add them later.
+                log.warning('qa_index embedding unavailable; version indexed without vectors')
+            else:
+                for row, vector in zip(records, vectors):
+                    row['embedding'] = vector
+                dimensions = len(vectors[0])
         try:
             self.store.finish(claim, records=records, dimensions=dimensions, actual_format=fmt,
                               embedding_id=self.embedding_id if dimensions is not None else None)
@@ -282,21 +305,55 @@ class Knowledge:
         # 0.7 scopes contained just the content key; their titles come from the immutable original.
         titles = {(row[0], row[1]): row[2] for row in scope if len(row) == 3}
         scope = [row[:2] for row in scope]
-        lists = [self.store.lexical(scope, words, _MAX_RESULTS)]
+        # A reranker gets a wider candidate pool. Without one, each route keeps the final result size.
+        depth = _MAX_RESULTS if self.rerank is None else _RERANK_CANDIDATES
+        lists = [self.store.lexical(scope, words, depth)]
         if self.embed is not None and self.store.has_vectors(scope, self.embedding_id):
-            vector, = _unit_vectors(self.embed([query]), 1)
-            # Exact scan over compatible vectors, streaming rows with a bounded top-k heap.
-            with self.store.vectors(scope, self.embedding_id, len(vector)) as rows:
-                scores = ((sum(a * b for a, b in zip(vector, row['embedding'])), row) for row in rows)
-                hits = nsmallest(_MAX_RESULTS, ((score, row) for score, row in scores if score > 0),
-                                 key=lambda hit: (-hit[0], _chunk_key(hit[1])))
-            lists.append([row for _, row in hits])
-        # Reciprocal rank fusion uses ranks, so lexical and cosine scores need not share a scale.
-        rows_by_key, scores = {}, {}
-        for results in lists:
-            for rank, row in enumerate(results, 1):
-                key = _chunk_key(row)
-                rows_by_key[key] = row
-                scores[key] = scores.get(key, 0) + 1 / (60 + rank)
-        ordered = sorted(scores, key=lambda key: (-scores[key], key))[:_MAX_RESULTS]
-        return [_evidence(rows_by_key[key], titles) for key in ordered]
+            try:
+                vector, = self._vectors([query])
+            except Exception:
+                log.warning('qa_search embedding unavailable; using lexical results')
+            else:
+                # Exact scan over compatible vectors, streaming rows with a bounded top-k heap.
+                with self.store.vectors(scope, self.embedding_id, len(vector)) as rows:
+                    scores = ((sum(a * b for a, b in zip(vector, row['embedding'])), row) for row in rows)
+                    hits = nsmallest(depth, ((score, row) for score, row in scores if score > 0),
+                                     key=lambda hit: (-hit[0], _chunk_key(hit[1])))
+                lists.append([row for _, row in hits])
+        found = {_chunk_key(row): row for results in lists for row in results}
+        # Prefixes of each route equal the unreranked lists, so a reranker failure changes nothing.
+        keys = _fused(lists, _MAX_RESULTS)
+        if self.rerank is not None:
+            pool = _fused(lists, _RERANK_CANDIDATES)
+            if len(pool) > 1:
+                try:
+                    keys = self._reranked(query, pool, found)
+                except Exception:
+                    log.warning('qa_search reranker unavailable; using fused ranks')
+        return [_evidence(found[key], titles) for key in keys]
+
+    def _reranked(self, query, pool, found):
+        scores = self.rerank(query, [found[key]['quote'] for key in pool])
+        if len(scores) != len(pool) or any(type(score) not in (int, float) or not isfinite(score)
+                                           for score in scores):
+            raise ValueError('invalid rerank scores')
+        order = sorted(range(len(pool)), key=lambda i: (-scores[i], i))
+        return [pool[i] for i in order[:_MAX_RESULTS]]
+
+    def backfill_embeddings(self):
+        """Add vectors to searchable versions indexed without the configured embedding model."""
+        if self.embed is None:
+            raise ValueError('embeddings are not configured')
+        result = {'embedded': 0, 'skipped': 0, 'failed': []}
+        for document_id, version, previous in self.store.embedding_backlog(self.embedding_id):
+            chunks = self.store.chunk_quotes(document_id, version)
+            try:
+                vectors = self._vectors([quote for _, quote in chunks])
+            except Exception:
+                result['failed'].append(f'{document_id}/v{version}')
+                continue
+            stored = bool(vectors) and self.store.set_embeddings(
+                document_id, version, previous, self.embedding_id,
+                [(position, vector) for (position, _), vector in zip(chunks, vectors)])
+            result['embedded' if stored else 'skipped'] += 1
+        return result

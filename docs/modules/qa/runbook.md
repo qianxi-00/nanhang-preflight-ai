@@ -13,7 +13,7 @@
 | `qa-api.env` | `QA_SERVICE_TOKEN` 默认用于后端调用算法问答接口。只有受控的共享凭证部署才设 `QA_SHARE_SOP_INGRESS_TOKEN=true`，此时问答 API 改为只接受 `SERVICE_TOKEN`，`QA_SERVICE_TOKEN` 不再参与入站鉴权。`QA_PROVIDER_TOKEN` 仍是出站业务接口凭证，不能当作入站 token。`QA_FILE_ORIGIN` 指定 HTTP 或 HTTPS 原件服务的源地址，仅含协议、主机和端口，如 `http://files.example.com:8080`。按需配置 `QA_TURN_TIMEOUT_SECONDS` |
 | `qa-worker.env` | `QA_PROVIDER_BASE_URL` 指向业务接收文件状态通知的 HTTP 或 HTTPS 源地址，如 `http://business.example.com:8081`。填写 `QA_PROVIDER_TOKEN`、`QA_FILE_ORIGIN` 和按需使用的 `QA_FILE_TOKEN`，其中 `QA_PROVIDER_TOKEN` 和 `QA_FILE_ORIGIN` 与 API 侧配置一致 |
 | `qa-worker.env` | `QA_DOCREADER_ADDRESS` 使用 QA Worker 能访问的私网 gRPC `host:port`，`QA_DOCREADER_ENGINE` 选择已验证的解析引擎。PDF 解析器须返回物理页码，出入站服务由部署配置限制 |
-| `qa-worker.env` | 可选的 `QA_EMBEDDING_BASE_URL`、`QA_EMBEDDING_NAME` 和 `QA_EMBEDDING_API_KEY` 应配套填写，使用获准的 Embedding 服务。替换模型后重新索引文档版本 |
+| `qa-worker.env` | 可选的 `QA_EMBEDDING_BASE_URL`、`QA_EMBEDDING_NAME`、`QA_EMBEDDING_API_KEY` 三项配套填写，`QA_EMBEDDING_DIMENSIONS` 指定输出维度。可选的 `QA_RERANK_BASE_URL`、`QA_RERANK_NAME`、`QA_RERANK_API_KEY` 同样配套填写。两类服务都使用获准的 HTTP 或 HTTPS 地址，直连、不读代理变量、不跟随跳转。`QA_EMBEDDING_TIMEOUT_SECONDS`（默认 15）和 `QA_RERANK_TIMEOUT_SECONDS`（默认 10）限制单次请求，超时按降级处理。配置和降级规则见下文「可选向量与重排」 |
 | `model.env` | QA Worker 和 SOP Worker 使用同一套模型配置约定。连接、模型和推理选项按部署准备 |
 
 问答与 SOP 入站默认使用各自 Bearer；只有明确启用共享凭证模式时，二者才共同使用 `SERVICE_TOKEN`。业务提供方的回调仍使用 `QA_PROVIDER_TOKEN`。预览引用沿用提交时保存的版本地址，应在引用保留期内可用。原件下载服务与业务回调服务分别鉴权。模型回答只接收必要的上下文、候选原文和分块 ID，引用地址与原件定位由算法组装。服务侧内网 CA 如有需要，可放入运行目录的 `qa-ca` 子目录，通过 `QA_PROVIDER_CA_FILE` 指定容器内 `/run/qa-ca` 下的文件。
@@ -45,7 +45,29 @@ uv run --locked python -m preflight_ai.app.v07_worker
 
 ## 首版范围与联调
 
-- 检索使用 PostgreSQL 保存词项、原文定位和可选向量。首版对选定版本做词项匹配和精确余弦排序，暂无 `pgvector` 索引或独立 Reranker。词项与向量候选合并去重，每次最多返回 8 个分块。问答内最多追加一次检索。
+- 检索使用 PostgreSQL 保存词项、原文定位和可选向量。首版对选定版本做词项匹配和精确余弦排序，暂无 `pgvector` 索引。词项与向量候选按排名融合去重，每次最多返回 8 个分块；配置 Reranker 时先取融合后的前 24 块重排，再取前 8 块。问答内最多追加一次检索。
+
+### 可选向量与重排
+
+dev 与测试环境可使用获准的公网服务，生产环境不保证提供，未配置时只走词项检索。测试环境的参照配置如下，凭证由环境维护者填写。代码同时接受 HTTP 与 HTTPS。公网服务建议用 HTTPS，避免 API Key 以明文经过公网，内网服务可用 HTTP。
+
+```bash
+QA_EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1
+QA_EMBEDDING_NAME=Qwen/Qwen3-Embedding-4B
+QA_EMBEDDING_DIMENSIONS=1024
+QA_EMBEDDING_API_KEY=<由环境维护者填写>
+QA_RERANK_BASE_URL=https://api.siliconflow.cn/v1
+QA_RERANK_NAME=Qwen/Qwen3-Reranker-4B
+QA_RERANK_API_KEY=<由环境维护者填写>
+```
+
+- Embedding 走 OpenAI 兼容的 `/embeddings`。设置维度时请求携带 `dimensions`，返回长度不符即视为本次调用失败。地址、模型和维度共同组成向量标识，检索只比较同一标识的向量，换任意一项都要补向量。Reranker 走 SiliconFlow／Jina 兼容的 `/rerank`，请求带 `top_n` 并关闭 `return_documents`，按 `index` 和 `relevance_score` 重排。
+- 两类服务都可降级。入库时向量失败，该版本仍按词项完成、回调 `completed`。查询时向量失败跳过向量路，重排失败沿用融合排名，与未配置时结果一致，Worker 日志只记故障类别。数据库检索失败仍以 `RETRIEVAL_FAILED` 结束该轮。
+- 补配置、换模型或换维度后，先重启 `qa-worker`，再执行补向量。命令为未删除文档的当前版本和最新已完成版本补算缺失或标识不同的向量，不改切片、引文、解析状态，也不触发回调。输出 JSON 计数，有失败版本时退出码为 1，修复后可重复执行。
+
+```bash
+"${compose[@]}" exec qa-worker python -m preflight_ai.app.qa_worker --backfill-embeddings
+```
 - TXT 和 Markdown 记录原始行号。Word 通过 DocReader 正文和原文摘录定位。PDF 缺少可验证的物理页码时报告解析失败。跨页表格、真实文档召回质量以及业务页面跳转需按验收样本核对。
 - QA 专用 WeKnora v0.9.1 DocReader 可使用[物理页与 PDF 列表引文补丁](../../../tools/weknora-v0.9.1-qa-pdf.patch)。从干净的 WeKnora `71c32af9273482e0dad013d0e3bea2f4d719516c` 运行 `git apply --check <补丁绝对路径>`，再用 `git apply <补丁绝对路径>` 生成专用实例的解析器文件。本机验证的 OpenDataLoader PDF 版本为 `2.4.7`。软件保留页面映射，只在结构化正文能和整页内容对应时去除解析器多加的 `-` 列表标记。复杂页面沿用现有解析输出，需核对表格、嵌套列表与扫描件。
 - 可用 `QA_TEST_DOCREADER_ADDRESS=<本机 gRPC 地址> uv run --locked pytest -q tests/test_qa_weknora_pdf.py` 验证真实解析器。旧轮 SSE 按原样重放。已入库文档如需更新引文，由业务提交新的不可变版本并等待入库完成。

@@ -64,3 +64,9 @@ class Settings(BaseSettings):
     qa_embedding_base_url: str = ''
     qa_embedding_name: str = ''
     qa_embedding_api_key: SecretStr = SecretStr('')
+    qa_embedding_dimensions: int | None = Field(None, ge=1, le=8192)
+    qa_embedding_timeout_seconds: float = Field(15, gt=0, le=120)
+    qa_rerank_base_url: str = ''
+    qa_rerank_name: str = ''
+    qa_rerank_api_key: SecretStr = SecretStr('')
+    qa_rerank_timeout_seconds: float = Field(10, gt=0, le=60)

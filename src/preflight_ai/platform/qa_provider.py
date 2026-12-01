@@ -15,16 +15,6 @@ class ProviderError(RuntimeError):
     pass
 
 
-def https_url(value: str) -> httpx.URL:
-    try:
-        url = httpx.URL(value)
-        if url.scheme == 'https' and url.host and not url.userinfo and not url.fragment:
-            return url
-    except (httpx.InvalidURL, ValueError):
-        pass
-    raise ProviderError('需要有效的 HTTPS 地址。')
-
-
 def http_url(value: str) -> httpx.URL:
     # Reject ambiguous spellings before httpx normalizes the URL.
     if re.fullmatch(r'https?://[^/?#@\\\s\x00-\x1f\x7f]+(?:[/?][^#\\\s\x00-\x1f\x7f]*)?', value):
