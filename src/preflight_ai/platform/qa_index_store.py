@@ -281,6 +281,16 @@ class IndexStore:
             self._queue_notice(conn, row, status, now, error)
             return True
 
+    def release(self, claim, *, delay, error):
+        """Requeue a running version after a temporary failure. Its status and callbacks stay unchanged."""
+        with self._transaction() as conn:
+            row, now = self._leased_row(conn, versions, claim)
+            if row is None or row['status'] != 'processing':
+                return False
+            conn.execute(update(versions).where(*_version_key(versions, row)).values(
+                lease=None, lease_until=now + delay, error=error))
+            return True
+
     def renew(self, claim, lease_seconds):
         """Extend a running version's lease. False once another worker or a newer change took the job."""
         with self._transaction() as conn:

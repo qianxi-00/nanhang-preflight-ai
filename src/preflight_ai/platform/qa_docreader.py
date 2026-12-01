@@ -5,9 +5,19 @@ import grpc
 from google.protobuf import descriptor_pb2 as pb
 from google.protobuf import descriptor_pool, message_factory
 
+from preflight_ai.platform.qa_provider import TemporaryError
+
 
 class ParseError(ValueError):
     pass
+
+
+class ReaderUnavailable(ParseError, TemporaryError):
+    """The parser service was unreachable, overloaded or too slow. The same request may succeed later."""
+
+
+_TEMPORARY_CODES = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED,
+                              grpc.StatusCode.RESOURCE_EXHAUSTED, grpc.StatusCode.ABORTED})
 
 
 def _wire_types():
@@ -113,8 +123,9 @@ class DocReader:
             request.config.parser_engine = self.engine
         try:
             response = self.read(request, timeout=self.timeout)
-        except grpc.RpcError:
-            raise ParseError('文档解析请求失败。') from None
+        except grpc.RpcError as exc:
+            code = exc.code() if isinstance(exc, grpc.Call) else None
+            raise (ReaderUnavailable if code in _TEMPORARY_CODES else ParseError)('文档解析请求失败。') from None
         text = response.markdown_content
         if response.error or not text.strip():
             raise ParseError('未能从文件读取可用正文。')

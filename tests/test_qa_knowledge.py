@@ -11,7 +11,9 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from preflight_ai.modules.qa.knowledge import Knowledge, KnowledgeError
+from preflight_ai.platform.qa_docreader import ReaderUnavailable
 from preflight_ai.platform.qa_index_store import IndexStore, documents, versions
+from preflight_ai.platform.qa_provider import ProviderUnavailable
 
 
 class Provider:
@@ -492,4 +494,51 @@ def test_job_that_can_no_longer_become_current_is_ended_not_reclaimed(index, adv
         assert dict(conn.execute(select(versions.c.version, versions.c.status)).all()) == {
             1: 'superseded', 3: 'superseded'}
     assert qa.snapshot() is None
+    qa.store.close()
+
+
+def test_temporary_outages_are_retried_before_a_version_fails(index, advance_clock):
+    class FlakyFiles(Provider):
+        flaky, outages = None, 1
+
+        def file(self, url):
+            if url == self.flaky and self.outages:
+                self.outages -= 1
+                raise ProviderUnavailable('文档原件暂不可用。')
+            return super().file(url)
+
+    attempts = []
+
+    def reader(name, data):
+        attempts.append(name)
+        if name == 'broken.txt':
+            raise ReaderUnavailable('文档解析请求失败。')
+        return parse(name, data)
+
+    provider = FlakyFiles()
+    qa = make_knowledge(index, provider, parser=reader)
+    guide = provider.publish('checklist recovered')
+    provider.flaky = guide['file_url']
+    qa.submit('guide', 'v1', guide)
+    qa.submit('broken', 'v1', provider.publish('checklist unreadable', name='broken.txt'))
+
+    def states():
+        with qa.store.engine.connect() as conn:
+            return {row.document_id: (row.status, row.error) for row in conn.execute(
+                select(versions.c.document_id, versions.c.status, versions.c.error))}
+
+    assert qa.once() and qa.once()
+    assert qa.once() is False  # Both wait 30 s before their next attempt.
+    assert states() == {
+        'guide': ('processing', {'code': 'FILE_FETCH_FAILED', 'message': '未能读取或校验文件原件。', 'attempts': 1}),
+        'broken': ('processing', {'code': 'PARSE_FAILED', 'message': '未能从文件读取可用正文。', 'attempts': 1}),
+    }
+    for delay in (30, 60, 120):
+        advance_clock(delay)
+        while qa.once():
+            pass
+    assert states() == {'guide': ('completed', None),
+                        'broken': ('failed', {'code': 'PARSE_FAILED', 'message': '未能从文件读取可用正文。'})}
+    assert (attempts.count('broken.txt'), attempts.count('guide.txt')) == (4, 1)
+    assert [hit['document_id'] for hit in qa.search(qa.snapshot(), 'checklist')] == ['guide']
     qa.store.close()

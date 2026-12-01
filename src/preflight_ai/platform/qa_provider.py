@@ -9,9 +9,19 @@ import httpx
 
 _STRONG_ETAG = re.compile(r'"[!\x23-\x7e]+"')
 _SNAPSHOT_MAX_BYTES = 8_000_000
+# After these statuses the same request may succeed, as after a gateway restart or rate limiting.
+_TEMPORARY_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 
 
 class ProviderError(RuntimeError):
+    pass
+
+
+class TemporaryError(Exception):
+    """Marks a failure after which the same request may succeed."""
+
+
+class ProviderUnavailable(ProviderError, TemporaryError):
     pass
 
 
@@ -44,8 +54,10 @@ def file_url(value: str, allowed_origin: str) -> httpx.URL:
 def _body(response, maximum, deadline):
     data = bytearray()
     for chunk in response.iter_bytes():
-        if monotonic() > deadline or len(data) + len(chunk) > maximum:
+        if len(data) + len(chunk) > maximum:
             raise ProviderError('业务响应超过读取限制。')
+        if monotonic() > deadline:
+            raise ProviderUnavailable('业务响应超过读取限制。')
         data.extend(chunk)
     return bytes(data)
 
@@ -113,12 +125,15 @@ class QaProvider:
         try:
             with self.client.stream('GET', url, headers=headers, timeout=timeout, follow_redirects=False) as response:
                 if response.status_code != 200:
-                    raise ProviderError('文档原件暂不可用。')
+                    temporary = response.status_code in _TEMPORARY_STATUS
+                    raise (ProviderUnavailable if temporary else ProviderError)('文档原件暂不可用。')
                 data = _body(response, self.settings.qa_file_max_bytes, deadline)
                 if not data:
                     raise ProviderError('文档原件为空。')
                 if digest is not None and sha256(data).hexdigest() != digest:
                     raise ProviderError('文档原件摘要不一致。')
                 return data
+        except httpx.TransportError:
+            raise ProviderUnavailable('文档原件暂不可用。') from None
         except httpx.HTTPError:
             raise ProviderError('文档原件暂不可用。') from None

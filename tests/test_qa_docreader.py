@@ -4,7 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 import grpc
 import pytest
 
-from preflight_ai.platform.qa_docreader import DocReader, ParseError, ReadRequest, ReadResponse
+from preflight_ai.platform.qa_docreader import DocReader, ParseError, ReadRequest, ReadResponse, ReaderUnavailable
+from preflight_ai.platform.qa_provider import TemporaryError
 
 
 def test_text_source_lines_and_markdown_headings():
@@ -46,3 +47,20 @@ def test_docreader_grpc_keeps_real_page_offsets_and_rejects_missing_locator():
         finally:
             parser.close()
             server.stop(0).wait()
+
+
+def test_unreachable_reader_is_temporary_but_other_rpc_failures_are_not():
+    parser = DocReader('127.0.0.1:9', engine='configured', timeout=2)
+    try:
+        with pytest.raises(ReaderUnavailable):
+            parser('manual.pdf', b'%PDF-1.7')
+
+        def broken(request, timeout):
+            raise grpc.RpcError()
+
+        parser.read = broken
+        with pytest.raises(ParseError) as failure:
+            parser('manual.pdf', b'%PDF-1.7')
+        assert not isinstance(failure.value, TemporaryError)
+    finally:
+        parser.close()

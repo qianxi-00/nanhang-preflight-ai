@@ -12,6 +12,7 @@ from zipfile import ZipFile
 from sqlalchemy.exc import SQLAlchemyError
 
 from preflight_ai.platform.qa_index_store import active_scope_query
+from preflight_ai.platform.qa_provider import TemporaryError
 
 
 log = logging.getLogger(__name__)
@@ -30,6 +31,8 @@ _MAX_QUOTE = 4000
 _MAX_RESULTS = 8
 _RERANK_CANDIDATES = 24
 _EMBED_BATCH = 32
+# Waits before the second, third and fourth attempt after a download or parser outage.
+_RETRY_DELAYS = (30, 60, 120)
 
 
 class KnowledgeError(Exception):
@@ -248,6 +251,17 @@ class Knowledge:
         self.store.finish(claim, error={'code': code, 'message': _ERROR_MESSAGES[code]}, actual_format=fmt)
         return True
 
+    def _failed(self, claim, code, exc, fmt=None):
+        attempts = (claim['error'] or {}).get('attempts', 0) + 1
+        if not isinstance(exc, TemporaryError) or attempts > len(_RETRY_DELAYS):
+            return self._fail(claim, code, fmt)
+        # An outage of the file service or parser is not a property of the file. Keep the version processing.
+        delay = _RETRY_DELAYS[attempts - 1]
+        error = {'code': code, 'message': _ERROR_MESSAGES[code], 'attempts': attempts}
+        if self.store.release(claim, delay=delay, error=error):
+            log.warning('qa_index %s looks temporary; attempt %d retries in %d s', code, attempts, delay)
+        return True
+
     def _keep(self, claim):
         # Renew between steps. A lapsed lease lets another worker repeat the job and discards this result.
         if not self.store.renew(claim, self.lease_seconds):
@@ -271,8 +285,8 @@ class Knowledge:
                 raise ValueError('empty file')
             if 'sha256' in body and sha256(data).hexdigest() != body['sha256']:
                 raise ValueError('file digest mismatch')
-        except Exception:
-            return self._fail(claim, 'FILE_FETCH_FAILED')
+        except Exception as exc:
+            return self._failed(claim, 'FILE_FETCH_FAILED', exc)
         self._keep(claim)
         fmt = None
         try:
@@ -281,8 +295,8 @@ class Knowledge:
             if not 0 < len(parsed) <= _MAX_CHUNKS:
                 raise ValueError('invalid number of parsed chunks')
             records = [_record(chunk, fmt) for chunk in parsed]
-        except Exception:
-            return self._fail(claim, 'PARSE_FAILED', fmt)
+        except Exception as exc:
+            return self._failed(claim, 'PARSE_FAILED', exc, fmt)
         self._keep(claim)
         dimensions = None
         if self.embed is not None:
