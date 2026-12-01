@@ -335,6 +335,7 @@ APP_PROBLEMS = [
     ('small-max-length', {'form': [{'paragraph': SYSTEM}, {'paragraph': {**USER, 'max_length': 48_000}}, {'number': CAP}]}),
     ('form-not-a-list', {'form': {'paragraph': SYSTEM}}),
     ('form-item-not-single-key', {'form': [{'paragraph': SYSTEM, 'number': CAP}, {'paragraph': USER}]}),
+    ('variable-not-a-string', {'form': [*FORM, {'paragraph': {'variable': ['note'], 'label': '备注'}}]}),
 ]
 
 

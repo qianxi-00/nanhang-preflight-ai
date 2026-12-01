@@ -128,3 +128,18 @@ def fit_input(prompt, payload, schema):
     # Conservative estimate for gateways whose tokenizer is unspecified. Include schema and protocol overhead.
     packet = [prompt, payload, schema.model_json_schema()]
     return len(encoded(packet).encode('utf-8')) + 512
+
+
+def create_structured_model(settings, *, http_client=None):
+    # Lazy imports: dify_model imports this module's errors, ProbeResult and StructuredModel.
+    if settings.model_backend == 'dify_workflow':
+        from preflight_ai.platform.dify_model import DifyStructuredModel
+        return DifyStructuredModel(settings, http_client=http_client)
+    return StructuredModel(settings, http_client=http_client)
+
+
+def model_binding(settings):
+    if settings.model_backend == 'dify_workflow':
+        from preflight_ai.platform.dify_model import binding
+        return binding(settings)
+    return {'backend': 'openai'}
