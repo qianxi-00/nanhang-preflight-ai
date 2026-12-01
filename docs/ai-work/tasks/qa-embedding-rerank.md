@@ -49,7 +49,7 @@
 ## 18117 交接（由测试环境 Agent 执行）
 
 1. 部署含本提交的镜像。当前 qa-worker 镜像 `nanhang-sop-primary:qa-http-1f9ca2c` 不含本改动。
-2. qa-worker 的 QA 变量实际来自发布目录 `releases/1f9ca2c…/qa-release-worker.env`，运行目录下的 `qa-worker.env` 不含变量定义。在实际加载的文件中写入 `QA_EMBEDDING_*`（含 `QA_EMBEDDING_DIMENSIONS=1024`）和 `QA_RERANK_*`。公网服务建议用 HTTPS。
+2. qa-worker 的 QA 变量实际来自发布目录 `releases/1f9ca2c…/qa-release-worker.env`，运行目录下的 `qa-worker.env` 不含变量定义。在实际加载的文件中写入 `QA_EMBEDDING_*`（含 `QA_EMBEDDING_DIMENSIONS=1024`）和 `QA_RERANK_*`，HTTP 与 HTTPS 地址均可。
 3. 重启 qa-worker 后执行补向量命令。按当前库存，范围是 1 个启用的 DOCX 版本（8 片），4 份已删除文档和 1 个失败探针不在范围内。
 4. 核对该版本 `embedding_id` 以 `|1024` 结尾、`dimensions=1024`，`qa_index_outbox` 没有新增行。再发一轮问答，Worker 日志不应出现 `embedding unavailable` 或 `reranker unavailable`。
 5. 回滚时移除 `QA_EMBEDDING_*`、`QA_RERANK_*` 并重启，检索回到纯词项，已写入的向量不再参与。

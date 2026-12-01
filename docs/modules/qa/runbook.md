@@ -49,7 +49,7 @@ uv run --locked python -m preflight_ai.app.v07_worker
 
 ### 可选向量与重排
 
-dev 与测试环境可使用获准的公网服务，生产环境不保证提供，未配置时只走词项检索。测试环境的参照配置如下，凭证由环境维护者填写。代码同时接受 HTTP 与 HTTPS。公网服务建议用 HTTPS，避免 API Key 以明文经过公网，内网服务可用 HTTP。
+dev 与测试环境可使用获准的公网服务，生产环境不保证提供，未配置时只走词项检索。测试环境的参照配置如下，凭证由环境维护者填写。HTTP 与 HTTPS 地址均可使用。
 
 ```bash
 QA_EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1
