@@ -60,4 +60,4 @@
 - 带凭证的调用只走了 HTTPS。SiliconFlow 的 HTTP 端口在不带凭证时返回 401 且不跳转，带凭证的 HTTP 调用未测。
 - 召回与答案质量、时延压测、JSON 向量在大语料下全量扫描的耗时均未评测。
 - 无共同词项的同义 FAQ 仍可能漏召回，留待后续评测。若转向 PageIndex 加 Agentic RAG，向量与重排可保持关闭。
-- 既有格式问题，本次未改：未覆盖项本身以句号结尾时，正文拼成「。；」（见上面的烟雾报警问答）。
+- 未覆盖项自带句末标点时正文拼成「。；」的既有问题已修复，回归用例为 `tests/test_qa_turns.py` 的 `test_uncovered_points_are_listed_without_their_own_end_punctuation`。

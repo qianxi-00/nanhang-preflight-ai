@@ -47,6 +47,7 @@ _STRONG_ETAG = re.compile(r'"[\x21\x23-\x7e\x80-\xff]+"')
 _DOC_VERSION = re.compile(r'v[1-9][0-9]{0,8}')
 _REFERENT = re.compile(r'这(?:份|些|个|项|条|页|里)|那(?:份|些|个|项|条|页|里)|它|上述|前面|刚才|上一轮|\b(?:it|they|that|those|this)\b', re.I)
 _CITATION_MARK = re.compile(r'\[\s*[0-9]+\s*\]')
+_POINT_ENDINGS = '。．.；;，,、？?！!：:…'
 _HISTORY_TURNS = 4
 _HISTORY_CHARS = 6000
 _FAQ_CANDIDATES = 8
@@ -264,10 +265,11 @@ def _document_answer(request_id, result, chunks):
                 numbers.append(number)
         prefix = '\n\n' if deltas else ''
         deltas.append(prefix + paragraph.text.strip() + ''.join(f'[{n}]' for n in numbers))
-    uncovered = [item.strip() for item in result.uncovered if _text(item)]
+    # The joined list supplies its own separators and final full stop.
+    uncovered = [point for point in (item.strip().rstrip(_POINT_ENDINGS).rstrip() for item in result.uncovered) if point]
     status = 'partially_supported' if uncovered else 'supported'
     if uncovered:
-        deltas.append('\n\n资料未覆盖：' + '；'.join(uncovered).rstrip('。') + '。')
+        deltas.append('\n\n资料未覆盖：' + '；'.join(uncovered) + '。')
     return [*(('delta', {'text': text}) for text in deltas),
             _done(request_id, status, ''.join(deltas), sources, uncovered)]
 

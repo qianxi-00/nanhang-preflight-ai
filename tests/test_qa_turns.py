@@ -177,6 +177,30 @@ def test_document_answer_is_published_only_if_all_actual_references_are_valid(se
         assert events[-1][1]['sources'] == []
 
 
+@pytest.mark.parametrize('points, status, uncovered, suffix', [
+    (['演示记录能否导出？', ' 能否打印。 ', '；', ''], 'partially_supported', ['演示记录能否导出', '能否打印'],
+     '\n\n资料未覆盖：演示记录能否导出；能否打印。'),
+    (['。', '  '], 'supported', [], ''),
+])
+def test_uncovered_points_are_listed_without_their_own_end_punctuation(service, points, status, uncovered, suffix):
+    _, store, turns = service
+    turns.refresh_faq(snapshot())
+
+    def model(operation, payload, schema):
+        assert operation == 'answer'
+        return schema(paragraphs=[{
+            'text': '进入演示记录页即可查看。',
+            'citations': [{'chunk_id': 'chunk-01', 'quote': '进入演示记录页即可查看。'}],
+        }], uncovered=points)
+
+    turns = Turns(store, knowledge=Knowledge(['v1'], [EVIDENCE]), model=model)
+    turns.submit(ask(question='演示记录能导出和打印吗？'))
+    assert turns.once()
+    done = turns.events(SESSION, 'ask-01')[-1][1]
+    assert (done['status'], done['uncovered']) == (status, uncovered)
+    assert done['answer'] == '进入演示记录页即可查看。[1]' + suffix
+
+
 def test_expired_worker_cannot_change_events_and_replacement_reuses_pinned_scope(service, monkeypatch):
     dsn, store, original = service
     now = [1000.0]
