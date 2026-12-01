@@ -2,7 +2,7 @@
 
 **目标**　修复 2026-12-01 两份代码 review 中确认的问题：V0.8 收尾任务失败后会议卡住、模型瞬时错误重试过短、worker 与发送器主循环缺少保护、回调隔离没有告警、入参 ID 没有长度上限，以及数据库开销和可观测性不足。V0.8 对外接口语义不变，不新增入站接口。
 
-**基线**　分支 `agent/sop-minutes-next`，起点 `4bc579d`，基于统一发布点 `f3755a6`（dev、test、prod、main 同为该提交，tag `release-20261201`）。本地全量测试 583 通过、3 跳过（未开启 PostgreSQL 用例），用时 68.65 秒。
+**基线**　分支 `agent/sop-minutes-next`，起点 `4bc579d`，基于统一发布点 `f3755a6`（dev、test、prod、main 同为该提交，tag `release-20261201`）。本地全量测试 583 通过、3 跳过，用时 68.65 秒。该次运行开启了 PostgreSQL 用例，跳过的 3 个是需要真实文档解析服务的 QA 用例；不开 PostgreSQL 时另有 8 个跳过。
 
 ## 已确认的决定
 
@@ -30,8 +30,8 @@
 
 第一期：失败恢复与 worker 稳定性
 
-- [ ] A1 模型瞬时错误退避。429、503 等遵守 `Retry-After`（只认秒数，最多 30 秒），否则按 1、2、4、8 秒乘 0.5–1 的随机系数退避，不超过任务剩余时间。`v07_model_retries` 默认 2 改为 4，每次重试记日志。
-- [ ] A2 收尾任务内部重跑一次。范围是 V0.8 `phase_final=1` 的三类任务，错误可重试且不是 `TASK_LEASE_EXHAUSTED`，实时轮不重跑。`fail()`、`complete()` 和 `claim()` 的超时分支先判断能否重跑：任务回到 `queued`，延迟后可领取，清空开始时间，调用计数清零，失败记录追加到 `plan['reruns']`，不发布事件，不动会议游标。新增 `V08_FINAL_RERUNS=1`、`V08_FINAL_RERUN_DELAY_SECONDS=30`。
+- [x] A1 模型瞬时错误退避。429、503 等遵守 `Retry-After`（只认秒数，最多 30 秒），否则按 1、2、4、8 秒乘 0.5–1 的随机系数退避，不超过任务剩余时间。`v07_model_retries` 默认 2 改为 4，每次重试记日志。
+- [x] A2 收尾任务内部重跑一次。范围是 V0.8 `phase_final=1` 的三类任务，错误可重试且不是 `TASK_LEASE_EXHAUSTED`，实时轮不重跑。`fail()`、`complete()` 和 `claim()` 的超时分支先判断能否重跑：任务回到 `queued`，延迟后可领取，清空开始时间，调用计数清零，失败记录追加到 `plan['reruns']`，不发布事件，不动会议游标。新增 `V08_FINAL_RERUNS=1`、`V08_FINAL_RERUN_DELAY_SECONDS=30`。
 - [ ] B1 worker 主循环保护。`execute()` 兜住结算异常，只记异常类型和调用栈。调度遇到存储错误时退避；单个会议领取时抛出意外异常，只把该会议冷却 60 秒。失败日志带任务类型。
 - [ ] B4 `_finish` 的状态不变量不成立时直接以 `INTERNAL_ERROR`（不可重试）失败。`problem_response` 找不到错误文案时兜底，并用测试核对所有错误码都有文案。
 
@@ -82,8 +82,12 @@
 
 ## 测试记录
 
-执行中填写。
+- A1（`0250aad`）：`tests/test_sop_v07_model.py` 覆盖 408/429/5xx 保留状态码与有界 `Retry-After`、退避不超过任务截止时间、最后一次重试后抛出。
+- A2：新增 `tests/test_sop_v08_rerun.py` 9 例，覆盖重跑成功（截止时间和预算重新计算）、重跑仍失败只发一个 `failed` 事件、`claim()`/`complete()` 两条超时路径、不可重试/重跑关闭/`TASK_LEASE_EXHAUSTED` 直接发布、普通轮不重跑、纪要重跑。`test_sop_v08_notify/postgres/runtime/sender` 中检查已发布失败的用例设 `v08_final_reruns=0`。V0.7 测试未改动，全部通过。
+- A2 提交前全量（开本地 PostgreSQL）：`bash .runtime/sop-review-fixes-pg.sh a2` → 599 通过、3 跳过，72.39 秒。
 
 ## 未验证项与下一步
 
-执行中填写。
+- A2 只用假模型验证，重跑用例跑在 SQLite 上。PostgreSQL 下重跑从失败节点的 checkpoint 续跑，走的是租约过期恢复的同一段代码（`TaskRuntime._run`），没有单独的 PostgreSQL 重跑用例。
+- 没有在 69 或真实模型上触发过重跑。
+- 下一步：B1、B4。

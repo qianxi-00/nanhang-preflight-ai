@@ -21,7 +21,8 @@ def test_postgres_notify_failure_preserves_settlement_and_scan_delivery(postgres
     settings, store = postgres_store
     clock = [1000.0]
     store.clock = lambda: clock[0]
-    app = create_app(settings, store=store, protocol='0.8.0')
+    # These cases check the published failure itself, so the internal rerun is switched off.
+    app = create_app(settings.model_copy(update={'v08_final_reruns': 0}), store=store, protocol='0.8.0')
     worker = Worker(app.state.service, replay_model)
     queue = worker.queue
     meeting = 'lost-notify'

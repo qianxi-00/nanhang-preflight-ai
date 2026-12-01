@@ -158,7 +158,7 @@ sequenceDiagram
 ### 3.3 自动生成决策与并发去重
 
 1. 主会封口末检仅在完整快照全规则覆盖率严格为 `100%` 且补录从未开启时，才和成功末检终态一起自动 enqueue `minutes_generate`。不完整主会不自动 enqueue。业务后端若明确跳过补录，调用 `POST /minutes/generate` 才可继续。
-2. 补录封口末检成功时无条件自动 enqueue `minutes_generate`，即使其累计结果还有未覆盖规则；剩余遗漏由全场终审按全量原文形成最终结论。封口与纪要各有任务 ID 和终态。相同封口批或已受理的手动跳过请求精确重放时返回原任务；已发布失败能否重新计算需另行处理。
+2. 补录封口末检成功时无条件自动 enqueue `minutes_generate`，即使其累计结果还有未覆盖规则；剩余遗漏由全场终审按全量原文形成最终结论。封口与纪要各有任务 ID 和终态。相同封口批或已受理的手动跳过请求精确重放时返回原任务。封口末检和纪要的可重试失败先在内部重跑（见 §6“收尾任务可重试失败”），已发布的失败不再重新计算。
 3. 会议行锁及持久化 disposition 门闩串行化“不补录、手动生成”与“首个补录批次”竞争：先成功提交者确立分支。若 skip/manual 先提交，`state.operations[minutes_generate]` 留下手动任务，后到补录批次拒绝；若首个补录批次先提交，`state.supplement.received` 大于零，手动 minutes 请求拒绝，待唯一补录封口成功后自动入队。会议事务先检查已保存的纪要操作，再决定是否建任务。相同手动跳过请求始终拿到原任务 ID。
 4. 任务终态、阶段状态、自动 minutes 队列项（若符合条件）、`next_minutes_task_id`（若已自动创建）及该终态 callback outbox 事件须在同一 PostgreSQL 事务提交。外部 signal 在 commit 后立即发出；如果 signal 丢失，dispatcher 仍扫描已提交 outbox。signal 失败不回滚任务，不重复调模型。纪要任务可以立即运行，不等待主会/补录 callback 获得 204。
 5. 手动生成无 `next_minutes_task_id` 来源；自动入队的主会/补录封口终态结果带可选 `next_minutes_task_id`，指向唯一已创建的纪要任务。重放同一封口/回调不得生成第二个纪要任务或改变这个 ID。
@@ -322,6 +322,7 @@ erDiagram
 | 任务完成事务内崩溃 | task terminal、阶段游标、自动纪要 task（如有）和 outbox 单事务；回滚则都不可见，重入读已提交结果，不重复推模型或 enqueue。 |
 | callback 不可达/重复/乱序 | outbox 按 meeting event_seq 重试原事件并串行交付；模型任务可继续。后端先去重、持久更新再 204。任务 GET 作为已知 ID 的补偿/排障读取。 |
 | 纪要/覆盖失败 | 不替换当前有效图二图三；错误码与 retryable 单独呈现，业务 `uncovered` 不误报为 API/模型失败。新纪要重试必须使用相同冻结输入或新明确版本。 |
+| 收尾任务可重试失败 | V0.8 阶段末检和纪要遇可重试错误（`TASK_LEASE_EXHAUSTED` 除外）时，`Queue._rerun` 先把任务放回 `queued`，不发布事件、不动阶段游标。重跑沿用同一任务 ID 和冻结计划，`V08_FINAL_RERUN_DELAY_SECONDS`（默认 30）秒后可领取；截止时间、调用次数和 token 预算重新计算，与租约过期恢复一样复用已校验产物和 checkpoint。次数上限 `V08_FINAL_RERUNS`（默认 1，最大 3），每次失败追加到 `plan.reruns`，各次执行记录在 `sop_v07_attempts`。用完次数才发布失败终态，从首次开始到发布失败最长约为两倍任务时限加重跑延迟（不含排队）。普通轮不重跑。 |
 | 数据清理 | 转写、提示/模型消息和业务证据只存于批准的数据边界；日志仅记录 ID、阶段、范围、耗时、token、计数与错误码。授权范围、留存、备份和删除期限上线前由双方确认；清理覆盖 checkpoint、暂存与 outbox 正文副本。 |
 
 ## 7. 接口与源码索引

@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     v07_final_deadline_seconds: int = Field(300, ge=1)
     v07_minutes_deadline_seconds: int = Field(600, ge=1)
     v07_max_recoveries: int = Field(2, ge=0)
+    v08_final_reruns: int = Field(1, ge=0, le=3)
+    v08_final_rerun_delay_seconds: float = Field(30, ge=0)
     v07_model_context_tokens: int = Field(500_000, ge=2048)
     v07_model_output_tokens: int = Field(64_000, ge=256)
     v07_model_max_calls: int = Field(160, ge=1)

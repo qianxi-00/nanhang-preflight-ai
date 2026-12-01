@@ -3854,7 +3854,7 @@
           },
           "status": {
             "type": "string",
-            "description": "已排队或运行中；同一手动决定重提时复用原任务。",
+            "description": "已排队或运行中；同一手动决定重提时复用原任务。阶段末检和纪要内部重跑时会从运行中回到已排队。",
             "example": "queued",
             "enum": [
               "queued",
@@ -5155,7 +5155,7 @@
           "processing_duration_ms": {
             "type": "integer",
             "minimum": 0,
-            "description": "本任务执行开始到终态的处理耗时，单位为毫秒。含本次执行内的模型重试，排队和等待 ASR 尾段的时间另计。",
+            "description": "本任务执行开始到终态的处理耗时，单位为毫秒。含本次执行内的模型重试，排队和等待 ASR 尾段的时间另计；阶段末检和纪要在内部重跑后只计最后一次执行。",
             "example": 17300
           },
           "result": {
@@ -5391,7 +5391,7 @@
           "processing_duration_ms": {
             "type": "integer",
             "minimum": 0,
-            "description": "本任务执行开始到终态的处理耗时，单位为毫秒。含本次执行内的模型重试，排队和等待 ASR 尾段的时间另计。",
+            "description": "本任务执行开始到终态的处理耗时，单位为毫秒。含本次执行内的模型重试，排队和等待 ASR 尾段的时间另计；阶段末检和纪要在内部重跑后只计最后一次执行。",
             "example": 17300
           },
           "result": {
@@ -5591,7 +5591,7 @@
           "processing_duration_ms": {
             "type": "integer",
             "minimum": 0,
-            "description": "本任务执行开始到终态的处理耗时，单位为毫秒。含本次执行内的模型重试，排队和等待 ASR 尾段的时间另计。",
+            "description": "本任务执行开始到终态的处理耗时，单位为毫秒。含本次执行内的模型重试，排队和等待 ASR 尾段的时间另计；阶段末检和纪要在内部重跑后只计最后一次执行。",
             "example": 17300
           },
           "error_code": {

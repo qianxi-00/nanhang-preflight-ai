@@ -95,9 +95,29 @@ class Queue:
                 conn.execute(insert(attempts).values(lease=lease, task_id=task['id'], started_at=now))
                 self.store.save_task(conn, task['id'], **values)
                 return {**task, **values}
+            if self._rerun(conn, task, now, error_code, True):
+                return None
             published = self._finish(conn, meeting, task, now, error_code=error_code, retryable=True)
         self._notify_published(published)
         return None
+
+    def _rerun(self, conn, task, now, code, retryable):
+        """Give a sealed V0.8 task one fresh run before its failure becomes a published event."""
+        plan = task['plan']
+        done = plan.get('reruns', [])
+        if (not retryable or not task['phase_final'] or plan.get('protocol') != '0.8.0'
+                or code == 'TASK_LEASE_EXHAUSTED' or len(done) >= self.settings.v08_final_reruns):
+            return False
+        self._end_attempt(conn, task, now, code)
+        record = {'error_code': code, 'started_at': task['started_at'], 'ended_at': now,
+                  'calls': task['calls'], 'tokens': task['tokens']}
+        # Keeping the task ID reuses verified artifacts and checkpoints; a new start resets deadline and budget.
+        self.store.save_task(conn, task['id'], status='queued',
+                             ready_at=now + self.settings.v08_final_rerun_delay_seconds,
+                             lease=None, lease_until=None, started_at=None, recoveries=0, calls=0, tokens=0,
+                             plan={**plan, 'reruns': [*done, record]})
+        log.warning('task_rerun_scheduled task_id=%s kind=%s code=%s', task['id'], task['kind'], code)
+        return True
 
     @staticmethod
     def _end_attempt(conn, task, now, outcome):
@@ -173,6 +193,8 @@ class Queue:
         with self.store.fenced(claim) as (conn, task, now):
             meeting = self.store.meeting(conn, task['meeting_id'])
             if now >= task['started_at'] + task['plan']['deadline_seconds']:
+                if self._rerun(conn, task, now, 'TASK_DEADLINE', True):
+                    return
                 published = self._finish(conn, meeting, task, now, error_code='TASK_DEADLINE', retryable=True)
             else:
                 published = self._finish(conn, meeting, task, now, result=result)
@@ -180,6 +202,8 @@ class Queue:
 
     def fail(self, claim, code, retryable):
         with self.store.fenced(claim) as (conn, task, now):
+            if self._rerun(conn, task, now, code, retryable):
+                return
             meeting = self.store.meeting(conn, task['meeting_id'])
             published = self._finish(conn, meeting, task, now, error_code=code, retryable=retryable)
         self._notify_published(published)

@@ -608,7 +608,9 @@
 | `succeeded` | `processing_duration_ms`、`result`；自动受理纪要的阶段末检另带 `next_minutes_task_id` |
 | `failed` | `processing_duration_ms`、`error_code`、`retryable`，不带虚构结果 |
 
-`processing_duration_ms` 是执行耗时，不等同于从收稿到后端持久化通知的端到端延迟。`MinutesDocument` 按 `sop_stage → topics → blocks` 组织段落、问答与案例，原文问答和有依据的归纳问答分开；资料不支持的回答不补写。主会正文、实际补讲和终审遗漏分开展示。下列示例为任务对象，也是相应推送信封的 `task`；均可在 [IDL](openapi.json) 中定位。
+阶段末检和纪要遇到可重试失败时（`TASK_LEASE_EXHAUSTED` 除外），算法先用同一 `task_id` 在内部重跑一次：任务从 `running` 回到 `queued`，约 30 秒后重新执行，期间不推送。重跑仍失败才推送 `failed` 终态，已推送的失败不再重算。实时任务失败不重跑。
+
+`processing_duration_ms` 是执行耗时，不等同于从收稿到后端持久化通知的端到端延迟；内部重跑时只计最后一次执行。`MinutesDocument` 按 `sop_stage → topics → blocks` 组织段落、问答与案例，原文问答和有依据的归纳问答分开；资料不支持的回答不补写。主会正文、实际补讲和终审遗漏分开展示。下列示例为任务对象，也是相应推送信封的 `task`；均可在 [IDL](openapi.json) 中定位。
 
 **mainResult · 主会末检，未补录场景**
 
