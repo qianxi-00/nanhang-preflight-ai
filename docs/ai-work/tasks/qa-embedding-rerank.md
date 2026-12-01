@@ -27,6 +27,7 @@
 - 补向量：`python -m preflight_ai.app.qa_worker --backfill-embeddings` 处理未删除文档的当前检索版本和最新已完成版本中缺少向量或标识不同的版本。写入前在事务内核对状态和原标识，只更新切片向量与版本的向量参数，切片、引文、解析状态和回调队列不变。输出 JSON 计数，有失败版本时退出码为 1。[索引存储](../../../src/preflight_ai/platform/qa_index_store.py)
 - 重排：新增 `QA_RERANK_*` 三项。配置后每路取 24 块，RRF 融合后的前 24 块交重排服务，按分数取 8 块，同分保持融合顺序。服务失败或返回缺项、重复、非有限分数时，使用每路前 8 块的融合结果，与未配置时逐项相同。
 - 文档：[接口](../../modules/qa/api.md)的 `RETRIEVAL_FAILED` 说明改为降级口径，OpenAPI 枚举和 SSE 字段不变。[运行说明](../../modules/qa/runbook.md)新增「可选向量与重排」，[设计](../../modules/qa/design.md)同步组件图、检索图和检索表。已确认决定写入[项目记忆](../memory/sop-boundaries.md)。
+- 18117 现状：接口、运行说明和设计中「18117 仍为 0.7.3」的表述改为已切换到 0.8.0 并完成接口连通测试。运行说明补记 QA Worker 使用的专用 DocReader 实例，补丁标记按只读检查确认。[共享凭证记录](qa-shared-ingress-test.md)最后一项按项目方告知勾选。
 
 ## 验证
 

@@ -2,7 +2,7 @@
 
 18117 的 FastAPI 入口同时承载 V0.8 新会议、历史会议和在线问答。问答按需启用，独立运行 QA Worker，使用自己的会话、入库、回调和事件表。业务后端仍负责 FAQ 管理、文档上传、权限和预览。SSE 帧在持久化后发送，业务可用相同请求体重新连接并从头读取原轮次。[问答契约](api.md) · [SOP 运行手册](../sop_review/demo-runbook.md)
 
-**本分支实现 QA 0.8.0**。业务主动推送 FAQ 和文件操作，算法维护可检索版本并向业务回传文件进度。18117 已知部署使用 0.7.3，存量切换和本机验证步骤见下。
+**本分支实现 QA 0.8.0**。业务主动推送 FAQ 和文件操作，算法维护可检索版本并向业务回传文件进度。18117 已切换到 0.8.0，dev 主会话已完成与业务后端的接口连通测试，当前镜像和配置以环境核验为准。存量切换和本机验证步骤见下。
 
 ## 0.8.0 运行配置
 
@@ -18,7 +18,7 @@
 
 问答与 SOP 入站默认使用各自 Bearer；只有明确启用共享凭证模式时，二者才共同使用 `SERVICE_TOKEN`。业务提供方的回调仍使用 `QA_PROVIDER_TOKEN`。预览引用沿用提交时保存的版本地址，应在引用保留期内可用。原件下载服务与业务回调服务分别鉴权。模型回答只接收必要的上下文、候选原文和分块 ID，引用地址与原件定位由算法组装。服务侧内网 CA 如有需要，可放入运行目录的 `qa-ca` 子目录，通过 `QA_PROVIDER_CA_FILE` 指定容器内 `/run/qa-ca` 下的文件。
 
-已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 调用 `--init-db` 建立新库所需的 QA 表，已有 0.7.3 数据的库须先执行下文的 003 迁移。`qa-worker` 运行入库、问答和回调循环。DocReader 由部署环境提供。启用 PDF 入库前，用合成 PDF 验证 gRPC 返回物理页码。服务器现有 `WeKnora-docreader` 用合成 Word 验证通过，合成 PDF 缺少物理页码。[Compose 配置](../../../compose.qa.yaml)
+已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 调用 `--init-db` 建立新库所需的 QA 表，已有 0.7.3 数据的库须先执行下文的 003 迁移。`qa-worker` 运行入库、问答和回调循环。DocReader 由部署环境提供。启用 PDF 入库前，用合成 PDF 验证 gRPC 返回物理页码。服务器现有 `WeKnora-docreader` 用合成 Word 验证通过，合成 PDF 缺少物理页码。18117 的 QA Worker 已改用专用实例 `nanhang-qa-reader-091-1f9ca2c`，挂载含本仓库补丁（`_qa_list_pages`）的 `opendataloader_parser.py`。[Compose 配置](../../../compose.qa.yaml)
 
 ```bash
 runtime=/data/caoke/.nanhang-sop-v07

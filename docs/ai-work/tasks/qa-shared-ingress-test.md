@@ -7,7 +7,7 @@
 - [x] 在统一 HTTP API 测试共享模式和默认关闭行为，验证旧 QA、无凭证和出站凭证不允许入站。先复现红灯。
 - [x] 使用默认关闭的 `QA_SHARE_SOP_INGRESS_TOKEN` 明确复用现有 `SERVICE_TOKEN`。更新 QA 接口、运行说明、OpenAPI 描述和工作索引；不写入任何真实凭证。
 - [x] 锁定依赖下 QA HTTP 测试 2 项通过，独立 PostgreSQL + 真实 DocReader 全量 586 项通过、0 跳过。离线 API 镜像部署和 18117 复测尚待完成；Compose 只重建 API，保留旧镜像和配置回滚。
-- [ ] 实测 18117 健康检查、SOP 查询、QA 联想、提问及同步鉴权；验证数据库和 Worker 无重建，不写入业务数据。
+- [x] 实测 18117 健康检查、SOP 查询、QA 联想、提问及同步鉴权；验证数据库和 Worker 无重建，不写入业务数据。2026-12-01 项目方确认 dev 主会话已完成与业务后端的全部接口连通测试，本会话未复测。只读核验见 [QA 可选向量与重排接入](qa-embedding-rerank.md#基线)：服务器检出 `test` @ `f3755a6`，api 镜像为 `shared-ingress-f3755a6`。
 
 ## 本地验证
 
