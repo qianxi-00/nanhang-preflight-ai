@@ -5,6 +5,7 @@ from sqlalchemy import and_, func, insert, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from preflight_ai.modules.sop_review.v07_service import ACTIVE, MAIN_FINAL, MINUTES, MAIN_LIVE, active_tasks
+from preflight_ai.platform.sop_v07_model import model_binding
 from preflight_ai.platform.sop_v07_store import LeaseLost, attempts, outbox, tasks
 
 
@@ -30,6 +31,10 @@ class Queue:
                 and_(tasks.c.status == 'running', tasks.c.lease_until <= now),
             )).order_by(tasks.c.ready_at, tasks.c.created_at, tasks.c.id).limit(limit)).all()
 
+    def model_matches(self, plan):
+        return (plan['model'] == self.settings.model_name
+                and plan.get('model_binding', {'backend': 'openai'}) == model_binding(self.settings))
+
     def _plan(self, meeting, task):
         state = meeting['state']
         phase = task['phase']
@@ -52,7 +57,7 @@ class Queue:
             'supplement': (task['target'] if phase == 'supplement' else state['supplement']['sealed'] or 0)
             if phase != 'main' else 0,
             'deadline_seconds': deadline, 'meeting_info': meeting_info,
-            'model': settings.model_name, 'output_version': 'v07-demo-1',
+            'model': settings.model_name, 'model_binding': model_binding(settings), 'output_version': 'v07-demo-1',
             'limits': {
                 'context': settings.v07_model_context_tokens, 'output': settings.v07_model_output_tokens,
                 'calls': settings.v07_model_max_calls, 'tokens': settings.v07_model_max_tokens,
@@ -174,6 +179,8 @@ class Queue:
             meeting = self.store.meeting(conn, task['meeting_id'])
             if now >= task['started_at'] + task['plan']['deadline_seconds']:
                 published = self._finish(conn, meeting, task, now, error_code='TASK_DEADLINE', retryable=True)
+            elif not self.model_matches(task['plan']):
+                published = self._finish(conn, meeting, task, now, error_code='MODEL_CONFIGURATION_CHANGED', retryable=True)
             else:
                 published = self._finish(conn, meeting, task, now, result=result)
         self._notify_published(published)
