@@ -149,9 +149,14 @@ FAILURES = [
     ('200-missing-outputs', envelope({'outputs': MISSING}), STRUCTURE),
     ('200-null-outputs', envelope({'outputs': None}), STRUCTURE),
     ('failed', envelope({'status': 'failed', 'outputs': {}, 'error': 'synthetic node failure'}), REJECTED),
+    ('failed-null-outputs', envelope({'status': 'failed', 'outputs': None}), REJECTED),
+    ('failed-without-outputs', {'data': {'status': 'failed', 'error': 'synthetic'}}, REJECTED),
     ('stopped', envelope({'status': 'stopped', 'outputs': {}}), REJECTED),
     ('partial-succeeded', envelope({'status': 'partial-succeeded'}), REJECTED),
     ('paused', envelope({'status': 'paused', 'outputs': {}}), REJECTED),
+    ('unknown-status', envelope({'status': 'new-terminal-state'}), STRUCTURE),
+    ('missing-status', envelope({'status': MISSING}), STRUCTURE),
+    ('nonterminal-status', envelope({'status': 'running'}), STRUCTURE),
     ('workflow-mismatch', envelope({'workflow_id': OTHER_VERSION}), CHANGED),
     ('contract-mismatch', envelope(contract_version='nanhang-model-v0'), CHANGED),
     ('profile-mismatch', envelope(profile_id='synthetic-profile-v2'), CHANGED),
@@ -479,6 +484,22 @@ def test_logs_carry_no_key_prompt_payload_output_or_platform_error(caplog):
     for secret in (key, work_key, prompt, payload['note'], '日志探针输出', error):
         assert secret not in logged
     assert all(work_key not in request.content.decode('utf-8') + str(request.headers) for request in sent)
+
+
+def test_truncated_response_keeps_usage_and_reports_exceeded_output_cap(caplog):
+    caplog.set_level(logging.INFO, logger='preflight.dify')
+    _, http = gateway(envelope(finish_reason='length', usage={
+        'prompt_tokens': 100, 'completion_tokens': 1024, 'total_tokens': 1124,
+    }))
+    client = DifyWorkflowClient(configured(), http_client=http)
+    try:
+        with pytest.raises(ExecutionError) as caught:
+            client.run('合成', '{}', timeout=3, output_tokens=512)
+    finally:
+        client.close()
+    assert caught.value.code == LIMIT
+    assert 'tokens=100/1024/1124' in caplog.text
+    assert 'dify_output_cap_exceeded requested=512 actual=1024' in caplog.text
 
 
 def test_bindings_identify_the_backend_without_secrets():

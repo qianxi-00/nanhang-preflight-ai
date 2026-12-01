@@ -172,16 +172,24 @@ class DifyWorkflowClient:
             http_status = response.status_code
             body = self._json(response)
             run_id, data = body.get('workflow_run_id'), body.get('data')
-            if not (isinstance(data, dict) and isinstance(data.get('workflow_id'), str)
-                    and isinstance(data.get('outputs'), dict)):
+            if not isinstance(data, dict):
                 raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
-            state, outputs = data.get('status'), data['outputs']
-            if state != 'succeeded':
+            state = data.get('status')
+            if state in ('failed', 'stopped', 'partial-succeeded', 'paused'):
                 raise ExecutionError('MODEL_REQUEST_REJECTED')
+            if state != 'succeeded':
+                raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
+            if not (isinstance(data.get('workflow_id'), str) and isinstance(data.get('outputs'), dict)):
+                raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
+            outputs = data['outputs']
             if (data['workflow_id'] != self.settings.dify_workflow_id
                     or outputs.get('contract_version') != CONTRACT_VERSION
                     or outputs.get('profile_id') != self.settings.dify_profile_id):
                 raise ExecutionError('MODEL_CONFIGURATION_CHANGED', retryable=True)
+            usage = outputs.get('usage') if isinstance(outputs.get('usage'), dict) else None
+            actual = usage.get('completion_tokens') if usage else None
+            if type(actual) is int and actual > output_tokens:
+                log.warning('dify_output_cap_exceeded requested=%d actual=%d', output_tokens, actual)
             reason = outputs.get('finish_reason')
             if reason == 'length':
                 raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True)
@@ -189,7 +197,6 @@ class DifyWorkflowClient:
                 raise ExecutionError('MODEL_REQUEST_REJECTED')
             if reason != 'stop' or not isinstance(outputs.get('text'), str):
                 raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
-            usage = outputs.get('usage') if isinstance(outputs.get('usage'), dict) else None
             code = 'ok'
             return WorkflowCompletion(outputs['text'], 'stop', usage, data['workflow_id'],
                                       _text(run_id), _text(body.get('task_id')))
