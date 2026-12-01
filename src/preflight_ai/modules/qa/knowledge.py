@@ -40,6 +40,10 @@ class KnowledgeError(Exception):
         self.message = message
 
 
+class _JobTaken(Exception):
+    """Another worker owns the version now, or a newer change ended it."""
+
+
 def _invalid():
     return KnowledgeError(422, 'INVALID_REQUEST', '文档标识、版本或原件信息有误。')
 
@@ -209,10 +213,12 @@ class Knowledge:
         self.embedding_id = embedding_id
         self.lease_seconds = lease_seconds
 
-    def _vectors(self, texts):
+    def _vectors(self, texts, keep=None):
         """Unit vectors for one version or query, all or nothing across embedding batches."""
         vectors = []
         for offset in range(0, len(texts), _EMBED_BATCH):
+            if keep is not None and offset:
+                keep()
             batch = texts[offset:offset + _EMBED_BATCH]
             vectors += _unit_vectors(self.embed(batch), len(batch))
             if len(vectors[-1]) != len(vectors[0]):
@@ -242,10 +248,22 @@ class Knowledge:
         self.store.finish(claim, error={'code': code, 'message': _ERROR_MESSAGES[code]}, actual_format=fmt)
         return True
 
+    def _keep(self, claim):
+        # Renew between steps. A lapsed lease lets another worker repeat the job and discards this result.
+        if not self.store.renew(claim, self.lease_seconds):
+            raise _JobTaken
+
     def once(self):
         claim = self.store.claim(self.lease_seconds)
         if claim is None:
             return False
+        try:
+            self._index(claim)
+        except _JobTaken:
+            log.warning('qa_index job was taken over or superseded; result discarded')
+        return True
+
+    def _index(self, claim):
         body = claim['body']
         try:
             data = self.provider.file(body['file_url'])
@@ -255,6 +273,7 @@ class Knowledge:
                 raise ValueError('file digest mismatch')
         except Exception:
             return self._fail(claim, 'FILE_FETCH_FAILED')
+        self._keep(claim)
         fmt = None
         try:
             fmt = _checked_format(body['file_name'], data)
@@ -264,10 +283,13 @@ class Knowledge:
             records = [_record(chunk, fmt) for chunk in parsed]
         except Exception:
             return self._fail(claim, 'PARSE_FAILED', fmt)
+        self._keep(claim)
         dimensions = None
         if self.embed is not None:
             try:
-                vectors = self._vectors([row['quote'] for row in records])
+                vectors = self._vectors([row['quote'] for row in records], keep=lambda: self._keep(claim))
+            except _JobTaken:
+                raise
             except Exception:
                 # Vectors are optional. Publish the lexical index; --backfill-embeddings can add them later.
                 log.warning('qa_index embedding unavailable; version indexed without vectors')
@@ -280,7 +302,6 @@ class Knowledge:
                               embedding_id=self.embedding_id if dimensions is not None else None)
         except SQLAlchemyError:
             return self._fail(claim, 'INDEX_FAILED', fmt)
-        return True
 
     def notify_once(self):
         claim = self.store.claim_notice(self.lease_seconds)

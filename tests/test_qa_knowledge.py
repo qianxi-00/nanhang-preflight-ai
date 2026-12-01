@@ -457,3 +457,39 @@ def test_expired_callback_worker_cannot_reschedule_delivered_notice(index, advan
     assert len(provider.notifications) == 1
     qa.store.close()
     other.store.close()
+
+
+def test_long_jobs_renew_their_lease_between_steps(index, advance_clock):
+    provider = Provider()
+
+    def slow_embed(texts):
+        advance_clock(8)  # Each batch takes most of the 10 s lease.
+        return [[1.0, 0.0] for _ in texts]
+
+    qa = make_knowledge(index, provider, lease_seconds=10, embed=slow_embed, embedding_id='synthetic')
+    qa.submit('guide', 'v1', provider.publish('\n'.join(f'checklist line {i}' for i in range(70))))
+    assert qa.once()
+    assert qa.once() is False
+    with qa.store.engine.connect() as conn:
+        assert conn.execute(select(versions.c.status, versions.c.embedding_id)).one() == ('completed', 'synthetic')
+    assert len(qa.search(qa.snapshot(), 'checklist line 69')) == 8
+    qa.store.close()
+
+
+def test_job_that_can_no_longer_become_current_is_ended_not_reclaimed(index, advance_clock):
+    provider = Provider()
+    qa = make_knowledge(index, provider, lease_seconds=10)
+    original = {key: value for key, value in provider.publish('old checklist').items() if key != 'sha256'}
+    assert qa.sync_item({'document_id': 'guide', 'operation': 'create', 'version': 'v1', 'category': '演示',
+                         **original})['result'] == 'ok'
+    assert qa.sync_item({'document_id': 'guide', 'operation': 'delete', 'version': 'v2'})['result'] == 'ok'
+    # A leftover 0.7.3 writer can still queue work for the deleted document.
+    assert qa.store.submit('guide', 3, provider.publish('late checklist')) == ('processing', None)
+    assert qa.once()
+    advance_clock(11)
+    assert qa.once() is False
+    with qa.store.engine.connect() as conn:
+        assert dict(conn.execute(select(versions.c.version, versions.c.status)).all()) == {
+            1: 'superseded', 3: 'superseded'}
+    assert qa.snapshot() is None
+    qa.store.close()

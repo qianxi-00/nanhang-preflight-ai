@@ -259,9 +259,14 @@ class IndexStore:
         with self._transaction() as conn:
             head = self._document(conn, document_id)
             row, now = self._leased_row(conn, versions, claim)
-            if (row is None or row['status'] != 'processing' or head['deleted'] or version != head['latest_version']
-                    or (row['category'] is None and version <= head['disabled_through'])):
-                return
+            if row is None or row['status'] != 'processing':
+                return False
+            legacy_disabled = row['category'] is None and version <= head['disabled_through']
+            if head['deleted'] or version != head['latest_version'] or legacy_disabled:
+                # This content can no longer become current. End the job so that it is not claimed again.
+                conn.execute(update(versions).where(*_version_key(versions, row)).values(
+                    status='disabled' if legacy_disabled else 'superseded', lease=None, lease_until=None))
+                return False
             status = 'failed' if error else 'completed'
             if not error:
                 conn.execute(insert(chunks), [dict(record, document_id=document_id, version=version,
@@ -274,6 +279,16 @@ class IndexStore:
                 embedding_id=embedding_id, dimensions=dimensions, actual_format=actual_format,
             ))
             self._queue_notice(conn, row, status, now, error)
+            return True
+
+    def renew(self, claim, lease_seconds):
+        """Extend a running version's lease. False once another worker or a newer change took the job."""
+        with self._transaction() as conn:
+            row, now = self._leased_row(conn, versions, claim)
+            if row is None or row['status'] != 'processing':
+                return False
+            conn.execute(update(versions).where(*_version_key(versions, row)).values(lease_until=now + lease_seconds))
+            return True
 
     def finish_notice(self, claim, *, delivered):
         with self._transaction() as conn:
