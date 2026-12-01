@@ -1,10 +1,11 @@
 import json
+from contextlib import contextmanager
 
 import httpx
 import pytest
 
 from preflight_ai.platform.config import Settings
-from preflight_ai.platform.sop_v07_model import ExecutionError, ProbeResult, StructuredModel, fit_input
+from preflight_ai.platform.sop_v07_model import ExecutionError, ProbeResult, StructuredModel, TransportError, fit_input
 from preflight_ai.platform.sop_v07_runtime import TaskRuntime
 
 
@@ -80,3 +81,79 @@ def test_output_limit_reports_a_retryable_model_failure(method):
         model.close()
     assert error.value.code == 'MODEL_OUTPUT_LIMIT'
     assert error.value.retryable
+
+
+@pytest.mark.parametrize(('status', 'hint', 'expected'), [
+    (429, '7', 7.0), (429, '120', 30.0), (503, 'Wed, 21 Oct 2026 07:28:00 GMT', None), (502, None, None),
+])
+def test_gateway_backpressure_keeps_its_status_and_a_bounded_retry_hint(status, hint, expected):
+    def transport(request):
+        return httpx.Response(status, headers={'retry-after': hint} if hint else {},
+                              json={'error': {'message': 'synthetic'}})
+
+    settings = Settings(_env_file=None, model_base_url='https://example.test/v1', model_name='test-model',
+                        model_api_key='synthetic', v07_model_structure='json_mode')
+    model = StructuredModel(settings)
+    model.http.close()
+    model.http = httpx.Client(transport=httpx.MockTransport(transport))
+    try:
+        with pytest.raises(TransportError) as error:
+            model._invoke('json_mode', 'Return JSON', {}, ProbeResult, 3, 256)
+    finally:
+        model.close()
+    assert (error.value.code, error.value.status, error.value.retry_after) == ('MODEL_UNAVAILABLE', status, expected)
+
+
+class _FixedClockStore:
+    """The clock never moves, so the remaining task time stays at the deadline."""
+    postgres = False
+
+    def __init__(self, deadline):
+        self.row = {'started_at': 0.0, 'plan': {'deadline_seconds': deadline}}
+
+    @contextmanager
+    def fenced(self, claim):
+        yield None, self.row, 0.0
+
+    def reserve_call(self, *args):
+        return None
+
+
+class _OpenSlots:
+    per_meeting = 1
+
+    @contextmanager
+    def take(self, meeting_id, remaining):
+        yield
+
+
+def _runtime(deadline, failures):
+    limits = {'context': 500_000, 'output': 256, 'calls': 10, 'tokens': None, 'retries': 4, 'timeout': 5}
+
+    def model(key, prompt, payload, schema, **options):
+        if failures:
+            raise failures.pop(0)
+        return ProbeResult(items=[])
+
+    claim = {'id': 'task-backoff', 'meeting_id': 'backoff', 'plan': {'limits': limits}}
+    return TaskRuntime(_FixedClockStore(deadline), claim, _OpenSlots(), model)
+
+
+@pytest.mark.parametrize(('deadline', 'expected'), [(100, [3.0, 2.0, 4.0, 8.0]), (2.5, [2.5, 2.0, 2.5, 2.5])])
+def test_transport_failures_back_off_within_the_task_deadline(monkeypatch, deadline, expected):
+    slept = []
+    monkeypatch.setattr('preflight_ai.platform.sop_v07_runtime.sleep', slept.append)
+    monkeypatch.setattr('preflight_ai.platform.sop_v07_runtime.random.uniform', lambda low, high: high)
+    failures = [TransportError('MODEL_UNAVAILABLE', status=429, retry_after=3.0), TransportError('MODEL_TIMEOUT'),
+                TransportError('MODEL_UNAVAILABLE', status=503), TransportError('MODEL_UNAVAILABLE', status=502)]
+    assert _runtime(deadline, failures).call('test', 'Return JSON', {}, ProbeResult) == ProbeResult(items=[])
+    assert slept == expected
+
+
+def test_transport_failures_surface_after_the_last_retry(monkeypatch):
+    slept = []
+    monkeypatch.setattr('preflight_ai.platform.sop_v07_runtime.sleep', slept.append)
+    failures = [TransportError('MODEL_TIMEOUT') for _ in range(5)]
+    with pytest.raises(TransportError) as error:
+        _runtime(100, failures).call('test', 'Return JSON', {}, ProbeResult)
+    assert error.value.code == 'MODEL_TIMEOUT' and len(slept) == 4 and not failures

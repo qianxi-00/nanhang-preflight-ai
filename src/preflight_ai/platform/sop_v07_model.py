@@ -17,8 +17,19 @@ class ExecutionError(Exception):
 
 
 class TransportError(ExecutionError):
-    def __init__(self, code):
+    def __init__(self, code, *, status=None, retry_after=None):
         super().__init__(code, retryable=True)
+        self.status = status
+        self.retry_after = retry_after
+
+
+def _retry_after(response):
+    # Only the delta-seconds form is honoured; one gateway hint must not stall a task for long.
+    try:
+        seconds = float(response.headers.get('retry-after', ''))
+    except ValueError:
+        return None
+    return min(seconds, 30.0) if seconds >= 0 else None
 
 
 def encoded(value):
@@ -90,7 +101,8 @@ class StructuredModel:
             raise TransportError('MODEL_UNAVAILABLE') from None
         except APIStatusError as exc:
             if exc.status_code in (408, 429) or exc.status_code >= 500:
-                raise TransportError('MODEL_UNAVAILABLE') from None
+                raise TransportError('MODEL_UNAVAILABLE', status=exc.status_code,
+                                     retry_after=_retry_after(exc.response)) from None
             if exc.status_code in (400, 415, 422):
                 raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED') from None
             raise ExecutionError('MODEL_REQUEST_REJECTED') from None

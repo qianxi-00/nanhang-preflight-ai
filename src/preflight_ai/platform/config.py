@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     v07_model_output_tokens: int = Field(64_000, ge=256)
     v07_model_max_calls: int = Field(160, ge=1)
     v07_model_max_tokens: int | None = Field(None, ge=1024)
-    v07_model_retries: int = Field(2, ge=0, le=5)
+    v07_model_retries: int = Field(4, ge=0, le=5)
     v07_model_per_meeting: int = Field(3, ge=1, le=32)
     v07_model_global: int = Field(6, ge=1, le=64)
     v07_model_unix_socket: str = ''

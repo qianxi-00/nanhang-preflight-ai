@@ -1,3 +1,5 @@
+import logging
+import random
 from contextlib import contextmanager
 from hashlib import sha256
 from threading import BoundedSemaphore
@@ -8,6 +10,9 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from langsmith import tracing_context
 
 from preflight_ai.platform.sop_v07_model import ExecutionError, TransportError, fit_input
+
+
+log = logging.getLogger('sop.v07.runtime')
 
 
 class FencedSaver(PostgresSaver):
@@ -104,10 +109,15 @@ class TaskRuntime:
                         raise ExecutionError(code, retryable=(code == 'TASK_DEADLINE'))
                     with tracing_context(enabled=False):
                         return self.model(key, prompt, payload, schema, timeout=timeout, output_tokens=self.limits['output'])
-            except TransportError:
+            except TransportError as exc:
                 if attempt == self.limits['retries']:
                     raise
-                sleep(min(2**attempt * 0.25, self.remaining()))
+                # Wait outside the model slot. A gateway hint wins over jittered exponential backoff.
+                delay = exc.retry_after if exc.retry_after is not None else random.uniform(0.5, 1) * 2**attempt
+                delay = min(delay, self.remaining())
+                log.warning('model_retry task_id=%s code=%s status=%s attempt=%d delay=%.1f',
+                            self.claim.get('id'), exc.code, exc.status, attempt + 1, delay)
+                sleep(delay)
 
     def _run(self, name, builder, initial, saver=None):
         config = {'max_concurrency': self.slots.per_meeting,
