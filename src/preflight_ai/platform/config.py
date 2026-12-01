@@ -42,6 +42,14 @@ class Settings(BaseSettings):
     v07_model_structure: Literal['auto', 'json_schema', 'function_calling', 'json_mode'] = 'auto'
     v07_model_thinking: Literal['enabled', 'disabled'] | None = None
 
+    model_backend: Literal['openai', 'dify_workflow'] = 'openai'
+    dify_base_url: str = ''
+    dify_api_key: SecretStr = SecretStr('')
+    dify_workflow_id: str = ''
+    dify_profile_id: str = ''
+    dify_ca_file: str = ''
+    dify_user: str = 'preflight-ai-test'
+
     qa_enabled: bool = False
     qa_database_url: str = ''
     qa_service_token: SecretStr = SecretStr('')
