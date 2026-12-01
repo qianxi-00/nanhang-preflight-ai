@@ -1,6 +1,26 @@
 # V0.8.0 分阶段 SOP 识别与协作纪要设计
 
-> **0.8.0 分阶段识别契约。** 候选运行时已在 Windows 和内网测试环境联调，实施结果见[V0.8 双环境联调记录](../../ai-work/tasks/sop-v08-runtime.md)。第 1.2 节的现状列描述改造前的 V0.7。业务后端负责规则快照、已确认 ASR、会议元数据及正式归档；算法只消费冻结输入并产生可溯源判定。录音、ASR、权限和业务数据入库不在本算法仓职责内。
+> **源码基线**　2026-11-30 核对 `dev` 的 `1f9ca2c`。本文所在的 `sop-v08-runtime` 工作树基于 `57045f9`，保留早期双环境联调记录。下文的固定版本源码链接可从这两个工作树打开。§1.2 的左列描述历史 V0.7 行为。[集成源码][src-root] · [历史联调记录](../../ai-work/tasks/sop-v08-runtime.md)
+
+业务后端提供本次会议的规则、元数据和已确认 ASR，持有业务原件并负责正式归档。算法 API 保存输入并排队。Worker 先判覆盖，后写纪要。Sender 负责把已经提交的公开结果交回业务后端。下图中的 PostgreSQL 是算法运行库。
+
+```mermaid
+flowchart TD
+    B["业务后端"] -->|"规则快照、元数据、分批转写"| A["FastAPI / SopService"]
+    A -->|"事务收稿、排任务"| DB[("算法 PostgreSQL")]
+    DB -->|"同一会议的队首任务"| W["Worker / Queue"]
+    W --> R["sop_review：阶段识别与终审"]
+    W --> M["meeting_minutes：纪要正文"]
+    R -->|"最终覆盖与证据"| M
+    R --> T["TaskRuntime / StructuredModel"]
+    M --> T
+    T -->|"有预算的结构化请求"| L["获准模型"]
+    W -->|"任务结果、后继任务、outbox"| DB
+    DB -->|"待确认事件"| S["Sender"]
+    S -->|"按会议顺序 POST"| B
+```
+
+阅读顺序按问题划分。§3 说明业务何时进入下一阶段，§4 说明模型实际能读到哪些段和要点，§5 说明终审怎样保留或撤销旧证据，以及正文如何引用最终结果。§6 给出从 `task_id` 追查运行状态的路径。
 
 ## 1. 来源、效力与变更边界
 
@@ -9,10 +29,10 @@
 | 来源 | 相关锚点 | 本稿采用方式 |
 |---|---|---|
 | [V0.2 需求](../../需求文档/航前协作需求规格说明书V0.2.docx) | §2.2.1 原图（DOCX 第 10 页）；§2.2.2 轮次、输入输出与异常表（第 11–14 页） | 采用“冻结快照—主会识别—补录识别—会末完整复核”的业务骨架，并保留尾段等待、短主会直接最终校验、失败重试固定范围、校验失败与未覆盖分离、超模型上下文容量不得截断等边界。第 10 页原图还画有主会 10 分钟后台预检、结束时末检、补录轮转及全量最终输出；其 10 分钟是原图/示例建议，不是本次 20/180、5/30 的触发配置。 |
-| 根仓库指定 [V0.7 需求原件](C:/Users/15146/Job%20Coding/NanHang/docs/%E9%9C%80%E6%B1%82%E6%96%87%E6%A1%A3/%E8%88%AA%E5%89%8D%E5%8D%8F%E4%BD%9C%E9%9C%80%E6%B1%82%E8%A7%84%E6%A0%BC%E8%AF%B4%E6%98%8EV0.7.docx) | §2.2.2 第 3–5 项及“模型调用的触发、输入和输出”表；§2.3.2 第 1、4–7 项；§3.1.3.3–3.1.3.4；§3.2.3.1–3.2.3.3 | §3.1.3.3(5–6) 主会全覆盖进纪要、否则展示原遗漏，补录更新勾选；§3.1.3.4 按风险、事项类别、配置顺序排原遗漏；§3.2.3.1–3 的分母为规则数，纪要有实际问答/纠错、原遗漏一规则一行。§2.3.2 区分主会纠错 A（蓝）、补录实讲 B（绿）、仍遗漏 C（红）。旧 §2.2.2 示例允许“相关主会发言”进入补录模型，此项在 0.8.0 禁止；“汇总整理”读全部转写则保留，并明确仅独立的全场纪要终审可跨阶段重审所有规则。 |
+| 根仓库指定 [V0.7 需求原件](<C:/Users/15146/Job Coding/NanHang/docs/需求文档/航前协作需求规格说明书V0.7.docx>) | §2.2.2 第 3–5 项及“模型调用的触发、输入和输出”表；§2.3.2 第 1、4–7 项；§3.1.3.3–3.1.3.4；§3.2.3.1–3.2.3.3 | §3.1.3.3(5–6) 主会全覆盖进纪要、否则展示原遗漏，补录更新勾选；§3.1.3.4 按风险、事项类别、配置顺序排原遗漏；§3.2.3.1–3 的分母为规则数，纪要有实际问答/纠错、原遗漏一规则一行。§2.3.2 区分主会纠错 A（蓝）、补录实讲 B（绿）、仍遗漏 C（红）。旧 §2.2.2 示例允许“相关主会发言”进入补录模型，此项在 0.8.0 禁止；“汇总整理”读全部转写则保留，并明确仅独立的全场纪要终审可跨阶段重审所有规则。 |
 | [iPad V3 会中与补录页](<../../原型/ipad端V3(1).html#L56431>)、[遗漏行/补录展示](<../../原型/ipad端V3(1).html#L62020>)、[AI 纪要入口](<../../原型/ipad端V3(1).html#L61864>)；[后台 V6 规则配置](<../../原型/后台V6(1).html#L2283>) | 原型组件与交互 | 用于说明 UI 的主会结束、遗漏清单、规则字段与纪要入口，不是覆盖语义、回调或模型输入的判定依据。原型文件与用户指定的根仓库 `C:/Users/15146/Job Coding/NanHang/docs/原型/ipad端V3(1).html`、`后台V6(1).html` SHA256 分别相同：`804a078944e5079514f6467975b35ba746f141b951653459490bcb7af03d2142`、`f7b215445ff8db5559b09312f16524acd37512e8e82531766e264473362f8497`。 |
 | [已确认项目边界](../../ai-work/memory/sop-boundaries.md#L3-L6)、[静态规则快照](../../静态SOP.json) | 全文会后复核；权威输入与保留边界 | 整场纪要必须独立重审主会与补录，不以阶段结论代替原文。当前导出有 13 条启用规则、43 个识别点、`coverageMode=any`；这些只是当前规则数据，不限制接口支持其他规则模式。 |
-| 当前 V0.7 代码 | [转写契约](../../../src/preflight_ai/contracts/sop_v07.py#L71-L89)、[路由](../../../src/preflight_ai/app/v07_api.py#L117-L140)、[阶段审查](../../../src/preflight_ai/modules/sop_review/v07_review.py#L660-L704)、[Worker](../../../src/preflight_ai/app/v07_worker.py#L79-L92)、[任务结算](../../../src/preflight_ai/modules/sop_review/v07_queue.py#L96-L127) | 同一代码库按 `SOP_PROTOCOL` 装配对应版本。§1.2 对比两个版本。 |
+| 历史 V0.7 路径（与 V0.8 共用文件） | [转写契约](../../../src/preflight_ai/contracts/sop_v07.py#L71-L89)、[路由](../../../src/preflight_ai/app/v07_api.py#L117-L140)、[阶段审查](../../../src/preflight_ai/modules/sop_review/v07_review.py#L660-L704)、[Worker](../../../src/preflight_ai/app/v07_worker.py#L79-L92)、[任务结算](../../../src/preflight_ai/modules/sop_review/v07_queue.py#L96-L127) | 同一代码库按 `SOP_PROTOCOL` 装配对应版本。§1.2 对比两个版本。 |
 
 指定的 V0.7 原件 SHA256 为 `d9b438d5f104fd5b39be8491182e7d1dd7e7653e0c64372b16c90fe887be9bd4`；工作树内旧文件 `docs/航前协作需求规格说明书V0.7.docx` SHA256 为 `92a113746cf0ca78aec7c6ae4e328e0d9b72eea20967103858b1c9b9dd376d4f`，两者不同。引用与核对以用户指定的根仓库 `C:/Users/15146/Job Coding/NanHang/docs/需求文档/航前协作需求规格说明书V0.7.docx` 为准，不把工作树副本误称为原件。V0.2 §2.2.1 的图已直接查看原页图；不能只凭 DOCX 文本转换推定流程图内容。
 
@@ -65,7 +85,7 @@ flowchart TD
     B --> L[未封口阶段普通增量；主会内部无前端结果/回调/百分比，补录只提供勾选状态]
     B --> S{该阶段 is_final=true？}
     S -->|否| B
-    S -->|是：随尾段数据或先前文本后的空标记| F[等待尾段/在途同阶段任务结算，封口该阶段全部文本]
+    S -->|是：随尾段数据或先前文本后的空标记| F[锁定已接收上界并排末检，同会队首先执行]
     F --> R{封口阶段}
     R -->|main| M[仅审主会当前未覆盖点，生成主会最终遗漏]
     R -->|supplement| U[仅审主会原遗漏中仍缺点，读取补录全阶段文本]
@@ -94,7 +114,7 @@ sequenceDiagram
     participant W as 算法 Worker / PostgreSQL
     participant O as Outbox Dispatcher
     B->>A: POST /meetings/start：规则快照 + 必需会议元数据
-    A-->>B: 201：ready + snapshot/task refs
+    A-->>B: 201 首次或 200 同内容重放，返回 snapshot_id 与 ready
     loop 主会或补录收稿
         B->>A: POST /transcripts：phase + batch_id + 已确认段；末批可 is_final=true
         A-->>B: 已持久化回执（不等待模型）
@@ -131,15 +151,15 @@ sequenceDiagram
 
 - `meetings/start` 校验规则 ID、启用状态及要点，冻结一次 `snapshot_id`。创建会议时必须提供 `meeting_info.flight_no` 与合法 `meeting_info.flight_date`，可选提供 `departure`、`arrival`、`aircraft_type`、`crew_leader_name`、`crew_leader_employee_no`、`department`；不在创建时要求 `duration_seconds` 或 `supplement_used`。完整业务元数据随快照冻结，自动 minutes 复用它；纪要输出 `meeting_info.supplement_used` 由是否存在封口补录派生，`duration_seconds` 仅在有效会议时长可靠时返回，不能把最后音频时戳当作总时长。所需字段缺失/非法时会议创建拒绝，不能先成功主会结算再因元数据缺失静默漏掉自动纪要。机器 schema 见 [V0.8.0 OpenAPI `StartMeetingInfo` / `MeetingInfo`](openapi.json#L3945)。
 - `transcripts` 同阶段 `seq` 连续，按 `batch_id` 幂等；收稿回执只承诺持久化，不承诺算法已完成。单批上限保持 20 段；算法内部轮次可合并多批。阶段内 `is_final` 默认 `false`；其 `true` 只可由主会/补录各自阶段的最后一个带数据批，或在此前已有文本时用 `segments: []` 发送。空的首批封口拒绝；封口后仅精确重放可成功。主会末批缺号/ASR 尾段未确认时，后端不得发送封口标志；算法以已确认序号核对尾段，不猜测未收录文本。
-- 对某阶段的封口提交：同一 meeting/phase 行锁下核对阶段、`last_seq`、批次和封口状态，原子记录封口及最终审查任务。等待已启动的本阶段普通轮结算；尚未启动的轮次吸收进末检。前轮失败可按冻结范围有界重试；末检只基于同阶段锁定全文和最后成功基线执行，不允许失败状态推进已审游标。主会封口与补录开启互斥，补录只能在主会末检成功且存在 `omitted_rule_ids` 后开启。
+- 对某阶段的封口提交：同一 meeting/phase 行锁下核对阶段、`last_seq`、批次和封口状态，原子记录封口及最终审查任务。同会议按任务 `position` 依次执行。封口时，排队中的主会隐藏轮标为 `absorbed`；已对业务返回 ID 的补录排队轮则将 `ready_at` 提前至当前时间，先完成该轮，再执行补录末检。已运行的轮次先结算。末检读取同阶段锁定全文和最后成功基线，失败保留原已审游标。主会封口与补录开启互斥，补录只能在主会末检成功且存在 `omitted_rule_ids` 后开启。
 - `minutes/generate` 是唯一人工纪要入口，请求体严格为 `{ "supplement_used": false }`，仅用于主会不完整且业务后端明确跳过补录；纪要用的会议元数据已在 `meetings/start` 冻结，不由该请求再次覆盖。所有阶段输入必须封口，正在进行或已封口的补录路径拒绝人工 minutes；已封口补录由算法自动排入 minutes。重放按该操作的幂等键返回同一任务，不得并建纪要任务。
 - GET 返回当前指定任务，不是事件订阅接口。正常流程由 HTTP 受理回执和 callback 推进，不以周期 GET 轮询代替 callback。
 
 ### 3.3 自动生成决策与并发去重
 
 1. 主会封口末检仅在完整快照全规则覆盖率严格为 `100%` 且补录从未开启时，才和成功末检终态一起自动 enqueue `minutes_generate`。不完整主会不自动 enqueue。业务后端若明确跳过补录，调用 `POST /minutes/generate` 才可继续。
-2. 补录封口末检成功时无条件自动 enqueue `minutes_generate`，即使其累计结果还有未覆盖规则；剩余遗漏由全场终审按全量原文形成最终结论。封口任务成功不依赖纪要成功，纪要失败有自己可重试/重提的任务状态。
-3. 会议行锁及持久化 disposition 门闩串行化“不补录、手动生成”与“首个补录批次”竞争：先成功提交者确立分支。若 skip/manual 先提交，状态标记 `supplement_skipped`，后到补录批次拒绝；若首个补录批次先提交，状态标记 `supplement_open`，手动 minutes 请求拒绝，待唯一补录封口成功后自动入队。所有重试沿用 task idempotency key，会议 + 快照 + 封口输入版本的唯一约束/等效事务门闩禁止双建任务。不得通过“先生成两份、后取消一份”处理竞态。
+2. 补录封口末检成功时无条件自动 enqueue `minutes_generate`，即使其累计结果还有未覆盖规则；剩余遗漏由全场终审按全量原文形成最终结论。封口与纪要各有任务 ID 和终态。相同封口批或已受理的手动跳过请求精确重放时返回原任务；已发布失败能否重新计算需另行处理。
+3. 会议行锁及持久化 disposition 门闩串行化“不补录、手动生成”与“首个补录批次”竞争：先成功提交者确立分支。若 skip/manual 先提交，`state.operations[minutes_generate]` 留下手动任务，后到补录批次拒绝；若首个补录批次先提交，`state.supplement.received` 大于零，手动 minutes 请求拒绝，待唯一补录封口成功后自动入队。会议事务先检查已保存的纪要操作，再决定是否建任务。相同手动跳过请求始终拿到原任务 ID。
 4. 任务终态、阶段状态、自动 minutes 队列项（若符合条件）、`next_minutes_task_id`（若已自动创建）及该终态 callback outbox 事件须在同一 PostgreSQL 事务提交。外部 signal 在 commit 后立即发出；如果 signal 丢失，dispatcher 仍扫描已提交 outbox。signal 失败不回滚任务，不重复调模型。纪要任务可以立即运行，不等待主会/补录 callback 获得 204。
 5. 手动生成无 `next_minutes_task_id` 来源；自动入队的主会/补录封口终态结果带可选 `next_minutes_task_id`，指向唯一已创建的纪要任务。重放同一封口/回调不得生成第二个纪要任务或改变这个 ID。
 
@@ -168,9 +188,9 @@ sequenceDiagram
 - Outbox 行与业务终态同事务持久化。`event_id` 对同一终态重试保持稳定；`event_seq` 在每 meeting 下由数据库串行递增且唯一。每个事件 body 不可变，同一 meeting 按 `event_seq` 顺序投递，不能仅按创建时间、进程启动顺序或 task ID 排序。服务重启后未确认事件继续发送；持久化 dedupe key 用于保证回调不重复产生业务副作用。
 - 每个 outbox event 必须携带 OpenAPI 要求的 `event_type`，并按产生该任务的业务路径定型：`main.final`（主会封口终态）、`supplement.live`（补录增量终态）、`supplement.final`（补录封口终态）、`minutes.final`（整场纪要终态）。该字段是接收端业务路由信号，不由 `task.result.phase_final` 推导；失败终态可能没有 `result`，仍按同一事件类型送达。主会普通 live 任务完全不投递。
 - 接收端只有在事件去重记录、顺序检查和业务视图更新都持久化后才返回 `204`。重复 `event_id` 的同内容事件仍返回 `204`；同 ID 不同内容、跳号或次序冲突必须拒绝/告警，不能错误确认后静默丢失。前端以 `(meeting_id,event_seq)` 判断版本，迟到旧事件不可覆盖新状态。
-- 超时/连接中断、`408`、`429`、`5xx` 退避重发相同 event id/seq/body；鉴权和永久 schema 错误进入告警/人工修复队列，保留足够重放信息。较新 event 不越过同 meeting 未确认的前序事件；不同 meeting 可并行。重发不得重复模型执行。
+- 仅 `204` 标为 `confirmed`。传输失败、`408/425/429` 及 `5xx` 转回 `pending`，带抖动退避；其他 HTTP 状态转为 `quarantined`。问题修复后可按事件 ID 重发隔离事件。较新 event 不越过同 meeting 未确认的前序事件；不同 meeting 可并行。重发不得重复模型执行。
 - 主会普通 live 内部任务不创建任何业务可见 callback 事件；主会只有封口末检终态可推。补录普通已完成增量可回调不带 `coverage_rate` / percentage 的累计全规则/逐点快照，业务只更新主会原遗漏范围勾选状态；`CoverageResult.coverage_rate` 仅在 `phase_final=true` 时出现，所有阶段封口及全场纪要结果均为 `phase_final=true`。每个成功主会全覆盖封口（无遗漏）或成功补录封口事件携带 `next_minutes_task_id`；未自动创建下游纪要任务时省略。minutes 自身成功/失败也是终态事件。
-- callback 不可达不影响 worker 完成后续任务、纪要生成或成功结果；HTTP 回调 `204` 表示后端持久接收，不是算法完成任务的前置条件。GET 只对已知 task id 做补偿查询/核对，不能作为持续轮询流量。
+- callback 不可达不影响 worker 完成后续任务、纪要生成或成功结果；HTTP 回调 `204` 表示后端持久接收。Sender 使用独立 Bearer 凭证、关闭环境代理和重定向；除配置的 HTTPS 地址外，源码仅特许测试端 `http://192.168.16.102:8088/api/v1/sop-provider/task-results`。GET 只对已知 task id 做补偿查询/核对，不能作为持续轮询流量。
 
 ## 4. 轮次调度、阶段性识别和 LangGraph 执行
 
@@ -183,60 +203,95 @@ sequenceDiagram
 
 计时由数据库首次成功接收的未审段 `received_at` 驱动，达到段数 **或** 最早未审段等待到期即触发。到期需可在无新 HTTP 请求时由持久计时扫描唤醒，重启后继续。空闲无新段不创建到期任务；收稿重放不得重置计时。当前 V0.7 整合方案保留此组运行配置，V0.2 图里的 10 分钟只作为来源差异记录，不能与之混为一项阈值。触发值为可配置的运行初值，需用合成/已授权脱敏样本测量并由运行验收签收。
 
-同阶段最多 1 个运行槽和 1 个 coalesced pending 槽。运行时固定 `target_seq`、最后成功 baseline、快照版本、任务预算；后续新段只合并到一个待执行 ID，其时钟从最早段首次持久接收时起算。封口时未开始的普通任务吸收到 seal review；已运行轮先结算。前轮失败/重试耗尽不推进 `reviewed_seq`；新段或封口后按冻结输入重试/末检，不能反复对相同失败范围无界自动新建任务。
+同阶段最多 1 个运行槽和 1 个 coalesced pending 槽。运行时固定 `target_seq`、最后成功 baseline、快照版本、任务预算；后续新段只合并到一个待执行 ID，其时钟从最早段首次持久接收时起算。封口吸收尚未认领的主会隐藏轮，保留并提前执行已公开 ID 的补录轮；已运行轮先结算。前轮失败/重试耗尽不推进 `reviewed_seq`；新段或封口后按冻结输入重试/末检，不能反复对相同失败范围无界自动新建任务。
 
 ### 4.2 LangChain/LangGraph 识别工作流
 
-V0.8.0 继续使用 LangChain 适配获准模型、超时、限流与受约束结构输出，以 LangGraph `StateGraph` 管理固定工作流；不引入 Deep Agents 运行依赖。模型平台、调用配置、数据库及 checkpoint 在 `platform/`，规则/识别逻辑和提示词在 `modules/sop_review/`。单次语义判定先结构化输出，再由程序校验引用来源、候选点与快照；依据提供方支持选择原生 structured output 或 tool schema，API 错误归任务失败。
+`StructuredModel` 用 LangChain 的 `ChatOpenAI.with_structured_output` 请求结构化结果。自动模式先用合成输入探测 `json_schema`、`function_calling`、`json_mode`，选定可用方式后复用。LangGraph 的 `StateGraph` 编排固定步骤，程序负责验证候选点、结构和引文。
 
-| 节点 | 持久/临时输入 | 工作及不变量 |
-|---|---|---|
-| `load_review` | task id、冻结 rules、phase/sealed cursor、阶段文本范围、上一成功基线及引用 | 载入有序已确认原文；为主会只加载主会，对补录模型上下文只提供补录原文、结构化 main baseline 和继承证据引用，不加载主会 transcript text。全场 minutes 工作流另按 §5 装载所有阶段原文。 |
-| `plan_review` | 候选点、规则阶段、预算、窗口设置 | 主会 live 选当前缺点；main final 全快照但只选仍缺点；supplement 两种轮次只从 main `omitted_rule_ids` 内仍缺点选。以快照 SOP stage 组块，超限稳定拆分规则/点组。 |
-| `review_group` | `Send` 的 group key、窗口、候选点、原文锚点和版本 | 仅处理当前阶段文本。检查问答链、跨段指代、肯定/否定、条件、前后矛盾与更正；返回逐点状态、原因和支持/反证段引用。无候选不调用模型。旧已覆盖点不因阶段封口而被重判。 |
-| `counter_review` | 当前轮候选缺点的新增证据/冲突线索及同一阶段原址 | 仅核验当前候选点在本阶段新增文本中的证据一致性，可在该候选集合内修订本轮判定；不为已覆盖点建立 counter work，不回读已覆盖点去撤销其结论。主会/补录封口绝不调度任何已 covered 点，且不全局重扫、不跨阶段借文。 |
-| `reduce_review` | 计划清单、每组产物引用、baseline | 校验每项工作键恰好存在一次，段范围正确、引用逐字有效、点完整无多余、来源阶段允许。合并不依赖完成顺序，重算 `any/all`、规则状态和候选覆盖；不完整或冲突即失败，不发布部分组结果。 |
-| `publish_review` | 完整结果、输入/基线版本、lease、task | DB 短事务校验租约、阶段和上界仍一致，原子写结果、终态与 reviewed cursor；主会最终写 `omitted_rule_ids`。补录封口在同事务 enqueue minutes（自动）并写 outbox。 |
+`Worker.build_result` 取得冻结计划和相应原文后调用 `review_coverage`。`review` 在进入 LangGraph 前选择候选、规划窗口，图中实际注册的节点只有 `review_group` 和 `reduce_review`。结果交给 `Queue.complete` 结算。[阶段审查][src-review] · [Worker][src-worker] · [任务结算][src-queue]
+
+```mermaid
+flowchart TD
+    P["根据阶段、封口游标和上轮成功结果选点"] --> C{"V0.8 阶段末检与上轮同游标？"}
+    C -->|"是，仍有待补点"| G["以本阶段锁定全文规划规则组和窗口"]
+    C -->|"是，已有结果且候选为空"| K["沿用已核结果并补封口覆盖率"]
+    C -->|"其他审查"| G
+    G -->|"Send 每个工作键"| W["review_group：每窗 scan，合并同点发现"]
+    G -->|"无工作键"| R["reduce_review：核工作键、摘要、窗数和点集合"]
+    W --> D{"欠上下文、正反证冲突，或全场终审有正证？"}
+    D -->|"是"| Q["按要点回读可见原文与邻段，校验引用"]
+    D -->|"否"| V["保存组结果与摘要"]
+    Q --> V --> R
+    R --> A["继承基线或采用本轮判定，按规则重算结果"]
+```
+
+- **候选范围。** 主会遍历快照内仍缺的点，即使一条 `any` 规则已经由另一点命中。补录只遍历主会原遗漏规则中仍缺的点。未达标的 `all` 规则可携带主会已覆盖兄弟点的名称、状态与证据地址，传给补录模型的逐字原文始终来自补录。
+- **逐点回读。** V0.8 多点请求用 `point_context` 把每个点与该点可见的段、阶段和截取范围放在一起。模型给出支持或反证，程序验证地址和连续引文。全场终审会回读初扫中的正例，并将初扫、逐点结论和反证留给 §5 的裁决器。
+- **聚合。** `any` 要求至少一点覆盖，`all` 要求全部点覆盖。`covered_by` 表示足以让**整条规则**成立的来源。主会自身满足规则时记 `main`，需补录才能满足时记 `supplement`。封口 `coverage_rate` 的分母是快照规则数。当前快照有 13 条规则、43 个点。
 
 所有输出保留 source refs；程序根据有效点结果重算规则状态、覆盖率（只用于封口/最终结果）、遗漏 ID 和顺序。主会会中绝不向业务 API 返回率；补录 live 可显示逐点打钩但不产生全局率。主会实时模型结果在内部任务表/累积基线，读取权限只允许算法 Worker 和必要运维。
 
 ### 4.3 全历史、切窗与模型负载
 
-- 每次审查的系统提示、冻结规则、候选点、原文和结构 schema 一起计入预算；默认每请求输入上限 `500000`、输出上限 `64000`，分别硬性控制。先缩小规则组，再按阶段及序号连续分窗。相邻窗重叠 `2` 段，记录完整扫描范围和重复原址以供 reducer 去重。窗口组不得因规则阶段/发言顺序错配。
-- 单段超过上下文时按稳定字符/句边界切连续片段，保留原 `phase/segment_id/seq` 和内部偏移；证据仍定位到原分句及可验证连续子串。所有锁定文本都要纳入计划清单；不能截断末尾、只摘要代替原文、或将未读窗口当未覆盖。窗口无法完整遍历则任务失败，保留上一有效结果。
+- `TaskRuntime.fits` 用序列化提示、输入和 schema 的 UTF-8 字节数加 `512` 做保守估算。默认每请求输入预算 `500000`，输出上限 `64000`。同组全文放不下时，按预算拆分规则或要点并连续分窗。相邻窗重叠 `2` 个切片，记录完整扫描范围和重复原址以供 reducer 去重。窗口组不得因规则阶段/发言顺序错配。
+- 单段使连续窗口超限时按字符中点拆成连续片段，保留原 `phase/segment_id/seq` 和内部偏移；证据仍定位到原分句及可验证连续子串。所有锁定文本都要纳入计划清单；不能截断末尾、只摘要代替原文、或将未读窗口当未覆盖。窗口无法完整遍历则任务失败，保留上一有效结果。
 - 多窗口支持跨窗回答、远距补答、代词、否定、条件、更正与前后矛盾的原址合并和定向回读；模型提供引用，程序逐字校验并保持原始时间来源。一段可被多个规则使用，同一段在重叠窗口中只按原址计一次。不能确定的语义问题记作 `uncovered`，不能伪造事实。
-- 所有节点/纪要模型调用共用每会议并发初值 `3`、服务全局 `6`，通过 worker 共享限流器适用于多进程/多实例；排队、超时和预算指标可观测。以环境配置锁定模型、提示词/结构版本和调用参数，不把未经授权的真实会议转写发送给模型。
-- LangGraph checkpointer 使用 task/execution generation 构成 thread_id；checkpoint 只存工作键、游标、预算计数、版本和业务 DB 引用，不写原文全文、完整 prompt、凭证或人员身份。业务暂存按 `(task_id,generation,work_key)` 幂等；lease fencing 防止旧 Worker 发布新结果。重启恢复同一任务/版本，计划变化需新 generation。
+- 共享模型槽位默认每会议 `3`、全局 `6`。每个任务默认最多 `160` 次调用，普通轮、阶段末检、纪要任务的时限分别为 `180/300/600` 秒。调用前按估算输入加预留输出记账。`tasks.tokens` 记录预算预留量，真实账单取模型服务的用量记录。
+- 图状态保存工作键、结果引用、进度等信息，模型产物单独按 `(task_id, work_key)` 保存。`thread_id` 为 `task_id:1:图名`。PostgreSQL 的 `FencedSaver` 在租约校验下恢复 checkpoint，SQLite 通过 `TaskRuntime.memo` 复用已保存产物。认领或恢复时沿用同一份计划，迟到 Worker 的写入受租约校验。
 
 ## 5. 全场协作纪要与最终覆盖
 
 ### 5.1 独立全场复核
 
-纪要不是“阶段结果相加”，也不是只重审红色遗漏。minutes task 在受理/自动入队时冻结规则快照、会议 metadata、所有阶段封口上界及主会/补录文本版本，确认所有 ASR 尾段已结束。全场读取主会和补录的完整确认文本，逐条重查快照中的**所有规则、所有识别点**，包括主会阶段此前已标 covered 和从未列入遗漏的项目。阶段结果与证据仅作为基线和校验对账，不可限制终审候选；终审可改正其状态，但不可改写既有证据的原始来源。
+纪要不是“阶段结果相加”，也不是只重审红色遗漏。会议创建时冻结规则和元数据。手动或自动创建纪要任务时保存封口目标及任务参数，首次 `Queue.claim` 固定两阶段的读取上界、基线任务 ID、模型和预算。全场读取主会和补录的完整确认文本，逐条重查快照中的**所有规则、所有识别点**，包括主会阶段此前已标 covered 和从未列入遗漏的项目。阶段结果与证据仅作为基线和校验对账，不可限制终审候选；终审可改正其状态，但不可改写既有证据的原始来源。
 
 `MeetingInfo` 在创建会议时校验必需字段，元数据来自业务后端的权威记录并随 snapshot/meeting version 冻结；自动 minutes 只引用该冻结值。缺失/非法必需字段在 meeting creation 时失败，不能到终审时补猜或以空字符串替代。对 `meeting_info` 中可选值保留“未知/未提供”，不从原文推断航班、人名或业务数据。
 
+`review_coverage` 优先取补录封口累计结果，没有补录则取主会末检。程序先校验阶段、游标、快照要点及证据，再从头扫描全场。`reconcile_final` 将独立审查的逐点结果同旧引文和本轮初扫对齐，触发逐点裁决的情形包括旧证丢失或换段、原本主会可独立支持而现在需要补录、出现反证、多个点共享段内引文且归属可疑，以及全场初扫正例在普通回读时丢失。[终审入口][src-worker] · [冲突识别与逐点裁决][src-final]
+
 ```mermaid
-flowchart LR
-    A[锁定全快照/必要会议元数据] --> B[等主会及必要补录均封口并可完整读取]
-    B --> C[全文分窗扫描：主会 + 补录]
-    C --> D[对全部规则/要点重新判定]
-    D --> E[整理议题、问答、案例与证据]
-    E --> F[核验来源、片段、覆盖逻辑及差异]
-    F -->|有效| G[原子发布 minutes + final_sop_coverage；reconciliation 写为内部审计数据]
-    F -->|可修复| E
-    F -->|不可修复/预算尽| H[失败，旧有效结果保留]
+flowchart TD
+    A["校验最后一次封口结果及输入上界"] --> B["全场独立审查所有要点，保存初扫和逐点回读产物"]
+    B --> C{"该点的旧证、来源、反证或初扫结果有冲突？"}
+    C -->|"无差异"| F["汇总最终逐点证据，重算规则覆盖和来源"]
+    C -->|"有差异"| D["收集该点旧引文、候选正反证及邻段"]
+    D -->|"必要时按窗批量补查主会替代证据"| J["模型逐点裁决，每组旧引文各给一个处置"]
+    D -->|"已有必要上下文"| J
+    J --> V{"原文、来源、处置和结论一致？"}
+    V -->|"通过"| F
+    V -->|"可修复且有额度"| J
+    V -->|"仍无法核实"| E["任务失败，保留前次有效结果"]
+    F --> M["以同一份 final_sop_coverage 生成纪要"]
 ```
+
+一条规则可能有多个要点引用同一 ASR 段，公开结果只提供规则级引文池及各点的段 ID。裁决器结合本次逐点产物，为共享段里的候选原句编号。模型须为每组选择并处置实际原句。`supports` 的引文进入最终证据链，`insufficient` 须说明缺少的条件，`superseded` 须指向后来实际出现的逐字更正。程序检查是否抄自可见段，完整引文是否属于所选候选，以及最后的 `covered` 是否有充分证据链。单点的主会补查与裁决共享一次结构修复机会。[处置校验][src-final]
+
+例如，冻结规则 `sop-base-07` 的“人的因素”认可具体特殊旅客类别及针对性交接措施。对 `sop-base-01` 中匹配原定义的“飞行装具检查”，冲突裁决判为覆盖时需要同时引用检查完成和全程保持两项依据。这些约束按规则 ID、点名和描述匹配，后端仍可提供不同的规则快照。
 
 ### 5.2 图二/图三结果和证据归属
 
-- `final_sop_coverage` 每个规则和点只出现一次，按冻结 SOP stage / 顺序输出。程序重算 `missing_points`、`covered_by`、`omitted_rule_ids`、`coverage_rate`。阶段与全场结果按一个成功版本携带，图二和纪要必须取同一 task 的原子结果。
+- `final_sop_coverage` 每个规则和点只出现一次，按冻结 SOP stage / 顺序输出。程序重算 `missing_points`、`covered_by`、`omitted_rule_ids`、`coverage_rate`。主会及补录各有自己的阶段任务。图二最终覆盖与图三纪要共同取自同一个成功的 `minutes_generate` 任务。
 - 主会蓝色正文只用主会原文；纪要终审发现“主会此前误判遗漏、主会全文已有支持”时可以改为 covered 并归蓝色正文。补录绿色正文只呈现主会原遗漏中由真实补录内容提供有效支持的项目。最终红色遗漏来自终审全规则重算后仍 uncovered 的规则。一个旧遗漏最终由主会纠错、补录新增证据或仍未覆盖，分别归蓝、绿、红；不要把基线遗漏清单原样复制为最终遗漏。
 - 逐点证据的 `phase/segment_id/seq/quote/time` 必须能回到锁定原文，`quote` 为原段中非空连续子串；`covered_by=main|supplement` 根据产生必要支持的阶段证据计算，未覆盖为 `null`。跨阶段 `all` 可分别引用主会和补录证据；不改写一方来源。会议整体终审能利用所有阶段文本理解语境，但公布的每条依据仍引用实际原文来源。
 - 纪要建议保留业务模板：会议信息、主会正文（蓝）、补录正文（绿，有内容才显示）、最终遗漏（红，有内容才显示）。主文按 SOP 阶段→议题→内容块排序；普通正文、真实问答、归纳问答、案例及其他会议事项各自必须有可定位证据。QA 不得杜撰回答；更正使用更正后的结论并保存正反证脉络；其他事项 `rule_id=null` 且不计覆盖。补录纪要视图沿用主会遗漏 ID 与规则排序，展示补录已命中/仍缺，不另算覆盖率。
-- `reconciliation` 对主会基线和补录基线逐点记录 final status/evidence 的差异、原因、来源 task id 和 final 版本。保证纠错可审计，不能仅记录“已更新”或丢弃旧阶段结果。
+- 内部产物 `coverage_reconciliation` 分别存主会/补录来源任务 ID 与变更规则的前后状态、`covered_by`、点状态及证据段 ID。追查具体引文和处置原因时读取该任务的逐点裁决产物 `old_checks`。
 
 ### 5.3 结构输出、证据核验和修复预算
+
+```mermaid
+flowchart LR
+    S["scan 逐窗提取事实与问答候选"] --> D["draft 按规则议题及其他事项起草"]
+    D --> C{"check 正文、问答和必需引文"}
+    C -->|"通过"| A["assemble 主会与补录章节"]
+    C -->|"有余量"| R["repair 针对问题位置回读"]
+    R --> C
+    C -->|"轮数用尽"| X["extract 仅在受影响议题抽取已验证原文"]
+    X -->|"重验通过"| A
+    X -->|"仍缺必要证据"| E["任务失败"]
+```
+
+`generate` 先用 `review_anchors` 从终审结果选出正文必须呈现的依据。扫描允许从当前可见切片逐字引证，或选择该切片内的原文分句范围。扫描引文修复若用掉一轮，正文就只剩一轮。答复需要自己的发言依据，历史问句可作为问句锚点。同段问句与摘录须可唯一定位。最后的 `extract` 只使用已核原文，随后再验证一次。对外 `minutes.sections` 和 `minutes.supplement_sections` 分别承载主会及补录正文，最终遗漏取同一任务的 `final_sop_coverage.omitted_rule_ids`。[纪要图与修复预算][src-minutes] · [章节证据选择][src-anchors]
 
 纪要 agent 节点将不可信会议文本、规则和系统指令分隔。模型输出受约束结构与锁定原文地址；程序从本次已读窗口中抽取逐字引文，不接受模型生成的新事实、人名、回答或时间。结构化内容保留原文中的条件、否定、未确认、计划、要求、已完成等状态。原文仅提问时保留未回答问题，不补造答案；真实 QA、多答、跨段补答和后续更正按来源序列化；案例需标明实际展开与未展开。
 
@@ -244,7 +299,20 @@ flowchart LR
 
 ## 6. 持久化、恢复与数据保留
 
-业务 PostgreSQL 是算法服务任务和结果真源。会议快照、确认转写副本、回执、阶段游标/封口、任务与租约、尝试、已验证工作产物、minutes、阶段基线、对账和 callback outbox 按会议版本保存。业务后端仍持有规则/转写权威原件并负责正式业务归档；算法不得反写原始 ASR。
+算法 PostgreSQL 保存执行所需的输入副本、任务状态和结果。业务后端保存权威转写和正式归档。下图使用 `Store` 的 Python 表名。`meetings` 至 `artifacts` 等表沿用 `sop_v07_` 前缀，事件表为 `sop_v08_outbox`。[存储定义][src-store]
+
+```mermaid
+erDiagram
+    meetings ||--o{ segments : "保存分阶段原文"
+    meetings ||--o{ batches : "按批次重放回执"
+    meetings ||--o{ tasks : "按 position 执行"
+    tasks ||--o{ attempts : "租约认领历史"
+    tasks ||--o{ artifacts : "按 work_key 恢复工作产物"
+    tasks ||--o| outbox : "每个公开终态一个事件"
+    meetings ||--o{ outbox : "按 event_seq 投递"
+```
+
+排查一场会议时，先从回执的 `through_seq` 确认服务已收至哪一段。用 `review_task_id` 查任务的 `target`、冻结 `plan`、实际尝试和 `result`。排查某个要点时可沿任务的窗口、组及裁决产物回到 `phase / segment_id / seq` 和原句。任务已成功但业务页面尚未更新时，沿 `outbox.task_id` 查本会议最早未确认的 `event_seq`、投递状态和 `last_error`。
 
 | 场景 | 0.8.0 处理要求 |
 |---|---|
@@ -256,10 +324,32 @@ flowchart LR
 | 纪要/覆盖失败 | 不替换当前有效图二图三；错误码与 retryable 单独呈现，业务 `uncovered` 不误报为 API/模型失败。新纪要重试必须使用相同冻结输入或新明确版本。 |
 | 数据清理 | 转写、提示/模型消息和业务证据只存于批准的数据边界；日志仅记录 ID、阶段、范围、耗时、token、计数与错误码。授权范围、留存、备份和删除期限上线前由双方确认；清理覆盖 checkpoint、暂存与 outbox 正文副本。 |
 
-## 7. 对外结果字段约束与后续联动
+## 7. 接口与源码索引
 
-- 补录普通 live 可携带不含 `coverage_rate` / percentage 的累计全规则/逐点快照；业务页面仅更新主会原遗漏范围内的勾选状态。主会 live result 不对外。封口结果才包含其阶段的完整快照规则和点；纪要结果包含整场 `final_sop_coverage` 和 `minutes`；reconciliation 为内部审计数据。
-- 成功和失败是任务终态；业务 `uncovered` 是成功识别状态。所有终态含 meeting/task/kind、输入版本、阶段范围与处理耗时等追溯信息。自动封口终态的可选 `next_minutes_task_id` 只表示纪要 task 已在同事务创建，不表示纪要已完成。
+| 从哪里读起 | 建议跟踪的入口 |
+|---|---|
+| 收稿、封口或重复请求 | `create_app` 注册协议路由，`SopService.ingest` 校验批次，`schedule_live` 更新可执行时间。[API][src-api] · [会议服务][src-service] |
+| 一轮审查如何开始、恢复、发布 | `Queue.claim` 冻结计划，`Worker.build_result` 加载输入，`TaskRuntime` 按剩余时限和预算调用，`Queue.complete/fail` 结算。[队列][src-queue] · [Worker][src-worker] · [调用与恢复][src-runtime] |
+| 终审与纪要不一致 | 从 `review_coverage` 跟到 `reconcile_final`，再看 `generate` 如何校验终审锚点、起草和修复。[裁决器][src-final] · [纪要图][src-minutes] |
+| GET 已成功但接收端尚未收到 | `SopService.public_task` 读已冻结的事件 `task`，`Sender.claim/once/replay` 控制同会议投递顺序、重试与隔离。[会议服务][src-service] · [发送器][src-sender] |
+
+### 对外结果字段
+
+- 补录普通 live 可携带不含 `coverage_rate` / percentage 的累计全规则/逐点快照；业务页面仅更新主会原遗漏范围内的勾选状态。主会 live result 不对外。封口结果在全量规则与逐点快照上增加 `coverage_rate`。纪要任务结果包含 `final_sop_coverage`、`minutes` 和 `main_omitted_rule_ids`。阶段对账保存在内部产物。
+- 成功和失败是任务终态；业务 `uncovered` 是成功识别状态。公开终态含 `meeting_id/task_id/kind/status/processing_duration_ms`；成功含 `result`，失败含 `error_code/retryable`。详细输入版本和预算可从内部任务计划追查。自动封口终态的可选 `next_minutes_task_id` 只表示纪要 task 已在同事务创建，不表示纪要已完成。
 - 接收端行为与双方待确认项见[后端结果接收手册](backend-result-receiver.md)；本设计与配套接口说明、[OpenAPI](openapi.json)共同定义 V0.8.0 目标。候选运行时验证见[V0.8 双环境联调记录](../../ai-work/tasks/sop-v08-runtime.md)。
 
 [0.8.0 设计验收表](acceptance.md) 列出按阶段核查的合同与测试项目。并存实例的地址、协议开关和回滚见[运行手册](demo-runbook.md)。
+
+[src-root]: http://192.168.16.90:8888/caoke/nanhang-preflight-ai/-/tree/1f9ca2c00aacd0bc1b6b62bca0c49570f4f80372
+[src-review]: http://192.168.16.90:8888/caoke/nanhang-preflight-ai/-/blob/1f9ca2c00aacd0bc1b6b62bca0c49570f4f80372/src/preflight_ai/modules/sop_review/v07_review.py#L718
+[src-worker]: http://192.168.16.90:8888/caoke/nanhang-preflight-ai/-/blob/1f9ca2c00aacd0bc1b6b62bca0c49570f4f80372/src/preflight_ai/app/v07_worker.py#L44
+[src-queue]: http://192.168.16.90:8888/caoke/nanhang-preflight-ai/-/blob/1f9ca2c00aacd0bc1b6b62bca0c49570f4f80372/src/preflight_ai/modules/sop_review/v07_queue.py#L108
+[src-final]: http://192.168.16.90:8888/caoke/nanhang-preflight-ai/-/blob/1f9ca2c00aacd0bc1b6b62bca0c49570f4f80372/src/preflight_ai/modules/sop_review/v08_final_evidence.py#L145
+[src-minutes]: http://192.168.16.90:8888/caoke/nanhang-preflight-ai/-/blob/1f9ca2c00aacd0bc1b6b62bca0c49570f4f80372/src/preflight_ai/modules/meeting_minutes/v07.py#L505
+[src-anchors]: http://192.168.16.90:8888/caoke/nanhang-preflight-ai/-/blob/1f9ca2c00aacd0bc1b6b62bca0c49570f4f80372/src/preflight_ai/modules/meeting_minutes/_v07_coverage.py#L9
+[src-store]: http://192.168.16.90:8888/caoke/nanhang-preflight-ai/-/blob/1f9ca2c00aacd0bc1b6b62bca0c49570f4f80372/src/preflight_ai/platform/sop_v07_store.py#L19
+[src-api]: http://192.168.16.90:8888/caoke/nanhang-preflight-ai/-/blob/1f9ca2c00aacd0bc1b6b62bca0c49570f4f80372/src/preflight_ai/app/v07_api.py#L119
+[src-service]: http://192.168.16.90:8888/caoke/nanhang-preflight-ai/-/blob/1f9ca2c00aacd0bc1b6b62bca0c49570f4f80372/src/preflight_ai/modules/sop_review/v07_service.py#L120
+[src-runtime]: http://192.168.16.90:8888/caoke/nanhang-preflight-ai/-/blob/1f9ca2c00aacd0bc1b6b62bca0c49570f4f80372/src/preflight_ai/platform/sop_v07_runtime.py#L67
+[src-sender]: http://192.168.16.90:8888/caoke/nanhang-preflight-ai/-/blob/1f9ca2c00aacd0bc1b6b62bca0c49570f4f80372/src/preflight_ai/app/v08_sender.py#L19

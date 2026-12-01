@@ -1,6 +1,12 @@
 # 工作索引
 
+[SOP 与协作纪要架构图及源码入口](../modules/sop_review/design.md) · [本次文档核查](tasks/sop-design-source-map.md)。
+
 本地 dev 集成与真实调用：[集成验收记录](tasks/local-dev-integration.md) · [SOP 与纪要交接](handoffs/sop-minutes-local-dev.md) · [QA 集成交接](handoffs/qa-local-dev.md)。架构源码核对：[QA 架构文档源码核对](tasks/qa-design-source-refresh.md)。
+
+新会话开发交接：[SOP 审查与协作纪要](handoffs/sop-and-minutes.md)。每份交接附独立的启动提示词。[交接编制与核对记录](tasks/parallel-module-handoffs.md)
+
+2026-11-30 回放：[18117 SOP 审查与协作纪要单场真实回放](tasks/sop-minutes-quality-eval.md#2026-11-30--18117-单场真实回放)。
 
 当前工作：[18117 联调复用 SOP 与问答入站凭证](tasks/qa-shared-ingress-test.md) · [SOP 终审与纪要证据质量本地验证](tasks/sop-v08-evidence-quality.md) · [SOP 逐点回读与终审纠错修复方案](plans/2026-11-27-sop-evidence-reread.md) · [协作纪要终审覆盖回退诊断](tasks/sop-final-coverage-diagnosis.md) · [SOP 与协作纪要三阶段质量评测](tasks/sop-minutes-quality-eval.md) · [SOP 同游标末检复核](tasks/sop-minutes-same-cursor.md) · [18117 切换与需求、接口、算法复核](tasks/18117-cutover-review.md) · [V0.8 代码改造与双环境联调](tasks/sop-v08-runtime.md) · [实施方案](plans/sop-v08-runtime-alignment.md) · [QA、SOP 与纪要共享数据库部署](tasks/qa-sop-shared-postgres-rollout.md) · [问答与 SOP / 纪要集成首版](tasks/qa-stable-implementation.md) · [SOP 与问答评审稿集成](tasks/sop-qa-integration.md) · [V0.7 原文与持续补录回放](tasks/static-sop-v07-paced-replay.md) · [V0.7 全量规则真实转写回放](tasks/static-sop-v07-full-replay.md) · [V0.7 SOP 与协作纪要 Demo 和联调部署](tasks/static-sop-v07-demo.md) · [公司 GitLab 迁移](tasks/gitlab-migration.md) · [智能问答早期方案记录](tasks/qa-agentic-rag.md) · [V0.7 静态 SOP 多轮审查与协作纪要 Agent](tasks/static-sop-v07-api-redesign.md) · [静态 SOP 批次设计历史](tasks/static-sop-integration-design.md) · [静态 SOP 真实转写覆盖率核验](tasks/static-sop-coverage-validation.md) · [静态 SOP 覆盖率批量评测](tasks/static-sop-coverage-batch.md) · [Demo 首版交接](tasks/static-sop.md) · [首版实施计划](plans/static-sop.md) · [已确认的项目决定](memory/sop-boundaries.md) · [QA 首轮接手与回归](tasks/qa-next-first-pass.md) · [QA 调试台、问答和知识文档管理](tasks/qa-debug-workbench.md) · [QA 0.8.0 运行改造](tasks/qa-v08-runtime.md) · [QA 0.8.0 知识推送与分类契约](tasks/qa-push-contract-v08.md) · [第二版讨论稿](tasks/qa-knowledge-push-draft.md)。
 
