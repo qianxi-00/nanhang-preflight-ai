@@ -9,7 +9,7 @@ import ssl
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi.testclient import TestClient
@@ -19,32 +19,70 @@ from evals.sop_review.v08_eval_score import compare_pairs, score, summarize_by_s
 from preflight_ai.app import v07_worker
 from preflight_ai.app.v07_api import PREFIX, create_app
 from preflight_ai.platform.config import Settings
-from preflight_ai.platform.sop_v07_model import StructuredModel
+from preflight_ai.platform.sop_v07_model import create_structured_model, model_binding
 from preflight_ai.platform.sop_v07_store import outbox, tasks
 
 
 STAGES = ('main.final', 'supplement.final', 'minutes.final')
 
 
+def add_model_approval_arguments(parser, *, default_base=None):
+    parser.add_argument('--approved-model-base', default=os.environ.get('SOP_EVAL_APPROVED_MODEL_BASE', default_base))
+    parser.add_argument('--approved-workflow-id', default=os.environ.get('SOP_EVAL_APPROVED_DIFY_WORKFLOW_ID'))
+    parser.add_argument('--approved-profile-id', default=os.environ.get('SOP_EVAL_APPROVED_DIFY_PROFILE_ID'))
+    parser.add_argument('--model-ca', default=os.environ.get('SOP_EVAL_MODEL_CA'))
+
+
 def digest(value):
     return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def approved_model_client(settings, approved, ca_file=None):
-    base_value = settings.model_base_url.rstrip('/')
-    base = urlsplit(base_value)
-    if (base_value != (approved or '').rstrip('/') or base.scheme != 'https' or not base.hostname
-            or base.username is not None or base.password is not None or '?' in base_value or '#' in base_value
-            or settings.v07_model_unix_socket):
-        raise ValueError('Manifest replay requires the exact approved HTTPS model base URL')
-    endpoint = httpx.URL(base_value + '/chat/completions')
+def approved_model_client(settings, approved, ca_file=None, *, approved_workflow_id=None,
+                          approved_profile_id=None, http_transport=None):
+    frozen = model_binding(settings)
+    if settings.model_backend == 'dify_workflow':
+        base_value = frozen['base']
+        try:
+            valid_version = str(UUID(settings.dify_workflow_id)) == settings.dify_workflow_id
+        except ValueError:
+            valid_version = False
+        if (not base_value or base_value != (approved or '').rstrip('/') or not valid_version
+                or settings.dify_workflow_id != approved_workflow_id
+                or not settings.dify_profile_id or settings.dify_profile_id.startswith('__')
+                or settings.dify_profile_id != approved_profile_id or settings.v07_model_unix_socket):
+            raise ValueError('Manifest replay requires the exact approved Dify base, workflow and profile')
+        endpoints = {('GET', httpx.URL(base_value + suffix)) for suffix in ('/info', '/parameters')}
+        endpoints.add(('POST', httpx.URL(base_value + f'/workflows/{approved_workflow_id}/run')))
+        if ca_file is None:
+            ca_file = settings.dify_ca_file or None
+    else:
+        base_value = settings.model_base_url.rstrip('/')
+        base = urlsplit(base_value)
+        if (base_value != (approved or '').rstrip('/') or base.scheme != 'https' or not base.hostname
+                or base.username is not None or base.password is not None or '?' in base_value or '#' in base_value
+                or settings.v07_model_unix_socket):
+            raise ValueError('Manifest replay requires the exact approved HTTPS model base URL')
+        endpoints = {('POST', httpx.URL(base_value + '/chat/completions'))}
 
     def check_destination(request):
-        if request.url != endpoint or request.method != 'POST':
+        valid = (model_binding(settings) == frozen and (request.method, request.url) in endpoints)
+        if valid and frozen['backend'] == 'dify_workflow' and request.method == 'POST':
+            try:
+                body = json.loads(request.content)
+                valid = (isinstance(body, dict) and set(body) == {'inputs', 'response_mode', 'user'}
+                         and isinstance(body['inputs'], dict)
+                         and set(body['inputs']) == {'system_prompt', 'user_content', 'output_tokens'}
+                         and isinstance(body['inputs']['system_prompt'], str)
+                         and isinstance(body['inputs']['user_content'], str)
+                         and type(body['inputs']['output_tokens']) is int and body['inputs']['output_tokens'] > 0
+                         and body['response_mode'] == 'blocking' and body['user'] == settings.dify_user)
+            except (ValueError, TypeError):
+                valid = False
+        if not valid:
             raise httpx.RequestError('Model request is outside the approved endpoint', request=request)
 
     return httpx.Client(verify=ssl.create_default_context(cafile=ca_file), trust_env=False, follow_redirects=False,
-                        event_hooks={'request': [check_destination]})
+                        event_hooks={'request': [check_destination]}, transport=http_transport)
 
 
 def run_case(sample, settings, model, directory, *, mode='flow', repeat=1):
@@ -143,6 +181,7 @@ def run_case(sample, settings, model, directory, *, mode='flow', repeat=1):
     input_fingerprint = digest(sample)
     config = {key: value for key, value in settings.model_dump().items()
               if key.startswith(('v07_', 'main_review_', 'supplement_review_', 'model_')) and key != 'model_api_key'}
+    config['model_binding'] = model_binding(settings)
     config_fingerprint = digest(config)
     actual_route = ('supplement' if 'supplement.final' in by_stage else 'all'
                     if 'next_minutes_task_id' in main else 'skip' if 'minutes.final' in by_stage else 'failed')
@@ -152,6 +191,7 @@ def run_case(sample, settings, model, directory, *, mode='flow', repeat=1):
         task = row['body']['task'] if row else {}
         record = dict(sample=ident, mode=mode, stage=stage, repeat=repeat,
                       input_sha256=input_fingerprint, config_sha256=config_fingerprint,
+                      model_binding=model_binding(settings),
                       expected_route=route, actual_route=actual_route, status=task.get('status', 'missing'),
                       frozen_inputs=bool(fixed and stage != 'main.final'))
         scored = not (fixed and stage == 'main.final')
@@ -194,8 +234,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--manifest', type=Path)
-    parser.add_argument('--approved-model-base', default=os.environ.get('SOP_EVAL_APPROVED_MODEL_BASE'))
-    parser.add_argument('--model-ca', default=os.environ.get('SOP_EVAL_MODEL_CA'))
+    add_model_approval_arguments(parser)
     parser.add_argument('--mode', choices=['flow', 'fixed', 'both'], default='both')
     parser.add_argument('--repeats', type=int, default=1)
     parser.add_argument('--output', type=Path, required=True)
@@ -217,16 +256,18 @@ def main():
         if args.manifest:
             settings = Settings()
             try:
-                transport = approved_model_client(settings, args.approved_model_base, args.model_ca)
+                transport = approved_model_client(settings, args.approved_model_base, args.model_ca,
+                                                  approved_workflow_id=args.approved_workflow_id,
+                                                  approved_profile_id=args.approved_profile_id)
             except (ValueError, OSError):
-                parser.error('Manifest replay requires the exact approved HTTPS model base URL and valid CA settings')
+                parser.error('Manifest replay requires the exact approved model destination/binding and valid CA settings')
             provenance = 'approved_model'
         else:
             transport = nullcontext()
         with transport as client:
             if args.manifest:
                 manifest = read_json(args.manifest)
-                model = StructuredModel(settings, http_client=client)
+                model = create_structured_model(settings, http_client=client)
             else:
                 manifest = fixtures()
                 settings = Settings(_env_file=None, model_name='synthetic-oracle-v1', main_review_min_segments=2,
@@ -234,6 +275,7 @@ def main():
                 model = oracle
                 provenance = 'synthetic'
             report = {'revision': args.revision, 'provenance': provenance,
+                      'model_binding': model_binding(settings) if args.manifest else None,
                       'records': run_manifest(manifest, settings, model, mode=args.mode, repeats=args.repeats,
                                               directory=args.scratch)}
     with args.output.open('x', encoding='utf-8') as target:

@@ -15,13 +15,13 @@ from time import monotonic
 
 from sqlalchemy import insert, select
 
-from evals.sop_review.v08_eval import approved_model_client, digest, read_json
+from evals.sop_review.v08_eval import add_model_approval_arguments, approved_model_client, digest, read_json
 from preflight_ai.app import v07_worker
 from preflight_ai.modules.sop_review.v07_review import ReviewError
 from preflight_ai.modules.sop_review.v07_windows import WindowBudgetError
 from preflight_ai.modules.sop_review.v07_service import MINUTES, SopService, initial_state, new_task
 from preflight_ai.platform.config import Settings
-from preflight_ai.platform.sop_v07_model import ExecutionError, StructuredModel
+from preflight_ai.platform.sop_v07_model import ExecutionError, create_structured_model, model_binding
 from preflight_ai.platform.sop_v07_runtime import ModelSlots, TaskRuntime
 from preflight_ai.platform.sop_v07_store import Store, artifacts, meetings
 
@@ -139,6 +139,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--manifest', type=Path)
     parser.add_argument('--approved-model', action='store_true')
+    add_model_approval_arguments(parser, default_base='https://api.deepseek.com/v1')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--scratch', type=Path, default=Path('.runtime'))
     parser.add_argument('--repeats', type=int, default=3)
@@ -147,13 +148,21 @@ def main():
         parser.error('Use authored controls or explicitly select --manifest with --approved-model')
     if args.output.exists():
         parser.error('Output already exists')
+    args.scratch.mkdir(exist_ok=True, parents=True)
     settings = Settings() if args.approved_model else Settings(_env_file=None, model_name='synthetic-oracle-v1')
     transport = nullcontext()
     if args.approved_model:
-        if settings.model_name != 'deepseek-flash' or not settings.model_api_key.get_secret_value():
+        if settings.model_backend == 'openai' and (settings.model_name != 'deepseek-flash'
+                or not settings.model_api_key.get_secret_value()
+                or (args.approved_model_base or '').rstrip('/') != 'https://api.deepseek.com/v1'):
             parser.error('Approved model configuration unavailable')
-        transport = approved_model_client(settings, 'https://api.deepseek.com/v1')
         samples = read_json(args.manifest)['samples']
+        try:
+            transport = approved_model_client(settings, args.approved_model_base, args.model_ca,
+                                              approved_workflow_id=args.approved_workflow_id,
+                                              approved_profile_id=args.approved_profile_id)
+        except (ValueError, OSError):
+            parser.error('Approved model destination/binding or CA settings unavailable')
     else:
         samples = []
         for case in fixtures()['samples']:
@@ -162,13 +171,13 @@ def main():
             if 'supplement' in case['batches']:
                 sample['supplement_baseline'] = case['fixed']['supplement.final']
             samples.append(sample)
-    args.scratch.mkdir(exist_ok=True, parents=True)
     with transport as client:
-        model = StructuredModel(settings, http_client=client) if args.approved_model else oracle
+        model = create_structured_model(settings, http_client=client) if args.approved_model else oracle
         rows = [dict(run_final(sample, settings, model, directory=args.scratch), repeat=i + 1)
                 for i in range(args.repeats) for sample in samples]
     with args.output.open('x', encoding='utf-8') as out:
-        json.dump(dict(provenance='approved_model' if args.approved_model else 'authored_oracle', records=rows),
+        json.dump(dict(provenance='approved_model' if args.approved_model else 'authored_oracle',
+                       model_binding=model_binding(settings) if args.approved_model else None, records=rows),
                   out, ensure_ascii=False, indent=2)
 
 

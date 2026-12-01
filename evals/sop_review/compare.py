@@ -1,11 +1,14 @@
 import argparse
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from time import perf_counter
 
+from evals.sop_review.v08_eval import add_model_approval_arguments, approved_model_client
 from preflight_ai.modules.sop_review.judge import evaluate
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.model import ChatModel
+from preflight_ai.platform.sop_v07_model import model_binding
 
 
 def synthetic_oracle(prompt, payload):
@@ -52,11 +55,30 @@ def compare(sample, model, interval):
                 final_compute_ms=round(elapsed, 3))
 
 
-if __name__ == '__main__':
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--sample', type=Path, default=Path(__file__).with_name('main_replay.json'))
     parser.add_argument('--approved-model', action='store_true', help='send the specified sample to the configured model')
+    add_model_approval_arguments(parser, default_base='https://api.deepseek.com/v1')
     args = parser.parse_args()
-    model = ChatModel(Settings()) if args.approved_model else synthetic_oracle
     sample = json.loads(args.sample.read_text(encoding='utf-8-sig'))
-    print(json.dumps(dict(mode='configured_model' if args.approved_model else 'synthetic_oracle', scenarios=[compare(sample, model, interval) for interval in (0, 600000, 300000)]), ensure_ascii=False, indent=2))
+    transport = nullcontext()
+    settings = None
+    if args.approved_model:
+        settings = Settings()
+        try:
+            transport = approved_model_client(settings, args.approved_model_base, args.model_ca,
+                                              approved_workflow_id=args.approved_workflow_id,
+                                              approved_profile_id=args.approved_profile_id)
+        except (ValueError, OSError):
+            parser.error('Approved model destination/binding or CA settings unavailable')
+    with transport as client:
+        model = ChatModel(settings, http_client=client) if args.approved_model else synthetic_oracle
+        result = dict(mode='configured_model' if args.approved_model else 'synthetic_oracle',
+                      model_binding=model_binding(settings) if settings is not None else None,
+                      scenarios=[compare(sample, model, interval) for interval in (0, 600000, 300000)])
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == '__main__':
+    main()
