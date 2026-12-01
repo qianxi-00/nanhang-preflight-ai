@@ -15,7 +15,7 @@ from preflight_ai.platform.qa_index_store import IndexStore
 from preflight_ai.platform.qa_migration import check_runtime_schema
 from preflight_ai.platform.qa_provider import QaProvider, http_origin, https_url
 from preflight_ai.platform.qa_turn_store import TurnStore
-from preflight_ai.platform.sop_v07_model import ExecutionError, StructuredModel, fit_input
+from preflight_ai.platform.sop_v07_model import ExecutionError, create_structured_model, fit_input
 
 
 log = logging.getLogger(__name__)
@@ -47,6 +47,9 @@ def _model_adapter(model, settings):
 
 
 def _embeddings(settings):
+    if settings.model_backend == 'dify_workflow' and settings.qa_embedding_name:
+        raise ValueError('QA_EMBEDDING_NAME is unsupported with MODEL_BACKEND=dify_workflow; '
+                         'a validated embedding workflow is required.')
     if not settings.qa_embedding_name:
         if settings.qa_embedding_base_url or settings.qa_embedding_api_key.get_secret_value():
             raise ValueError('QA_EMBEDDING_NAME is required when configuring embeddings.')
@@ -102,13 +105,18 @@ def main():
             return
         if not settings.qa_docreader_address or not settings.qa_docreader_engine:
             parser.error('QA_DOCREADER_ADDRESS and QA_DOCREADER_ENGINE are required.')
-        if not settings.model_base_url or not settings.model_name or not settings.qa_provider_token.get_secret_value():
+        if (not settings.model_name or not settings.qa_provider_token.get_secret_value()
+                or (settings.model_backend == 'openai' and not settings.model_base_url)):
             parser.error('The model and the QA provider credential must be configured.')
+        if settings.model_backend == 'dify_workflow' and not all((
+                settings.dify_base_url, settings.dify_api_key.get_secret_value(),
+                settings.dify_workflow_id, settings.dify_profile_id)):
+            parser.error('DIFY_BASE_URL, DIFY_API_KEY, DIFY_WORKFLOW_ID and DIFY_PROFILE_ID must be configured.')
         http_origin(settings.qa_provider_base_url)
         http_origin(settings.qa_file_origin)
         embed, embedding_id = _embeddings(settings)
         provider = QaProvider(settings)
-        model = StructuredModel(settings)
+        model = create_structured_model(settings)
         reader = DocReader(settings.qa_docreader_address, engine=settings.qa_docreader_engine,
                            timeout=settings.qa_docreader_timeout_seconds)
         try:
