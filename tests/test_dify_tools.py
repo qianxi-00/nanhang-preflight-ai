@@ -72,7 +72,9 @@ def test_legacy_chat_model_can_select_dify():
     assert 'JSON' in body['inputs']['system_prompt']
     assert json.loads(body['inputs']['user_content']) == {'sample': '中文'}
     assert body['inputs']['output_tokens'] == 512
-    assert request.extensions['timeout']['read'] == 17
+    phases = request.extensions['timeout']
+    assert set(phases) == {'connect', 'read', 'write', 'pool'}
+    assert len(set(phases.values())) == 1 and 0 < phases['read'] <= 17
 
 
 @pytest.mark.parametrize('response', [
@@ -186,7 +188,10 @@ def test_coverage_dify_preserves_turn_order_and_usage(coverage_config, cap):
     assert '最后一次纠错' in inputs[1]['system_prompt']
     assert json.loads(inputs[1]['user_content']) == turns[1:]
     assert all(item['output_tokens'] == cap for item in inputs)
-    assert all(request.extensions['timeout']['read'] == 120 for request in sent)
+    for request in sent:
+        phases = request.extensions['timeout']
+        assert set(phases) == {'connect', 'read', 'write', 'pool'}
+        assert len(set(phases.values())) == 1 and 0 < phases['read'] <= 120
 
 
 @pytest.mark.parametrize('usage', [

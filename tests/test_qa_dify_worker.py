@@ -263,8 +263,10 @@ def test_dify_preserves_document_answers_followup_rewrite_and_http_sse_replay(tm
              'evidence': [{'chunk_id': 'chunk-01', 'quote': '进入演示\n记录页即可查看。其余是其他内容。'}]},
         ]
         assert [body['inputs']['output_tokens'] for body in bodies] == [512, 1024, 1024, 1024]
-        assert all(request.extensions['timeout'] == {'connect': 3, 'read': 3, 'write': 3, 'pool': 3}
-                   for request in sent)
+        for request in sent:
+            phases = request.extensions['timeout']
+            assert set(phases) == {'connect', 'read', 'write', 'pool'}
+            assert len(set(phases.values())) == 1 and 0 < phases['read'] <= 3
         assert [(request.method, request.url.path) for request in sent[:2]] == [
             ('GET', '/v1/info'), ('GET', '/v1/parameters'),
         ]

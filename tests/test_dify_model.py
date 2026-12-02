@@ -105,7 +105,9 @@ def test_run_posts_one_blocking_request_with_utf8_inputs_and_per_call_caps():
     assert [(request.method, str(request.url)) for request in sent] == [('POST', RUN)] * 2
     for request, cap in zip(sent, (512, 1024)):
         assert request.headers['authorization'] == 'Bearer synthetic'
-        assert request.extensions['timeout'] == {'connect': 3, 'read': 3, 'write': 3, 'pool': 3}
+        phases = request.extensions['timeout']
+        assert set(phases) == {'connect', 'read', 'write', 'pool'}
+        assert len(set(phases.values())) == 1 and 0 < phases['read'] <= 3
         assert json.loads(request.content) == {
             'inputs': {'system_prompt': '仅返回 JSON：合成', 'user_content': '{"sample":"合成"}', 'output_tokens': cap},
             'response_mode': 'blocking', 'user': 'preflight-ai-test',
@@ -184,6 +186,75 @@ def test_run_maps_each_failure_after_exactly_one_request(outcome, code):
     assert caught.value.code == code
     assert isinstance(caught.value, TransportError) == (code in (UNAVAILABLE, TIMEOUT))
     assert caught.value.retryable == (code in (UNAVAILABLE, TIMEOUT, CHANGED, LIMIT))
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize('status', [408, 429, 500, 503, 599])
+def test_transient_http_failures_keep_status_and_retry_after_without_client_retry(status, caplog):
+    caplog.set_level(logging.INFO, logger='preflight.dify')
+    sent, http = gateway(httpx.Response(status, headers={'Retry-After': '2.5'}, text='private-error-body'))
+    client = DifyWorkflowClient(configured(), http_client=http)
+    try:
+        with pytest.raises(TransportError) as caught:
+            client.run('合成', '{}', timeout=3, output_tokens=512)
+    finally:
+        client.close()
+    assert (caught.value.code, caught.value.retryable) == (UNAVAILABLE, True)
+    assert (caught.value.status, caught.value.retry_after) == (status, 2.5)
+    assert len(sent) == 1
+    assert f'code={UNAVAILABLE} http={status}' in caplog.text
+    assert 'tokens=-' in caplog.text
+    assert 'private-error-body' not in caplog.text
+
+
+@pytest.mark.parametrize(('value', 'expected'), [
+    (None, None), ('0', 0), ('2', 2), ('0.5', 0.5), ('30', 30), ('31', 30), ('99999', 30),
+    (' 3 ', 3), ('', None), ('invalid', None), ('-1', None), ('-0.1', None),
+    ('NaN', None), ('inf', None), ('-inf', None), ('1e9999', None),
+    ('Wed, 21 Oct 2015 07:28:00 GMT', None), ('private-retry-header', None),
+])
+def test_retry_after_accepts_only_finite_nonnegative_seconds_and_caps_at_30(value, expected, caplog):
+    caplog.set_level(logging.DEBUG)
+    headers = {} if value is None else {'Retry-After': value}
+    sent, http = gateway(httpx.Response(429, headers=headers, text='private-error-body'))
+    client = DifyWorkflowClient(configured(), http_client=http)
+    try:
+        with pytest.raises(TransportError) as caught:
+            client.run('合成', '{}', timeout=3, output_tokens=512)
+    finally:
+        client.close()
+    assert (caught.value.status, caught.value.retry_after) == (429, expected)
+    assert len(sent) == 1
+    assert 'private-retry-header' not in caplog.text
+    assert 'private-error-body' not in caplog.text
+
+
+@pytest.mark.parametrize('endpoint', ['info', 'parameters'])
+def test_app_check_preserves_transport_diagnostics(endpoint):
+    response = httpx.Response(503, headers={'Retry-After': '4'}, text='private-error-body')
+    sent, http = gateway(**{endpoint: response})
+    client = DifyWorkflowClient(configured(), http_client=http)
+    try:
+        with pytest.raises(TransportError) as caught:
+            client.check_app(3)
+    finally:
+        client.close()
+    assert (caught.value.code, caught.value.status, caught.value.retry_after) == (UNAVAILABLE, 503, 4)
+    assert len(sent) == (1 if endpoint == 'info' else 2)
+
+
+@pytest.mark.parametrize(('outcome', 'code'), [(httpx.ConnectError('private-error'), UNAVAILABLE),
+                                            (httpx.ReadTimeout('private-error'), TIMEOUT)])
+def test_network_errors_keep_unknown_status_and_retry_after_for_legacy_constructor(outcome, code):
+    sent, http = gateway(outcome)
+    client = DifyWorkflowClient(configured(), http_client=http)
+    try:
+        with pytest.raises(TransportError) as caught:
+            client.run('合成', '{}', timeout=3, output_tokens=512)
+    finally:
+        client.close()
+    assert (caught.value.code, caught.value.retryable) == (code, True)
+    assert (caught.value.status, caught.value.retry_after) == (None, None)
     assert len(sent) == 1
 
 

@@ -4,9 +4,11 @@ import os
 import re
 import ssl
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
+from math import isfinite
 from threading import Lock
-from time import perf_counter
+from time import monotonic, perf_counter
 
 import httpx
 
@@ -30,6 +32,28 @@ class WorkflowCompletion:
     workflow_id: str
     workflow_run_id: str
     task_id: str
+
+
+class _Budget:
+    def __init__(self, timeout):
+        self.deadline = monotonic() + timeout
+
+    def remaining(self):
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise TransportError('MODEL_TIMEOUT')
+        return remaining
+
+
+@contextmanager
+def _take(lock, budget):
+    if not lock.acquire(timeout=budget.remaining()):
+        raise TransportError('MODEL_TIMEOUT')
+    try:
+        budget.remaining()
+        yield
+    finally:
+        lock.release()
 
 
 def _base(value):
@@ -109,9 +133,12 @@ class DifyWorkflowClient:
         if self.http is not None:
             self.http.close()
 
-    def _http(self):
+    def _http(self, budget=None):
         # Built lazily so that a missing CA file is reported as configuration, not raised by the constructor.
-        with self.lock:
+        if self.http is not None:
+            return self.http
+        budget = budget or _Budget(self.settings.model_timeout_seconds)
+        with _take(self.lock, budget):
             if self.http is None:
                 ca = self.settings.dify_ca_file
                 try:
@@ -122,15 +149,17 @@ class DifyWorkflowClient:
                 self.http = httpx.Client(verify=verify, trust_env=False, follow_redirects=False)
             return self.http
 
-    def _send(self, method, path, timeout, body=None):
+    def _send(self, method, path, budget, body=None):
+        budget.remaining()
         field = _unconfigured(self.settings)
         if field:
             log.warning('dify_not_configured field=%s', field)
             raise ExecutionError('MODEL_NOT_CONFIGURED')
         headers = {'Authorization': 'Bearer ' + self.settings.dify_api_key.get_secret_value()}
         try:
-            return self._http().request(method, _base(self.settings.dify_base_url) + path, json=body, headers=headers,
-                                        timeout=httpx.Timeout(timeout), follow_redirects=False)
+            http = self._http(budget)
+            return http.request(method, _base(self.settings.dify_base_url) + path, json=body, headers=headers,
+                                timeout=httpx.Timeout(budget.remaining()), follow_redirects=False)
         except httpx.TimeoutException:
             raise TransportError('MODEL_TIMEOUT') from None
         except httpx.TransportError:
@@ -140,7 +169,12 @@ class DifyWorkflowClient:
     def _json(response):
         status = response.status_code
         if status in (408, 429) or status >= 500:
-            raise TransportError('MODEL_UNAVAILABLE')
+            try:
+                seconds = float(response.headers.get('Retry-After', ''))
+                retry_after = min(seconds, 30) if isfinite(seconds) and seconds >= 0 else None
+            except ValueError:
+                retry_after = None
+            raise TransportError('MODEL_UNAVAILABLE', status=status, retry_after=retry_after)
         error = _loads(response.content) if status == 400 else None
         if status in (415, 422) or (isinstance(error, dict) and error.get('code') == 'invalid_param'):
             raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
@@ -152,19 +186,26 @@ class DifyWorkflowClient:
         return body
 
     def check_app(self, timeout):
-        if self._json(self._send('GET', '/info', timeout)).get('mode') != 'workflow':
+        return self._check_app(_Budget(timeout))
+
+    def _check_app(self, budget):
+        if self._json(self._send('GET', '/info', budget)).get('mode') != 'workflow':
             log.warning('dify_app_incompatible check=mode')
             raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
-        form = self._json(self._send('GET', '/parameters', timeout)).get('user_input_form')
+        form = self._json(self._send('GET', '/parameters', budget)).get('user_input_form')
         if not _form_fits(form, self.settings.v07_model_context_tokens):
             log.warning('dify_app_incompatible check=user_input_form')
             raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
+        budget.remaining()
 
     def run(self, system_prompt, user_content, *, timeout, output_tokens):
+        return self._run(system_prompt, user_content, _Budget(timeout), output_tokens)
+
+    def _run(self, system_prompt, user_content, budget, output_tokens):
         sizes = len(system_prompt.encode('utf-8')), len(user_content.encode('utf-8'))
         started, code, http_status, state, run_id, usage = perf_counter(), 'error', '-', '-', None, None
         try:
-            response = self._send('POST', f'/workflows/{self.settings.dify_workflow_id}/run', timeout, {
+            response = self._send('POST', f'/workflows/{self.settings.dify_workflow_id}/run', budget, {
                 'inputs': {'system_prompt': system_prompt, 'user_content': user_content,
                            'output_tokens': int(output_tokens)},
                 'response_mode': 'blocking', 'user': self.settings.dify_user,
@@ -197,6 +238,7 @@ class DifyWorkflowClient:
                 raise ExecutionError('MODEL_REQUEST_REJECTED')
             if reason != 'stop' or not isinstance(outputs.get('text'), str):
                 raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
+            budget.remaining()
             code = 'ok'
             return WorkflowCompletion(outputs['text'], 'stop', usage, data['workflow_id'],
                                       _text(run_id), _text(body.get('task_id')))
@@ -221,33 +263,40 @@ class DifyStructuredModel:
     def close(self):
         self.client.close()
 
-    def _invoke(self, prompt, payload, schema, timeout, output_tokens):
+    def _invoke(self, prompt, payload, schema, budget, output_tokens):
         (_, system), (_, human) = StructuredModel.messages(prompt, payload, schema, 'json_mode')
-        text = self.client.run(system, human, timeout=timeout, output_tokens=output_tokens).text.strip()
+        text = self.client._run(system, human, budget, output_tokens).text.strip()
         fenced = _FENCE.fullmatch(text)
         try:
             value = json.loads(fenced.group(1) if fenced else text, strict=False)
             if not isinstance(value, dict):
                 raise TypeError
-            return schema.model_validate(value)
+            result = schema.model_validate(value)
         except (TypeError, ValueError, RecursionError):
             raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True) from None
+        budget.remaining()
+        return result
 
     def probe(self, timeout):
+        return self._probe(_Budget(timeout))
+
+    def _probe(self, budget):
+        budget.remaining()
         if self.method is not None:
             return self.method
-        with self.lock:
+        with _take(self.lock, budget):
             if self.method is None:
-                self.client.check_app(timeout)
+                self.client._check_app(budget)
                 self._invoke('结构化能力探测。返回 items，内含一条 status 为 ok、quote 为合成的记录。',
-                             {'sample': '合成'}, ProbeResult, timeout, 512)
+                             {'sample': '合成'}, ProbeResult, budget, 512)
                 self.method = PROBE_METHOD
             return self.method
 
     def __call__(self, key, prompt, payload, schema, *, timeout, output_tokens):
+        budget = _Budget(timeout)
         if self.method is None:
-            self.probe(timeout)
-        return self._invoke(prompt, payload, schema, timeout, output_tokens)
+            self._probe(budget)
+        return self._invoke(prompt, payload, schema, budget, output_tokens)
 
 
 def binding(settings):

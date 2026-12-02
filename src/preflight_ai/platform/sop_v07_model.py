@@ -17,8 +17,10 @@ class ExecutionError(Exception):
 
 
 class TransportError(ExecutionError):
-    def __init__(self, code):
+    def __init__(self, code, *, status=None, retry_after=None):
         super().__init__(code, retryable=True)
+        self.status = status
+        self.retry_after = retry_after
 
 
 def encoded(value):
