@@ -3,7 +3,7 @@ import random
 from contextlib import contextmanager
 from hashlib import sha256
 from threading import BoundedSemaphore
-from time import sleep
+from time import monotonic, sleep
 
 import psycopg
 from langgraph.checkpoint.postgres import PostgresSaver
@@ -58,6 +58,7 @@ class ModelSlots:
         # Both advisory lock namespaces are dedicated to this service and share the same DB.
         first = int.from_bytes(sha256(meeting_id.encode()).digest()[:4], 'big') % (2**31 - 64)
         with psycopg.connect(self.store.postgres_dsn, autocommit=True, connect_timeout=5) as conn:
+            delay = 0.05
             while True:
                 remaining()
                 per_meeting = self._pg_slot(conn, 7810701, first, self.per_meeting)
@@ -65,7 +66,8 @@ class ModelSlots:
                     if self._pg_slot(conn, 7810702, 0, self.total):
                         break
                     conn.execute('SELECT pg_advisory_unlock(%s::int, %s::int)', per_meeting)
-                sleep(0.06)
+                sleep(min(remaining(), random.uniform(0.05, delay)))
+                delay = min(0.5, delay * 2)
             yield  # Closing the dedicated connection releases its locks, including after a worker exit.
 
 
@@ -76,10 +78,11 @@ class TaskRuntime:
         self.slots = slots
         self.model = model
         self.limits = claim['plan']['limits']
+        self.deadline = (claim['clock_monotonic'] + claim['started_at'] + claim['plan']['deadline_seconds']
+                         - claim['claimed_at'])
 
     def remaining(self):
-        with self.store.fenced(self.claim) as (_, row, now):
-            remaining = row['started_at'] + row['plan']['deadline_seconds'] - now
+        remaining = self.deadline - monotonic()
         if remaining <= 0:
             raise ExecutionError('TASK_DEADLINE', retryable=True)
         return remaining

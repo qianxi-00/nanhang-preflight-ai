@@ -1,4 +1,5 @@
 import logging
+from time import monotonic
 from uuid import uuid4
 
 from sqlalchemy import and_, func, insert, or_, select, text, update
@@ -69,6 +70,7 @@ class Queue:
             if not ordered:
                 return None
             task = ordered[0]
+            clock_monotonic = monotonic()
             now = self.store.now(conn)
             recoveries = task['recoveries']
             error_code = None
@@ -94,7 +96,7 @@ class Queue:
                 }
                 conn.execute(insert(attempts).values(lease=lease, task_id=task['id'], started_at=now))
                 self.store.save_task(conn, task['id'], **values)
-                return {**task, **values}
+                return {**task, **values, 'claimed_at': now, 'clock_monotonic': clock_monotonic}
             if self._rerun(conn, task, now, error_code, True):
                 return None
             published = self._finish(conn, meeting, task, now, error_code=error_code, retryable=True)

@@ -21,7 +21,8 @@ def test_input_budget_is_independent_from_the_output_cap():
     assert settings.v07_model_context_tokens == 500_000
     assert settings.v07_model_output_tokens == 64_000
     limits = {'context': settings.v07_model_context_tokens, 'output': settings.v07_model_output_tokens}
-    runtime = TaskRuntime(None, {'plan': {'limits': limits}}, None, None)
+    runtime = TaskRuntime(None, {'clock_monotonic': 0, 'claimed_at': 0, 'started_at': 0,
+                                'plan': {'limits': limits, 'deadline_seconds': 100}}, None, None)
     overhead = fit_input('', {}, ProbeResult)
     prompt = 'x' * (limits['context'] - overhead)
     assert runtime.fits(prompt, {}, ProbeResult)
@@ -104,17 +105,7 @@ def test_gateway_backpressure_keeps_its_status_and_a_bounded_retry_hint(status, 
     assert (error.value.code, error.value.status, error.value.retry_after) == ('MODEL_UNAVAILABLE', status, expected)
 
 
-class _FixedClockStore:
-    """The clock never moves, so the remaining task time stays at the deadline."""
-    postgres = False
-
-    def __init__(self, deadline):
-        self.row = {'started_at': 0.0, 'plan': {'deadline_seconds': deadline}}
-
-    @contextmanager
-    def fenced(self, claim):
-        yield None, self.row, 0.0
-
+class _CallStore:
     def reserve_call(self, *args):
         return None
 
@@ -135,13 +126,15 @@ def _runtime(deadline, failures):
             raise failures.pop(0)
         return ProbeResult(items=[])
 
-    claim = {'id': 'task-backoff', 'meeting_id': 'backoff', 'plan': {'limits': limits}}
-    return TaskRuntime(_FixedClockStore(deadline), claim, _OpenSlots(), model)
+    claim = {'id': 'task-backoff', 'meeting_id': 'backoff', 'clock_monotonic': 0, 'claimed_at': 0, 'started_at': 0,
+             'plan': {'limits': limits, 'deadline_seconds': deadline}}
+    return TaskRuntime(_CallStore(), claim, _OpenSlots(), model)
 
 
 @pytest.mark.parametrize(('deadline', 'expected'), [(100, [3.0, 2.0, 4.0, 8.0]), (2.5, [2.5, 2.0, 2.5, 2.5])])
 def test_transport_failures_back_off_within_the_task_deadline(monkeypatch, deadline, expected):
     slept = []
+    monkeypatch.setattr('preflight_ai.platform.sop_v07_runtime.monotonic', lambda: 0.0)
     monkeypatch.setattr('preflight_ai.platform.sop_v07_runtime.sleep', slept.append)
     monkeypatch.setattr('preflight_ai.platform.sop_v07_runtime.random.uniform', lambda low, high: high)
     failures = [TransportError('MODEL_UNAVAILABLE', status=429, retry_after=3.0), TransportError('MODEL_TIMEOUT'),
@@ -152,6 +145,7 @@ def test_transport_failures_back_off_within_the_task_deadline(monkeypatch, deadl
 
 def test_transport_failures_surface_after_the_last_retry(monkeypatch):
     slept = []
+    monkeypatch.setattr('preflight_ai.platform.sop_v07_runtime.monotonic', lambda: 0.0)
     monkeypatch.setattr('preflight_ai.platform.sop_v07_runtime.sleep', slept.append)
     failures = [TransportError('MODEL_TIMEOUT') for _ in range(5)]
     with pytest.raises(TransportError) as error:
