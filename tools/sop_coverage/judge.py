@@ -6,11 +6,15 @@ import json
 import os
 import re
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
+
+from preflight_ai.platform.dify_model import DifyWorkflowClient
+from preflight_ai.platform.sop_v07_model import ExecutionError
 
 from . import prompts
 from .config import ModelConfig
@@ -76,10 +80,21 @@ def normalize_no_proxy_env() -> None:
 
 
 class HttpChatClient:
-    def __init__(self, cfg: ModelConfig):
-        normalize_no_proxy_env()
+    def __init__(self, cfg: ModelConfig, *, http_client=None):
         self.cfg = cfg
-        self.url = self._build_url(cfg.base_url)
+        self.http_client = http_client
+        self.workflow = None
+        if cfg.model_backend == "dify_workflow":
+            self.workflow = DifyWorkflowClient(cfg.settings, http_client=http_client)
+        else:
+            normalize_no_proxy_env()
+            self.url = self._build_url(cfg.base_url)
+
+    def close(self) -> None:
+        if self.workflow is not None:
+            self.workflow.close()
+        elif self.http_client is not None:
+            self.http_client.close()
 
     @staticmethod
     def _build_url(base_url: str) -> str:
@@ -101,6 +116,27 @@ class HttpChatClient:
         json_mode: bool | None = None,
         max_tokens: int | None = None,
     ) -> Completion:
+        if self.workflow is not None:
+            if len(messages) == 2 and [item["role"] for item in messages] == ["system", "user"]:
+                system, user = messages[0]["content"], messages[1]["content"]
+            else:
+                system = "\n\n".join(item["content"] for item in messages if item["role"] == "system")
+                system += "\n用户输入是已有对话记录（role/content JSON 数组），请按最后一次纠错要求只返回本轮当前 JSON。"
+                user = json.dumps([{"role": item["role"], "content": item["content"]}
+                                   for item in messages if item["role"] != "system"], ensure_ascii=False)
+            try:
+                result = self.workflow.run(system, user, timeout=self.cfg.timeout_seconds,
+                                           output_tokens=max_tokens or self.cfg.max_tokens)
+            except ExecutionError as exc:
+                raise ChatError(exc.code) from None
+            except httpx.HTTPError:
+                raise ChatError("MODEL_REQUEST_REJECTED") from None
+            keys = ("prompt_tokens", "completion_tokens", "total_tokens")
+            if not isinstance(result.usage, dict) or any(
+                type(result.usage.get(key)) is not int or result.usage[key] < 0 for key in keys
+            ):
+                raise ChatError("Dify usage 必须含三项非负整数 token 计数")
+            return Completion(text=result.text, usage={key: result.usage[key] for key in keys})
         use_json = self.cfg.json_mode if json_mode is None else json_mode
         payload: dict[str, Any] = {
             "model": self.cfg.model,
@@ -114,7 +150,8 @@ class HttpChatClient:
         if self.cfg.api_key:
             headers["Authorization"] = f"Bearer {self.cfg.api_key}"
         try:
-            with httpx.Client(timeout=self.cfg.timeout_seconds) as client:
+            with (nullcontext(self.http_client) if self.http_client is not None
+                  else httpx.Client(timeout=self.cfg.timeout_seconds)) as client:
                 response = client.post(self.url, headers=headers, json=payload)
                 if (
                     response.status_code == 400
@@ -491,7 +528,10 @@ class Judge:
         validator: Callable[[dict[str, Any]], Any],
         max_tokens: int | None = None,
     ) -> CallOutcome:
-        prompt_hash = prompts.fingerprint(stage, system, payload, self.cfg.model)
+        model_identity = self.cfg.model
+        if self.cfg.model_backend == "dify_workflow":
+            model_identity += "|" + json.dumps(self.cfg.display()["model_binding"], sort_keys=True)
+        prompt_hash = prompts.fingerprint(stage, system, payload, model_identity)
         cache_path = self.cache_dir / f"{prompt_hash}.json" if self.cache_dir else None
         if self.resume and cache_path and cache_path.exists():
             try:

@@ -1,10 +1,16 @@
-"""Disposable, offline OpenAI chat.completions substitute for Compose acceptance."""
+"""Disposable, offline OpenAI and Dify substitutes for Compose acceptance."""
 import argparse
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from threading import Lock
 from time import time
+from uuid import uuid4
+
+
+DIFY_WORKFLOW_ID = '00000000-0000-4000-8000-000000000008'
+DIFY_PROFILE_ID = 'synthetic-offline-v1'
+CONTRACT_VERSION = 'nanhang-model-v1'
 
 
 def address(part):
@@ -16,6 +22,7 @@ class Gateway:
         self.lock = Lock()
         self.mode = 'healthy'
         self.counts = Counter()
+        self.calls = []
 
     def reply(self, body):
         if body.get('model') != 'synthetic-offline':
@@ -24,6 +31,32 @@ class Gateway:
         if method != 'json_schema':
             raise ValueError('This substitute explicitly supports json_schema')
         payload = json.loads(next(item['content'] for item in reversed(body['messages']) if item['role'] == 'user'))
+        cap = body.get('max_completion_tokens', body.get('max_tokens'))
+        result, number = self.answer(payload, 'openai', cap)
+        text = json.dumps(result, ensure_ascii=False)
+        return dict(id=f'chatcmpl-synthetic-{number}', object='chat.completion', created=int(time()),
+                    model='synthetic-offline', choices=[dict(index=0, finish_reason='stop' if cap >= 32 else 'length',
+                    message=dict(role='assistant', content=text if cap >= 32 else text[:cap]))],
+                    usage=dict(prompt_tokens=64, completion_tokens=min(32, cap), total_tokens=64 + min(32, cap)))
+
+    def workflow(self, body):
+        inputs = body['inputs']
+        if (not isinstance(inputs, dict) or set(inputs) != {'system_prompt', 'user_content', 'output_tokens'}
+                or not isinstance(inputs['system_prompt'], str) or not isinstance(inputs['user_content'], str)
+                or body.get('response_mode') != 'blocking' or not isinstance(body.get('user'), str) or not body['user']):
+            raise ValueError('Expected synthetic blocking text workflow inputs')
+        cap = inputs['output_tokens']
+        result, _ = self.answer(json.loads(inputs['user_content']), 'dify_workflow', cap)
+        text = json.dumps(result, ensure_ascii=False)
+        return dict(task_id=str(uuid4()), workflow_run_id=str(uuid4()), data=dict(
+            workflow_id=DIFY_WORKFLOW_ID, status='succeeded', outputs=dict(
+                text=text if cap >= 32 else text[:cap], finish_reason='stop' if cap >= 32 else 'length',
+                usage=dict(prompt_tokens=64, completion_tokens=min(32, cap), total_tokens=64 + min(32, cap)),
+                profile_id=DIFY_PROFILE_ID, contract_version=CONTRACT_VERSION)))
+
+    def answer(self, payload, backend, output_tokens):
+        if type(output_tokens) is not int or output_tokens <= 0:
+            raise ValueError('A positive integer synthetic output budget is required')
         if 'sample' in payload:
             category, result = 'probe', {'items': [{'status': 'ok', 'quote': '合成'}]}
         elif payload.get('operation') in ('scan', 'reread'):
@@ -68,10 +101,8 @@ class Gateway:
             self.counts[category] += 1
             self.counts['http_requests'] += 1
             number = self.counts['http_requests']
-        return dict(id=f'chatcmpl-synthetic-{number}', object='chat.completion', created=int(time()),
-                    model='synthetic-offline', choices=[dict(index=0, finish_reason='stop',
-                    message=dict(role='assistant', content=json.dumps(result, ensure_ascii=False)))],
-                    usage=dict(prompt_tokens=64, completion_tokens=32, total_tokens=96))
+            self.calls.append(dict(backend=backend, category=category, output_tokens=output_tokens))
+        return result, number
 
 
 def serve(host, port):
@@ -90,11 +121,21 @@ def serve(host, port):
             self.wfile.write(raw)
 
         def do_GET(self):
+            if self.path == '/v1/info':
+                self.send_json(200, {'mode': 'workflow', 'name': 'Synthetic offline workflow'})
+                return
+            if self.path == '/v1/parameters':
+                self.send_json(200, {'user_input_form': [
+                    {kind: dict(variable=name, label=name, required=True)} for kind, name in (
+                        ('paragraph', 'system_prompt'), ('paragraph', 'user_content'), ('number', 'output_tokens'))]})
+                return
             if self.path not in ('/healthz', '/metrics'):
                 self.send_json(404, {'error': 'Unknown synthetic route'})
                 return
             with gateway.lock:
-                value = dict(status='ok', mode=gateway.mode, counts=dict(gateway.counts), method='json_schema')
+                method = 'workflow_json' if gateway.calls and gateway.calls[-1]['backend'] == 'dify_workflow' else 'json_schema'
+                value = dict(status='ok', mode=gateway.mode, counts=dict(gateway.counts),
+                             method=method, calls=list(gateway.calls))
             self.send_json(200, value)
 
         def do_POST(self):
@@ -112,6 +153,8 @@ def serve(host, port):
                     self.send_json(200, {'mode': body['mode']})
                 elif self.path == '/v1/chat/completions':
                     self.send_json(200, gateway.reply(body))
+                elif self.path == f'/v1/workflows/{DIFY_WORKFLOW_ID}/run':
+                    self.send_json(200, gateway.workflow(body))
                 else:
                     self.send_json(404, {'error': 'Unknown synthetic route'})
             except Exception as exc:

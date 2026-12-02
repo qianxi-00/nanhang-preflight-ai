@@ -19,6 +19,8 @@
 问答与 SOP 入站默认使用各自 Bearer；只有明确启用共享凭证模式时，二者才共同使用 `SERVICE_TOKEN`。业务提供方的回调仍使用 `QA_PROVIDER_TOKEN`。预览引用沿用提交时保存的版本地址，应在引用保留期内可用。原件下载服务与业务回调服务分别鉴权。模型回答只接收必要的上下文、候选原文和分块 ID，引用地址与原件定位由算法组装。服务侧内网 CA 如有需要，可放入运行目录的 `qa-ca` 子目录，通过 `QA_PROVIDER_CA_FILE` 指定容器内 `/run/qa-ca` 下的文件。
 
 已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 调用 `--init-db` 建立新库所需的 QA 表，已有 0.7.3 数据的库须先执行下文的 003 迁移。`qa-worker` 运行入库、问答和回调循环。DocReader 由部署环境提供。启用 PDF 入库前，用合成 PDF 验证 gRPC 返回物理页码。服务器现有 `WeKnora-docreader` 用合成 Word 验证通过，合成 PDF 缺少物理页码。18117 的 QA Worker 已改用专用实例 `nanhang-qa-reader-091-1f9ca2c`，挂载含本仓库补丁（`_qa_list_pages`）的 `opendataloader_parser.py`。[Compose 配置](../../../compose.qa.yaml)
+统一开发版本可用 `MODEL_BACKEND=dify_workflow` 选择文本中间层，默认 `openai`。配置及版本冻结约束见 [Dify 后端说明](../sop_review/demo-runbook.md#dify-文本后端统一开发配置)。Dify 文本不要求 OpenAI base/key，QA 输入预算、首调探测、失败不重试及 SSE 契约保持原行为。Embedding 与 Reranker 分别通过自己的 `QA_EMBEDDING_*`、`QA_RERANK_*` 配置直连，独立于文本后端；没有配置则保持词项检索，不增加向量工作流。切换文本后端须先停止认领并处理在途任务，再有序重启 Worker，不支持热切换或自动回退。
+
 
 18117 使用运行目录里的部署脚本，它固定了 Compose 文件组合、发布层镜像标签和环境文件，各层说明见 [SOP 运行手册](../sop_review/demo-runbook.md#服务器部署)。
 

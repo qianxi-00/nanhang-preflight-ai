@@ -1,6 +1,7 @@
 """Build the official image and run isolated, synthetic V0.8 Compose acceptance.
 
 Run with Python's standard library: python evals/sop_review/v08_synthetic_e2e.py
+Select --backend openai (default) or dify_workflow; both use the local fake gateway.
 Requires Docker Compose >=2.30.0, a local postgres:16-alpine image and OpenSSL.
 Only disposable internal networks are used, with no published host ports. Containers,
 networks, PostgreSQL volume and the unique image tag are removed even on failure.
@@ -24,6 +25,9 @@ from uuid import uuid4
 
 BASE = '/api/v1/sop'
 CALLBACK = '/api/v1/sop-provider/task-results'
+DIFY_WORKFLOW_ID = '00000000-0000-4000-8000-000000000008'
+DIFY_PROFILE_ID = 'synthetic-offline-v1'
+OUTPUT_TOKENS = 64_000
 DATABASE_AUDIT = '''import json,sys
 from sqlalchemy import select
 from preflight_ai.platform.config import Settings
@@ -82,7 +86,12 @@ def fingerprint(root):
 
 
 class Acceptance:
-    def __init__(self, timeout):
+    def __init__(self, timeout, backend='openai'):
+        require(backend in ('openai', 'dify_workflow'), 'Unsupported synthetic backend')
+        self.backend = backend
+        self.model_binding = ({'backend': 'openai'} if backend == 'openai' else dict(
+            backend='dify_workflow', base='http://gateway:8080/v1', workflow_id=DIFY_WORKFLOW_ID,
+            profile_id=DIFY_PROFILE_ID, contract='nanhang-model-v1'))
         self.root = Path(__file__).resolve().parents[2]
         self.project = 'sop-synthetic-' + datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S') + '-' + uuid4().hex[:8]
         self.runtime = self.root / '.runtime' / self.project
@@ -106,7 +115,8 @@ class Acceptance:
                         '--file', str(self.root / 'compose.v08.yaml'),
                         '--file', str(self.runtime / 'override.yaml')]
         self.report = dict(project=self.project, evidence=str(self.runtime), scope='synthetic-compose-e2e',
-                           result='running', cases=[], paid_models=False, business_receiver=False)
+                           result='running', cases=[], paid_models=False, business_receiver=False,
+                           backend=backend, model_binding=self.model_binding, output_tokens=OUTPUT_TOKENS)
         self.configured = False
         self.built = False
 
@@ -179,13 +189,20 @@ subjectAltName=DNS:api,DNS:receiver,IP:127.0.0.1
                        SOP_V08_TLS_DIR=self.tls.as_posix(), SOP_V08_MODEL_ENV=(self.runtime / 'model.env').as_posix(),
                        SOP_V08_DB_NETWORK=self.project + '_database', SOP_V08_BIND='127.0.0.1'))
         self.write_env('database.env', dict(DATABASE_URL=f'postgresql+psycopg://synthetic:{self.password}@db:5432/synthetic'))
-        self.write_env('api.env', dict(SERVICE_TOKEN=self.inbound, MAIN_REVIEW_MIN_SEGMENTS=20,
+        model_env = dict(MODEL_BACKEND=self.backend,
+                       MODEL_BASE_URL='http://gateway:8080/v1' if self.backend == 'openai' else '', MODEL_NAME='synthetic-offline',
+                       MODEL_API_KEY='', MODEL_TIMEOUT_SECONDS=10, WORKER_CONCURRENCY=1,
+                       V07_MODEL_OUTPUT_TOKENS=OUTPUT_TOKENS,
+                       V07_MODEL_STRUCTURE='auto', V07_MODEL_RETRIES=0, V07_LEASE_SECONDS=30,
+                       V08_FINAL_RERUNS=1, V08_FINAL_RERUN_DELAY_SECONDS=15)
+        if self.backend == 'dify_workflow':
+            model_env.update(DIFY_BASE_URL='http://gateway:8080/v1', DIFY_API_KEY='offline-app-key',
+                             DIFY_WORKFLOW_ID=DIFY_WORKFLOW_ID, DIFY_PROFILE_ID=DIFY_PROFILE_ID,
+                             DIFY_USER='synthetic-compose', DIFY_CA_FILE='')
+        self.write_env('model.env', model_env)
+        self.write_env('api.env', dict(model_env, SERVICE_TOKEN=self.inbound, MAIN_REVIEW_MIN_SEGMENTS=20,
                        SUPPLEMENT_REVIEW_MIN_SEGMENTS=1, MAIN_REVIEW_MAX_WAIT_SECONDS=180,
                        SUPPLEMENT_REVIEW_MAX_WAIT_SECONDS=30))
-        self.write_env('model.env', dict(MODEL_BASE_URL='http://gateway:8080/v1', MODEL_NAME='synthetic-offline',
-                       MODEL_API_KEY='', MODEL_TIMEOUT_SECONDS=10, WORKER_CONCURRENCY=1,
-                       V07_MODEL_STRUCTURE='auto', V07_MODEL_RETRIES=0, V07_LEASE_SECONDS=30,
-                       V08_FINAL_RERUNS=1, V08_FINAL_RERUN_DELAY_SECONDS=15))
         self.write_env('sender.env', dict(SOP_RESULT_URL='https://receiver:8443' + CALLBACK,
                        SOP_RESULT_TOKEN=self.outbound, SOP_RESULT_CA_FILE='/run/ca.crt'))
         self.write_env('receiver.env', dict(SOP_TEST_INBOX='/inbox/events.sqlite', SOP_RESULT_TOKEN=self.outbound))
@@ -260,8 +277,10 @@ volumes:
             actual = service.get('environment', {})
             for name in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'OPENAI_API_KEY', 'LANGSMITH_API_KEY'):
                 require(not actual.get(name), f'Runtime must not inherit {name}')
-        require(config['services']['worker']['environment']['MODEL_BASE_URL'] == 'http://gateway:8080/v1',
-                'The worker must use only the disposable gateway')
+        for name in ('api', 'worker'):
+            actual = config['services'][name]['environment']
+            require(all(str(actual.get(key)) == str(value) for key, value in model_env.items()),
+                    f'The {name} must freeze and use only the selected disposable model configuration')
         require(not self.command(['docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project=' + self.project]).strip(),
                 'Refusing to reuse an existing Compose project')
         self.configured = True
@@ -285,7 +304,7 @@ volumes:
                                        driver_transport='docker exec stdin; real HTTP/TLS inside candidate network')
         for endpoint in (self.api, self.receiver, self.gateway):
             self.wait(lambda: self.health(endpoint), 'TLS/process readiness: ' + endpoint)
-        self.wait(lambda: self.metrics()['counts'].get('probe', 0) >= 1, 'StructuredModel json_schema probe')
+        self.wait(lambda: self.metrics()['counts'].get('probe', 0) >= 1, self.backend + ' structured model probe')
         self.verify_runtime_isolation()
 
     def http(self, endpoint, path, body=None, *, credential=None, expected=200):
@@ -321,6 +340,13 @@ volumes:
 
     def inbox(self, meeting):
         return json.loads(self.docker_compose('exec', '-T', 'receiver', 'python', '-c', INBOX_AUDIT, meeting))
+
+    def verify_model_plans(self, snapshot):
+        for task in snapshot['tasks']:
+            plan = task['plan'] or {}
+            require(plan.get('model_binding') == self.model_binding, 'Frozen task model binding changed')
+            require(plan.get('model') == 'synthetic-offline', 'Frozen task model changed')
+            require(plan.get('limits', {}).get('output') == OUTPUT_TOKENS, 'Frozen task output budget changed')
 
     def events(self, meeting, count):
         return self.wait(lambda: (value if len((value := self.inbox(meeting))['events']) >= count else None),
@@ -448,6 +474,7 @@ volumes:
             value = self.database(meeting)
             return value if all(row['status'] == 'confirmed' for row in value['outbox']) else None
         snapshot = self.wait(acknowledged, 'Sender acknowledgement settlement')
+        self.verify_model_plans(snapshot)
         task = next(row for row in snapshot['tasks'] if row['id'] == minutes_id)
         require(sum(row['kind'] == 'minutes_generate' for row in snapshot['tasks']) == 1, 'Recovery created another minutes task')
         require([row['body'] for row in snapshot['outbox']] == published, 'PostgreSQL outbox differs from receiver inbox')
@@ -483,11 +510,17 @@ volumes:
             inbox = self.inbox(case['meeting_id'])
             require(len(inbox['events']) == len(case['events']), 'Late duplicate callback appeared')
             snapshot = self.database(case['meeting_id'])
+            self.verify_model_plans(snapshot)
             require(all(row['status'] in ('succeeded', 'failed') for row in snapshot['tasks']), 'A task remained runnable')
             require(len(snapshot['outbox']) == len(case['events']), 'Late outbox event appeared')
             evidence.append(dict(case=case['name'], postgres=snapshot, receiver=inbox))
         (self.runtime / 'meeting-evidence.json').write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding='utf-8')
         self.report['gateway'] = self.metrics()
+        calls = self.report['gateway']['calls']
+        require(len(calls) == self.report['gateway']['counts']['http_requests'], 'Model call audit is incomplete')
+        require(bool(calls) and all(call['backend'] == self.backend for call in calls), 'Unexpected model backend route')
+        require(all(call['output_tokens'] == (512 if call['category'] == 'probe' else OUTPUT_TOKENS) for call in calls),
+                'HTTP model output budgets differ from probe or frozen task limits')
         self.report['result'] = 'passed'
 
     def cleanup(self):
@@ -525,9 +558,11 @@ volumes:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--backend', choices=('openai', 'dify_workflow'), default='openai',
+                        help='Text protocol for the local disposable gateway (default: openai)')
     parser.add_argument('--timeout', type=float, default=120, help='Maximum seconds per readiness/event wait')
     arguments = parser.parse_args()
-    runner = Acceptance(arguments.timeout)
+    runner = Acceptance(arguments.timeout, backend=arguments.backend)
     try:
         runner.configure()
         runner.launch()

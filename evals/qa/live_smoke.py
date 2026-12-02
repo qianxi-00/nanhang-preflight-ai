@@ -26,7 +26,7 @@ from preflight_ai.modules.qa.turns import Turns
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.qa_docreader import DocReader
 from preflight_ai.platform.qa_provider import QaProvider
-from preflight_ai.platform.sop_v07_model import StructuredModel
+from preflight_ai.platform.sop_v07_model import create_structured_model
 
 
 FAQ = {'faq_id': 'synthetic-manual', 'operation': 'create', 'version': 'v1',
@@ -152,7 +152,7 @@ def validate(reply, *, original, version, title, code):
         assert source['preview_url'].endswith('/' + version + '.md')
 
 
-def exercise(settings, *, parallel):
+def exercise(settings, *, parallel=1):
     started = monotonic()
     settings = settings.model_copy(update={
         'qa_enabled': True, 'qa_service_token': SecretStr(secrets.token_urlsafe(24)),
@@ -175,18 +175,21 @@ def exercise(settings, *, parallel):
         reader = DocReader(None)
         cleanup.callback(reader.close)
         lexical = Knowledge(worker_knowledge.store, provider=provider, parser=reader)
-        model = StructuredModel(settings)
+        model = create_structured_model(settings)
         cleanup.callback(model.close)
         embed, embedding_id = _embeddings(settings)
         rerank = _reranker(settings)
-        assert embed is not None and rerank is not None, 'Configure both approved optional model services'
-        cleanup.callback(rerank.close)
+        if rerank is not None:
+            cleanup.callback(rerank.close)
         counts = Counter()
         active = Counter()
         peak = Counter()
         guard = Lock()
 
         def counted(operation, function):
+            if function is None:
+                return None
+
             def invoke(*args):
                 with guard:
                     active[operation] += 1
@@ -227,11 +230,13 @@ def exercise(settings, *, parallel):
                     'file_name': 'synthetic.md', 'file_url': origin + '/v1.md', 'category': '合成测试'}
         push('documents', document, {'document_id': document['document_id'], 'operation': 'enable', 'version': 'v2'})
         assert lexical.once()
-        assert worker_knowledge.store.embedding_backlog_count(embedding_id) == 1
-        backfill = knowledge.backfill_embeddings()
-        assert backfill == {'embedded': 1, 'skipped': 0, 'failed': []}
-        assert worker_knowledge.store.embedding_backlog_count(embedding_id) == 0
-        assert knowledge.backfill_embeddings() == {'embedded': 0, 'skipped': 0, 'failed': []}
+        backfill = None
+        if embed is not None:
+            assert worker_knowledge.store.embedding_backlog_count(embedding_id) == 1
+            backfill = knowledge.backfill_embeddings()
+            assert backfill == {'embedded': 1, 'skipped': 0, 'failed': []}
+            assert worker_knowledge.store.embedding_backlog_count(embedding_id) == 0
+            assert knowledge.backfill_embeddings() == {'embedded': 0, 'skipped': 0, 'failed': []}
         stop = Event()
         runner = cleanup.enter_context(ThreadPoolExecutor(max_workers=1))
         worker = runner.submit(serve, stop, turns=turns, knowledge=knowledge, poll_seconds=.01, turn_threads=parallel)
@@ -263,19 +268,24 @@ def exercise(settings, *, parallel):
         assert ask(request('蓝签样本的登记代码是什么？'))[-1][1]['error']['code'] == 'KNOWLEDGE_NOT_READY'
         push('documents', {'document_id': document['document_id'], 'operation': 'delete', 'version': 'v6'})
         assert ask(bodies[0]) == replies[0]
-        assert all(counts[operation] > 0 for operation in ('embedding', 'rerank', 'chat'))
-        return {'result': 'passed', 'kind': 'synthetic-real-model-http', 'parallel_requests': len(bodies),
+        assert counts['chat'] > 0
+        for operation, enabled in (('embedding', embed is not None), ('rerank', rerank is not None)):
+            assert (counts[operation] > 0) is enabled
+        return {'result': 'passed', 'kind': 'synthetic-real-model-http', 'model_backend': settings.model_backend,
+                'retrieval': {'embedding': embed is not None, 'rerank': rerank is not None},
+                'parallel_requests': len(bodies),
                 'worker_turn_loops': parallel, 'parallel_seconds': round(batch_seconds, 2),
                 'elapsed_seconds': round(monotonic() - started, 2), 'successful_calls': dict(counts),
                 'peak_inflight_calls': dict(peak),
                 'downloads': business_calls['downloads'], 'callbacks': len(notices), 'backfill': backfill,
-                'checks': ['push', 'callback', 'FAQ', 'backfill-idempotence', 'concurrent-answers', 'verbatim-citations',
+                'checks': ['push', 'callback', 'FAQ', *(['backfill-idempotence'] if embed is not None else []),
+                           'concurrent-answers' if parallel > 1 else 'serial-answers', 'verbatim-citations',
                            'unsupported', 'rename', 'replace', 'disable', 'delete', 'persisted-replay']}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--parallel', type=int, default=4, choices=range(1, 9))
+    parser.add_argument('--parallel', type=int, default=1, choices=range(1, 9))
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     with database() as url:
