@@ -24,9 +24,12 @@ class Replay:
         self.calls.append((key, deepcopy(payload)))
         return schema.model_validate(self.respond(key, payload))
 
-    def memo(self, key, compute):
+    def memo(self, key, compute, *, cache_if=None):
         if key not in self.work:
-            self.work[key] = json.loads(json.dumps(compute()))
+            value = compute()
+            if cache_if is not None and not cache_if(value):
+                return value
+            self.work[key] = json.loads(json.dumps(value))
         return deepcopy(self.work[key])
 
     def run_graph(self, name, builder, initial):

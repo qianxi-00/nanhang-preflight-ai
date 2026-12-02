@@ -1,4 +1,6 @@
+import logging
 from secrets import compare_digest
+from time import monotonic
 from uuid import uuid4
 
 from fastapi import APIRouter, FastAPI, Request, Response
@@ -8,7 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.datastructures import Headers
 
 from preflight_ai.contracts.sop_v07 import (
-    GenerateMinutes, MainEnd, MeetingStart, PhaseBatch, PhaseMeetingStart, SkipSupplement, TranscriptBatch,
+    GenerateMinutes, Identifier, MainEnd, MeetingStart, PhaseBatch, PhaseMeetingStart, SkipSupplement, TranscriptBatch,
 )
 from preflight_ai.modules.sop_review.v07_service import MAIN_FINAL, MESSAGES, MINUTES, Problem, SopService
 from preflight_ai.platform.config import Settings
@@ -16,12 +18,14 @@ from preflight_ai.platform.sop_v07_store import Store
 
 
 PREFIX = '/api/v1/sop'
+log = logging.getLogger('sop.v07.api')
 
 
 def problem_response(request_id, problem):
     headers = {'WWW-Authenticate': 'Bearer'} if problem.status == 401 else None
     return JSONResponse({
-        'code': problem.code, 'message': MESSAGES[problem.code], 'meeting_id': problem.meeting_id,
+        'code': problem.code, 'message': MESSAGES.get(problem.code, MESSAGES['SERVICE_UNAVAILABLE']),
+        'meeting_id': problem.meeting_id,
         'request_id': request_id, 'next_expected_seq': problem.next_seq,
     }, status_code=problem.status, headers=headers)
 
@@ -37,8 +41,33 @@ class Ingress:
         if scope['type'] != 'http' or not scope['path'].startswith(PREFIX + '/'):
             await self.app(scope, receive, send)
             return
+        if scope.get('state', {}).get('request_id'):
+            await self.handle(scope, receive, send)
+            return
         request_id = 'req-' + uuid4().hex
         scope.setdefault('state', {})['request_id'] = request_id
+        started = monotonic()
+        status = 500
+
+        async def record_status(message):
+            nonlocal status
+            if message['type'] == 'http.response.start':
+                status = message['status']
+            await send(message)
+
+        try:
+            await self.handle(scope, receive, record_status)
+        finally:
+            route = getattr(scope.get('route'), 'path', None)
+            if route is None:
+                route = scope['path'] if scope['path'] in (PREFIX + '/meetings/start', PREFIX + '/transcripts') else PREFIX + '/{unmatched}'
+            meeting = scope['state'].get('meeting_id') or scope.get('path_params', {}).get('meeting_id')
+            meeting = meeting if isinstance(meeting, str) and 0 < len(meeting) <= 256 else None
+            log.info('api_access method=%s path=%s status=%s request_id=%s meeting_id=%r duration_ms=%.1f',
+                     scope['method'], route, status, request_id, meeting, (monotonic() - started) * 1000)
+
+    async def handle(self, scope, receive, send):
+        request_id = scope['state']['request_id']
         headers = Headers(scope=scope)
         if not self.token:
             problem = Problem(503, 'SERVICE_UNAVAILABLE')
@@ -80,6 +109,11 @@ class Ingress:
 
 
 def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None):
+    log.setLevel(logging.INFO)
+    if not log.hasHandlers():
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(name)s %(message)s'))
+        log.addHandler(handler)
     settings = settings or Settings()
     store = store or Store(settings.database_url)
     if not store.postgres:
@@ -102,16 +136,17 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
 
     @app.exception_handler(SQLAlchemyError)
     async def unavailable(request: Request, exc: SQLAlchemyError):
-        return problem_response(getattr(request.state, 'request_id', 'req-' + uuid4().hex),
-                                Problem(503, 'SERVICE_UNAVAILABLE'))
+        request_id = getattr(request.state, 'request_id', 'req-' + uuid4().hex)
+        log.warning('api_storage_error request_id=%s error=%s', request_id, type(exc).__name__)
+        return problem_response(request_id, Problem(503, 'SERVICE_UNAVAILABLE'))
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request: Request, exc: RequestValidationError):
-        meeting_id = request.path_params.get('meeting_id')
-        if meeting_id is None and isinstance(exc.body, dict):
+        candidate = request.path_params.get('meeting_id')
+        if candidate is None and isinstance(exc.body, dict):
             candidate = exc.body.get('meeting_id')
-            if isinstance(candidate, str) and 0 < len(candidate) <= 256:
-                meeting_id = candidate
+        meeting_id = candidate if isinstance(candidate, str) and 0 < len(candidate) <= 256 else None
+        request.state.meeting_id = meeting_id
         if request.url.path == PREFIX + '/transcripts' and any(
             error['type'] == 'too_long' and error['loc'] == ('body', 'segments') for error in exc.errors()
         ):
@@ -125,27 +160,29 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
     Batch = PhaseBatch if service.phase_seal else TranscriptBatch
 
     @router.post('/meetings/start', status_code=201)
-    def start(payload: Start, response: Response):
+    def start(payload: Start, response: Response, request: Request):
+        request.state.meeting_id = payload.meeting_id
         response.status_code, result = service.start(payload)
         return result
 
     @router.post('/transcripts')
-    def transcripts(payload: Batch):
+    def transcripts(payload: Batch, request: Request):
+        request.state.meeting_id = payload.meeting_id
         return service.ingest(payload)
 
     if service.phase_seal:
         @router.post('/meetings/{meeting_id}/minutes/generate', status_code=202)
-        def skip_supplement(meeting_id: str, payload: SkipSupplement, response: Response):
+        def skip_supplement(meeting_id: Identifier, payload: SkipSupplement, response: Response):
             response.status_code, result = service.skip_supplement(meeting_id)
             return result
     else:
         @router.post('/meetings/{meeting_id}/main/end', status_code=202)
-        def main_end(meeting_id: str, payload: MainEnd, response: Response):
+        def main_end(meeting_id: Identifier, payload: MainEnd, response: Response):
             response.status_code, result = service.trigger(meeting_id, MAIN_FINAL, payload.model_dump())
             return result
 
         @router.post('/meetings/{meeting_id}/minutes/generate', status_code=202)
-        def minutes(meeting_id: str, payload: GenerateMinutes, response: Response):
+        def minutes(meeting_id: Identifier, payload: GenerateMinutes, response: Response):
             response.status_code, result = service.trigger(
                 meeting_id, MINUTES, payload.meeting_info.model_dump(mode='json', exclude_unset=True),
             )

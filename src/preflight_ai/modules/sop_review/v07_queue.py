@@ -1,11 +1,12 @@
 import logging
+from time import monotonic
 from uuid import uuid4
 
 from sqlalchemy import and_, func, insert, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from preflight_ai.modules.sop_review.v07_service import ACTIVE, MAIN_FINAL, MINUTES, MAIN_LIVE, active_tasks
-from preflight_ai.platform.sop_v07_store import LeaseLost, attempts, outbox, tasks
+from preflight_ai.platform.sop_v07_store import attempts, outbox, tasks
 
 
 log = logging.getLogger('sop.v08.queue')
@@ -69,6 +70,7 @@ class Queue:
             if not ordered:
                 return None
             task = ordered[0]
+            clock_monotonic = monotonic()
             now = self.store.now(conn)
             recoveries = task['recoveries']
             error_code = None
@@ -94,10 +96,30 @@ class Queue:
                 }
                 conn.execute(insert(attempts).values(lease=lease, task_id=task['id'], started_at=now))
                 self.store.save_task(conn, task['id'], **values)
-                return {**task, **values}
+                return {**task, **values, 'claimed_at': now, 'clock_monotonic': clock_monotonic}
+            if self._rerun(conn, task, now, error_code, True):
+                return None
             published = self._finish(conn, meeting, task, now, error_code=error_code, retryable=True)
         self._notify_published(published)
         return None
+
+    def _rerun(self, conn, task, now, code, retryable):
+        """Give a sealed V0.8 task one fresh run before its failure becomes a published event."""
+        plan = task['plan']
+        done = plan.get('reruns', [])
+        if (not retryable or not task['phase_final'] or plan.get('protocol') != '0.8.0'
+                or code == 'TASK_LEASE_EXHAUSTED' or len(done) >= self.settings.v08_final_reruns):
+            return False
+        self._end_attempt(conn, task, now, code)
+        record = {'error_code': code, 'started_at': task['started_at'], 'ended_at': now,
+                  'calls': task['calls'], 'tokens': task['tokens']}
+        # Keeping the task ID reuses verified artifacts and checkpoints; a new start resets deadline and budget.
+        self.store.save_task(conn, task['id'], status='queued',
+                             ready_at=now + self.settings.v08_final_rerun_delay_seconds,
+                             lease=None, lease_until=None, started_at=None, recoveries=0, calls=0, tokens=0,
+                             plan={**plan, 'reruns': [*done, record]})
+        log.warning('task_rerun_scheduled task_id=%s kind=%s code=%s', task['id'], task['kind'], code)
+        return True
 
     @staticmethod
     def _end_attempt(conn, task, now, outcome):
@@ -111,18 +133,20 @@ class Queue:
         task_id = task['id']
         if error_code is None:
             plan = task['plan']
-            if plan['snapshot_id'] != meeting['snapshot_id']:
-                raise LeaseLost
+            consistent = plan['snapshot_id'] == meeting['snapshot_id']
             if task['kind'] == MINUTES:
-                if state['operations'][MINUTES]['task_id'] != task_id or state['main_baseline'] != plan['main_baseline']:
-                    raise LeaseLost
-                state['effective'] = task_id
+                consistent = (consistent and state['operations'][MINUTES]['task_id'] == task_id
+                              and state['main_baseline'] == plan['main_baseline'])
             else:
                 cursor = state[phase]
-                if cursor['latest'] != plan['previous'] or cursor['reviewed'] > task['target']:
-                    raise LeaseLost
-                if task['phase_final'] and cursor['sealed'] != task['target']:
-                    raise LeaseLost
+                consistent = (consistent and cursor['latest'] == plan['previous'] and cursor['reviewed'] <= task['target']
+                              and (not task['phase_final'] or cursor['sealed'] == task['target']))
+            if not consistent:
+                log.error('task_state_inconsistent task_id=%s kind=%s', task_id, task['kind'])
+                error_code, retryable, result = 'INTERNAL_ERROR', False, None
+            elif task['kind'] == MINUTES:
+                state['effective'] = task_id
+            else:
                 cursor['reviewed'] = task['target']
                 cursor['latest'] = task_id
                 if task['kind'] == MAIN_FINAL:
@@ -173,6 +197,8 @@ class Queue:
         with self.store.fenced(claim) as (conn, task, now):
             meeting = self.store.meeting(conn, task['meeting_id'])
             if now >= task['started_at'] + task['plan']['deadline_seconds']:
+                if self._rerun(conn, task, now, 'TASK_DEADLINE', True):
+                    return
                 published = self._finish(conn, meeting, task, now, error_code='TASK_DEADLINE', retryable=True)
             else:
                 published = self._finish(conn, meeting, task, now, result=result)
@@ -180,6 +206,8 @@ class Queue:
 
     def fail(self, claim, code, retryable):
         with self.store.fenced(claim) as (conn, task, now):
+            if self._rerun(conn, task, now, code, retryable):
+                return
             meeting = self.store.meeting(conn, task['meeting_id'])
             published = self._finish(conn, meeting, task, now, error_code=code, retryable=retryable)
         self._notify_published(published)

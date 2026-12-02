@@ -20,6 +20,8 @@
 
 算法不能从沉默或超时推断用户跳过了补录。主会有漏项后，在业务做出分支选择前保留会议状态。传输协议按环境配置，18117 测试环境同一端口接受 HTTP 和 HTTPS；算法入站凭证与业务接收推送的凭证分开。
 
+`meeting_id`（含路径参数）、`batch_id`、`segment_id` 必须为非空白字符串，最长 256 个 Unicode 字符（按码点计数，不按 UTF-8 字节数或 UTF-16 代码单元计数）。此限制同时适用于 V0.7、V0.8 入站请求，超长返回 `422`；错误响应不回显超长 ID 或业务原文，会议 ID 超长时响应的 `meeting_id` 为 `null`。
+
 ## 1. 一键进会：先准备后续自动生成所需的信息
 
 `POST /api/v1/sop/meetings/start`。`meeting_id` 是业务侧稳定 ID；`rules` 是本场**完整**、非空的启用基础规则快照，采用[静态 SOP 字段](../../静态SOP.json)。`meeting_info` 前移到开会请求：至少有 `flight_no`、`flight_date`，其余可选字段以实际已知值为准。不要在此预测是否补录、填假时长或用模型补造元信息；`supplement_used` 是结果中按封存输入形成的事实。`ready=true` 后可以发送首批。相同会议 ID 的精确重放复用快照；篡改已冻结的规则或元信息返回冲突。
@@ -608,7 +610,9 @@
 | `succeeded` | `processing_duration_ms`、`result`；自动受理纪要的阶段末检另带 `next_minutes_task_id` |
 | `failed` | `processing_duration_ms`、`error_code`、`retryable`，不带虚构结果 |
 
-`processing_duration_ms` 是执行耗时，不等同于从收稿到后端持久化通知的端到端延迟。`MinutesDocument` 按 `sop_stage → topics → blocks` 组织段落、问答与案例，原文问答和有依据的归纳问答分开；资料不支持的回答不补写。主会正文、实际补讲和终审遗漏分开展示。下列示例为任务对象，也是相应推送信封的 `task`；均可在 [IDL](openapi.json) 中定位。
+阶段末检和纪要遇到可重试失败时（`TASK_LEASE_EXHAUSTED` 除外），算法先用同一 `task_id` 在内部重跑一次：任务从 `running` 回到 `queued`，约 30 秒后重新执行，期间不推送。重跑仍失败才推送 `failed` 终态，已推送的失败不再重算。实时任务失败不重跑。
+
+`processing_duration_ms` 是执行耗时，不等同于从收稿到后端持久化通知的端到端延迟；内部重跑时只计最后一次执行。`MinutesDocument` 按 `sop_stage → topics → blocks` 组织段落、问答与案例，原文问答和有依据的归纳问答分开；资料不支持的回答不补写。主会正文、实际补讲和终审遗漏分开展示。下列示例为任务对象，也是相应推送信封的 `task`；均可在 [IDL](openapi.json) 中定位。
 
 **mainResult · 主会末检，未补录场景**
 

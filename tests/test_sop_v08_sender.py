@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 def test_delivery_retries_after_lost_ack_and_survives_restart(tmp_path, receiver_url):
     from preflight_ai.app.v08_sender import Sender
 
-    app = api(tmp_path)
+    app = api(tmp_path, v08_final_reruns=0)
     service = app.state.service
     clock = [1000.0]
     store = service.store

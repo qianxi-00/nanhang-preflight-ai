@@ -16,12 +16,12 @@ KINDS = {'main.final': 'main_final_review', 'supplement.live': 'supplement_revie
 
 
 def create_app(path=None, token=None):
-    """Keep the existing no-dev Compose receiver available."""
-    return _create_app(path, token, validator=None)
+    """Validate Compose callbacks against the published schema and meeting sequence."""
+    return create_isolated_app(path, token)
 
 
 def create_isolated_app(path=None, token=None):
-    """Use the repository's published event schema in the dev-only SQLite mock."""
+    """Use the repository's published event schema in the SQLite mock."""
     from jsonschema import Draft202012Validator, FormatChecker
 
     path_to_spec = Path(__file__).resolve().parents[2] / 'docs/modules/sop_review/openapi.json'

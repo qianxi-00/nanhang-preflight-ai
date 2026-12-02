@@ -11,6 +11,7 @@ from evals.sop_review.v08_receiver import create_app as receiver
 from preflight_ai.app.v07_worker import Worker
 from preflight_ai.modules.sop_review.v07_queue import Queue
 from preflight_ai.platform.sop_v07_store import outbox, tasks
+from test_sop_v08_isolated_receiver import EXAMPLES
 from test_sop_v08_runtime import BASE, TOKEN, api, ingest, open_meeting, replay_model
 
 
@@ -82,19 +83,24 @@ def test_rollback_retries_final_settlement_without_duplicate_successor(tmp_path,
 
 def test_receiver_persists_before_ack_and_preserves_formal_result(tmp_path):
     path = tmp_path / 'inbox.db'
-    def emit(c, seq, typ, cursor):
-        coverage = {'through_seq': cursor, 'phase_final': typ != 'supplement.live'}
-        result = {'final_sop_coverage': coverage} if typ == 'minutes.final' else coverage
-        body = dict(schema_version='1', event_id=f'e-{seq}', event_seq=seq, event_type=typ,
-                    task=dict(task_id=f't-{seq}', meeting_id='m', status='succeeded',
-                              kind='minutes_generate' if typ == 'minutes.final' else 'supplement_review', result=result))
-        return c.post('/api/v1/sop-provider/task-results', json=body)
+    bodies = []
+    for seq, name in enumerate(('mainResultWithOmissions', 'supplementLiveResult', 'supplementResult',
+                                'minutesWithSupplement', 'supplementResult', 'supplementLiveResult',
+                                'minutesFailed'), 1):
+        body = json.loads(json.dumps(EXAMPLES[name]['value']))
+        body.update(event_id=f'e-{seq}', event_seq=seq)
+        body['task'].update(task_id=f't-{seq}', meeting_id='m')
+        bodies.append(body)
     for _ in range(2):
         with TestClient(receiver(path, 'receiver-key'), headers={'Authorization':'Bearer receiver-key'}) as c:
-            assert emit(c, 3, 'minutes.final', 4).status_code == 204
-            assert emit(c, 2, 'supplement.final', 4).status_code == 204
-            assert emit(c, 1, 'supplement.live', 4).status_code == 204
-            assert emit(c, 1, 'supplement.live', 3).status_code == 409
+            for body in bodies:
+                response = c.post('/api/v1/sop-provider/task-results', json=body)
+                assert response.status_code == 204 and response.content == b''
+                with sqlite3.connect(path) as db:
+                    expected = f'e-{min(body["event_seq"], 4)}' if _ == 0 else 'e-4'
+                    assert db.execute('SELECT event FROM projection').fetchone() == (expected,)
+            conflict = {**bodies[1], 'task': {**bodies[1]['task'], 'processing_duration_ms': 999}}
+            assert c.post('/api/v1/sop-provider/task-results', json=conflict).status_code == 409
     with sqlite3.connect(path) as db:
-        assert db.execute('SELECT COUNT(*) FROM events').fetchone() == (3,)
-        assert db.execute('SELECT event FROM projection').fetchone() == ('e-3',)
+        assert db.execute('SELECT COUNT(*) FROM events').fetchone() == (7,)
+        assert db.execute('SELECT event FROM projection').fetchone() == ('e-4',)

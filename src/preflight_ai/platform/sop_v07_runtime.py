@@ -1,13 +1,18 @@
+import logging
+import random
 from contextlib import contextmanager
 from hashlib import sha256
 from threading import BoundedSemaphore
-from time import sleep
+from time import monotonic, sleep
 
 import psycopg
 from langgraph.checkpoint.postgres import PostgresSaver
 from langsmith import tracing_context
 
-from preflight_ai.platform.sop_v07_model import ExecutionError, TransportError, fit_input
+from preflight_ai.platform.sop_v07_model import ExecutionError, TransportError, fit_input, model_task
+
+
+log = logging.getLogger('sop.v07.runtime')
 
 
 class FencedSaver(PostgresSaver):
@@ -53,6 +58,7 @@ class ModelSlots:
         # Both advisory lock namespaces are dedicated to this service and share the same DB.
         first = int.from_bytes(sha256(meeting_id.encode()).digest()[:4], 'big') % (2**31 - 64)
         with psycopg.connect(self.store.postgres_dsn, autocommit=True, connect_timeout=5) as conn:
+            delay = 0.05
             while True:
                 remaining()
                 per_meeting = self._pg_slot(conn, 7810701, first, self.per_meeting)
@@ -60,7 +66,8 @@ class ModelSlots:
                     if self._pg_slot(conn, 7810702, 0, self.total):
                         break
                     conn.execute('SELECT pg_advisory_unlock(%s::int, %s::int)', per_meeting)
-                sleep(0.06)
+                sleep(min(remaining(), random.uniform(0.05, delay)))
+                delay = min(0.5, delay * 2)
             yield  # Closing the dedicated connection releases its locks, including after a worker exit.
 
 
@@ -71,10 +78,11 @@ class TaskRuntime:
         self.slots = slots
         self.model = model
         self.limits = claim['plan']['limits']
+        self.deadline = (claim['clock_monotonic'] + claim['started_at'] + claim['plan']['deadline_seconds']
+                         - claim['claimed_at'])
 
     def remaining(self):
-        with self.store.fenced(self.claim) as (_, row, now):
-            remaining = row['started_at'] + row['plan']['deadline_seconds'] - now
+        remaining = self.deadline - monotonic()
         if remaining <= 0:
             raise ExecutionError('TASK_DEADLINE', retryable=True)
         return remaining
@@ -82,13 +90,16 @@ class TaskRuntime:
     def fits(self, prompt, payload, schema):
         return fit_input(prompt, payload, schema) <= self.limits['context']
 
-    def memo(self, key, compute):
+    def memo(self, key, compute, *, cache_if=None):
         key = sha256(key.encode()).hexdigest()
         value = self.store.artifact(self.claim, key)
         if value is not None:
             return value
         self.remaining()
-        return self.store.save_artifact(self.claim, key, compute())
+        value = compute()
+        if cache_if is not None and not cache_if(value):
+            return value
+        return self.store.save_artifact(self.claim, key, value)
 
     def call(self, key, prompt, payload, schema):
         input_cost = fit_input(prompt, payload, schema)
@@ -102,12 +113,21 @@ class TaskRuntime:
                     code = self.store.reserve_call(self.claim, cost, self.limits['calls'], self.limits['tokens'])
                     if code:
                         raise ExecutionError(code, retryable=(code == 'TASK_DEADLINE'))
-                    with tracing_context(enabled=False):
-                        return self.model(key, prompt, payload, schema, timeout=timeout, output_tokens=self.limits['output'])
-            except TransportError:
+                    token = model_task.set(self.claim.get('id'))
+                    try:
+                        with tracing_context(enabled=False):
+                            return self.model(key, prompt, payload, schema, timeout=timeout, output_tokens=self.limits['output'])
+                    finally:
+                        model_task.reset(token)
+            except TransportError as exc:
                 if attempt == self.limits['retries']:
                     raise
-                sleep(min(2**attempt * 0.25, self.remaining()))
+                # Wait outside the model slot. A gateway hint wins over jittered exponential backoff.
+                delay = exc.retry_after if exc.retry_after is not None else random.uniform(0.5, 1) * 2**attempt
+                delay = min(delay, self.remaining())
+                log.warning('model_retry task_id=%s code=%s status=%s attempt=%d delay=%.1f',
+                            self.claim.get('id'), exc.code, exc.status, attempt + 1, delay)
+                sleep(delay)
 
     def _run(self, name, builder, initial, saver=None):
         config = {'max_concurrency': self.slots.per_meeting,
