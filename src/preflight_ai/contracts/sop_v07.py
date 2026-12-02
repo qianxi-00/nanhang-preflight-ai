@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 
 NonBlank = Annotated[str, StringConstraints(min_length=1, pattern=r'\S')]
+Identifier = Annotated[NonBlank, StringConstraints(max_length=256)]
 Phase = Literal['main', 'supplement']
 
 
@@ -41,7 +42,7 @@ class SopRule(Payload):
 
 
 class MeetingStart(Payload):
-    meeting_id: NonBlank
+    meeting_id: Identifier
     rules: list[SopRule] = Field(min_length=1)
 
     @model_validator(mode='after')
@@ -52,7 +53,7 @@ class MeetingStart(Payload):
 
 
 class TranscriptSegment(Payload):
-    segment_id: NonBlank
+    segment_id: Identifier
     seq: int = Field(ge=1)
     text: NonBlank
     speaker_id: NonBlank | None
@@ -69,9 +70,9 @@ class TranscriptSegment(Payload):
 
 
 class TranscriptBatch(Payload):
-    meeting_id: NonBlank
+    meeting_id: Identifier
     phase: Phase
-    batch_id: NonBlank
+    batch_id: Identifier
     is_final: bool
     segments: list[TranscriptSegment] = Field(max_length=20)
 

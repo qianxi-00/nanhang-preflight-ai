@@ -8,7 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.datastructures import Headers
 
 from preflight_ai.contracts.sop_v07 import (
-    GenerateMinutes, MainEnd, MeetingStart, PhaseBatch, PhaseMeetingStart, SkipSupplement, TranscriptBatch,
+    GenerateMinutes, Identifier, MainEnd, MeetingStart, PhaseBatch, PhaseMeetingStart, SkipSupplement, TranscriptBatch,
 )
 from preflight_ai.modules.sop_review.v07_service import MAIN_FINAL, MESSAGES, MINUTES, Problem, SopService
 from preflight_ai.platform.config import Settings
@@ -108,11 +108,10 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request: Request, exc: RequestValidationError):
-        meeting_id = request.path_params.get('meeting_id')
-        if meeting_id is None and isinstance(exc.body, dict):
+        candidate = request.path_params.get('meeting_id')
+        if candidate is None and isinstance(exc.body, dict):
             candidate = exc.body.get('meeting_id')
-            if isinstance(candidate, str) and 0 < len(candidate) <= 256:
-                meeting_id = candidate
+        meeting_id = candidate if isinstance(candidate, str) and 0 < len(candidate) <= 256 else None
         if request.url.path == PREFIX + '/transcripts' and any(
             error['type'] == 'too_long' and error['loc'] == ('body', 'segments') for error in exc.errors()
         ):
@@ -136,17 +135,17 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
 
     if service.phase_seal:
         @router.post('/meetings/{meeting_id}/minutes/generate', status_code=202)
-        def skip_supplement(meeting_id: str, payload: SkipSupplement, response: Response):
+        def skip_supplement(meeting_id: Identifier, payload: SkipSupplement, response: Response):
             response.status_code, result = service.skip_supplement(meeting_id)
             return result
     else:
         @router.post('/meetings/{meeting_id}/main/end', status_code=202)
-        def main_end(meeting_id: str, payload: MainEnd, response: Response):
+        def main_end(meeting_id: Identifier, payload: MainEnd, response: Response):
             response.status_code, result = service.trigger(meeting_id, MAIN_FINAL, payload.model_dump())
             return result
 
         @router.post('/meetings/{meeting_id}/minutes/generate', status_code=202)
-        def minutes(meeting_id: str, payload: GenerateMinutes, response: Response):
+        def minutes(meeting_id: Identifier, payload: GenerateMinutes, response: Response):
             response.status_code, result = service.trigger(
                 meeting_id, MINUTES, payload.meeting_info.model_dump(mode='json', exclude_unset=True),
             )

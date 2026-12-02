@@ -660,6 +660,7 @@
             "description": "已完成主会收口的业务会议 ID。",
             "schema": {
               "type": "string",
+              "maxLength": 256,
               "example": "demo-meeting-01"
             }
           }
@@ -3343,6 +3344,7 @@
           "meeting_id": {
             "type": "string",
             "minLength": 1,
+            "maxLength": 256,
             "description": "业务后端分配的稳定会议 ID；同一 ID 仅绑定一份 SOP 快照。",
             "example": "demo-meeting-01"
           },
@@ -3583,6 +3585,7 @@
         "properties": {
           "meeting_id": {
             "type": "string",
+            "maxLength": 256,
             "description": "已成功建会的业务会议 ID。",
             "example": "demo-meeting-01"
           },
@@ -3598,6 +3601,7 @@
           "batch_id": {
             "type": "string",
             "minLength": 1,
+            "maxLength": 256,
             "description": "后端生成的稳定批次 ID；同阶段重试必须复用且不可更换内容。",
             "example": "main-batch-0001"
           },
@@ -3656,6 +3660,7 @@
           "segment_id": {
             "type": "string",
             "minLength": 1,
+            "maxLength": 256,
             "description": "后端生成的分句稳定 ID，同一会议内跨主会和补录唯一，用于证据引用和去重。",
             "example": "main-0001"
           },
@@ -5044,13 +5049,14 @@
           "meeting_id": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 256
               },
               {
                 "type": "null"
               }
             ],
-            "description": "错误关联的会议 ID；无法确定时为 null。",
+            "description": "错误关联的会议 ID；无法确定或超过 256 个 Unicode 字符（码点）时为 null，不回显超长 ID 或业务原文。",
             "example": "demo-meeting-01"
           },
           "request_id": {
@@ -6081,7 +6087,7 @@
         }
       },
       "InvalidRequest": {
-        "description": "请求字段缺失、规则不合法或阶段封口标记不符合约定。",
+        "description": "请求字段缺失、规则不合法或阶段封口标记不符合约定；meeting_id（含路径参数）、batch_id、segment_id 超过 256 个 Unicode 字符（码点）时统一返回 422。",
         "content": {
           "application/json": {
             "schema": {
