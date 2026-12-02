@@ -18,6 +18,7 @@ from preflight_ai.platform import qa_sync_ledger
 
 metadata = MetaData()
 qa_sync_ledger.prepare(metadata)
+WORKBENCH_FILE_ORIGIN = 'https://qa-workbench-originals.invalid'
 documents = Table(
     'qa_index_documents', metadata,
     Column('document_id', String(128), primary_key=True),
@@ -70,11 +71,16 @@ outbox = Table(
 Index('ix_qa_index_outbox_ready', outbox.c.ready_at)
 
 
-def active_scope_query():
+def _formal_source():
+    return ~versions.c.body['file_url'].as_string().startswith(WORKBENCH_FILE_ORIGIN + '/', autoescape=True)
+
+
+def active_scope_query(*, include_workbench=False):
     """Composable so a turn freezes document titles and the active FAQ set in one read."""
     title = func.coalesce(versions.c.display_name, versions.c.body['file_name'].as_string()).label('file_name')
     return select(versions.c.document_id, versions.c.version, title).join(documents).where(
         documents.c.active_version == versions.c.version, documents.c.enabled, ~documents.c.deleted,
+        true() if include_workbench else _formal_source(),
     ).order_by(versions.c.document_id)
 
 
@@ -87,9 +93,11 @@ def _version_key(table, row):
 
 
 class IndexStore:
+    include_workbench = False
+
     def __init__(self, database_url, *, initialize=False):
         url = make_url(database_url)
-        options = {'pool_pre_ping': True, 'hide_parameters': True}
+        options = {'pool_pre_ping': True, 'hide_parameters': True, 'json_serializer': qa_sync_ledger.json_text}
         self._connection_lock = nullcontext()
         if url.get_backend_name() == 'sqlite' and url.database in (None, '', ':memory:'):
             # An in-memory database shares a single connection, including its transaction state.
@@ -165,7 +173,10 @@ class IndexStore:
                 original_format = latest['body']['file_name'].rsplit('.', 1)[-1].lower()
                 if item['file_name'].rsplit('.', 1)[-1].lower() != original_format:
                     raise qa_sync_ledger.InvalidChange('同一原件改名须保留原格式后缀。')
-                conn.execute(update(versions).where(*key).values(display_name=item['file_name'], category=item['category']))
+                visible_versions = {head['latest_version'], head['active_version']} - {None}
+                conn.execute(update(versions).where(
+                    versions.c.document_id == document_id, versions.c.version.in_(visible_versions),
+                ).values(display_name=item['file_name'], category=item['category']))
                 return
             self._supersede(conn, key)
             conn.execute(document.values(latest_version=version))
@@ -231,11 +242,16 @@ class IndexStore:
             return dict(row, **values)
 
     def claim(self, lease_seconds):
-        return self._claim(versions, lambda _: versions.c.status.in_(('pending', 'processing')), versions.c.queued_at,
-                           lease_seconds)
+        return self._claim(versions, lambda _: _formal_source() & versions.c.status.in_(('pending', 'processing')),
+                           versions.c.queued_at, lease_seconds)
 
     def claim_notice(self, lease_seconds):
-        return self._claim(outbox, lambda now: outbox.c.ready_at <= now, outbox.c.ready_at, lease_seconds)
+        formal_source = select(versions.c.version).where(
+            versions.c.document_id == outbox.c.document_id, versions.c.version == outbox.c.version,
+            _formal_source(),
+        ).exists()
+        return self._claim(outbox, lambda now: formal_source & (outbox.c.ready_at <= now), outbox.c.ready_at,
+                           lease_seconds)
 
     def _leased_row(self, conn, table, claim):
         row = conn.execute(select(table).where(*_version_key(table, claim))
@@ -294,6 +310,10 @@ class IndexStore:
     def renew(self, claim, lease_seconds):
         """Extend a running version's lease. False once another worker or a newer change took the job."""
         with self._transaction() as conn:
+            if self.postgres:
+                timeout = f'{max(1, int(min(1.0, lease_seconds / 3) * 1000))}ms'
+                conn.execute(select(func.set_config('lock_timeout', timeout, True),
+                                    func.set_config('statement_timeout', timeout, True)))
             row, now = self._leased_row(conn, versions, claim)
             if row is None or row['status'] != 'processing':
                 return False
@@ -310,16 +330,20 @@ class IndexStore:
                 ready_at=None if delivered else now + delay, attempts=row['attempts'] + 1,
                 lease=None, lease_until=None,
             ))
+            return row['attempts'] + 1
 
     def snapshot(self):
         with self._connection_lock, self.engine.connect() as conn:
-            return [list(row) for row in conn.execute(active_scope_query())] or None
+            return [list(row) for row in conn.execute(self.snapshot_query())] or None
 
-    @staticmethod
-    def _scoped_chunks(scope):
+    def snapshot_query(self):
+        return active_scope_query(include_workbench=self.include_workbench)
+
+    def _scoped_chunks(self, scope):
         return select(chunks.c.document_id, chunks.c.version, chunks.c.position, chunks.c.quote,
                       chunks.c.locator, versions.c.body).join(versions).where(
             tuple_(chunks.c.document_id, chunks.c.version).in_(scope), versions.c.status == 'completed',
+            true() if self.include_workbench else _formal_source(),
         )
 
     def lexical(self, scope, words, limit):
@@ -337,6 +361,7 @@ class IndexStore:
         query = select(versions.c.version).where(
             tuple_(versions.c.document_id, versions.c.version).in_(scope),
             versions.c.status == 'completed', versions.c.embedding_id == embedding_id,
+            true() if self.include_workbench else _formal_source(),
         ).limit(1)
         with self._connection_lock, self.engine.connect() as conn:
             return conn.scalar(query) is not None
@@ -351,13 +376,24 @@ class IndexStore:
 
     def embedding_backlog(self, embedding_id):
         """Completed versions that new turns may search but that lack vectors from this embedding model."""
-        query = select(versions.c.document_id, versions.c.version, versions.c.embedding_id).join(documents).where(
-            versions.c.status == 'completed', ~documents.c.deleted,
-            or_(versions.c.version == documents.c.active_version, versions.c.version == documents.c.latest_version),
-            or_(versions.c.embedding_id.is_(None), versions.c.embedding_id != embedding_id),
-        ).order_by(versions.c.document_id, versions.c.version)
+        query = self._embedding_backlog_query(embedding_id).add_columns(
+            versions.c.version, versions.c.embedding_id).order_by(versions.c.document_id, versions.c.version)
         with self._connection_lock, self.engine.connect() as conn:
             return [tuple(row) for row in conn.execute(query)]
+
+    def embedding_backlog_count(self, embedding_id):
+        query = select(func.count()).select_from(self._embedding_backlog_query(embedding_id).subquery())
+        with self._connection_lock, self.engine.connect() as conn:
+            return conn.scalar(query)
+
+    @staticmethod
+    def _embedding_backlog_query(embedding_id):
+        return select(versions.c.document_id).join(documents).where(
+            versions.c.status == 'completed', ~documents.c.deleted,
+            _formal_source(),
+            or_(versions.c.version == documents.c.active_version, versions.c.version == documents.c.latest_version),
+            or_(versions.c.embedding_id.is_(None), versions.c.embedding_id != embedding_id),
+        )
 
     def chunk_quotes(self, document_id, version):
         query = select(chunks.c.position, chunks.c.quote).where(*_key(chunks, document_id, version)).order_by(

@@ -100,3 +100,34 @@ def test_readiness_check_reuses_a_pass_briefly_and_never_a_failure(monkeypatch):
         recheck()
     recheck()
     assert calls == [100.0, 110.0, 110.0]
+
+
+def test_suggestions_and_both_sync_routes_share_one_passed_schema_check(tmp_path, monkeypatch):
+    from preflight_ai.app import qa_api
+
+    checks = []
+    original = qa_worker.check_runtime_schema
+
+    def check(*args, **kwargs):
+        checks.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(qa_worker, 'check_runtime_schema', check)
+    monkeypatch.setattr(qa_api, 'check_runtime_schema', check)
+    settings = Settings(_env_file=None, qa_database_url=f'sqlite:///{tmp_path / "gate.db"}',
+                        qa_service_token='gate-api', qa_file_origin='https://files.example')
+    turns, knowledge = api_services(settings)
+    try:
+        turns.store.initialize()
+        knowledge.store.initialize()
+        turns.store.complete_faq_sync()
+        with TestClient(create_qa_app(settings, turns, knowledge),
+                        headers={'Authorization': 'Bearer gate-api'}) as api:
+            assert api.post('/suggestions', json={'query': 'Where'}).status_code == 200
+            for kind, item in PUSHES.items():
+                response = api.post('/sync/' + kind, json={'items': [item]})
+                assert response.status_code == 200 and response.json()['items'][0]['result'] == 'ok'
+        assert checks == [True]
+    finally:
+        knowledge.store.close()
+        turns.store.close()

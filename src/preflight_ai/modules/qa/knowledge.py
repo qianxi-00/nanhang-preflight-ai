@@ -1,9 +1,11 @@
+from contextlib import contextmanager
 from hashlib import sha256
 from heapq import nsmallest
 from io import BytesIO
 import logging
 from math import hypot, isfinite
 import re
+from threading import Event, Thread
 from unicodedata import normalize
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
@@ -11,7 +13,6 @@ from zipfile import ZipFile
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from preflight_ai.platform.qa_index_store import active_scope_query
 from preflight_ai.platform.qa_provider import TemporaryError
 
 
@@ -200,7 +201,9 @@ def _evidence(row, titles):
 
 
 class Knowledge:
-    snapshot_query = staticmethod(active_scope_query)
+    @property
+    def snapshot_query(self):
+        return self.store.snapshot_query
 
     def __init__(self, store, *, provider, parser, embed=None, rerank=None, lease_seconds=120,
                  embedding_id='default'):
@@ -272,10 +275,31 @@ class Knowledge:
         if claim is None:
             return False
         try:
-            self._index(claim)
+            with self._heartbeat(claim):
+                self._index(claim)
         except _JobTaken:
             log.warning('qa_index job was taken over or superseded; result discarded')
         return True
+
+    @contextmanager
+    def _heartbeat(self, claim):
+        done = Event()
+
+        def renew():
+            while not done.wait(self.lease_seconds / 3):
+                try:
+                    if not self.store.renew(claim, self.lease_seconds):
+                        return
+                except SQLAlchemyError:
+                    return
+
+        thread = Thread(target=renew, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join(timeout=min(1.0, self.lease_seconds / 3))
 
     def _index(self, claim):
         body = claim['body']
@@ -323,8 +347,12 @@ class Knowledge:
             return False
         try:
             self.provider.document_status(claim['payload'])
-        except Exception:
-            self.store.finish_notice(claim, delivered=False)
+        except Exception as exc:
+            attempt = self.store.finish_notice(claim, delivered=False)
+            if attempt is not None:
+                log.log(logging.ERROR if attempt >= 3 else logging.WARNING,
+                        'qa_callback document_id=%s version=v%s status=%s attempt=%s error=%s',
+                        claim['document_id'], claim['version'], claim['status'], attempt, type(exc).__name__)
         else:
             self.store.finish_notice(claim, delivered=True)
         return True

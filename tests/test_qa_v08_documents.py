@@ -185,9 +185,9 @@ def test_replacement_metadata_refers_to_latest_even_while_old_index_serves(syste
     old, = qa.search(pinned, 'checklist')
     accept(qa, 'update', 3, url=URL + '/missing', name='failed.txt')
     accept(qa, 'update', 4, url=URL + '/missing', name='new-title.txt')
-    assert qa.search(qa.snapshot(), 'checklist') == [old]
+    assert qa.search(qa.snapshot(), 'checklist') == [dict(old, file_name='new-title.txt')]
     assert qa.once() and not qa.once()
-    assert qa.search(qa.snapshot(), 'checklist') == [old]
+    assert qa.search(qa.snapshot(), 'checklist') == [dict(old, file_name='new-title.txt')]
     drain(qa)
     assert files.notices[-1]['error']['code'] == 'FILE_FETCH_FAILED'
     accept(qa, 'update', 5, url=URL + '/missing', category='updated')
@@ -271,6 +271,27 @@ def test_concurrent_create_then_late_identical_replay_after_restart(system, inde
         assert files.downloads == [URL]
     finally:
         peer.store.close()
+
+
+def test_metadata_rename_updates_fallback_title_without_changing_pinned_turn(system):
+    qa, files = system
+    accept(qa, 'create', 1)
+    accept(qa, 'enable', 2)
+    assert qa.once()
+    pinned = json.loads(json.dumps(qa.snapshot()))
+    replacement = URL + '/replacement'
+    files.content[replacement] = b'replacement checklist'
+    accept(qa, 'update', 3, url=replacement, name='pending.txt')
+    accept(qa, 'update', 4, url=replacement, name='renamed.txt', category='updated')
+
+    current, = qa.search(qa.snapshot(), 'checklist')
+    original, = qa.search(pinned, 'checklist')
+
+    assert (current['version'], current['file_name']) == ('v1', 'renamed.txt')
+    assert (original['version'], original['file_name']) == ('v1', 'guide.txt')
+    with qa.store.engine.connect() as conn:
+        titles = dict(conn.execute(select(versions.c.version, versions.c.display_name)).all())
+    assert titles == {1: 'renamed.txt', 3: 'renamed.txt'}
 
 
 def test_office_container_requires_docx_main_part_type(system):

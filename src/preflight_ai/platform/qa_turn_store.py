@@ -12,7 +12,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
 from preflight_ai.platform import qa_sync_ledger
@@ -147,13 +147,15 @@ Index('ix_qa_turns_queue', turns.c.status, turns.c.deadline, turns.c.lease_until
 
 class TurnStore:
     def __init__(self, database_url, *, initialize=False):
-        self.engine = create_engine(database_url, pool_pre_ping=True, hide_parameters=True)
+        self.engine = create_engine(database_url, pool_pre_ping=True, hide_parameters=True,
+                                    json_serializer=qa_sync_ledger.json_text)
         self.postgres = self.engine.dialect.name == 'postgresql'
         self._memory_lock = nullcontext()
         self._faq_cache = None
         if self.engine.dialect.name == 'sqlite' and self.engine.url.database in (None, '', ':memory:'):
             self.engine.dispose()
             self.engine = create_engine(database_url, poolclass=StaticPool, hide_parameters=True,
+                                        json_serializer=qa_sync_ledger.json_text,
                                         connect_args={'check_same_thread': False})
             self._memory_lock = RLock()
         if initialize:
@@ -222,7 +224,11 @@ class TurnStore:
             cached = self._faq_cache
             if cached is not None and cached[0] == etag:
                 return cached[1]
-            items = conn.scalar(select(faq_snapshots.c['items']).where(faq_snapshots.c.etag == etag))
+            row = conn.execute(select(faq_snapshots.c.etag, faq_snapshots.c['items']).where(
+                faq_snapshots.c.etag == _active_head(faq_head.c.etag).scalar_subquery())).one_or_none()
+            if row is None:
+                return None
+            etag, items = row
         if items is not None:
             self._faq_cache = (etag, items)
         return items
@@ -257,17 +263,21 @@ class TurnStore:
                 if running['deadline'] > now:
                     return 'CONVERSATION_BUSY'
                 self._complete(conn, running, [timeout_frame(running['request_id'])])
-            if scope_query is None:
-                etag = conn.scalar(_active_head(faq_head.c.etag))
+            for snapshot_attempt in range(3):
+                if scope_query is None:
+                    etag = conn.scalar(_active_head(faq_head.c.etag))
+                else:
+                    head = _active_head(faq_head.c.etag).subquery()
+                    scope = scope_query().subquery()
+                    rows = conn.execute(select(head.c.etag, scope.c.document_id, scope.c.version, scope.c.file_name)
+                                        .select_from(head.outerjoin(scope, true())).order_by(scope.c.document_id)).all()
+                    etag = rows[0].etag
+                    inputs = {'scope': [list(row[1:]) for row in rows if row.document_id is not None] or None}
+                if etag is None or conn.scalar(select(faq_snapshots.c.etag).where(
+                    faq_snapshots.c.etag == etag).with_for_update(read=True, key_share=True)) is not None:
+                    break
             else:
-                # PostgreSQL READ COMMITTED gives each statement its own snapshot.
-                # A single LEFT JOIN pins the FAQ even when no document is visible.
-                head = _active_head(faq_head.c.etag).subquery()
-                scope = scope_query().subquery()
-                rows = conn.execute(select(head.c.etag, scope.c.document_id, scope.c.version, scope.c.file_name)
-                                    .select_from(head.outerjoin(scope, true())).order_by(scope.c.document_id)).all()
-                etag = rows[0].etag
-                inputs = {'scope': [list(row[1:]) for row in rows if row.document_id is not None] or None}
+                raise SQLAlchemyError('FAQ snapshot is unavailable while accepting the turn')
             conn.execute(turns.insert().values(
                 session_id=session_id, request_id=request_id, question=question, position=position + 1,
                 created_at=now, deadline=now + timeout_seconds, faq_etag=etag, inputs=inputs,
@@ -306,8 +316,12 @@ class TurnStore:
         return faqs, [(question, events[-1][1]['answer']) for question, events in history]
 
     @contextmanager
-    def _fenced(self, claim):
+    def _fenced(self, claim, *, lease_seconds=None):
         with self._transaction() as conn:
+            if self.postgres and lease_seconds is not None:
+                timeout = f'{max(1, int(min(1.0, lease_seconds / 3) * 1000))}ms'
+                conn.execute(select(func.set_config('lock_timeout', timeout, True),
+                                    func.set_config('statement_timeout', timeout, True)))
             key = self._key(claim['session_id'], claim['request_id'])
             row = conn.execute(select(turns).where(key).with_for_update()).mappings().one()
             now = self._now(conn)
@@ -322,7 +336,7 @@ class TurnStore:
                 conn.execute(update(turns).where(key).values(events=[*row['events'], frame]))
 
     def renew(self, claim, lease_seconds):
-        with self._fenced(claim) as (conn, key, row, now):
+        with self._fenced(claim, lease_seconds=lease_seconds) as (conn, key, row, now):
             conn.execute(update(turns).where(key).values(lease_until=min(now + lease_seconds, row['deadline'])))
 
     def finish(self, claim, frames):

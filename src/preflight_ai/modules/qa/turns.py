@@ -86,7 +86,7 @@ def _unavailable():
 
 
 def _text(value):
-    return isinstance(value, str) and bool(value.strip())
+    return isinstance(value, str) and bool(value.strip()) and not re.search(r'[\ud800-\udfff]', value)
 
 
 def _matches(pattern, value):
@@ -416,7 +416,7 @@ class Turns:
             yield
         finally:
             done.set()
-            thread.join()
+            thread.join(timeout=min(1.0, self.lease_seconds / 3))
 
     def _call(self, operation, payload, schema, error):
         try:

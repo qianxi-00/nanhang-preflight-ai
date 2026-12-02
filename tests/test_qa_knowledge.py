@@ -2,12 +2,14 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 from os import getenv
-from threading import Barrier
+from threading import Barrier, Event, current_thread
+from time import sleep
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import create_engine, select, update
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from preflight_ai.modules.qa.knowledge import Knowledge, KnowledgeError
@@ -227,6 +229,29 @@ def test_outbox_retries_original_status_after_restart_without_rebuilding(index, 
     qa.store.close()
 
 
+def test_callback_logs_task_attempt_and_error_type_without_sensitive_details(index, advance_clock, caplog):
+    class OfflineProvider(Provider):
+        def document_status(self, payload):
+            raise TimeoutError('secret URL token body')
+
+    provider = OfflineProvider()
+    qa = make_knowledge(index, provider)
+    try:
+        qa.submit('guide', 'v1', provider.publish('synthetic checklist'))
+        assert qa.once()
+        for delay in (1, 2, 4):
+            assert qa.notify_once() and not qa.notify_once()
+            advance_clock(delay)
+        messages = [record.getMessage() for record in caplog.records]
+        assert len(messages) == 3
+        assert all('document_id=guide' in message and 'version=v1' in message and 'TimeoutError' in message
+                   and 'secret' not in message for message in messages)
+        assert 'attempt=1' in messages[0] and 'attempt=3' in messages[2]
+        assert caplog.records[-1].levelname == 'ERROR'
+    finally:
+        qa.store.close()
+
+
 @pytest.mark.parametrize(('change', 'status', 'code'), [
     ({'file_name': 'guide.exe'}, 415, 'UNSUPPORTED_FILE_TYPE'),
     ({'file_url': 'http://files.example.test/guide'}, 422, 'INVALID_REQUEST'),
@@ -357,10 +382,13 @@ def test_backfill_embeds_searchable_versions_once_without_new_work(index):
         return [[1.0, float(i)] for i in range(len(texts))]
 
     qa = make_knowledge(index, provider, initialize=False, embed=embed, embedding_id='model-a')
+    assert qa.store.embedding_backlog_count('model-a') == 1
     assert [hit['quote'] for hit in qa.search(qa.snapshot(), 'shared')] == ['shared line'] and batches == []
     assert qa.backfill_embeddings() == {'embedded': 1, 'skipped': 0, 'failed': []}
     assert batches == [['guide checklist', 'shared line']]
     assert qa.backfill_embeddings() == {'embedded': 0, 'skipped': 0, 'failed': []}
+    assert qa.store.embedding_backlog_count('model-a') == 0
+    assert qa.store.embedding_backlog_count('model-b') == 1
     assert qa.store.set_embeddings('guide', 2, None, 'model-b', [(0, [1.0]), (1, [1.0])]) is False
     with qa.store.engine.connect() as conn:
         rows = conn.execute(select(versions.c.document_id, versions.c.version, versions.c.status,
@@ -542,3 +570,139 @@ def test_temporary_outages_are_retried_before_a_version_fails(index, advance_clo
     assert (attempts.count('broken.txt'), attempts.count('guide.txt')) == (4, 1)
     assert [hit['document_id'] for hit in qa.search(qa.snapshot(), 'checklist')] == ['guide']
     qa.store.close()
+
+
+def test_index_lease_is_renewed_while_one_parser_call_is_still_running(index):
+    started, released = Event(), Event()
+    provider = Provider()
+
+    def blocked_parser(name, data):
+        started.set()
+        assert released.wait(5)
+        return parse(name, data)
+
+    qa = make_knowledge(index, provider, parser=blocked_parser, lease_seconds=0.3)
+    peer = make_knowledge(index, provider, initialize=False, lease_seconds=0.3)
+    try:
+        qa.submit('first', 'v1', provider.publish('first checklist'))
+        qa.submit('later', 'v1', provider.publish('later checklist'))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(qa.once)
+            try:
+                assert started.wait(5)
+                sleep(0.5)
+                assert peer.once()
+                with peer.store.engine.connect() as conn:
+                    assert conn.scalar(select(versions.c.status).where(
+                        versions.c.document_id == 'later')) == 'completed'
+            finally:
+                released.set()
+            assert task.result(5)
+        with qa.store.engine.connect() as conn:
+            assert set(conn.scalars(select(versions.c.status))) == {'completed'}
+    finally:
+        released.set()
+        peer.store.close()
+        qa.store.close()
+
+
+@pytest.mark.parametrize('operation', ['snapshot', 'retrieval', 'backfill'])
+def test_formal_retrieval_and_backfill_exclude_workbench_originals(index, operation):
+    from preflight_ai.modules.qa.knowledge import _record
+    from preflight_ai.platform.qa_index_store import WORKBENCH_FILE_ORIGIN, chunks
+    from tools.qa_workbench.library_chat import LibraryIndex
+
+    qa = make_knowledge(index, Provider())
+    try:
+        with qa.store.engine.begin() as conn:
+            for document_id, origin in [('formal', 'https://files.test'), ('local', WORKBENCH_FILE_ORIGIN)]:
+                conn.execute(documents.insert().values(document_id=document_id, latest_version=1,
+                    disabled_through=0, active_version=1, enabled=True))
+                conn.execute(versions.insert().values(document_id=document_id, version=1, status='completed',
+                    queued_at=0, body={'file_name': 'synthetic.txt', 'file_url': origin + '/synthetic.txt'}))
+                record = _record({'quote': document_id + ' checklist',
+                                  'locator': {'format': 'txt', 'start_line': 1, 'end_line': 1}}, 'txt')
+                conn.execute(chunks.insert().values(document_id=document_id, version=1, position=0, **record))
+
+        local = Knowledge(LibraryIndex(qa.store.engine), provider=None, parser=None)
+        assert {row[0] for row in local.snapshot()} == {'formal', 'local'}
+        if operation == 'snapshot':
+            assert [row[0] for row in qa.snapshot()] == ['formal']
+            with qa.store.engine.connect() as conn:
+                assert list(conn.scalars(qa.snapshot_query())) == ['formal']
+        elif operation == 'retrieval':
+            hits = qa.search([['formal', 1], ['local', 1]], 'checklist')
+            assert [row['document_id'] for row in hits] == ['formal']
+            assert len(local.search(local.snapshot(), 'checklist')) == 2
+        else:
+            assert qa.store.embedding_backlog_count('synthetic-model') == 1
+    finally:
+        qa.store.close()
+
+
+def test_finished_index_does_not_wait_forever_for_a_blocked_heartbeat(index, monkeypatch):
+    blocked, released, ended = Event(), Event(), Event()
+    provider = Provider()
+
+    def parser(name, data):
+        assert blocked.wait(5)
+        return parse(name, data)
+
+    qa = make_knowledge(index, provider, parser=parser, lease_seconds=0.3)
+    original = qa.store.renew
+
+    def renew(*args):
+        if current_thread().name.startswith('index-body'):
+            return original(*args)
+        blocked.set()
+        try:
+            assert released.wait(5)
+            return original(*args)
+        finally:
+            ended.set()
+
+    monkeypatch.setattr(qa.store, 'renew', renew)
+    try:
+        qa.submit('guide', 'v1', provider.publish('synthetic checklist'))
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix='index-body') as pool:
+            task = pool.submit(qa.once)
+            try:
+                assert task.result(2)
+            finally:
+                released.set()
+                assert ended.wait(5)
+        assert qa.search(qa.snapshot(), 'checklist')
+    finally:
+        released.set()
+        qa.store.close()
+
+
+@pytest.mark.parametrize('kind', ['index', 'turn'])
+def test_postgres_heartbeat_has_a_bounded_row_lock_wait(index, kind):
+    from preflight_ai.platform.qa_turn_store import TurnStore, turns as turn_rows
+
+    provider = Provider()
+    qa = make_knowledge(index, provider)
+    turn_store = None
+    try:
+        if not qa.store.postgres:
+            pytest.skip('QA_TEST_INDEX_DATABASE_URL selects PostgreSQL row lock regression')
+        if kind == 'turn':
+            turn_store = TurnStore(index, initialize=True)
+            turn_store.submit('session', 'request', 'synthetic', {}, 10, lambda _: [])
+            store, table = turn_store, turn_rows
+            claim = store.claim(3, lambda _: [])
+        else:
+            qa.submit('guide', 'v1', provider.publish('synthetic checklist'))
+            store, table = qa.store, versions
+            claim = store.claim(3)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with store.engine.begin() as blocker:
+                blocker.execute(select(table).with_for_update()).all()
+                task = pool.submit(store.renew, claim, 3)
+                with pytest.raises(SQLAlchemyError):
+                    task.result(2)
+    finally:
+        if turn_store is not None:
+            turn_store.close()
+        qa.store.close()

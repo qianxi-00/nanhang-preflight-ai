@@ -1,4 +1,5 @@
 import pytest
+from sqlalchemy import Text, cast, select
 
 from preflight_ai.modules.qa.turns import TurnError, Turns
 from preflight_ai.platform import qa_turn_store
@@ -86,6 +87,24 @@ def test_suggestions_use_only_last_valid_committed_faq_snapshot(service):
 
 def ask(request_id='ask-01', question=FAQ['question'], session_id=SESSION):
     return {'session_id': session_id, 'request_id': request_id, 'question': question}
+
+
+def test_turn_json_keeps_chinese_compact_and_rejects_unpaired_surrogates(service):
+    _, store, turns = service
+    chinese = ask('chinese', '中文问题？')
+    turns.submit(chinese)
+    surrogate = ask('surrogate', '孤立\ud800字符', OTHER_SESSION)
+    with pytest.raises(TurnError) as invalid:
+        turns.submit(surrogate)
+
+    with store.engine.connect() as conn:
+        stored_chinese = conn.scalar(select(cast(qa_turn_store.turns.c.question, Text)).where(
+            qa_turn_store.turns.c.request_id == 'chinese'))
+
+    assert invalid.value.code == 'INVALID_REQUEST'
+    assert '中文问题？' in stored_chinese
+    assert r'\u4e2d' not in stored_chinese
+    assert store.recorded_question(OTHER_SESSION, 'surrogate') is None
 
 
 def test_exact_faq_turn_replays_original_answer_after_worker_and_snapshot_change(service):

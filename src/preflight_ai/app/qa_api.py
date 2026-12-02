@@ -69,6 +69,7 @@ def _sse(name, data):
 def create_qa_app(settings, turns, knowledge):
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.add_middleware(_Ingress, settings=settings)
+    schema_check = getattr(turns, 'check_new_work', None)
 
     @app.exception_handler(TurnError)
     @app.exception_handler(KnowledgeError)
@@ -133,7 +134,10 @@ def create_qa_app(settings, turns, knowledge):
         if set(body) != {'items'} or not isinstance(body['items'], list) or not body['items']:
             raise _error(422, 'INVALID_REQUEST')
         try:
-            check_runtime_schema(turns.store.engine, require_initialized=True)
+            if schema_check is None:
+                check_runtime_schema(turns.store.engine, require_initialized=True)
+            else:
+                schema_check()
         except ValueError:
             raise _error(503, 'SERVICE_UNAVAILABLE') from None
         return body['items']

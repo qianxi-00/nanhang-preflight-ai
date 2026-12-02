@@ -62,7 +62,9 @@ def _model_adapter(model, settings):
             raise ExecutionError('INPUT_BUDGET_EXCEEDED')
         # A reply after the turn deadline is discarded, so stop waiting there and free the turn loop.
         left = remaining_seconds()
-        timeout = settings.model_timeout_seconds if left is None else max(1.0, min(settings.model_timeout_seconds, left))
+        if left is not None and left <= 0:
+            raise ExecutionError('MODEL_TIMEOUT')
+        timeout = settings.model_timeout_seconds if left is None else min(settings.model_timeout_seconds, left)
         return model('qa:' + operation, prompt, payload, schema,
                      timeout=timeout, output_tokens=settings.v07_model_output_tokens)
 
@@ -102,7 +104,15 @@ def _embeddings(settings):
         return vectors
 
     # Stored vectors are compatible only with the same endpoint, model and requested size.
-    return embed, '|'.join([str(url), settings.qa_embedding_name, *([str(dimensions)] if dimensions else [])])
+    return embed, _embedding_id(settings)
+
+
+def _embedding_id(settings):
+    if not settings.qa_embedding_name:
+        raise ValueError('QA_EMBEDDING_NAME is required to identify the configured embedding model.')
+    url = http_url(settings.qa_embedding_base_url)
+    dimensions = settings.qa_embedding_dimensions
+    return '|'.join([str(url), settings.qa_embedding_name, *([str(dimensions)] if dimensions else [])])
 
 
 def _reranker(settings):
@@ -113,14 +123,20 @@ def _reranker(settings):
 
 
 def _loop(stop, interval, step, name):
+    failures = 0
     while not stop.is_set():
         try:
-            if step():
-                continue
-        except Exception:
-            # The per-task state is recorded separately. Avoid printing inputs, URLs or credentials.
-            log.warning('qa_worker step=%s unavailable', name)
-        stop.wait(interval)
+            busy = step()
+        except Exception as exc:
+            failures += 1
+            delay = max(interval, min(60, 2 ** min(failures - 1, 6)))
+            log.warning('qa_worker step=%s error=%s consecutive_failures=%s retry_in=%s',
+                        name, type(exc).__name__, failures, delay)
+            stop.wait(delay)
+        else:
+            failures = 0
+            if not busy:
+                stop.wait(interval)
 
 
 def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1):
@@ -138,6 +154,8 @@ def main():
     actions.add_argument('--init-db', action='store_true')
     actions.add_argument('--backfill-embeddings', action='store_true',
                          help='为可检索但缺少当前向量的已完成版本补算向量后退出，不改切片、解析状态和回调。')
+    actions.add_argument('--embedding-status', action='store_true',
+                         help='只读统计缺少当前模型向量的已完成内容版本数量，不调用模型。')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
     for name in ('httpx', 'openai'):
@@ -149,6 +167,9 @@ def main():
         if args.init_db:
             turn_store.initialize()
             index_store.initialize()
+            return
+        if args.embedding_status:
+            print(json.dumps({'versions': index_store.embedding_backlog_count(_embedding_id(settings))}))
             return
         embed, embedding_id = _embeddings(settings)
         if args.backfill_embeddings:
