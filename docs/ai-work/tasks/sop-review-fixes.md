@@ -28,7 +28,7 @@
 
 ## 计划与结果
 
-2026-12-02 续接：上轮停在 B1 的未提交 `execute()` 保护；A1/A2 分别已提交为 `0250aad`、`9c5ff86`。本轮在同一工作树补齐其余实现和回归测试，最终 PostgreSQL 全量回归 748 通过、3 跳过。没有修改原交接快照、旧会话、69 配置或业务数据，没有运行真实模型。
+2026-12-02 续接：上轮停在 B1 的未提交 `execute()` 保护；A1/A2 分别已提交为 `0250aad`、`9c5ff86`。随后补齐其余实现并取得 PostgreSQL 全量 748 通过、3 跳过。复核新增的两项 P2 现已修复，包括修复中发现的超时与跨代修复计数边界；最终本地 PostgreSQL 全量 **785 通过、3 跳过**，正式镜像的合成端到端五场景通过，详见文末收口记录。没有修改原交接快照、旧会话、69 配置或业务数据，没有运行真实模型。
 
 第一期：失败恢复与 worker 稳定性
 
@@ -47,7 +47,7 @@
 第三期：对外改动
 
 - [x] B2 ID 长度上限 256 字符，同步 api.md、openapi.json 和契约测试。
-- [x] B3 发送器：非 204 时记录最多 300 字节响应体；隔离和 401/403/404 用 ERROR；积压汇总告警；`--status`、`--replay-meeting`；主循环退避重连；runbook 补排队时间、积压和失败统计 SQL。
+- [x] B3 发送器：只记录投递元数据，不读取或记录响应正文；这是 2026-12-02 用户要求收紧后的最终约定，取代原 300 字节片段。隔离和 401/403/404 用 ERROR；积压汇总告警；`--status`、`--replay-meeting`；主循环退避重连；runbook 补排队时间、积压和失败统计 SQL。
 - [x] C3 网关 400 记录错误的 `type`、`code`、`param`，保留原错误码；格式用 HTTP 替身验证，未向官方网关制造错误。
 - [x] C5 compose 验收接收端补 IDL 和 `event_seq` 连续性校验。
 
@@ -146,10 +146,12 @@ uv run --no-env-file --locked python -m evals.sop_review.v08_load --meetings 20 
 | `bd26249` | C5 接收器严格事件校验与运行依赖 |
 | `221b6a0` | D1 本地假模型负载工具与防绕过回归 |
 | `d905052` | A2 PostgreSQL checkpoint 续跑与唯一发布回归 |
+| `a0f3a77` | 失败纪要获得新的有限尝试，保留独立有效内容和成功成品；包含超时、跨代次数及接管回归 |
+| `7e0a60e` | 防止业务接收端回显进入发送器日志，覆盖不读取/关闭及顺序重放 |
 
 ## 未验证项与下一步
 
-- 未重建完整正式新镜像，也未启动完整 Compose 栈；已做的容器冒烟只覆盖接收器及 schema 挂载、锁定运行依赖。
+- 正式 Dockerfile 与完整隔离 Compose 合成验收已补齐，见文末；没有验证生产镜像发布、宿主入站端口或真实业务接收端。
 - 未做多容器长时间稳定性压测；本机多 Worker 共用模型槽位的结果不能替代真实部署容量验收。C1 证明减少事务量，未证明降低时延。
 - 未接入实际日志告警渠道。发送器已产出 `ERROR`，部署方需配置收集和告警。
 - 没有在 69 或真实模型上触发重跑，没有测官方网关限额，没有改 69 配置。DeepSeek 官方 key 按量计费，后续容量验证继续只用假模型。
@@ -163,3 +165,81 @@ uv run --no-env-file --locked python -m evals.sop_review.v08_load --meetings 20 
 - `V07_MODEL_RETRIES` 使用新默认值 `4`；V0.8 内部重跑默认 `V08_FINAL_RERUNS=1`、`V08_FINAL_RERUN_DELAY_SECONDS=30`。模型调用预算和重试次数在计划中冻结，只影响新冻结计划；内部重跑上限和延迟在结算时读配置。
 - 重建接收器镜像时包含更新后的运行依赖，并使用带 `openapi.json` 只读挂载的 `compose.v08.yaml`。按 runbook 核查 `--status`、回调 `204`、隔离告警和顺序投递；已决定放弃的历史回放会议不重放。
 - 本分支不 push、不合并 dev/test/prod/main、不直接部署 69；文档对齐及 `7628384` 的历史运维文件继续另开任务。
+
+## 2026-12-02 最终复核：两项 P2 的历史发现
+
+以下保留 `4733f02` 时的反例和判断；两项现已关闭，以后文“收口结果”为当前状态。
+
+复核对象为 `4bc579d...4733f02` 的全部修复，规范与方案两个角度分别独立只读审查，主会话另做调用链核查和本地验证。未发现新增 P0/P1 的证据，但不能确认“已发现的问题全部闭环”。本次未修改行为代码、提交、部署或调用真实模型。
+
+**P2 / 方案落实：部分纪要失败会缓存失败结果，内部重跑无法恢复。** `modules/meeting_minutes/v07.py:663` 把含有 `remaining_issues` 的提取结果写入 memo，`:666` 才抛出可重试错误。`modules/sop_review/v07_queue.py:117` 重新排队时保留全部产物及 checkpoint；`platform/sop_v07_runtime.py:95` 又直接返回同键缓存。因此新预算不能用于重新修复这一批失败内容，默认只增加 30 秒等待，然后发布最终失败。此项不是已接受的“再试一次也可能失败”：在该路径中，模型即使恢复也没有再次被调用的机会。
+
+合成反例使用真实 API、SQLite Store、Worker、Queue、TaskRuntime 和纪要图：纪要扫描及回读返回无法逐字验证的问句引文，有限修复失败后任务为 `queued`；将模型替身改为合法响应，换新 Worker 领取相同任务，仍以 `INVALID_EVIDENCE` 失败，纪要模型调用数 `3 → 3`。相同正确替身在新会议的任务上成功。该任务仍只发布一个最终事件，未发现重复发布或错误内容成功落库。PostgreSQL 的同键 memo 与失败节点 checkpoint 续跑也保留该缺口，后者本次为静态核对；现有 PostgreSQL 重跑回归是在模型返回前抛错，未覆盖已缓存失败诊断的分支。
+
+修复应让未通过校验的纪要工作及依赖状态在内部重跑时真正获得新的有限修复机会，保留已验证的独立结果。仅不缓存 `extracted` 不够，上游扫描、草稿和修复状态同样会重放原失败。需补实际 Worker 路径的 SQLite/PostgreSQL 回归，覆盖首次语义失败、同任务模型恢复后成功、唯一事件及总重跑次数上限。
+
+**P2 / 规范判断：接收端回显可能把业务原文写进日志。** `app/v08_sender.py:102` 直接记录非 `204` 响应前 300 字节，接收端若返回带 `input` 的校验详情，原文会进入 `delivery_quarantined` 日志。合成 HTTP 替身返回 `422` 和 `SYNTHETIC_PRIVATE_ECHO`，该标记确实出现在日志中；长度限制与转义只约束大小和格式，不提供脱敏。这符合已确认 B3 的响应片段要求，但与 design.md 数据边界的日志限制存在冲突，因此属于安全判断项，不冒称硬性规格违背。建议默认只记录白名单诊断字段或经明确脱敏的内容，同步修正文档并补回显不泄露测试。
+
+本次验证：
+
+- Git Bash `bash .runtime/sop-review-fixes-pg.sh final-review` → **748 passed、3 skipped，84.44 秒**；日志 `.runtime/sop-review-fixes/final-review-1981.log`。使用一次性本地 PostgreSQL，结束后容器已停止。3 个跳过仍依赖真实文档解析服务。
+- `uv lock --check --offline` → 75 packages，通过；`uvx --offline openapi-spec-validator docs/modules/sop_review/openapi.json` → `OK`；修复范围 `git diff --check 4bc579d...HEAD` 通过。
+- `uv run --no-env-file --locked python .runtime/sop-review-fixes/final-review-repro.py` → 反例确认：首次排队、重跑失败、调用数 `3/3`、记录重跑一次、最终事件一个、正确替身的新任务成功、响应回显进入日志。脚本仅用合成数据，本机 `.runtime` 留存，未加入提交。
+
+其余 A1、B1/B4、B2、C1/C2/C3/C4、B3 的顺序/重连/重放、C5 已按原方案检查，未发现其他可确认缺口。完整镜像/Compose 验收、实际告警接入、多容器长稳及内部重跑耗尽后无人工重算入口，仍按原交接边界保留，不能从本地测试推导为生产验收通过。下一步先处理上述两项，再复核闭环。
+
+2026-12-02 按用户要求补写 [后续 Agent 开发交接](../handoffs/sop-review-fixes-20261202.md)，随后与本次 P2 修复一并整理提交。交接现在记录已关闭问题、可复现验证及发布边界。
+
+## 2026-12-02 两项 P2 收口计划
+
+用户要求继续修完两项已复现缺陷，使用假模型完成回归与端到端验证，并提交修复及现有交接文档，保持本分支工作树干净。原先响应片段要求收紧为默认不读取或记录任何响应正文；不新增入站接口、不改变最终发布及会议顺序。
+
+- [x] 用真实 API、Worker、Queue、TaskRuntime 和纪要图补 SQLite/PostgreSQL 确定性回归，先确认旧代码失败。覆盖失败诊断已经缓存、模型恢复后同任务成功、持续失败耗尽后唯一失败事件、独立有效产物复用和租约 fencing。
+- [x] 纪要图及依赖聚合状态按每次内部重跑的 `len(plan.reruns)` 隔离，包含先缓存失败诊断再超时的情况；只复用验证通过且依赖一致的窗口/议题，以及完整成功文档。普通传输失败的重跑也换代并复用已验证内容，同代租约接管继续恢复 checkpoint；不删除冻结输入、旧产物或失败记录，不放松证据校验。
+- [x] sender 去掉响应正文诊断，保留事件/会议/HTTP 状态和投递状态；合成转写、纪要、凭据回显不进入日志，大响应零读取且关闭，顺序、隔离、积压、重放和断线恢复通过回归。
+- [x] 定向回归、本地 PostgreSQL 全量、正式镜像构建与隔离网络端到端测试通过。真实 HTTP API、独立 worker/sender、严格接收器和本地假模型网关只使用合成数据与本次隔离环境；未访问付费模型或业务接收端。正式日志/恢复约定、交接和索引同步。
+
+## 2026-12-02 收口结果
+
+**P2-1 已修复。** `TaskRuntime.memo` 支持仅缓存验证通过的结果。纪要失败图、扫描聚合、草稿、检查及修复状态按内部重跑代次隔离；验证窗口和依赖哈希相同的议题可跨代复用，包含后续 repair/extract 才修好的独立议题。完整成功文档在 assemble 内保存到 `verified/document`，入口优先复用，成功成品在最终 checkpoint 或结算失败后也不重新生成时间。两项独立 review 在中途指出的边界也已修复：
+
+- 失败诊断保存后若遇 `TASK_DEADLINE`，不能只按语义错误码递增代次；现在每次内部重跑均换代。同代租约恢复不增加代次。回归同时断言 `plan.reruns.error_code=TASK_DEADLINE` 与过期租约的 attempt outcome 为 `LEASE_EXPIRED`，没有改变原队列记录语义。
+- 复用前代修好窗口时，`scan_repair_used` 只在 `repair_generation` 与本代一致时才累计，避免扣掉新代后续窗口的修复机会。同代部分落库后存储断开/租约接管仍恢复已用次数，首窗不重复扫描或修复；新代后窗能获得自己的有限回读。
+
+`tests/test_sop_minutes_semantic_rerun.py` 覆盖 SQLite/PostgreSQL，首次失败后恢复成功、持续失败耗尽、失败诊断缓存后截止超时、成功文档落库后超时、成功 checkpoint 接管、旧租约写入/结算拒绝、独立原始/修复后议题与扫描窗口复用，以及窗口修复计数的同代恢复/跨代重置。测试未放宽证据校验，同 task ID、冻结计划、总次数上限、唯一最终事件保持。
+
+**P2-2 已修复。** sender 不读取响应正文，不记录任意 message 或未知字段；仅保留投递元数据。`test_sop_sender_operations.py` 覆盖 `200/302/400/401/403/422` 隔离、网络错误及 `408/425/429/5xx` 重试、转写/纪要/token 回显不泄露，以及 2 MiB 响应零读取和关闭。会议内顺序、手动重放、隔离 ERROR、积压检查、存储重连未改变。design.md 与 runbook 已替换旧片段约定。
+
+### 回归证据
+
+均在本机合成数据与一次性 PostgreSQL 上完成；下列 `.runtime` 日志不随 Git 提交，正式测试和 E2E 工具随分支提交。
+
+| 阶段 | 命令/日志 | 结果 |
+|---|---|---|
+| 失败缓存初始反例 | `bash .runtime/sop-review-fixes-pg.sh p2-minutes-red tests/test_sop_minutes_semantic_rerun.py` | SQLite/PG 共 4 项按预期失败，恢复仍失败或调用数不增 |
+| 超时旁路反例 | 同 runner，标签 `p2-timeout-red`，选择 `-k deadline` | 6 项按预期失败 |
+| 成功文档跨代反例 | 同 runner，标签 `p2-document-red`，选择 `-k completed_minutes` | 2 项按预期失败，生成时间不一致 |
+| 跨代修复次数反例 | `uv run --no-env-file --locked pytest -q -p no:cacheprovider --basetemp=.runtime/p2-scan-budget-red tests/test_sop_minutes_semantic_rerun.py -k 'new_attempt_budget and sqlite' --tb=short` | 1 项按预期失败，后窗没有新回读机会 |
+| 最终扩展定向 | `bash .runtime/sop-review-fixes-pg.sh p2-boundaries-final`，附上述恢复/发送/不变量/时限 9 个测试文件；日志 `p2-boundaries-final-953.log` | **89 passed，60.59 秒** |
+| 最终全量 | `bash .runtime/sop-review-fixes-pg.sh p2-closure-full`；日志 `p2-closure-full-1918.log` | **785 passed、3 skipped，133.20 秒**；3 个跳过依赖真实文档解析服务 |
+| 契约与仓库检查 | `uv lock --check --offline`、`uvx --offline openapi-spec-validator docs/modules/sop_review/openapi.json`、`git diff --check` | 75 packages；OpenAPI `OK`；无空白错误 |
+
+sender 的独立红灯先确认回显泄露及读取行为，再去掉响应读取；相关扩展集合 149 项通过。两位独立只读复核分别核对规格与实现边界；发现项均按以上反例修复，没有留下已确认的 P0/P1/P2。结论限于已审代码和本地验收范围。
+
+### 正式镜像与端到端证据
+
+入口：`python evals/sop_review/v08_synthetic_e2e.py --timeout 90`，仅标准库驱动，无 pytest 开发依赖。最终修正后的源码指纹 `b9a2305c1dc46582a9f61c1048862bd9a620ad5afae5e9b553c61f5e1f1925bc`，正式镜像 `sha256:e314ff9b50842b4cd4993d5cec97aeef08fc44816b7baf6ee84883f4813aaed7`；报告 `.runtime/sop-synthetic-20261202115400-62bdd9db/report.json`，详细证据见同目录 `meeting-evidence.json`、`processes.log`、`build.log` 和 `cleanup.log`。
+
+| 场景 | 最终结果 | 唯一事件 |
+|---|---|---:|
+| 无补录自动纪要 | succeeded | 2 |
+| 有遗漏后显式跳过补录 | succeeded | 2 |
+| 补录 live、最终封口、自动纪要 | succeeded | 4 |
+| `INVALID_EVIDENCE` 后同 task 重排队，重启 Worker 并恢复网关 | succeeded；一次重跑，失败窗口重读、有效 coverage 复用 | 2 |
+| 持续 `INVALID_EVIDENCE` | 两次尝试后唯一 failed minutes.final，不含 result | 2 |
+
+共 35 次本地假网关 HTTP 请求（含 2 次 json_schema 能力探测），12 条有序唯一回调；每条与 GET 对象逐字段一致，HTTP 重放 `204` 且 inbox 无重复，错误凭证 `401`、无效事件 `400`，PostgreSQL outbox 全部 `confirmed`。本次网络全部 internal、零宿主发布端口、无外部模型/业务接收端，报告确认容器、网络、PG 卷和唯一镜像 tag 全部清理。修复中途的两个完整 Compose 运行也通过，但最终结论以本次最新源码验收为准。
+
+本机 `uv run` 启动 E2E 标准库驱动时曾在 OpenSSL / Docker 子进程遇到 Windows 权限错误，均在创建容器前停止；改用系统 `python` 后完整验收通过，未改权限或业务代码。完整原始失败报告分别留在 `.runtime/sop-synthetic-20261202114918-abb67e77/` 和 `.runtime/sop-synthetic-20261202115158-78092b7d/`。早期端口映射和 projection 驱动问题已在工具修正，历史材料见 `.runtime/v08-synthetic-e2e-plan.md`。
+
+后续仍由 dev 主会话完成合入、镜像发布、实际告警接入和部署验收；真实模型质量、官方网关限额、多容器长稳、宿主端口发布与真实业务后端不在本次合成验收结论内。仍不新增人工重算入口，已发布失败不能重新计算。以上是已定范围和部署边界，不再遗留本次已确认的两个代码缺陷。

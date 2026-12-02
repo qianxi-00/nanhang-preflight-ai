@@ -56,7 +56,7 @@ python -m preflight_ai.app.v08_sender --replay-meeting MEETING_ID
 
 `--status` 仅查询数据库，输出各投递状态数量与 `oldest_unconfirmed_seconds`（从任务终态时间起计）；不发送网络请求。重放前先修复接收端契约、固定地址或鉴权配置，确认该会议确实需要重送。批量重放只处理指定会议的 `quarantined` 行，不改变已确认事件。状态恢复为 `pending` 后仍按 `event_seq` 逐条发送，不能跳过隔离事件。已决定放弃的历史回放会议不执行重放。
 
-发送器遇非 `204` 响应记录最多 `300` 源字节的响应片段（用转义形式写日志）；隔离记录为 `ERROR`。每 `5` 分钟检查，有隔离事件或最老未确认事件超过 `15` 分钟时再记 `delivery_backlog` ERROR。部署方需把这些 ERROR 接入自己的日志告警渠道；此仓库没有独立指标或通知服务。DB/LISTEN 断线会记录 `sender_storage_error` 并退避重连。
+发送器只记录事件 ID、会议 ID、HTTP 状态和投递状态，不读取或记录响应正文、任意错误 message 或未知响应字段，避免接收端回显转写、纪要或凭据。大响应同样不读取，响应流在退出时关闭。隔离记录为 `ERROR`。每 `5` 分钟检查，有隔离事件或最老未确认事件超过 `15` 分钟时再记 `delivery_backlog` ERROR。部署方需把这些 ERROR 接入自己的日志告警渠道；此仓库没有独立指标或通知服务。DB/LISTEN 断线会记录 `sender_storage_error` 并退避重连。
 
 API 的 `api_access` 日志包含方法、路由模板、状态码、`request_id`、有界会议 ID 和耗时，不记录请求体。`api_storage_error` 只带异常类型。Worker 的 `task_failure` 带任务类型，`task_settle_error`、`task_claim_error` 只带类型和调用位置，不含异常消息/源码行。模型请求的 `model_call` 记录真实输入/输出 token（未提供为 `None`）、耗时、HTTP 状态和结果码；网关 `400` 的 `model_request_diagnostic` 只记录有界 `type/code/param`，不记录 message。
 
@@ -93,5 +93,17 @@ uv run --no-env-file --locked python -m evals.sop_review.v08_load --meetings 20 
 ```
 
 每组含有/无补录两种路径。固定种子为合成延迟和 `429` 选样，调度顺序仍随机器负载变化；延迟取 `--delay × {0.5,1,2,4}`，不是 DeepSeek 实测分布。输出记录失败、事件顺序检查、纪要端到端/排队 p95、写入 p95、连接峰值和 Python 进程 CPU。纪要端到端从主会末检任务入队算到纪要任务终态，不含业务接收端确认耗时。`transactions` 是 SQLAlchemy begin 计数（包含调度/监测开销，不含独立 psycopg checkpoint 事务）；`pg_xact_commit_delta` 是整个专用数据库统计增量，包含初始化和监测，不能当单次模型请求的精确事务数。比较不同版本应使用同一机器/负载/并发参数，避免同时跑其他数据库任务。
+
+## 正式镜像与合成端到端验收
+
+[v08_synthetic_e2e.py](../../../evals/sop_review/v08_synthetic_e2e.py) 使用 Python 标准库驱动正式 `Dockerfile` 和 `compose.v08.yaml`，通过私有 override 创建独立 PostgreSQL、API、Worker、Sender、严格接收器和本地 HTTP 假网关。需要本机 Docker Compose 2.30.0 以上、已缓存的 `postgres:16-alpine` 和 OpenSSL；Windows 会尝试使用 Git 自带的 OpenSSL。不读取项目 `.env` 或使用外部模型密钥。
+
+```powershell
+python evals/sop_review/v08_synthetic_e2e.py --timeout 90
+```
+
+五个场景覆盖无补录自动纪要、显式跳过补录、有补录实时和封口、同任务语义失败后重启 Worker 恢复、持续失败耗尽后唯一失败事件。驱动在容器内发起真实 HTTP/TLS，核对 GET 与回调逐字段一致、连续序号、重放幂等以及 PostgreSQL 的冻结计划、尝试记录和 outbox 确认。两个网络均为本次自建的 internal 网络，不发布宿主端口；模型请求仅到本地合成网关，最大并发及重试配置用于确定性验收，不表示生产容量。
+
+每次运行在 `.runtime/sop-synthetic-<时间>-<随机值>/` 保留 `report.json`、`meeting-evidence.json`、构建/进程/清理日志及合成接收端 inbox。退出时只清理本次容器、网络、PG 卷和唯一镜像 tag，不清理其他栈。成功报告要求 `result=passed`、`resources_removed=true`、`image_tag_removed=true`。这是正式进程的合成端到端验证；不覆盖付费模型质量、真实业务接收端、宿主端口发布或生产长稳验收。
 
 结果只证明合成负载下的调度、存储和事件行为，不代表模型质量、官方网关额度或生产容量。`WORKER_CONCURRENCY=4` 的发布建议以本轮记录为依据，`V07_MODEL_GLOBAL=6` 保持不变；由 dev 主会话随发布调整，当前任务不改 69 配置。
