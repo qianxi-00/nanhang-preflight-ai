@@ -31,20 +31,6 @@ def backlog(store):
             'oldest_unconfirmed_seconds': round(age, 3)}
 
 
-def response_excerpt(reply):
-    body = bytearray()
-    if reply.is_stream_consumed:
-        return reply.content[:300].decode('utf-8', errors='replace')
-    try:
-        for part in reply.iter_raw(chunk_size=300):
-            body.extend(part[:300 - len(body)])
-            if len(body) == 300:
-                break
-    except httpx.TransportError:
-        pass
-    return body.decode('utf-8', errors='replace')
-
-
 class Sender:
     def __init__(self, store, client, url, token):
         parsed = urlsplit(url)
@@ -77,13 +63,10 @@ class Sender:
         if work is None:
             return False
         event, lease, attempt = work
-        excerpt = ''
         try:
             with self.client.stream('POST', self.url, headers={'Authorization': 'Bearer ' + self.token},
                                     json=event, follow_redirects=False, timeout=10) as reply:
                 code = reply.status_code
-                if code != 204:
-                    excerpt = response_excerpt(reply)
         except httpx.TransportError:
             code = 0
         if code == 204:
@@ -99,8 +82,8 @@ class Sender:
                 last_error=None if code == 204 else f'HTTP_{code}' if code else 'NETWORK_ERROR'))
         if status != 'confirmed':
             level = logging.ERROR if status == 'quarantined' else logging.WARNING
-            log.log(level, 'delivery_%s event=%s meeting_id=%r code=%s response=%r',
-                    status, event['event_id'], event['task']['meeting_id'], code, excerpt)
+            log.log(level, 'delivery_%s event=%s meeting_id=%r code=%s',
+                    status, event['event_id'], event['task']['meeting_id'], code)
         return True
 
     def replay(self, event_id):
