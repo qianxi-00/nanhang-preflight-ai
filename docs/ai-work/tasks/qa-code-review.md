@@ -1,50 +1,135 @@
 # QA 模块代码审查（2026-12-01）
 
+## 2026-12-02 继续收口计划
+
+用户要求修完回归、完成详细自动回归和真实端到端测试，并保持本分支干净。本轮在当前工作树保留并接续已有补丁，验证后按主题提交；不部署或修改 18117。
+
+- [x] 复现并修复 HTTP 应用装配回归，保留非法批次校验与成功结构检查缓存共享。
+- [x] 对 `40e5053` 以来的提交及工作区做功能契约、工程约定两路独立 review，闭环确认的缺陷。
+- [x] 完成默认、真实 PostgreSQL、前端回归，复核真实解析服务；使用合成文本做真实模型端到端与有界并发验证。
+- [x] 更新正式文档、发现状态、交接入口和源码锚点，记录未决策略及外部依赖限制。
+- [x] 按主题提交本轮开发改动，核验暂存区和工作区；原有本地客户端状态与未知目录不纳入提交。
+
+## 2026-12-02 开发交接状态
+
+历史交接时 HEAD 为 `13672f1`，相对本机追踪引用 `40e5053` 领先五个提交，另有 33 个已跟踪文件未提交。HTTP + gate 子集为 **2 failed、5 passed**：`qa_api.py:73` 装配时提前求值 `turns.store.engine`，轻量替身无 store，报 `AttributeError: 'Turns' object has no attribute 'store'`；前端为 **18 passed**。
+
+用户随后要求继续修复、完整验收并提交本分支。HTTP 回归现为 **7 passed**，备用结构检查仅在合法批次执行时访问存储。本文末尾的收尾验证及更新后的 [qa-next 分支交接](../handoffs/qa-next-20261202.md)为当前交付依据，不沿用交接停点或较早 608/11 的通过数。
+
 ## 范围与方法
 
 - 代码（`src/preflight_ai/` 下）：`app/qa_api.py`、`app/qa_worker.py`、`modules/qa/{turns,knowledge,sync}.py`、`platform/qa_{turn_store,index_store,sync_ledger,provider,docreader,rerank,migration}.py`。`tools/qa_*` 与 `tools/qa_workbench/` 由子会话审查，结论列在低优先级。
 - 方法：走读调用链，用合成数据写两个本机探针（`.runtime/review_probe.py`、`.runtime/review_index_probe.py`，不入库），只读查询 18117。并发结论是按代码和实测单轮耗时推算的，没有做压测。
-- 18117 现状（只读）：问答 Worker 仍是 `qa-http-1f9ca2c`；库内 3 条 FAQ（0 条启用）、12 个切片、3 个轮次、0 个向量。`agent/qa-next` 的提交尚未进入 dev/test。
+- 18117 历史只读盘点：问答 Worker 为 `qa-http-1f9ca2c`；库内 3 条 FAQ（0 条启用）、12 个切片、3 个轮次、0 个向量。本次收尾未重新连接或修改该环境，不能作为其当前状态。
 
 ## 本次已修
 
 - 未覆盖项自带句末标点时正文出现「。；」：去掉各项自身的句末标点后再拼接，仅含标点的项不再把回答标成部分覆盖。修复前新用例 2 项失败，修复后通过。
 - runbook 与 18117 交接删除「公网服务建议用 HTTPS」的表述，HTTP 与 HTTPS 地址均可。
+- Worker 默认运行 4 个问答循环，配置范围为 1–8；每轮调用模型的超时取提交时刻起剩余的轮次时限，避免排队和迟到模型调用拖住队列（`13672f1`）。
+- 文件服务和 DocReader 的临时故障按 30、60、120 秒延迟最多重试三次；内容格式或摘要错误仍直接失败。索引作业在下载、解析和向量批次之间续租，已删除或已被新版本替代的迟到作业标记为 `superseded`（`cc6c3ea`、`c368615`）。
+- FAQ 同步批次只发布一次快照，并回收没有活动头或历史轮次引用的旧推送快照；FAQ、轮次和索引 JSON 使用紧凑 UTF-8 序列化。问答入口拒绝孤立代理字符，防止写库时出现 `UnicodeEncodeError`。
+- API 请求路径的结构检查在通过后缓存 10 秒，FAQ 按 ETag 缓存解析结果（`6640779`）。
+
+## 2026-12-02 收尾计划
+
+- [x] #12：同址元数据更新同时覆盖正在服务的回退版本；新轮使用新标题，已冻结轮次和不可变原件保持原值。用真实索引与检索入口回归在途、失败换件。
+- [x] #13：保留回调直到 `204` 的契约，增加可定位且不含原文、URL、凭证的失败日志；Worker 连续异常指数退避，成功后复位。用受控时钟和停止事件验证次数、间隔及恢复。
+- [x] #14：Markdown 围栏内不识别标题；长段优先在句末或换行切分，并保留有限重叠，物理页和原始行号仍可逐字定位。通过 `DocReader` 入口验证。
+- [x] #9、#15：迁移对账补查退役文档的不可变版本、状态、数量和水位；迁移入口核对部署文件源，固定 PostgreSQL 实际连接地址与端口，并核对实际目标。用合成旧库和连接参数验证。
+- [x] #8、#15：提供缺失向量数量的只读检查；正式认领、检索和补向量排除工作台保留源，管理写操作核对原件目录归属，其他来源返回 `403`。专用测试库或 schema 仍是运行要求，未增加自动建库或自动补向量行为。
+- [x] 更新正式文档、工作索引与上述发现的处理状态；执行 QA 子集、全仓与前端回归，记录未验证项。
+
+保留期（#6）、重新启用是否恢复旧版本（#11）及停用旧写入兼容入口（#10）继续待确认；召回算法及分数阈值（#7）须有评测数据，本轮不凭空调整。用户已要求将拟集成的代码、测试及文档提交本分支，推送与 18117 部署不在本轮范围。
+
+### 最终复核补充计划
+
+两条独立审查分别检查工程约定与功能契约，均发现现有测试未覆盖的中风险分支，先留失败证据，再修复和复跑。
+
+- [x] FAQ 读取与快照回收竞争：缓存未命中原子读取头与内容；新轮冻结后固定快照引用，遇到已回收快照重新取同一时点范围。
+- [x] 模型预算：结构探测、探测锁等待和正式调用共享剩余预算；可取消 HTTP 限制持续慢速收包，DNS 显式共享执行器避免退出等待默认执行器；不足一秒也按实际剩余时间执行。
+- [x] 索引单步超过租约：在下载、解析和向量请求进行期间也续租，保留步骤间的归属校验；心跳退出等待有界，PostgreSQL 续租限制锁等待与语句时间。
+- [x] 调试数据隔离：正式检索范围、切片查询和补向量范围也排除工作台原件；本机工作台明确允许读取自己的调试数据，外来文档写操作返回 `403`。
+
+本机 `127.0.0.1:15051` 的真实 PDF 服务对列表增加 `-`，导致两项已有保真用例失败。对照 `40e5053` 的旧适配器与本次代码，同一合成 PDF 返回完全相同的切片和物理页，确认该现象不是此次分块改动引入；不修改现有解析服务来掩盖验收差异。
 
 ## 发现
 
-| # | 级别 | 位置 | 问题与触发条件 | 证据 | 建议 |
-|---|---|---|---|---|---|
-| 1 | 高 | [qa_worker.py:107](../../../src/preflight_ai/app/qa_worker.py#L107) · [qa_turn_store.py:235](../../../src/preflight_ai/platform/qa_turn_store.py#L235) | 每个 Worker 只有 1 个问答线程，轮次串行。截止时间从提交起算 90 秒，排队时间也计入。同时到达 k 个问题、单轮 t 秒时，超过 90/t 个的问题会以 `TURN_TIMEOUT` 结束 | 实测单轮 2.5–11.2 秒，推算同时 8–36 个提问以内能全部完成 | 领取用 `SKIP LOCKED`，可先扩 `qa-worker` 副本；或在 `serve` 中按配置开多个问答线程并相应调大连接池；确认模型网关的并发上限。剩余时间不足一轮时直接收尾，模型超时取剩余时间 |
-| 2 | 中 | [knowledge.py:257](../../../src/preflight_ai/modules/qa/knowledge.py#L257) · [qa_docreader.py:116](../../../src/preflight_ai/platform/qa_docreader.py#L116) · [qa_index_store.py:164](../../../src/preflight_ai/platform/qa_index_store.py#L164) | 下载或解析时的瞬时故障（DocReader 重启、文件服务 5xx 或超时）直接记为 `FILE_FETCH_FAILED` / `PARSE_FAILED` 终态。同一地址再推 `update` 只改元数据，不会重新解析，业务只能换地址重传 | 探针 A：DocReader 不可达时 v1 记为 `failed`；同址 `update v2` 返回 `ok`，没有新作业 | 区分瞬时错误与内容错误：瞬时错误释放租约、延迟有限次重试，只有内容错误进入终态 |
-| 3 | 中 | [knowledge.py:245](../../../src/preflight_ai/modules/qa/knowledge.py#L245) · [qa_index_store.py:262](../../../src/preflight_ai/platform/qa_index_store.py#L262) | 入库作业不续租。耗时超过 `QA_LEASE_SECONDS`（180 秒）时，`finish` 静默丢弃结果，作业留在 `processing`，下一轮按入队时间又先领到它，后续文档全部排不上。不开向量时下载加解析上限约 60 秒，不会触发；开向量后，大文档（最多 128 批）或向量服务变慢时会触发 | 探针 B：租约 0.3 秒、解析 0.6 秒，3 轮解析 3 次，状态始终 `processing` | 与问答轮次一样按租约三分之一续租；或按剩余租约限制向量计算，不够时按纯词项完成 |
-| 4 | 中 | [qa_turn_store.py:64](../../../src/preflight_ai/platform/qa_turn_store.py#L64) · [qa_turn_store.py:93](../../../src/preflight_ai/platform/qa_turn_store.py#L93) | 每条改动已启用 FAQ 的推送都把全部启用 FAQ 另存一份快照，旧快照从不删除，存储随条数平方增长。JSON 按默认 `ensure_ascii` 存储，中文体积约翻倍 | 探针：300 条 FAQ 新增并启用后有 301 份快照，共 62.7 MB，当前快照 417 KB | 每批只发布一次；清理没有轮次引用的旧快照；引擎改用 `ensure_ascii=False` 的序列化 |
-| 5 | 中 | [turns.py:307](../../../src/preflight_ai/modules/qa/turns.py#L307) · [qa_migration.py:35](../../../src/preflight_ai/platform/qa_migration.py#L35) · [qa_turn_store.py:186](../../../src/preflight_ai/platform/qa_turn_store.py#L186) | 联想（每次输入防抖后调用）、新提问和每批同步都现查表结构；联想还每次读取并解析整份 FAQ 快照 | 本机 PostgreSQL：表结构检查每次 13 条语句、30.8 ms；SQLite 300 条 FAQ 联想 3.0 ms，随条数线性增长 | 表结构检查结果在进程内短时缓存，FAQ 按快照 ETag 缓存解析结果 |
-| 6 | 中，需确认 | [qa_index_store.py:159](../../../src/preflight_ai/platform/qa_index_store.py#L159) | 运行库没有任何清理：删除或换件后的切片与向量、旧 FAQ 快照、全部问答轮次（问题、答案、引文）永久保留。与「算法只保存运行数据」的边界可能不符 | `src` 中没有删除这些表的语句 | 先确认保留期（API 文档提到「引用保留期」），再加定期清理 |
-| 7 | 中 | [qa_index_store.py:300](../../../src/preflight_ai/platform/qa_index_store.py#L300) · [knowledge.py:320](../../../src/preflight_ai/modules/qa/knowledge.py#L320) | 词项路按命中词数计分，没有 IDF 和长度归一，「如何」「可以」这类常用双字词也算命中；向量路只要求余弦大于 0，开启后几乎总返回满 8 条。是否无据回答几乎全靠答案模型判断，长切片占优 | 代码走读，未做召回评测 | 用 BM25 或 PostgreSQL 全文检索；向量和重排分数的下限用评测集标定 |
-| 8 | 低 | [knowledge.py:268](../../../src/preflight_ai/modules/qa/knowledge.py#L268) · [knowledge.py:311](../../../src/preflight_ai/modules/qa/knowledge.py#L311) | 入库时向量失败的版本只能手动补向量；在此之前，有向量的文档能从两路得分，排序占优 | 代码走读 | Worker 空闲时自动处理补向量积压，或暴露积压数量 |
-| 9 | 低 | [qa_index_store.py:262](../../../src/preflight_ai/platform/qa_index_store.py#L262) · [qa_migration.py:364](../../../src/preflight_ai/platform/qa_migration.py#L364) | 已删除文档上的 `processing` 行（如切换期间残留的 0.7.3 写入方）在 `finish` 中不收尾，每次租约到期后被重新领取、下载和解析；迁移核对对退役文档只看文档标志，不看版本行 | 子会话复现；探针 C：同一行 3 次领取 | `finish` 遇到永久条件时把行标为 `superseded`；领取排除已删除文档；核对补查退役版本行 |
-| 10 | 低 | [knowledge.py:91](../../../src/preflight_ai/modules/qa/knowledge.py#L91) · [knowledge.py:225](../../../src/preflight_ai/modules/qa/knowledge.py#L225) · [qa_index_store.py:182](../../../src/preflight_ai/platform/qa_index_store.py#L182) | 0.7 的提交与停用入口（含只接受 HTTPS 的 `_valid_url`）只剩测试调用，也是 #9 的写入来源 | 调用方只在 `tests/` 中 | 确认没有 0.7.3 写入方后连同测试删除 |
-| 11 | 低，需确认 | [qa_index_store.py:154](../../../src/preflight_ai/platform/qa_index_store.py#L154) | v1 可检索、v2 换件失败时 v1 继续回退可用；但先停用再启用后，`active_version` 为空，v1 不再可检索 | 代码走读 | 启用时选不高于最新版本的最近一个成功版本，前提是确认这是期望行为 |
-| 12 | 低 | [qa_index_store.py:164](../../../src/preflight_ai/platform/qa_index_store.py#L164) | 同址改名只改最新版本；最新版本还在处理或已失败时，正在检索的旧版本仍显示旧标题 | 代码走读 | 同时更新当前检索版本的显示名 |
-| 13 | 低 | [qa_index_store.py:278](../../../src/preflight_ai/platform/qa_index_store.py#L278) · [qa_worker.py:95](../../../src/preflight_ai/app/qa_worker.py#L95) | 状态回调无限重试且没有日志；Worker 步骤异常只记步骤名，不含异常类型，数据库故障时每 0.25 秒记一条 | 代码走读 | 多次失败后按文档 ID、版本和次数告警；日志带异常类名；连续失败时退避 |
-| 14 | 低 | [qa_docreader.py:43](../../../src/preflight_ai/platform/qa_docreader.py#L43) · [qa_docreader.py:47](../../../src/preflight_ai/platform/qa_docreader.py#L47) | Markdown 代码块里的 `#` 行也被当成章节标题；切片满 1200 字硬切且无重叠，跨块的句子可能召回不全 | 代码走读 | 跳过围栏代码块；按句切分并加少量重叠 |
-| 15 | 低 | [qa_migration.py:173](../../../src/preflight_ai/platform/qa_migration.py#L173) · [library.py:43](../../../tools/qa_workbench/library.py#L43) · [uploads.py:118](../../../tools/qa_workbench/uploads.py#L118) | 子会话发现：迁移清单的 `file_origin` 未与部署的 `QA_FILE_ORIGIN` 比对；PostgreSQL 确认码只绑定 URL 主机与端口，psycopg 仍读取 `PGHOSTADDR`/`PGPORT`（调试台已固定 hostaddr，迁移未做）；调试台上传作业隔离是单向的，只在与生产共用 schema 时有影响 | 子会话走读 | 迁移时比对部署配置并固定连接地址；调试台使用独立 schema |
+下表保留原始问题及探针证据，并明确当前状态。#1–#5、#8、#9、#12–#15 已修；#8 选择“可观测后手动处理”。#6、#7、#10、#11 为待决政策或后续评测。
+
+| # | 原级别与问题 | 修复或保留理由 | 证据与当前主要位置 |
+|---|---|---|---|
+| 1 | 高：单个问答循环，排队也消耗 90 秒期限 | 已修：默认 4 循环、范围 1–8，模型按剩余轮次时间限时；仍须独立容量验收 | 原单轮 2.5–11.2 秒，只能推算 8–36 个同时到达的请求；现四路真实模型样本通过。[Worker](../../../src/preflight_ai/app/qa_worker.py#L142) |
+| 2 | 中：下载/解析临时故障直接终态失败，同 URL 更新不能重新解析 | 已修：临时故障按 30/60/120 秒重试三次，格式和内容错误直接失败 | 原探针 A：解析器不可达后 v1 failed，同址 v2 只有元数据更新；现覆盖恢复与耗尽路径。[错误分支](../../../src/preflight_ai/modules/qa/knowledge.py#L257) |
+| 3 | 中：长任务过租约后反复重领，阻塞后续文档 | 已修：步骤间归属校验与单步期间心跳，失效结果不能落库；心跳 join 及 PG 续租锁等待有界 | 原探针 B：0.3 秒租约、0.6 秒解析，三次处理仍 processing；现短租约、阻塞续租及真实 PG 行锁回归通过。[索引心跳](../../../src/preflight_ai/modules/qa/knowledge.py#L285) |
+| 4 | 中：FAQ 每条推送复制全量快照，中文 JSON 膨胀 | 已修：按批发布，回收无活动头和轮次引用的旧推送快照，紧凑 UTF-8 JSON | 原 300 条 FAQ 产生 301 份快照、62.7 MB，当前快照 417 KB；现覆盖批次、历史引用与 GC 交错。[快照回收](../../../src/preflight_ai/platform/qa_turn_store.py#L78) |
+| 5 | 中：联想、新提问与同步反复查结构、解析 FAQ | 已修：成功结构检查缓存 10 秒，失败不缓存；FAQ 按 ETag 缓存，三类入口共享检查 | 原 PG 每次 13 条语句、30.8 ms；SQLite 300 条 FAQ 联想 3.0 ms。HTTP/gate 7 项通过。[检查缓存](../../../src/preflight_ai/app/qa_worker.py#L35) |
+| 6 | 中：运行库总体保留期未定 | 待负责人决定：无引用推送 FAQ 已可 GC，轮次、旧引文和退役内容暂保留，避免擅删引用依赖 | 正式契约要求引用保留，不能自行选择天数。[运行存储](../../../src/preflight_ai/platform/qa_turn_store.py) |
+| 7 | 中：词项仅计命中数，向量正余弦阈值缺评测 | 保留为质量评测：不凭样本任意调整 BM25、IDF 或分数阈值，无共同词项的同义 FAQ 召回也待评测 | 原走读未做系统召回评测；本次真实模型 smoke 只证明链路。[词项检索](../../../src/preflight_ai/platform/qa_index_store.py#L349) · [融合检索](../../../src/preflight_ai/modules/qa/knowledge.py#L363) |
+| 8 | 低：向量缺口不可观测，仅靠手工发现 | 已修：只读 `--embedding-status` 和幂等手动 backfill；自动补算保留为未决行为 | 验证计数 1→0、换模型后回到 1，不调用模型或修改 outbox；真实补向量与二次跳过通过。[积压计数](../../../src/preflight_ai/platform/qa_index_store.py#L384) |
+| 9 | 低：退役文档 processing 无限重领，迁移漏核版本行 | 已修：永久失效任务标记 superseded；对账覆盖退役文档全部版本、状态、租约和水位 | 原探针 C 同行三次领取；新增退役版本集合/不可变字段篡改回归。[作业收尾](../../../src/preflight_ai/platform/qa_index_store.py#L273) · [迁移对账](../../../src/preflight_ai/platform/qa_migration.py#L349) |
+| 10 | 低：旧 0.7 写入兼容入口仍保留 | 待确认无旧调用方后删除；当前 HTTP 已不暴露此入口，不因调用仅在测试中就擅自删兼容逻辑 | 全仓调用搜索；旧入口仍有回归。[旧提交入口](../../../src/preflight_ai/modules/qa/knowledge.py#L237) |
+| 11 | 低：停用后重新启用不自动恢复旧成功回退版本 | 待业务决定是否改变语义；本轮保留现有行为 | 原 v1 成功、v2 失败后，停用再启用会清空旧 active；未自行恢复。[启停状态](../../../src/preflight_ai/platform/qa_index_store.py#L147) |
+| 12 | 低：改名只更新最新内容，回退内容显示旧名 | 已修：同址改名/改类更新 latest 和 active 的展示字段，冻结轮次及原件不变 | 回归覆盖在途和失败换件、旧轮/新轮标题差异。[元数据更新](../../../src/preflight_ai/platform/qa_index_store.py#L147) |
+| 13 | 低：回调无失败日志，Worker 故障频繁重试刷日志 | 已修：仅记录 ID/版本/状态/次数/异常类，第三次 ERROR；步骤异常 1/2/4/8/16/32/60 秒退避，正常复位 | 可执行回归验证日志不含原文/URL/异常消息及恢复行为，回调至 204 契约不变。[通知](../../../src/preflight_ai/modules/qa/knowledge.py#L344) · [退避](../../../src/preflight_ai/app/qa_worker.py#L125) |
+| 14 | 低：代码围栏内标题误识别，长句硬切无重叠 | 已修：识别围栏，优先句末/换行，1200 字上限及 120 字重叠，不跨章节或 PDF 来源块 | 经 DocReader 入口验证原始切片、行号及围栏；真实 PDF 服务差异另列。[分块](../../../src/preflight_ai/platform/qa_docreader.py#L60) |
+| 15 | 低：迁移文件源不符、PG 环境可重定向、工作台隔离单向 | 已修：核对 QA_FILE_ORIGIN，固定 hostaddr/端口并绑定实连目标；正式作业/检索/补向量排除工作台，外来文档写操作 403 | 合成迁移、PG 连接参数及工作台作业/读写归属回归通过；专用库要求仍保留。[迁移入口](../../../tools/qa_migrate.py) · [管理归属](../../../tools/qa_workbench/uploads.py) |
 
 ## 安全与并发结论
 
-- 未发现高危漏洞。入站凭证做常量时间比较，并拒绝与回调或 SOP 凭证混用；正文有大小上限；原件地址限定在 `QA_FILE_ORIGIN`，下载与回调不跟随跳转并限制大小与时间；模型只收到切片 ID 与原文，引文逐字回查；SQL 全部参数化；出站客户端不读代理变量。
+- 本轮审查未发现高危漏洞。入站凭证做常量时间比较，拒绝回调凭证；默认不接受 SOP 凭证，显式共享模式只接受 SOP 入站凭证。正文有大小上限；原件地址限定在 `QA_FILE_ORIGIN`，下载与回调不跟随跳转并限制大小与时间；模型只收到必要上下文、切片 ID 与原文，引文逐字回查；SQL 参数化；出站客户端不读代理变量。
 - 需要知道的边界：`sources[].preview_url` 就是业务推送的原件地址（含查询参数），会写入轮次事件，业务不应在其中放长期有效的凭证。配置向量或重排后，切片原文会发给对应服务，目前只获准用于 dev 与测试。
-- API 是单个 uvicorn 进程。每条 SSE 每 0.25 秒在线程池里查一次库（2–3 条语句），100 条并发流约每秒 400 次轮询，按代码估计可以支撑几十到上百条流，未压测。热点是 #5 的联想接口。
-- 吞吐瓶颈在 Worker：问答、入库、回调各只有 1 个线程（#1）。入库串行，每份文档下载加解析最长约 60 秒。
+- API 是单个 uvicorn 进程。每条 SSE 每 0.25 秒在线程池里查库（2–3 条语句），100 条并发流约每秒 400 次轮询；这是读取负载估算，不能作为并发容量结论。
+- 问答默认 4 个循环，入库和回调各 1 个。入库仍串行，下载、解析和向量服务可能占用较长时间；续租解决归属与重复处理，不代表吞吐已经验收。实际上限需结合模型网关和数据库连接池压测。
 
-## 验证
+## 历史阶段验证
 
-- `uv run --locked pytest -q -rs`：593 passed，11 skipped（跳过项均为需要真实 DocReader 或 PostgreSQL 开关的用例）。
+- `uv run --locked pytest -q -p no:cacheprovider -rs`：608 passed，11 skipped（跳过项均为需要真实 DocReader 或 PostgreSQL 开关的用例）。
+- `node --test tools/qa_workbench/*.test.mjs`：17 passed，0 failed。
 - 探针输出：见上表「证据」列。PostgreSQL 探针使用本机 `nanhang-qa-pgvector` 的临时 schema，结束后已删除；连接串只在进程环境中。
 
-## 未验证项与下一步
+## 未决事项与后续验证
 
-- 没有压测和召回评测，#1、#5 和 API 并发容量是推算值。
+- 四个并发真实模型问答只验证有界并发链路，不能代替容量压测、召回质量评测或生产验收。
 - #6、#11 需要项目负责人确认期望行为后再改。
-- 建议修复顺序：#1（扩副本，无需改代码）→ #2、#3 → #4、#5 → 其余。等负责人选定范围后另起提交。
+- 默认问答并发可用 `QA_TURN_CONCURRENCY` 调整；容量测试需覆盖模型服务限流、SSE 轮询与数据库连接上限，保留期清理不能在业务决定前擅自执行。
+
+## 2026-12-02 收尾验证
+
+本轮保留已有全部补丁，对比基线为 `git -c core.safecrlf=false diff 40e5053 --`，覆盖五个基础修复提交、原 33 个已修改文件、新增真实模型检查及共享模型修复。全仓既包含 QA，也包含受共享模型改动影响的 SOP 与纪要。
+
+| 类别 | 执行命令与条件 | 最终结果 |
+|---|---|---|
+| HTTP 装配与结构检查 | `uv run --no-env-file --locked pytest -q -p no:cacheprovider --tb=short tests/test_qa_http.py tests/test_qa_v08_gate.py` | 修复前 2 failed／5 passed，修复后 **7 passed**；轻量替身、非法批次先 422、成功检查共享与失败不缓存均保留 |
+| 全仓默认自动回归 | `uv run --no-env-file --locked pytest -q -p no:cacheprovider -rs --tb=short` | **647 passed、14 skipped，74.53 秒**；跳过需显式开启的真实 PG 和 PDF 用例 |
+| 全仓真实 PostgreSQL | 同上，进程内设置 `QA_TEST_INDEX_DATABASE_URL` 和 `SOP_V07_TEST_POSTGRES` | **657 passed、4 skipped，111.78 秒**；跳过 3 个真实 PDF 和 1 个仅适用 SQLite 的 CLI 目标检查 |
+| 工作台前端 | `node --test tools/qa_workbench/*.test.mjs` | **18 passed、0 failed**，含其他来源文档只读 |
+| 模型与共享 SOP 专项 | `uv run --no-env-file --locked pytest -q -p no:cacheprovider --tb=short tests/test_sop_v07_model.py tests/test_sop_v08_final_evidence.py tests/test_sop_v08_eval.py` | **128 passed**，后续已纳入上述最终全仓 |
+| 合成资料真实模型端到端 | `uv run --no-env-file --locked python -m evals.qa.live_smoke --parallel 4 --output .runtime/qa-live-smoke-20261202.json`，先在进程中注入获准模型与本机 PG 配置 | **passed**；四个并发文档问题 **3.05 秒**，整条检查 **16.29 秒**；生成/向量/重排成功调用分别 8/10/8 次，峰值并发分别 4/4/3 |
+| 真实 PDF 外部依赖 | 开启 `QA_TEST_DOCREADER_ADDRESS=127.0.0.1:15051`，执行 `tests/test_qa_weknora_pdf.py` 及集成用例 `pdf-http` 参数 | **2 failed、1 passed**；服务增加 `- •` 文本，见下述外部差异，未放宽测试 |
+| 差异检查 | `git -c core.autocrlf=true -c core.safecrlf=false diff --check` | 通过；提交前另检查暂存差异与文档链接 |
+
+正式模块文档、工作索引、审查任务与新交接的相对文件/标题/行号链接共 **147 项，0 失败**；design 源码锚点逐项对照实际定义，修正 16 处。开发代码及测试按主题提交为 `60d63ba`（运行/快照/租约）、`02cbc99`（逐字分块）、`3fc86ce`（迁移对账与目标）、`1d27925`（工作台归属隔离）、`b99aede`（累计模型预算）；真实模型脚本和正式文档随本收尾记录提交。本次不推送，原客户端状态、未知目录及本地 `.runtime` 报告不加入提交。
+
+真实 PG 使用既有本机 `nanhang-qa-pgvector` 的随机临时 schema，完成后清理并恢复进程环境。新增 `test_postgres_gc_waits_for_the_turn_snapshot_reference` 在 PG 全仓中实际执行通过，未作为 skip；索引和问答续租的行锁超时回归也实际执行。连接串与 key 未写入记录、报告或提交。真实模型使用获准的生成网关、`Qwen/Qwen3-Embedding-4B`（1024 维）、`Qwen/Qwen3-Reranker-4B`，只发送脚本自带的合成资料。
+
+真实端到端覆盖本机 HTTP、独立 API/Worker 存储与 PostgreSQL：FAQ 推送和精确命中，文档 processing/completed 回调，纯词项入库后的向量补算及第二次幂等跳过，四路模型回答与逐字行号引用，资料外 unsupported，同址改名不重复下载，换件切换内容版本，停用/删除后旧轮持久化重放一致。共下载 2 次、回调 4 次；原 schema 已清理，汇总报告不含问题原文或密钥。
+
+### 最终 review：Spec
+
+独立审查确认两类总预算缺口，均已修复并复核关闭：
+
+- HTTPX 的单次 read 超时会被持续分片重置：改为可取消的异步 HTTP 整次请求，保留同步 Worker 接口。真实回环 HTTP 每 0.07 秒分片、总时长超过 0.7 秒，预算 0.3 秒；冷探测与已有探测两项在旧 `13672f1` 类上均失败，在当前实现中于 0.5 秒内返回 `MODEL_TIMEOUT` 并断开连接。
+- `asyncio.run` 收尾会等待默认执行器中的慢 DNS：使用显式共享、最多 4 线程的模型 DNS 执行器，单次 Runner 不等待该解析。以事件阻塞系统解析的冷/热两项先在当前修复前失败，修复后确认解析尚未结束时调用已返回 `MODEL_TIMEOUT`。正在执行的 OS DNS 不能强行取消，仍可能延迟进程退出，未宣称系统解析本身被中断。
+
+探测锁、fallback、正式调用共享剩余预算。每次 HTTP 创建并关闭自己的异步客户端，注入方式为 `http_client_factory`；所有已知调用点已迁移。SOP 评测的获准 URL、CA、禁代理和禁重定向约束保留。Spec 最后一轮独立复跑慢 DNS、真实 HTTP 分片和同步/异步目标守卫 **6 passed**，没有剩余确定缺陷；未将其局部回归代替主流程全仓结果。
+
+### 最终 review：Standards
+
+独立审查仅余一项低优先级文档不一致：工作台管理权限说明与实际 403 门禁相反。已修正 design/runbook，其他来源只读并拒绝修改，继续要求专用测试库或 schema。源码锚点已按当前定义核对，未发现需要扩大重构的工程问题。原独立测试遇到的临时目录 `PermissionError` 不计作功能失败，主流程最终全仓已完成。
+
+### PDF 差异与交付限制
+
+真实 PDF 失败项是 `test_weknora_pdf_keeps_visible_text_on_its_physical_page` 的列表参数及 `test_registered_qa_worker_and_sop_minute_worker_use_same_http_app[pdf-http]`。对照 `40e5053` 旧适配器与当前适配器，同一合成 PDF 返回的切片及物理页相同，原文保真均失败。只读检查服务内 `visible_list_patch=False`，未加载已在仓库提供的 `_qa_visible_list_text`；由解析服务维护者核对挂载和补丁后再验收，当前没有改动运行服务。
+
+#6 保留期、#11 重新启用语义、#10 删除旧入口、#7 系统检索质量以及自动补向量仍未决。本次有界并发与真实模型端到端通过，不等同持续压力、系统质量或生产验收。18117 未部署、改配置、重启或补向量；由 dev 主会话集成后交测试环境 Agent 按 [18117 交接](qa-embedding-rerank.md#18117-交接由测试环境-agent-执行)执行。

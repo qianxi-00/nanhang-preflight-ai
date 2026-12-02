@@ -10,8 +10,8 @@
 
 | 配置来源 | 字段及用途 |
 |---|---|
-| `qa-api.env` | `QA_SERVICE_TOKEN` 默认用于后端调用算法问答接口。只有受控的共享凭证部署才设 `QA_SHARE_SOP_INGRESS_TOKEN=true`，此时问答 API 改为只接受 `SERVICE_TOKEN`，`QA_SERVICE_TOKEN` 不再参与入站鉴权。`QA_PROVIDER_TOKEN` 仍是出站业务接口凭证，不能当作入站 token。`QA_FILE_ORIGIN` 指定 HTTP 或 HTTPS 原件服务的源地址，仅含协议、主机和端口，如 `http://files.example.com:8080`。按需配置 `QA_TURN_TIMEOUT_SECONDS` |
-| `qa-worker.env` | `QA_PROVIDER_BASE_URL` 指向业务接收文件状态通知的 HTTP 或 HTTPS 源地址，如 `http://business.example.com:8081`。填写 `QA_PROVIDER_TOKEN`、`QA_FILE_ORIGIN` 和按需使用的 `QA_FILE_TOKEN`，其中 `QA_PROVIDER_TOKEN` 和 `QA_FILE_ORIGIN` 与 API 侧配置一致 |
+| `qa-api.env` | `QA_SERVICE_TOKEN` 默认用于后端调用算法问答接口。只有受控的共享凭证部署才设 `QA_SHARE_SOP_INGRESS_TOKEN=true`，此时问答 API 改为只接受 `SERVICE_TOKEN`，`QA_SERVICE_TOKEN` 不再参与入站鉴权。`QA_PROVIDER_TOKEN` 仍是出站业务接口凭证，不能当作入站 token。`QA_FILE_ORIGIN` 指定 HTTP 或 HTTPS 原件服务的源地址，仅含协议、主机和端口，如 `http://files.example.com:8080`。`QA_TURN_TIMEOUT_SECONDS` 从提交时刻起算，包含排队时间 |
+| `qa-worker.env` | `QA_PROVIDER_BASE_URL` 指向业务接收文件状态通知的 HTTP 或 HTTPS 源地址，如 `http://business.example.com:8081`。填写 `QA_PROVIDER_TOKEN`、`QA_FILE_ORIGIN` 和按需使用的 `QA_FILE_TOKEN`，其中 `QA_PROVIDER_TOKEN` 和 `QA_FILE_ORIGIN` 与 API 侧配置一致。`QA_TURN_CONCURRENCY` 控制问答循环数，默认 4，范围 1–8，入库与回调另各一个循环；多副本部署需结合模型网关与数据库连接上限设定 |
 | `qa-worker.env` | `QA_DOCREADER_ADDRESS` 使用 QA Worker 能访问的私网 gRPC `host:port`，`QA_DOCREADER_ENGINE` 选择已验证的解析引擎。PDF 解析器须返回物理页码，出入站服务由部署配置限制 |
 | `qa-worker.env` | 可选的 `QA_EMBEDDING_BASE_URL`、`QA_EMBEDDING_NAME`、`QA_EMBEDDING_API_KEY` 三项配套填写，`QA_EMBEDDING_DIMENSIONS` 指定输出维度。可选的 `QA_RERANK_BASE_URL`、`QA_RERANK_NAME`、`QA_RERANK_API_KEY` 同样配套填写。两类服务都使用获准的 HTTP 或 HTTPS 地址，直连、不读代理变量、不跟随跳转。`QA_EMBEDDING_TIMEOUT_SECONDS`（默认 15）和 `QA_RERANK_TIMEOUT_SECONDS`（默认 10）限制单次请求，超时按降级处理。配置和降级规则见下文「可选向量与重排」 |
 | `model.env` | QA Worker 和 SOP Worker 使用同一套模型配置约定。连接、模型和推理选项按部署准备 |
@@ -43,6 +43,8 @@ uv run --locked python -m preflight_ai.app.qa_worker
 uv run --locked python -m preflight_ai.app.v07_worker
 ```
 
+索引作业在下载、解析及向量请求进行期间按租约三分之一心跳续租，步骤间再次检查归属，单步超过租约也不会反复重领并堵塞后续文档。文件服务超时、限流及部分 5xx，或 DocReader 暂不可用等瞬时故障会保持 `processing`，按 30、60、120 秒延迟最多重试三次，耗尽后回调失败；内容和格式错误直接失败。回调持续重试直到业务返回 `204`，失败日志带文档 ID、内容版本、状态、次数及异常类，第三次起为 ERROR。日志不含异常消息、原文或凭证。Worker 连续步骤异常按 1、2、4、8、16、32、60 秒退避，正常执行后复位。
+
 ## 首版范围与联调
 
 - 检索使用 PostgreSQL 保存词项、原文定位和可选向量。首版对选定版本做词项匹配和精确余弦排序，暂无 `pgvector` 索引。词项与向量候选按排名融合去重，每次最多返回 8 个分块；配置 Reranker 时先取融合后的前 24 块重排，再取前 8 块。问答内最多追加一次检索。
@@ -63,9 +65,11 @@ QA_RERANK_API_KEY=<由环境维护者填写>
 
 - Embedding 走 OpenAI 兼容的 `/embeddings`。设置维度时请求携带 `dimensions`，返回长度不符即视为本次调用失败。地址、模型和维度共同组成向量标识，检索只比较同一标识的向量，换任意一项都要补向量。Reranker 走 SiliconFlow／Jina 兼容的 `/rerank`，请求带 `top_n` 并关闭 `return_documents`，按 `index` 和 `relevance_score` 重排。
 - 两类服务都可降级。入库时向量失败，该版本仍按词项完成、回调 `completed`。查询时向量失败跳过向量路，重排失败沿用融合排名，与未配置时结果一致，Worker 日志只记故障类别。数据库检索失败仍以 `RETRIEVAL_FAILED` 结束该轮。
-- 补配置、换模型或换维度后，先重启 `qa-worker`，再执行补向量。命令为未删除文档的当前版本和最新已完成版本补算缺失或标识不同的向量，不改切片、引文、解析状态，也不触发回调。输出 JSON 计数，有失败版本时退出码为 1，修复后可重复执行。
+- 补配置、换模型或换维度后，先重启 `qa-worker`，再检查积压并执行补向量。`--embedding-status` 输出 `{"versions": N}`，统计未删除文档的当前或最新已完成内容版本中缺少当前模型向量的版本数；按端点、模型名和维度识别，不实例化模型、不发外部请求、不修改索引或回调。它统计内容版本，可能包括暂未启用的最新已完成版本。
+- `--backfill-embeddings` 为同一范围补算缺失或标识不同的向量，不改切片、引文、解析状态，也不触发回调。输出 JSON 计数，有失败版本时退出码为 1，修复后可重复执行。
 
 ```bash
+"${compose[@]}" exec qa-worker python -m preflight_ai.app.qa_worker --embedding-status
 "${compose[@]}" exec qa-worker python -m preflight_ai.app.qa_worker --backfill-embeddings
 ```
 - TXT 和 Markdown 记录原始行号。Word 通过 DocReader 正文和原文摘录定位。PDF 缺少可验证的物理页码时报告解析失败。跨页表格、真实文档召回质量以及业务页面跳转需按验收样本核对。
@@ -74,6 +78,16 @@ QA_RERANK_API_KEY=<由环境维护者填写>
 - 联调顺序为 FAQ 与文件推送、存量对账、联想与标准答案、文件进度回传、文档问答、版本预览和停用后的历史重放。业务端需要准备同一时点的全量清单、按内容版本可访问的原件，以及接收进度的测试回调。
 
 全仓验证使用 `uv run --locked pytest -q`。设置 `QA_TEST_INDEX_DATABASE_URL` 可在允许创建临时 schema 的 PostgreSQL 上重跑知识与统一 API 用例。SOP 的 PostgreSQL 恢复测试使用 `SOP_V07_TEST_POSTGRES`。[实施与验证记录](../../ai-work/tasks/qa-stable-implementation.md)
+
+### 合成资料的真实模型端到端检查
+
+在已注入获准模型配置的进程中运行下列命令。`QA_TEST_INDEX_DATABASE_URL` 必须显式指向本机 PostgreSQL 测试库，账号允许创建和删除临时 schema；检查结束会清理本次 schema。生成模型使用 `MODEL_BASE_URL`、`MODEL_NAME` 和 `MODEL_API_KEY`，同时配置上文完整的 Embedding、Reranker 三项及 1024 维。检查会把自带合成资料发给这三类模型，并在回环地址启动临时业务接收器和 QA HTTP 服务，不读取业务原件或连接测试部署。
+
+```powershell
+uv run --no-env-file --locked python -m evals.qa.live_smoke --parallel 4
+```
+
+该检查经过真实 HTTP、Worker 和 PostgreSQL，验证推送与回调、FAQ、补向量幂等、并发问答、逐字引文、无依据回答、同址改名、换件、停用与删除后的历史重放。可加 `--output <本地报告路径>` 保存不含凭证的 JSON 汇总。它不覆盖 PDF、系统质量评测或容量验收。结构化生成模型的锁等待、探测和生成共享总预算，HTTP 收包到期会被取消；不会因持续慢速分片不断重置总预算。
 
 ## 本机问答调试台
 
@@ -89,6 +103,8 @@ uv run --locked python -m tools.qa_workbench
 默认启动的是合成演示库。要使用已导入的本机资料，给服务端设置 `QA_WORKBENCH_LIBRARY_URL`，指向本机 QA 数据库和 schema。首页会自动从该库提问。「文档知识库」打开 `/library`，可查看文档和原文切片。问答复用正式检索、引文校验及 SSE 链路。本机摘录器只返回能从原文定位的回答。复杂推理、语义 FAQ 和生成质量需在获准的模型环境另验。问答会话保存在进程内，重启后清空，持久库中的文档和切片保留。
 
 要测试入库，再设置 `QA_WORKBENCH_UPLOAD_DIR` 为本机专用原件目录，`QA_WORKBENCH_DOCREADER_ADDRESS` 为本机 WeKnora DocReader 的回环地址。使用已初始化的 QA 0.8.0 库，PostgreSQL 连接要明确指定专用 schema。当前 18122 使用物理页解析器 `127.0.0.1:15122`。进入「文档知识库 → 新增文档」，选择文件并填写分类，保存后等列表显示「解析成功、已启用」，再回首页提问。支持 PDF、Word、TXT、Markdown，单件上限 20 MB。列表支持筛选、查看切片、改名及分类、替换、启用、停用、删除。只改元数据沿用原切片，换件按新的内容版本解析。解析与启停分栏显示，有文档在解析时列表会自动刷新。停用立即作用于新轮次。
+
+工作台作业使用保留原件源 `https://qa-workbench-originals.invalid`，正式 Worker 的索引及回调认领、问答检索和补向量范围均排除该源，工作台仍按本机原件目录前缀认领自己的作业，并允许本机问答检索调试文档。管理入口只允许修改当前原件目录内且对象键有效的文档；其他来源只读，修改请求返回 `403`。专用库或 schema 的测试要求继续适用，隔离规则不作为共库运行许可。PostgreSQL 读写连接不继承 `PGHOSTADDR` 或 `PGPORT` 来选择目标；省略端口固定为 5432，其他本机端口须写入连接串。
 
 可在本机环境中设置 `QA_SERVICE_TOKEN` 后，运行 `uv run --locked python -m tools.qa_workbench --upstream <QA服务源地址>`。内部 CA 可用 `--ca-file <证书文件>`。联调模式只调用问答和联想。文档全量状态需从业务管理端或入库通知查看，调试台显示本轮检索回执，并用返回的版本预览地址定位 PDF 物理页。联调地址和凭证使用获准的测试环境。详见[调试台实施与验收记录](../../ai-work/tasks/qa-debug-workbench.md)。
 
