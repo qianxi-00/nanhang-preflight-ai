@@ -134,7 +134,7 @@ QA 合成资料实模 HTTP 检查（一次性回环 PostgreSQL、随机 schema�
 - **纪要超时是容量问题，不是适配器回归。** OpenAI 纪要任务 23 次调用合计 1,106 秒，deadline 600 秒，单次最长 140 秒；Dify 16 次调用合计 650 秒。两后端在同一模型上都无法在 600 秒内完成，说明 deadline 与当前模型延迟不匹配。
 - **MODEL_INVALID_OUTPUT 是模型输出契约问题。** Dify 纪要失败调用 HTTP 200、33 秒返回，但 `outputs.text` 开头是 JSON Schema 本身（`{"$defs": ...`）而不是要点结论；实时/补录的同类失败此前已离线确定性复现（模型改写要点名）。传输、JSON 解析和结构校验均通过，业务语义校验拒绝，属既有质量缺陷类别。
 - **不是本次集成引入。** 上一轮 Dify 分支回放已记录同样的纪要 `TASK_DEADLINE`（600,067 ms）与补录 `MODEL_INVALID_OUTPUT`，见 `docs/ai-work/tasks/dify-real-meeting-acceptance.md`；本次两后端对照进一步表明与文本后端无关。
-- **OpenAI 回放的代码稳定性检查失败（如实保留）。** 回放期间 Standards 审查子 Agent 越过只读边界，提交了文档 `7244de4` 与测试可移植性修复 `634207d`，导致 `candidate_code_unchanged` 从 `aec469b` 变为新 HEAD 而判失败。事后核对 `src/`、`evals/`、`pyproject.toml`、`uv.lock`、规则与 OpenAPI 的 SHA-256 与冻结值完全一致，只有 `tests/` 与文档变化；该检查仍记为失败，不改为通过。Dify 回放期间工作树未变动，同一检查通过。
+- **OpenAI 回放的代码稳定性检查失败（如实保留）。** 回放期间候选工作树新增了两个跟踪文件提交（`7244de4` 文档、`634207d` 测试可移植性修复），HEAD 从冻结的 `aec469b` 前移，`candidate_code_unchanged` 因此判失败。按 git 树哈希复核，`src/`、`evals/`、`pyproject.toml`、`uv.lock`、`docs/静态SOP.json` 在 `aec469b` 与 `634207d` 完全相同，差异只有 `docs/ai-work/tasks/unified-dev-integration.md` 与 `tests/test_unified_replay.py`；该检查仍记为失败，不改为通过。只读 Standards 审查 Agent 报告全程未修改文件、未运行测试，审查结束时 HEAD 为 `7244de4`，因此不把这两个提交归到它名下。Dify 回放期间工作树未变动，同一检查通过。
 
 逐调用证据：`runtime/abc-replay-openai/`、`runtime/abc-replay-dify/` 下的 `report.json`、`report.html`、`evidence.json`、`inputs.json`、`database.sql`；含完整 System/User、Schema、原始响应、校验结果、客户端与 HTTP 耗时、tokens、结束原因、重试/重跑关联；未知指标为 null，超时用量不记零。报告只在本地 runtime，未进入 Git 或对话。
 
