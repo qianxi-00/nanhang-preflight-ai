@@ -21,7 +21,8 @@ PREFIX = '/api/v1/sop'
 def problem_response(request_id, problem):
     headers = {'WWW-Authenticate': 'Bearer'} if problem.status == 401 else None
     return JSONResponse({
-        'code': problem.code, 'message': MESSAGES[problem.code], 'meeting_id': problem.meeting_id,
+        'code': problem.code, 'message': MESSAGES.get(problem.code, MESSAGES['SERVICE_UNAVAILABLE']),
+        'meeting_id': problem.meeting_id,
         'request_id': request_id, 'next_expected_seq': problem.next_seq,
     }, status_code=problem.status, headers=headers)
 

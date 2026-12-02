@@ -5,7 +5,7 @@ from sqlalchemy import and_, func, insert, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from preflight_ai.modules.sop_review.v07_service import ACTIVE, MAIN_FINAL, MINUTES, MAIN_LIVE, active_tasks
-from preflight_ai.platform.sop_v07_store import LeaseLost, attempts, outbox, tasks
+from preflight_ai.platform.sop_v07_store import attempts, outbox, tasks
 
 
 log = logging.getLogger('sop.v08.queue')
@@ -131,18 +131,20 @@ class Queue:
         task_id = task['id']
         if error_code is None:
             plan = task['plan']
-            if plan['snapshot_id'] != meeting['snapshot_id']:
-                raise LeaseLost
+            consistent = plan['snapshot_id'] == meeting['snapshot_id']
             if task['kind'] == MINUTES:
-                if state['operations'][MINUTES]['task_id'] != task_id or state['main_baseline'] != plan['main_baseline']:
-                    raise LeaseLost
-                state['effective'] = task_id
+                consistent = (consistent and state['operations'][MINUTES]['task_id'] == task_id
+                              and state['main_baseline'] == plan['main_baseline'])
             else:
                 cursor = state[phase]
-                if cursor['latest'] != plan['previous'] or cursor['reviewed'] > task['target']:
-                    raise LeaseLost
-                if task['phase_final'] and cursor['sealed'] != task['target']:
-                    raise LeaseLost
+                consistent = (consistent and cursor['latest'] == plan['previous'] and cursor['reviewed'] <= task['target']
+                              and (not task['phase_final'] or cursor['sealed'] == task['target']))
+            if not consistent:
+                log.error('task_state_inconsistent task_id=%s kind=%s', task_id, task['kind'])
+                error_code, retryable, result = 'INTERNAL_ERROR', False, None
+            elif task['kind'] == MINUTES:
+                state['effective'] = task_id
+            else:
                 cursor['reviewed'] = task['target']
                 cursor['latest'] = task_id
                 if task['kind'] == MAIN_FINAL:
