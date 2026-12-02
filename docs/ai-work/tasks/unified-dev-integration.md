@@ -78,3 +78,30 @@ node --test tools/qa_workbench/*.test.mjs
 - 当前共享生产层独立 Spec 只读审查未发现确定 P0/P1/P2；尚不等于最终提交或新验收工具审查完成。
 
 以上全仓发生在随后新增的本地 TLS 工具测试前；最终候选仍需按实际文件集合复核。本机 OpenAI 原配置为回环 HTTP，评测守卫仍要求 HTTPS：新增仅转发到原回环地址的隔离 TLS 辅助工具，不放宽守卫、不改真实上游或调用参数。缺失工具红测为 ImportError，补齐后 **5 passed，1.76s**，验证禁止非回环/歧义地址、原请求与 429 响应透传且不重试。尚未因此调用真实模型。
+
+### 提交后复核与正式进程链路
+
+C 合并及验收工具提交为 `aec469b`。提交后默认全仓 **1268 passed / 27 skipped，171.84s**，日志 `full-committed.log`；无失败。此前 1259 的数字属于提交前文件集合，不作为最终结果。
+
+正式 Dockerfile + 隔离 Compose（本地假网关，五场景：全覆盖、跳过补录、含补录、重启恢复、持久失败）两种文本协议分别执行：
+
+| 后端 | 结果 | 镜像 |
+|---|---|---|
+| OpenAI | `result=passed`，五场景均 passed | `sha256:fb82b7325783…` |
+| Dify workflow | `result=passed`，五场景均 passed | 重新构建后执行 |
+
+QA 合成资料实模 HTTP 检查（一次性回环 PostgreSQL、随机 schema、串行 `--parallel 1`、逐调用证据）：
+
+| 后端 | 结果 | 业务调用 | 模型 HTTP | tokens | 峰值并发 |
+|---|---|---|---:|---:|---:|
+| OpenAI | passed | 8 | 9 | 5,412 | 1 |
+| Dify workflow | passed | 8 | 11 | 5,499 | 1 |
+
+覆盖 FAQ、文档推送/下载、逐字引文、unsupported、改名、替换、停用、删除、历史重放；Embedding/Reranker 未配置，故未启用对应分支，不能据此声明向量检索通过。
+
+第一次 QA 冒烟因驱动脚本未注入 `qa_database_url` 而落到默认 SQLite 文件，Dify 轮出现“版本已有其他内容”；这是验收脚本缺陷，不是产品缺陷。已改为一次性 PostgreSQL 后重跑两后端并通过；默认 SQLite 文件已删除，未提交。
+
+另外记录两项环境事实：
+
+- `uv run` 启动的子进程在本机偶尔无法访问 Docker Desktop 命名管道（`permission denied ... npipe:////./pipe/dockerDesktopLinuxEngine`），而同一命令在 shell 或 `.venv/Scripts/python.exe` 下正常。验收驱动改用 `.venv` 解释器执行，未修改产品代码。
+- OpenAI 后端生产适配器没有自定义 CA 设置，评测入口要求 HTTPS 且必须与批准地址完全一致；本地回环 HTTP 网关只能经上述隔离 TLS 转发测试。生产若使用私有 CA 的 HTTPS 端点，需要另加配置，本次不实现。
