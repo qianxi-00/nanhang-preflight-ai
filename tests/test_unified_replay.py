@@ -1,4 +1,5 @@
 import json
+import shutil
 import ssl
 import subprocess
 from contextlib import contextmanager
@@ -74,8 +75,12 @@ def gateway(tmp_path, *, tls=False, delayed=False):
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     certificate = tmp_path / 'certificate.pem'
     if tls:
+        openssl = shutil.which('openssl') or 'C:/Program Files/Git/usr/bin/openssl.exe'
+        if not Path(openssl).exists():
+            server.server_close()
+            pytest.skip('the TLS fixture needs an openssl executable on PATH')
         private_key = tmp_path / 'private-key.pem'
-        subprocess.run(['C:/Program Files/Git/usr/bin/openssl.exe', 'req', '-x509', '-newkey', 'rsa:2048',
+        subprocess.run([openssl, 'req', '-x509', '-newkey', 'rsa:2048',
                         '-nodes', '-keyout', str(private_key), '-out', str(certificate), '-days', '1',
                         '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1'],
                        check=True, capture_output=True)
