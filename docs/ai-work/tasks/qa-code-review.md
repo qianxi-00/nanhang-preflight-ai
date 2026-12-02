@@ -133,3 +133,28 @@
 真实 PDF 失败项是 `test_weknora_pdf_keeps_visible_text_on_its_physical_page` 的列表参数及 `test_registered_qa_worker_and_sop_minute_worker_use_same_http_app[pdf-http]`。对照 `40e5053` 旧适配器与当前适配器，同一合成 PDF 返回的切片及物理页相同，原文保真均失败。只读检查服务内 `visible_list_patch=False`，未加载已在仓库提供的 `_qa_visible_list_text`；由解析服务维护者核对挂载和补丁后再验收，当前没有改动运行服务。
 
 #6 保留期、#11 重新启用语义、#10 删除旧入口、#7 系统检索质量以及自动补向量仍未决。本次有界并发与真实模型端到端通过，不等同持续压力、系统质量或生产验收。18117 未部署、改配置、重启或补向量；由 dev 主会话集成后交测试环境 Agent 按 [18117 交接](qa-embedding-rerank.md#18117-交接由测试环境-agent-执行)执行。
+
+## 2026-12-02 分支提交收口复核
+
+起点为 `bc6eee8`。用户要求完成剩余修复、验证及提交，分支合并交后续 Agent。本次不重新实现已完成的补丁，先检查完整 `40e5053...HEAD` 差异及交接证据。
+
+- [x] 复跑 HTTP/gate、完整默认 Python、真实 PostgreSQL 和工作台 Node 测试。
+- [x] 复跑合成资料真实模型端到端，并单列真实 PDF 解析器的环境差异，不放宽保真断言。
+- [x] 完成功能契约与工程规范两条独立只读复核；确定缺陷先修复再验证。
+- [x] 同步交接、工作索引与最终证据，提交本分支并核对工作区、暂存区干净。
+
+收口复验沿用上节的命令，结果：HTTP/gate 子集 **7 passed**；默认全仓 **647 passed、14 skipped**（118.99 秒）；真实 PostgreSQL 全仓 **657 passed、4 skipped**（135.91 秒）；工作台 Node **18 passed**；本机真实模型合成资料端到端 **passed**（四路问答 3.36 秒、整链 11.30 秒，峰值并发 chat/embedding/rerank 为 4/4/4）。默认跳过 11 项 PG 与 3 项 PDF；PG 全仓跳过 3 项 PDF 和 1 项仅适用 SQLite 的 CLI 检查，该 CLI 在默认全仓已执行。模型汇总保存于本机忽略目录 `.runtime/qa-live-smoke-closeout-20261202.json`。两轮真实服务调用时延不同，不作为容量结论。
+
+真实 PDF 首先在现有、未挂补丁的本地代理复现 **2 failed、1 passed**，失败为列表文本多 `-`；对比确认其下游 DocReader 容器挂载的是无 QA 列表补丁的 `opendataloader_parser.py`。之后从锁定的 WeKnora `71c32af9273482e0dad013d0e3bea2f4d719516c` 临时快照按顺序执行 `git apply --check` 与 `git apply`，应用仓库 `tools/weknora-v0.9.1-qa-pdf.patch`，创建独立本地 DocReader 容器。使用现有 `wechatopenai/weknora-docreader:v0.9.1` 镜像、OpenDataLoader `2.4.7`、只读挂载补丁文件和动态回环端口；确认运行源码包含 `_qa_visible_list_text` 后复跑相同 PDF 和 HTTP 集成专项，结果 **3 passed，3.72 秒**，保留原始逐字保真断言。未改原有服务或仓库跟踪源码，本次临时容器已停止并自动移除。
+
+```powershell
+uv run --no-env-file --locked pytest -q -p no:cacheprovider --tb=short tests/test_qa_weknora_pdf.py 'tests/test_qa_integration.py::test_registered_qa_worker_and_sop_minute_worker_use_same_http_app[pdf-http]'
+```
+
+该专项先将进程级 `QA_TEST_DOCREADER_ADDRESS` 设为对应实例的地址，结束后恢复。临时补丁文件 SHA-256 为 `6e6a893b90470f760b4462726bde3fea6739958331c9aa8d460afd742e18f16c`。这证明仓库补丁可生成通过用例的解析器，不表示现有服务或 18117 已更新。
+
+两条独立审查复核完整 `40e5053...bc6eee8`（43 个文件、11 个提交）：Standards **0 项硬性违规、0 项建议提出的异味**；Spec **0 项新增确定缺陷**。Standards 另完成 34 个 Python 文件语法检查及凭证模式扫描。Spec 独立定向测试曾遇 Windows 临时目录问题（9 passed、31 setup errors、45 deselected），未当作通过证据；测试结论采用本流程实际完成的上述全仓和专项。HTTP/gate 回归与轻量测试替身已通过，18117 未操作。收口提交仅补充此次验收记录、交接和索引，不增加运行行为；此前代码、测试、正式文档均已在本分支提交，不推送或合并。
+
+更新后检查正式模块文档、工作索引、审查任务和交接共 7 份 Markdown，149 个相对文件、标题或行号链接均有效；`git -c core.autocrlf=true -c core.safecrlf=false diff --check` 通过。原有未跟踪客户端状态和测试目录保留，不入提交；`.runtime` 仅保留本机验证资料。
+
+以下项目并未在此收口复验中完成：18117 当前状态及部署/回填，需解析服务维护者处理的真实环境挂载差异，长期容量与系统检索质量评测，生产验收，以及 #6、#7、#8、#10、#11 待决定或评测的行为。真实模型 smoke 需使用获准的模型配置与显式本机 PG 环境；本次使用获准网关、既有本机 PostgreSQL 测试容器与仅合成资料，连接串和密钥只存在于进程内。
