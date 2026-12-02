@@ -66,6 +66,7 @@ services:
         format: raw
     volumes:
       - './evals/sop_review:/app/acceptance:ro'
+      - './docs/modules/sop_review/openapi.json:/docs/modules/sop_review/openapi.json:ro'
       - '${SOP_V08_TLS_DIR}:/run/tls:ro'
       - '${SOP_V08_RUNTIME_DIR}/inbox:/inbox'
     command: [uvicorn, 'v08_receiver:create_app', --factory, --app-dir, /app/acceptance, --host, 0.0.0.0, --port, '8443', --no-access-log, --ssl-keyfile, /run/tls/server.key, --ssl-certfile, /run/tls/server.crt]
