@@ -52,7 +52,7 @@ async function page(t, { enabled, list = () => [], write } = {}) {
 }
 
 const act = (el, event = 'click') => el.dispatchEvent(new Event(event, { cancelable: true }));
-const fixture = { document_id: 'local-1', file_name: '<示例&>.txt', category: '训练', enabled: true,
+const fixture = { document_id: 'local-1', file_name: '<示例&>.txt', category: '训练', enabled: true, managed: true,
   uploaded_at: '2026-11-24T06:31:40Z', version: 'v3', operation_version: 'v5', active_version: 'v1',
   status: 'failed', error: { code: 'FORMAT', message: '合成测试错误' }, chunk_count: 0 };
 
@@ -172,4 +172,11 @@ test('关闭管理时保留只读提示，只读取能力开关', async t => {
   assert.match(root.textContent, /只读/);
   assert.deepEqual(requests, ['/workbench/state']);
   assert.equal(button('新增文档'), undefined);
+});
+
+test('其他来源文档只可浏览，不显示修改操作', async t => {
+  const { root, button } = await page(t, { enabled: true, list: () => [{ ...fixture, managed: false }] });
+  assert.ok(button('查看切片'));
+  assert.match(root.textContent, /只读/);
+  for (const label of ['编辑', '替换', '停用', '启用', '删除']) assert.equal(button(label), undefined);
 });

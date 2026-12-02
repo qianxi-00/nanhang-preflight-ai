@@ -232,9 +232,13 @@ function mountTable(header, note) {
     links.append(button('查看切片', () => document.dispatchEvent(new CustomEvent('qa:show-document', {
       detail: { documentId: doc.document_id, version: doc.version },
     }))));
-    for (const [text, action] of [['编辑', 'metadata'], ['替换', 'replace'],
-      doc.enabled ? ['停用', 'disable'] : ['启用', 'enable'], ['删除', 'delete']]) {
-      links.append(button(text, () => open(action, doc), action === 'delete' ? 'dm-delete' : undefined));
+    if (doc.managed) {
+      for (const [text, action] of [['编辑', 'metadata'], ['替换', 'replace'],
+        doc.enabled ? ['停用', 'disable'] : ['启用', 'enable'], ['删除', 'delete']]) {
+        links.append(button(text, () => open(action, doc), action === 'delete' ? 'dm-delete' : undefined));
+      }
+    } else {
+      links.append(el('small', '只读'));
     }
     actions.append(links);
     const tr = el('tr');

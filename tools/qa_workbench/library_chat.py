@@ -18,6 +18,8 @@ from .extract import answer
 
 
 class LibraryIndex(IndexStore):
+    include_workbench = True
+
     def __init__(self, engine):
         # Use the validated mode=ro / read-only PostgreSQL engine for Knowledge.search.
         # Each read_engine() connection is independent (NullPool).

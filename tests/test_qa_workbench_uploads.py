@@ -93,34 +93,29 @@ def test_existing_adapter_is_never_claimed_even_while_other_uploads_run(db):
         assert receive_item('document', item, knowledge, 'https://old-adapter.invalid')['result'] == 'ok'
         if doc == 'old':
             assert knowledge.once()
+            assert knowledge.sync_item({'document_id': doc, 'version': 'v2', 'operation': 'enable'})['result'] == 'ok'
     with client_for(db) as client:
         old = BASE + '/old/'
-        edited = client.post(old + 'metadata', params={'file_name': 'renamed.txt', 'category': 'changed'})
-        assert edited.status_code == 200
-        assert client.post(old + 'enable').status_code == client.post(old + 'disable').status_code == 200
+        for action in ('metadata', 'enable', 'disable', 'delete'):
+            params = {'file_name': 'renamed.txt', 'category': 'changed'} if action == 'metadata' else {}
+            assert client.post(old + action, params=params).status_code == 403
+        replaced = client.post(old + 'replace', params=META, headers=RAW, content=b'new bytes')
+        assert replaced.status_code == 403
         indexed = client.post(BASE, params=META, headers=RAW, content=b'isolated text')
         settled(client, indexed.json()['document_id'])
         rows = {d['document_id']: d for d in client.get(BASE).json()['documents']}
-        assert not rows['old']['managed'] and not rows['old']['enabled']
-        assert rows['old']['file_name'] == 'renamed.txt' and rows['old']['category'] == 'changed'
-        assert rows['old']['version'] == 'v1' and rows['old']['operation_version'] == 'v4'
+        assert not rows['old']['managed'] and rows['old']['enabled']
+        assert rows['old']['file_name'] == 'old.txt' and rows['old']['category'] == 'existing'
+        assert rows['old']['version'] == 'v1' and rows['old']['operation_version'] == 'v2'
         assert rows['unclaimed']['status'] == 'pending'
         assert url not in client.get(BASE).text
         with store.engine.connect() as conn:
             assert conn.scalar(select(versions.c.body).filter_by(document_id='old'))['file_url'] == url
             assert conn.execute(select(outbox.c.attempts).filter_by(document_id='old')).scalars().all() == [0, 0]
-        replaced = client.post(old + 'replace', params={'file_name': 'renamed.txt', 'category': 'changed'},
-                               headers=RAW, content=b'new bytes')
-        assert replaced.status_code == 202
-        row = settled(client, 'old')
-        assert row['managed'] and row['version'] == 'v5' and not row['enabled']
-        assert client.post(old + 'enable').json()['operation_version'] == 'v6'
-        assert store.snapshot() and ['old', 5, 'renamed.txt'] in store.snapshot()
-        assert client.post(old + 'delete').json()['operation_version'] == 'v7'
-        assert 'old' not in {d['document_id'] for d in client.get(BASE).json()['documents']}
+        assert ['old', 1, 'old.txt'] in store.snapshot()
         with store.engine.connect() as conn:
             assert conn.scalars(select(chunks.c.quote).filter_by(document_id='old').order_by(chunks.c.version)).all() == [
-                'old text', 'new bytes']
+                'old text']
 
 
 def test_failed_replacement_keeps_active_content_and_can_be_corrected(db):
@@ -266,3 +261,25 @@ def test_server_opt_in_uses_guard_and_same_library(db):
         assert client.get(BASE, headers=BROWSER).status_code == 404
     with pytest.raises(ValueError):
         create_app('https://upstream.invalid', 'test', library_url=url, upload_dir=directory)
+
+
+def test_formal_worker_cannot_claim_workbench_jobs_or_callbacks(db):
+    from tools.qa_workbench.uploads import ManagedStore, Originals
+    from preflight_ai.platform.qa_index_store import documents, outbox
+
+    url, root, formal = db
+    originals = Originals(root)
+    with formal.engine.begin() as conn:
+        conn.execute(documents.insert().values(document_id='upload-isolated', latest_version=1,
+                                               disabled_through=0, enabled=False))
+        conn.execute(versions.insert().values(document_id='upload-isolated', version=1, status='pending', queued_at=0,
+                                              body={'file_name': 'synthetic.txt', 'file_url': originals.prefix + 'key'}))
+        conn.execute(outbox.insert().values(document_id='upload-isolated', version=1, status='completed', ready_at=0,
+                                            attempts=0, payload={'document_id': 'upload-isolated', 'version': 'v1',
+                                                                 'status': 'completed'}))
+
+    assert formal.claim(10) is None
+    assert formal.claim_notice(10) is None
+    managed = ManagedStore(formal.engine, originals.prefix)
+    assert managed.claim(10)['document_id'] == 'upload-isolated'
+    assert managed.claim_notice(10)['document_id'] == 'upload-isolated'

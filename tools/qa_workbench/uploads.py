@@ -31,13 +31,13 @@ from preflight_ai.platform import qa_sync_ledger as ledger
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.qa_docreader import DocReader, ReadRequest, ReadResponse
 import grpc
-from preflight_ai.platform.qa_index_store import IndexStore, documents, outbox, versions
+from preflight_ai.platform.qa_index_store import WORKBENCH_FILE_ORIGIN, IndexStore, documents, outbox, versions
 from preflight_ai.platform.qa_migration import check_runtime_schema
 from . import library
 
 
 MAX_FILE_BYTES = 20_000_000
-ORIGIN = 'https://qa-workbench-originals.invalid'
+ORIGIN = WORKBENCH_FILE_ORIGIN
 OBJECT_KEY = re.compile(r'[0-9a-f]{32}-[0-9a-f]{64}')
 WINDOWS_DEVICE = re.compile(r'(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])', re.IGNORECASE)
 BASE = '/workbench/manage/documents'
@@ -57,7 +57,8 @@ def _write_engine(value):
     if not schema or schema.split('=', 1)[1].lower() in ('public', 'information_schema') or schema.lower().startswith('-csearch_path=pg_'):
         raise ValueError('可写 PostgreSQL 须明确指定专用的 QA schema。')
     address = '127.0.0.1' if url.host == 'localhost' else url.host
-    return create_engine(url.set(drivername='postgresql+psycopg'), poolclass=NullPool, hide_parameters=True,
+    return create_engine(url.set(drivername='postgresql+psycopg', port=url.port or 5432),
+                         poolclass=NullPool, hide_parameters=True,
                          connect_args={'hostaddr': address, 'options': schema, 'connect_timeout': 3})
 
 
@@ -111,6 +112,8 @@ class Originals:
 
 class ManagedStore(IndexStore):
     """Use the production lease/finish machinery, scoped to this adapter's immutable URLs."""
+    include_workbench = True
+
     def __init__(self, engine, prefix):
         self.engine = engine
         self.postgres = engine.dialect.name == 'postgresql'
@@ -189,6 +192,11 @@ class UploadManager:
                     ledger.heads.c.kind == 'document', ledger.heads.c.resource_id == doc).with_for_update()).first()
                 if head is None or head.operation == 'delete':
                     raise HTTPException(404, '文档不存在或尚未完成 0.8 迁移。')
+                body = conn.scalar(library.current_versions(versions.c.body).where(documents.c.document_id == doc))
+                url = body['file_url'] if body else ''
+                if (not url.startswith(self.originals.prefix)
+                        or not OBJECT_KEY.fullmatch(url[len(self.originals.prefix):])):
+                    raise HTTPException(403, '此文档只读，请在来源系统管理。')
                 number = head.version + 1
             if number > 999_999_999:
                 raise HTTPException(409, '文档操作版本已用尽。')
