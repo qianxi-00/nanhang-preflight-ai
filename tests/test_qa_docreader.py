@@ -18,6 +18,39 @@ def test_text_source_lines_and_markdown_headings():
         parser('manual.txt', b'bad\0bytes')
 
 
+def test_markdown_code_fences_do_not_create_sections():
+    parser = DocReader('')
+    markdown = '# Start\n```md\n## Code sample\n```\n~~~\n# More sample\n~~~\n# Real section\nText'
+
+    chunks = parser('manual.md', markdown.encode())
+
+    assert [(chunk['locator'].get('section'), chunk['locator']['start_line']) for chunk in chunks] == [
+        ('Start', 1), ('Real section', 8),
+    ]
+    assert chunks[0]['quote'] == markdown.split('\n# Real section')[0]
+
+
+def test_long_chunks_overlap_at_sentence_boundaries_and_preserve_lines():
+    parser = DocReader('')
+    first = '甲' * 850 + '。' + '乙' * 850
+    second = '丙' * 850 + '。' + '丁' * 850
+    text = first + '\n' + second
+
+    chunks = parser('manual.txt', text.encode())
+
+    assert len(chunks) == 4
+    assert all(len(chunk['quote']) <= 1200 for chunk in chunks)
+    assert [chunk['quote'] for chunk in chunks] == [
+        '甲' * 850 + '。',
+        '甲' * 119 + '。' + '乙' * 850,
+        '乙' * 119 + '\n' + '丙' * 850 + '。',
+        '丙' * 119 + '。' + '丁' * 850,
+    ]
+    assert [(chunk['locator']['start_line'], chunk['locator']['end_line']) for chunk in chunks] == [
+        (1, 1), (1, 1), (1, 2), (2, 2),
+    ]
+
+
 def test_docreader_grpc_keeps_real_page_offsets_and_rejects_missing_locator():
     def read(request, context):
         assert request.file_content.startswith(b'%PDF-') and request.file_type == 'pdf'

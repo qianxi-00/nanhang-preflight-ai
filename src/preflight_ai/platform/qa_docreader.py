@@ -51,7 +51,10 @@ def _wire_types():
 
 ReadRequest, ReadResponse = _wire_types()
 _HEADING = re.compile(r'^ {0,3}#{1,6}\s+(\S.*)')
+_FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})([^\r\n]*)')
+_BOUNDARY = re.compile(r'\n|[。！？!?]|\.(?=\s|$)')
 _MAX_CHARS = 1200
+_OVERLAP = 120
 
 
 def _pieces(text):
@@ -59,12 +62,14 @@ def _pieces(text):
     while start < len(text):
         end = min(len(text), start + _MAX_CHARS)
         if end < len(text):
-            newline = text.rfind('\n', start + _MAX_CHARS // 2, end)
-            if newline >= 0:
-                end = newline + 1
+            boundaries = list(_BOUNDARY.finditer(text, start + _MAX_CHARS // 2, end))
+            if boundaries:
+                end = boundaries[-1].end()
         if text[start:end].strip():
             yield start, end
-        start = end
+        if end == len(text):
+            break
+        start = end - _OVERLAP
 
 
 def _text_chunks(data, fmt):
@@ -74,7 +79,16 @@ def _text_chunks(data, fmt):
     lines = text.splitlines(keepends=True)
     sections = [(0, None)]
     if fmt == 'md':
+        fence = None
         for line, value in enumerate(lines):
+            marker = _FENCE.match(value)
+            if fence is not None:
+                if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                    fence = None
+                continue
+            if marker and (marker[1][0] == '~' or '`' not in marker[2]):
+                fence = marker[1]
+                continue
             if match := _HEADING.match(value):
                 if line == 0:
                     sections[0] = (line, match[1].strip())
