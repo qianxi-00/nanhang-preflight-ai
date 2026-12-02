@@ -223,6 +223,34 @@ def test_retired_ids_need_business_confirmation_and_can_never_revive(legacy_db, 
         assert c.scalar(text('SELECT count(*) FROM qa_index_chunks')) == 1
 
 
+@pytest.mark.parametrize('tampering', ['body', 'status', 'extra', 'missing', 'latest', 'lease'])
+def test_reconcile_checks_every_retired_version_and_watermark(legacy_db, populated, tampering):
+    from preflight_ai.platform import qa_migration as migration
+    from preflight_ai.platform.qa_index_store import documents, versions
+
+    populated.update(faqs=[], documents=[], retired={'faq': ['a'], 'document': ['d']})
+    token = migration.plan(legacy_db, populated)['confirmation']
+    migration.apply(legacy_db, populated, confirm=token, writers_stopped=True, confirm_empty=True)
+    with legacy_db.begin() as conn:
+        version = versions.c.version == 7
+        if tampering == 'body':
+            conn.execute(versions.update().where(version).values(body=BODY | {'file_name': 'changed.pdf'}))
+        elif tampering == 'status':
+            conn.execute(versions.update().where(version).values(status='processing'))
+        elif tampering == 'extra':
+            conn.execute(versions.insert().values(document_id='d', version=9, body=BODY,
+                                                  status='processing', queued_at=99))
+        elif tampering == 'missing':
+            conn.execute(versions.delete().where(version))
+        elif tampering == 'latest':
+            conn.execute(documents.update().values(latest_version=9))
+        else:
+            conn.execute(versions.update().where(version).values(lease='rogue-writer', lease_until=9999999999))
+
+    with pytest.raises(ValueError, match='reconciliation difference'):
+        migration.reconcile(legacy_db, populated)
+
+
 def test_format_and_strict_init_gate(legacy_db, populated):
     from preflight_ai.platform import qa_migration as m
     populated['documents'][0]['file_name'] = 'renamed.doc'
@@ -236,6 +264,7 @@ def test_cli_plan_apply_reconcile_and_target_guard(tmp_path, monkeypatch, capsys
     from tools import qa_migrate
     path = tmp_path / 'target.sqlite'
     monkeypatch.setenv('QA_MIGRATION_DATABASE_URL', 'sqlite:///wrong.db')
+    monkeypatch.setenv('QA_FILE_ORIGIN', 'https://files.test')
     with pytest.raises(ValueError):
         qa_migrate.target_engine(sqlite_copy=path)
     assert not path.exists()
@@ -255,3 +284,38 @@ def test_cli_plan_apply_reconcile_and_target_guard(tmp_path, monkeypatch, capsys
     qa_migrate.main(['apply', *args, '--confirm', token, '--writers-stopped', '--confirm-empty'])
     qa_migrate.main(['reconcile', *args])
     assert token in capsys.readouterr().out
+
+
+def test_cli_rejects_a_manifest_for_another_deployed_file_origin(legacy_db, populated, tmp_path, monkeypatch):
+    if legacy_db.dialect.name != 'sqlite':
+        pytest.skip('CLI SQLite target check')
+    from tools import qa_migrate
+
+    manifest = tmp_path / 'cutoff.json'
+    manifest.write_text(json.dumps(populated), encoding='utf-8')
+    monkeypatch.setenv('QA_FILE_ORIGIN', 'http://other-files.test')
+    with pytest.raises(SystemExit) as failure:
+        qa_migrate.main(['plan', '--sqlite-copy', legacy_db.url.database, '--manifest', str(manifest)])
+    assert failure.value.code == 2
+    assert not inspect(legacy_db).has_table('qa_migration_003')
+
+
+@pytest.mark.parametrize('port', [None, 5544])
+def test_migration_postgres_connection_does_not_inherit_hostaddr_or_port(monkeypatch, port):
+    from tools import qa_migrate
+
+    monkeypatch.setenv('PGHOSTADDR', '192.0.2.1')
+    monkeypatch.setenv('PGPORT', '9999')
+    suffix = f':{port}' if port else ''
+    monkeypatch.setenv('QA_MIGRATION_DATABASE_URL', f'postgresql://operator@127.0.0.1{suffix}/synthetic')
+    captured = {}
+
+    def engine(url, **kwargs):
+        captured.update(url=url, **kwargs)
+        return captured
+
+    monkeypatch.setattr(qa_migrate, 'create_engine', engine)
+    qa_migrate.target_engine(postgres_schema='qa_synthetic')
+
+    assert captured['url'].port == (port or 5432)
+    assert captured['connect_args']['hostaddr'] == '127.0.0.1'
