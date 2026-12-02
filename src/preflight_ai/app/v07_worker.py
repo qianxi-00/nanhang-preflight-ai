@@ -118,7 +118,8 @@ class Worker:
             return coverage
         minutes = generate(runtime=runtime, rules=rules, segments=sources, meeting_info=plan['meeting_info'],
                            main_baseline=main, final_coverage=coverage,
-                           align_final_evidence=plan.get('protocol') == '0.8.0')
+                           align_final_evidence=plan.get('protocol') == '0.8.0',
+                           retry_generation=len(plan.get('reruns', [])))
         runtime.memo('coverage_reconciliation', lambda: {
             'main_task_id': plan['main_baseline'], 'main_changes': reconciliation(main, coverage),
             'supplement_task_id': plan['supplement_baseline'], 'supplement_changes': reconciliation(supplement, coverage),

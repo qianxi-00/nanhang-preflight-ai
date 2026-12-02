@@ -90,13 +90,16 @@ class TaskRuntime:
     def fits(self, prompt, payload, schema):
         return fit_input(prompt, payload, schema) <= self.limits['context']
 
-    def memo(self, key, compute):
+    def memo(self, key, compute, *, cache_if=None):
         key = sha256(key.encode()).hexdigest()
         value = self.store.artifact(self.claim, key)
         if value is not None:
             return value
         self.remaining()
-        return self.store.save_artifact(self.claim, key, compute())
+        value = compute()
+        if cache_if is not None and not cache_if(value):
+            return value
+        return self.store.save_artifact(self.claim, key, value)
 
     def call(self, key, prompt, payload, schema):
         input_cost = fit_input(prompt, payload, schema)

@@ -1,5 +1,7 @@
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+from hashlib import sha256
+import json
 import re
 from typing import TypedDict
 
@@ -503,7 +505,8 @@ def _resolves(problem: dict, blocks: list[dict]) -> bool:
 
 
 def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: dict,
-             main_baseline: dict, final_coverage: dict, align_final_evidence: bool = False) -> dict:
+             main_baseline: dict, final_coverage: dict, align_final_evidence: bool = False,
+             retry_generation: int = 0) -> dict:
     """Generate a V0.7 MinutesDocument from locked data and an independent final review."""
     try:
         MeetingInfo.model_validate(meeting_info)
@@ -516,7 +519,9 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     required = review_anchors(rules, sources, through, main_baseline=main_baseline,
                               final_coverage=final_coverage, supplement_used=supplement_used)
 
-    prefix = 'minutes/v08/aligned-3' if align_final_evidence else _PREFIX
+    base_prefix = 'minutes/v08/aligned-3' if align_final_evidence else _PREFIX
+    prefix = f'{base_prefix}/rerun/{retry_generation}' if retry_generation else base_prefix
+    document_key = f'{base_prefix}/verified/document'
     contexts = final_contexts(main_baseline, final_coverage) if align_final_evidence else {}
 
     def review_for(rule):
@@ -547,11 +552,16 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                         window_key = f'{prefix}/scan/{group}/{index}'
                         repair_key = (f'{prefix}/scan-repair/{group}/{index}'
                                       if align_final_evidence and not scan_repair_used else None)
-                        result = runtime.memo(window_key, lambda: _scan_window(
-                            runtime, window_key, batch, include_other, window, sources,
-                            spans=align_final_evidence, repair_key=repair_key))
+                        verified_key = f'{base_prefix}/verified/scan/{group}/{index}'
+                        result = runtime.memo(window_key, lambda: runtime.memo(
+                            verified_key, lambda: {**_scan_window(
+                                runtime, window_key, batch, include_other, window, sources,
+                                spans=align_final_evidence, repair_key=repair_key),
+                                'repair_generation': retry_generation},
+                            cache_if=lambda result: not result['issues']))
                         # Rebuild the spent round from memoized windows when the scan node resumes.
-                        scan_repair_used |= result.get('scan_repair_used', False)
+                        scan_repair_used |= (result.get('repair_generation', 0) == retry_generation
+                                             and result.get('scan_repair_used', False))
                         all_candidates.extend(result['candidates'])
                         for problem in result['issues']:
                             position = (problem['rule_id'], address(problem), problem['kind'])
@@ -572,6 +582,21 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         return [(rule, candidates.get(rule['id'], []), required.get(rule['id'], [])) for rule in rules] + [
             (None, candidates.get(None, []), [])]
 
+    def verified_topic_key(state, index, item):
+        rule, candidates, refs = item
+        ident = rule['id'] if rule is not None else None
+        problems = [problem for problem in load(state['scan_ref'])['issues'] if problem['rule_id'] == ident]
+        dependencies = json.dumps([rule, candidates, refs, review_for(rule), problems], sort_keys=True, ensure_ascii=False)
+        return f'{base_prefix}/verified/topic/{index}/{sha256(dependencies.encode()).hexdigest()}'
+
+    def verify_topics(state, topics, items):
+        issues = _validate_topics(topics, items)
+        affected = {problem['topic'] for problem in issues}
+        for index, (topic, item) in enumerate(zip(topics, items)):
+            if index not in affected:
+                runtime.memo(verified_topic_key(state, index, item), lambda: topic)
+        return issues
+
     def draft(state: _State):
         key = f'{prefix}/drafted'
 
@@ -583,12 +608,19 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
             for index, (rule, candidates, refs) in enumerate(topics_for(state)):
                 ident = rule['id'] if rule is not None else None
                 work = f'{prefix}/draft/{index}'
-                topic = runtime.memo(work, lambda: _draft_topic(
-                    runtime, work, rule, candidates, refs, sources, by_position, final_review=review_for(rule)))
                 required_positions = {address(ref) for ref in refs}
-                topic['issues'] += [problem for problem in scan_issues[ident]
-                                    if (problem['phase'] == 'main' or address(problem) in required_positions)
-                                    and not _resolves(problem, topic['blocks'])]
+
+                def compute_topic():
+                    topic = _draft_topic(runtime, work, rule, candidates, refs, sources, by_position,
+                                         final_review=review_for(rule))
+                    return {**topic, 'issues': topic['issues'] + [problem for problem in scan_issues[ident]
+                            if (problem['phase'] == 'main' or address(problem) in required_positions)
+                            and not _resolves(problem, topic['blocks'])]}
+
+                verified_key = verified_topic_key(state, index, (rule, candidates, refs))
+                topic = runtime.memo(work, lambda: runtime.memo(
+                    verified_key, compute_topic,
+                    cache_if=lambda result: not _validate_topics([result], [(rule, candidates, refs)])))
                 topics.append(topic)
             return {'topics': topics, 'tried': []}
 
@@ -598,7 +630,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     def check(state: _State):
         key = f"{prefix}/checked/{state['repair_round']}"
         bundle = load(state['draft_ref'])
-        issues = runtime.memo(key, lambda: _validate_topics(bundle['topics'], topics_for(state)))
+        issues = runtime.memo(key, lambda: verify_topics(state, bundle['topics'], topics_for(state)))
         return {'check_ref': key, 'remaining': len(issues)}
 
     def repair(state: _State):
@@ -658,7 +690,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                                         align_final_evidence=align_final_evidence)
                       if index in affected else topic
                       for index, (topic, (rule, candidates, refs)) in enumerate(zip(bundle['topics'], items))]
-            return {**bundle, 'topics': topics, 'remaining_issues': _validate_topics(topics, items)}
+            return {**bundle, 'topics': topics, 'remaining_issues': verify_topics(state, topics, items)}
 
         issues = runtime.memo(key, compute)['remaining_issues']
         if issues:
@@ -680,7 +712,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                 'supplement_sections': _assemble(items, topics, 'supplement'),
             }
 
-        runtime.memo(key, compute)
+        runtime.memo(key, lambda: runtime.memo(document_key, compute))
         return {'result_ref': key}
 
     graph = StateGraph(_State)
@@ -697,5 +729,8 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     graph.add_edge('repair', 'check')
     graph.add_edge('extract', 'assemble')
     graph.add_edge('assemble', END)
-    completed = runtime.run_graph(prefix, graph, {'repair_round': 0})
-    return load(completed['result_ref'])
+    def build_document():
+        completed = runtime.run_graph(prefix, graph, {'repair_round': 0})
+        return load(completed['result_ref'])
+
+    return runtime.memo(document_key, build_document)
