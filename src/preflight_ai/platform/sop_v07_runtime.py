@@ -9,7 +9,7 @@ import psycopg
 from langgraph.checkpoint.postgres import PostgresSaver
 from langsmith import tracing_context
 
-from preflight_ai.platform.sop_v07_model import ExecutionError, TransportError, fit_input
+from preflight_ai.platform.sop_v07_model import ExecutionError, TransportError, fit_input, model_task
 
 
 log = logging.getLogger('sop.v07.runtime')
@@ -110,8 +110,12 @@ class TaskRuntime:
                     code = self.store.reserve_call(self.claim, cost, self.limits['calls'], self.limits['tokens'])
                     if code:
                         raise ExecutionError(code, retryable=(code == 'TASK_DEADLINE'))
-                    with tracing_context(enabled=False):
-                        return self.model(key, prompt, payload, schema, timeout=timeout, output_tokens=self.limits['output'])
+                    token = model_task.set(self.claim.get('id'))
+                    try:
+                        with tracing_context(enabled=False):
+                            return self.model(key, prompt, payload, schema, timeout=timeout, output_tokens=self.limits['output'])
+                    finally:
+                        model_task.reset(token)
             except TransportError as exc:
                 if attempt == self.limits['retries']:
                     raise

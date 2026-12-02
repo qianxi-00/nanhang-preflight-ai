@@ -1,5 +1,8 @@
 import json
+import logging
+from contextvars import ContextVar
 from threading import Lock
+from time import monotonic
 from typing import Literal
 
 import httpx
@@ -7,6 +10,10 @@ from langchain_openai import ChatOpenAI
 from langsmith import tracing_context
 from openai import APIConnectionError, APIStatusError, APITimeoutError, LengthFinishReasonError
 from pydantic import BaseModel
+
+
+log = logging.getLogger('sop.v07.model')
+model_task = ContextVar('sop_model_task', default=None)
 
 
 class ExecutionError(Exception):
@@ -74,6 +81,22 @@ class StructuredModel:
         return [('system', prompt), ('human', encoded(payload))]
 
     def _invoke(self, method, prompt, payload, schema, timeout, output_tokens):
+        started = monotonic()
+        metrics = {'status': None, 'input_tokens': None, 'output_tokens': None, 'outcome': 'ok'}
+        try:
+            return self._request(method, prompt, payload, schema, timeout, output_tokens, metrics)
+        except ExecutionError as exc:
+            metrics['outcome'] = exc.code
+            raise
+        except Exception:
+            metrics['outcome'] = 'INTERNAL_ERROR'
+            raise
+        finally:
+            log.info('model_call task_id=%s status=%s input_tokens=%s output_tokens=%s duration_ms=%.1f outcome=%s',
+                     model_task.get(), metrics['status'], metrics['input_tokens'], metrics['output_tokens'],
+                     (monotonic() - started) * 1000, metrics['outcome'])
+
+    def _request(self, method, prompt, payload, schema, timeout, output_tokens, metrics):
         if not self.settings.model_base_url or not self.settings.model_name:
             raise ExecutionError('MODEL_NOT_CONFIGURED')
         try:
@@ -88,22 +111,39 @@ class StructuredModel:
                 result = model.with_structured_output(schema, method=method, include_raw=True, **options).invoke(
                     self.messages(prompt, payload, schema, method),
                 )
+            metrics['status'] = 200
+            usage = result['raw'].usage_metadata or {}
+            metrics.update(input_tokens=usage.get('input_tokens'), output_tokens=usage.get('output_tokens'))
             if result['raw'].response_metadata.get('finish_reason') == 'length':
                 raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True)
             if result['parsing_error'] or not isinstance(result['parsed'], schema):
                 raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
             return result['parsed']
-        except LengthFinishReasonError:
+        except LengthFinishReasonError as exc:
+            metrics['status'] = 200
+            usage = exc.completion.usage
+            if usage is not None:
+                metrics.update(input_tokens=usage.prompt_tokens, output_tokens=usage.completion_tokens)
             raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True) from None
         except (APITimeoutError, httpx.TimeoutException):
             raise TransportError('MODEL_TIMEOUT') from None
         except (APIConnectionError, httpx.TransportError):
             raise TransportError('MODEL_UNAVAILABLE') from None
         except APIStatusError as exc:
+            metrics['status'] = exc.status_code
             if exc.status_code in (408, 429) or exc.status_code >= 500:
                 raise TransportError('MODEL_UNAVAILABLE', status=exc.status_code,
                                      retry_after=_retry_after(exc.response)) from None
             if exc.status_code in (400, 415, 422):
+                if exc.status_code == 400:
+                    body = exc.body if isinstance(exc.body, dict) else {}
+                    body = body.get('error', body)
+                    fields = {name: body.get(name) if isinstance(body, dict) else None
+                              for name in ('type', 'code', 'param')}
+                    fields = {name: str(value)[:128] if isinstance(value, (str, int)) else None
+                              for name, value in fields.items()}
+                    log.warning('model_request_diagnostic task_id=%s type=%r code=%r param=%r',
+                                model_task.get(), fields['type'], fields['code'], fields['param'])
                 raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED') from None
             raise ExecutionError('MODEL_REQUEST_REJECTED') from None
         except (TypeError, ValueError):
