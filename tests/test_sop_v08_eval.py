@@ -114,13 +114,29 @@ def test_manifest_model_requires_an_approved_https_base(base, approved):
         approved_model_client(Settings(_env_file=None, model_base_url=base, v07_model_unix_socket=''), approved)
 
 
-def test_manifest_model_cannot_send_to_another_origin():
+@pytest.mark.parametrize('asynchronous', [False, True])
+def test_manifest_model_cannot_send_to_another_origin(asynchronous):
+    import asyncio
     import httpx
 
     settings = Settings(_env_file=None, model_base_url='https://model.invalid/v1', v07_model_unix_socket='')
-    with approved_model_client(settings, settings.model_base_url) as client:
+    client = approved_model_client(settings, settings.model_base_url, asynchronous=asynchronous)
+
+    def check_options():
         assert client.follow_redirects is False
         assert client.trust_env is False
+
+    async def request():
+        async with client:
+            check_options()
+            with pytest.raises(httpx.RequestError, match='outside the approved'):
+                await client.post('https://another.invalid/v1/chat/completions')
+
+    if asynchronous:
+        asyncio.run(request())
+        return
+    with client:
+        check_options()
         with pytest.raises(httpx.RequestError, match='outside the approved'):
             client.post('https://another.invalid/v1/chat/completions')
 

@@ -1,5 +1,6 @@
 """Run paired local V0.8 algorithm evaluations with the real API and worker."""
 import argparse
+from functools import partial
 from contextlib import nullcontext
 from hashlib import sha256
 import json
@@ -30,7 +31,7 @@ def digest(value):
     return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def approved_model_client(settings, approved, ca_file=None):
+def approved_model_client(settings, approved, ca_file=None, *, asynchronous=False):
     base_value = settings.model_base_url.rstrip('/')
     base = urlsplit(base_value)
     if (base_value != (approved or '').rstrip('/') or base.scheme != 'https' or not base.hostname
@@ -43,6 +44,11 @@ def approved_model_client(settings, approved, ca_file=None):
         if request.url != endpoint or request.method != 'POST':
             raise httpx.RequestError('Model request is outside the approved endpoint', request=request)
 
+    if asynchronous:
+        async def async_check_destination(request):
+            check_destination(request)
+        return httpx.AsyncClient(verify=ssl.create_default_context(cafile=ca_file), trust_env=False,
+                                 follow_redirects=False, event_hooks={'request': [async_check_destination]})
     return httpx.Client(verify=ssl.create_default_context(cafile=ca_file), trust_env=False, follow_redirects=False,
                         event_hooks={'request': [check_destination]})
 
@@ -226,7 +232,8 @@ def main():
         with transport as client:
             if args.manifest:
                 manifest = read_json(args.manifest)
-                model = StructuredModel(settings, http_client=client)
+                model = StructuredModel(settings, http_client_factory=partial(
+                    approved_model_client, settings, args.approved_model_base, args.model_ca, asynchronous=True))
             else:
                 manifest = fixtures()
                 settings = Settings(_env_file=None, model_name='synthetic-oracle-v1', main_review_min_segments=2,

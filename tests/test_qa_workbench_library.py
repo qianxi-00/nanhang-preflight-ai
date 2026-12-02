@@ -86,6 +86,22 @@ def test_accepts_loopback_postgres_and_single_schema_without_startup_connection(
             assert client.get('/workbench/state', headers=BROWSER).json()['library'] is True
 
 
+@pytest.mark.parametrize('writable', [False, True])
+@pytest.mark.parametrize('port', [None, 5544])
+def test_workbench_postgres_port_cannot_be_redirected_by_environment(monkeypatch, writable, port):
+    from tools.qa_workbench.library import read_engine
+    from tools.qa_workbench.uploads import _write_engine
+
+    monkeypatch.setenv('PGPORT', '9999')
+    suffix = f':{port}' if port else ''
+    engine = (_write_engine if writable else read_engine)(
+        f'postgresql://localhost{suffix}/fixture?options=-csearch_path%3Dqa_workbench_test')
+    try:
+        assert engine.url.port == (port or 5432)
+    finally:
+        engine.dispose()
+
+
 def test_db_read_error_is_sanitized_and_does_not_initialize_or_create_database(tmp_path):
     path = tmp_path / 'private-location.db'
     for existing in (False, True):

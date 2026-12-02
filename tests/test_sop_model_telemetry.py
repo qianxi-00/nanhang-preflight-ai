@@ -19,8 +19,8 @@ def test_model_call_logs_real_usage_even_when_parsing_fails(caplog, content):
 
     settings = Settings(_env_file=None, model_base_url='https://model.test/v1', model_name='synthetic',
                         v07_model_structure='json_mode')
-    with httpx.Client(transport=httpx.MockTransport(receive)) as http:
-        model = StructuredModel(settings, http_client=http)
+    model = StructuredModel(settings, http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(receive)))
+    try:
         model.method = 'json_mode'
         with caplog.at_level(logging.INFO, logger='sop.v07.model'):
             if content.startswith('{'):
@@ -28,6 +28,8 @@ def test_model_call_logs_real_usage_even_when_parsing_fails(caplog, content):
             else:
                 with pytest.raises(ExecutionError):
                     model('test', 'PRIVATE_PROMPT', {}, ProbeResult, timeout=3, output_tokens=256)
+    finally:
+        model.close()
     assert 'input_tokens=11' in caplog.text and 'output_tokens=5' in caplog.text
     assert 'status=200' in caplog.text and 'duration_ms=' in caplog.text
     assert 'PRIVATE_PROMPT' not in caplog.text and 'PRIVATE_INVALID_OUTPUT' not in caplog.text
@@ -40,11 +42,13 @@ def test_gateway_400_logs_diagnostic_fields_without_error_message(caplog):
 
     settings = Settings(_env_file=None, model_base_url='https://model.test/v1', model_name='synthetic',
                         v07_model_structure='json_mode')
-    with httpx.Client(transport=httpx.MockTransport(receive)) as http:
-        model = StructuredModel(settings, http_client=http)
+    model = StructuredModel(settings, http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(receive)))
+    try:
         model.method = 'json_mode'
         with pytest.raises(ExecutionError) as error:
             model('test', 'PRIVATE_PROMPT', {}, ProbeResult, timeout=3, output_tokens=256)
+    finally:
+        model.close()
     assert error.value.code == 'MODEL_STRUCTURE_UNSUPPORTED'
     assert 'context_length_exceeded' in caplog.text and 'messages' in caplog.text
     assert 'PRIVATE_TRANSCRIPT' not in caplog.text and 'PRIVATE_PROMPT' not in caplog.text
@@ -60,11 +64,13 @@ def test_output_limit_keeps_the_completion_usage(caplog, method):
 
     settings = Settings(_env_file=None, model_base_url='https://model.test/v1', model_name='synthetic',
                         v07_model_structure=method)
-    with httpx.Client(transport=httpx.MockTransport(receive)) as http:
-        model = StructuredModel(settings, http_client=http)
+    model = StructuredModel(settings, http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(receive)))
+    try:
         model.method = method
         with caplog.at_level(logging.INFO, logger='sop.v07.model'), pytest.raises(ExecutionError) as error:
             model('test', 'PRIVATE_PROMPT', {}, ProbeResult, timeout=3, output_tokens=256)
+    finally:
+        model.close()
     assert error.value.code == 'MODEL_OUTPUT_LIMIT'
     assert 'status=200' in caplog.text and 'input_tokens=11' in caplog.text and 'output_tokens=5' in caplog.text
     assert 'PRIVATE' not in caplog.text

@@ -1,4 +1,5 @@
 import pytest
+from sqlalchemy import Text, cast, select
 
 from preflight_ai.modules.qa.turns import TurnError, Turns
 from preflight_ai.platform import qa_turn_store
@@ -88,6 +89,24 @@ def ask(request_id='ask-01', question=FAQ['question'], session_id=SESSION):
     return {'session_id': session_id, 'request_id': request_id, 'question': question}
 
 
+def test_turn_json_keeps_chinese_compact_and_rejects_unpaired_surrogates(service):
+    _, store, turns = service
+    chinese = ask('chinese', '中文问题？')
+    turns.submit(chinese)
+    surrogate = ask('surrogate', '孤立\ud800字符', OTHER_SESSION)
+    with pytest.raises(TurnError) as invalid:
+        turns.submit(surrogate)
+
+    with store.engine.connect() as conn:
+        stored_chinese = conn.scalar(select(cast(qa_turn_store.turns.c.question, Text)).where(
+            qa_turn_store.turns.c.request_id == 'chinese'))
+
+    assert invalid.value.code == 'INVALID_REQUEST'
+    assert '中文问题？' in stored_chinese
+    assert r'\u4e2d' not in stored_chinese
+    assert store.recorded_question(OTHER_SESSION, 'surrogate') is None
+
+
 def test_exact_faq_turn_replays_original_answer_after_worker_and_snapshot_change(service):
     dsn, _, turns = service
     turns.refresh_faq(snapshot(FAQ))
@@ -175,6 +194,30 @@ def test_document_answer_is_published_only_if_all_actual_references_are_valid(se
         assert events[-1][1]['status'] == 'failed'
         assert events[-1][1]['error']['code'] == expected
         assert events[-1][1]['sources'] == []
+
+
+@pytest.mark.parametrize('points, status, uncovered, suffix', [
+    (['演示记录能否导出？', ' 能否打印。 ', '；', ''], 'partially_supported', ['演示记录能否导出', '能否打印'],
+     '\n\n资料未覆盖：演示记录能否导出；能否打印。'),
+    (['。', '  '], 'supported', [], ''),
+])
+def test_uncovered_points_are_listed_without_their_own_end_punctuation(service, points, status, uncovered, suffix):
+    _, store, turns = service
+    turns.refresh_faq(snapshot())
+
+    def model(operation, payload, schema):
+        assert operation == 'answer'
+        return schema(paragraphs=[{
+            'text': '进入演示记录页即可查看。',
+            'citations': [{'chunk_id': 'chunk-01', 'quote': '进入演示记录页即可查看。'}],
+        }], uncovered=points)
+
+    turns = Turns(store, knowledge=Knowledge(['v1'], [EVIDENCE]), model=model)
+    turns.submit(ask(question='演示记录能导出和打印吗？'))
+    assert turns.once()
+    done = turns.events(SESSION, 'ask-01')[-1][1]
+    assert (done['status'], done['uncovered']) == (status, uncovered)
+    assert done['answer'] == '进入演示记录页即可查看。[1]' + suffix
 
 
 def test_expired_worker_cannot_change_events_and_replacement_reuses_pinned_scope(service, monkeypatch):

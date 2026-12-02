@@ -142,7 +142,9 @@ def _target(c):
     _require(schema and not schema.startswith('pg_') and schema != 'information_schema'
              and c.engine.url.query.get('options') == '-csearch_path=' + schema,
              'an explicit PostgreSQL target schema is required')
-    return [c.engine.url.host, c.engine.url.port, c.scalar(text('SELECT current_database()')), schema]
+    server = c.execute(text('SELECT inet_server_addr()::text, inet_server_port(), current_database()')).one()
+    _require(server[0] and server[1], 'an explicit PostgreSQL TCP target is required')
+    return [server[0], server[1], server[2], schema]
 
 
 def _plan(c, manifest):
@@ -367,7 +369,9 @@ def _reconcile(c, manifest):
             check(h.get('version') == r['operation_version'] and h.get('operation') == 'delete', 'retired head')
             if r['kind'] == 'document':
                 doc = docs.get(r['id'], {})
-                check(doc.get('deleted') and not doc['enabled'] and doc['active_version'] is None, 'retired document')
+                old = baseline['documents'][r['id']]
+                check(doc.get('deleted') and not doc['enabled'] and doc['active_version'] is None
+                      and all(doc.get(k) == old[k] for k in ('latest_version', 'disabled_through')), 'retired document')
     for kind, row, resource in _entries(manifest, record['resources']):
         key = resource['id']
         ops = list(_operations(kind, row))
@@ -389,14 +393,23 @@ def _reconcile(c, manifest):
             check(current.get('display_name') == row['file_name'] and current['category'] == row['category']
                   and current['body']['file_url'] == row['file_url'] and current['status'] ==
                   ('completed' if resource['action'] == 'reuse' else 'pending'), 'current index for ' + key)
-            for tag, old in baseline['versions'].get(key, {}).items():
-                old_v = int(tag[1:])
-                actual = versions.get((key, old_v), {})
-                check(all(actual.get(k) == old[k] for k in ('body', 'error', 'queued_at', 'dimensions', 'embedding_id')),
-                      'immutable version for ' + key)
-                if old_v != v:
-                    status = 'superseded' if old['status'] in ('pending', 'processing') else old['status']
-                    check(actual['status'] == status, 'historical job for ' + key)
+    resources = {r['id']: r for r in record['resources'] if r['kind'] == 'document'}
+    expected_versions = {(key, int(tag[1:])) for key, rows in baseline['versions'].items() for tag in rows}
+    expected_versions.update((key, int(r['content_version'][1:])) for key, r in resources.items()
+                             if r['content_version'] is not None)
+    check(versions.keys() == expected_versions, 'content version inventory')
+    for key, rows in baseline['versions'].items():
+        resource = resources[key]
+        for tag, old in rows.items():
+            actual = versions[key, int(tag[1:])]
+            check(all(actual.get(k) == old[k] for k in ('body', 'error', 'queued_at', 'dimensions', 'embedding_id')),
+                  'immutable version for ' + key)
+            resumed = tag == resource['content_version'] and resource['action'] == 'resume'
+            superseded = tag != resource['content_version'] and old['status'] in ('pending', 'processing')
+            status = 'pending' if resumed else 'superseded' if superseded else old['status']
+            check(actual['status'] == status, 'historical job for ' + key)
+            check(all(actual.get(k) == (None if resumed or superseded else old[k]) for k in ('lease', 'lease_until')),
+                  'historical lease for ' + key)
     check(not receipts, 'unexpected operation receipts')
     check([{k: v for k, v in r.items() if k != 'status'} for r in _rows(c, 'qa_index_outbox')] == baseline['notices'],
           'callback payload or delivery state')

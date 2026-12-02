@@ -1,4 +1,6 @@
 """Per-resource ordering and durable receipts, in the same transaction as domain changes."""
+import json
+
 from sqlalchemy import JSON, Column, Integer, MetaData, String, Table, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -15,6 +17,12 @@ receipts = Table(
     Column('kind', String(16), primary_key=True), Column('resource_id', String(128), primary_key=True),
     Column('version', Integer, primary_key=True), Column('payload', JSON, nullable=False),
 )
+
+
+def json_text(value):
+    """JSON serializer for the engines of the QA stores. FAQ snapshots and turn frames are mostly Chinese,
+    which \\u escapes would store at about twice the UTF-8 size."""
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
 
 
 class InvalidChange(ValueError):

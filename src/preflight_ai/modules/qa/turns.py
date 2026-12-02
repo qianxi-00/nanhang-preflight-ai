@@ -1,7 +1,9 @@
 import re
 from contextlib import contextmanager
+from contextvars import ContextVar
 from math import isfinite
 from threading import Event, Thread
+from time import monotonic
 from unicodedata import normalize
 
 from pydantic import BaseModel, ConfigDict
@@ -47,9 +49,28 @@ _STRONG_ETAG = re.compile(r'"[\x21\x23-\x7e\x80-\xff]+"')
 _DOC_VERSION = re.compile(r'v[1-9][0-9]{0,8}')
 _REFERENT = re.compile(r'这(?:份|些|个|项|条|页|里)|那(?:份|些|个|项|条|页|里)|它|上述|前面|刚才|上一轮|\b(?:it|they|that|those|this)\b', re.I)
 _CITATION_MARK = re.compile(r'\[\s*[0-9]+\s*\]')
+_POINT_ENDINGS = '。．.；;，,、？?！!：:…'
 _HISTORY_TURNS = 4
 _HISTORY_CHARS = 6000
 _FAQ_CANDIDATES = 8
+
+
+_deadline = ContextVar('qa_turn_deadline', default=None)
+
+
+@contextmanager
+def _turn_deadline(seconds):
+    token = _deadline.set(None if seconds is None else monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _deadline.reset(token)
+
+
+def remaining_seconds():
+    """Seconds left until the deadline of the turn running in this thread, or None outside a turn."""
+    deadline = _deadline.get()
+    return None if deadline is None else max(0.0, deadline - monotonic())
 
 
 class TurnError(Exception):
@@ -65,7 +86,7 @@ def _unavailable():
 
 
 def _text(value):
-    return isinstance(value, str) and bool(value.strip())
+    return isinstance(value, str) and bool(value.strip()) and not re.search(r'[\ud800-\udfff]', value)
 
 
 def _matches(pattern, value):
@@ -264,10 +285,11 @@ def _document_answer(request_id, result, chunks):
                 numbers.append(number)
         prefix = '\n\n' if deltas else ''
         deltas.append(prefix + paragraph.text.strip() + ''.join(f'[{n}]' for n in numbers))
-    uncovered = [item.strip() for item in result.uncovered if _text(item)]
+    # The joined list supplies its own separators and final full stop.
+    uncovered = [point for point in (item.strip().rstrip(_POINT_ENDINGS).rstrip() for item in result.uncovered) if point]
     status = 'partially_supported' if uncovered else 'supported'
     if uncovered:
-        deltas.append('\n\n资料未覆盖：' + '；'.join(uncovered).rstrip('。') + '。')
+        deltas.append('\n\n资料未覆盖：' + '；'.join(uncovered) + '。')
     return [*(('delta', {'text': text}) for text in deltas),
             _done(request_id, status, ''.join(deltas), sources, uncovered)]
 
@@ -284,8 +306,12 @@ class Turns:
         self.lease_seconds = lease_seconds
         self.turn_timeout_seconds = turn_timeout_seconds
 
-    def sync_item(self, item):
-        return self.store.sync_item(item)
+    def sync_item(self, item, *, publish=True):
+        return self.store.sync_item(item, publish=publish)
+
+    def publish_faq(self):
+        """Publish the inventory once after a batch applied with publish=False."""
+        self.store.publish_faq()
 
     def refresh_faq(self, provider):
         try:
@@ -363,7 +389,7 @@ class Turns:
             return False
         if claim:
             try:
-                with self._heartbeat(claim):
+                with _turn_deadline(claim.get('remaining')), self._heartbeat(claim):
                     try:
                         frames = self._process(claim)
                     except _TurnFailure as failure:
@@ -390,7 +416,7 @@ class Turns:
             yield
         finally:
             done.set()
-            thread.join()
+            thread.join(timeout=min(1.0, self.lease_seconds / 3))
 
     def _call(self, operation, payload, schema, error):
         try:

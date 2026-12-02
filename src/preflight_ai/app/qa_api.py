@@ -1,7 +1,9 @@
 import asyncio
+from functools import partial
 import json
 from secrets import compare_digest
 from time import monotonic
+from types import SimpleNamespace
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -67,6 +69,7 @@ def _sse(name, data):
 def create_qa_app(settings, turns, knowledge):
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.add_middleware(_Ingress, settings=settings)
+    schema_check = getattr(turns, 'check_new_work', None)
 
     @app.exception_handler(TurnError)
     @app.exception_handler(KnowledgeError)
@@ -131,14 +134,22 @@ def create_qa_app(settings, turns, knowledge):
         if set(body) != {'items'} or not isinstance(body['items'], list) or not body['items']:
             raise _error(422, 'INVALID_REQUEST')
         try:
-            check_runtime_schema(turns.store.engine, require_initialized=True)
+            if schema_check is None:
+                check_runtime_schema(turns.store.engine, require_initialized=True)
+            else:
+                schema_check()
         except ValueError:
             raise _error(503, 'SERVICE_UNAVAILABLE') from None
         return body['items']
 
     @app.post('/sync/faqs')
     def sync_faqs(body=Depends(json_body)):
-        return {'items': [receive_item('faq', item, turns, None) for item in batch(body)]}
+        items = batch(body)
+        # Each enabled change would otherwise store a full copy of the inventory. Publish once per batch.
+        deferred = SimpleNamespace(sync_item=partial(turns.sync_item, publish=False))
+        receipts = [receive_item('faq', item, deferred, None) for item in items]
+        turns.publish_faq()
+        return {'items': receipts}
 
     @app.post('/sync/documents')
     def sync_documents(body=Depends(json_body)):

@@ -5,6 +5,7 @@ from contextlib import closing
 import pytest
 from fastapi.testclient import TestClient
 
+from preflight_ai.app import qa_worker
 from preflight_ai.app.qa_api import create_qa_app
 from preflight_ai.app.qa_worker import api_services
 from preflight_ai.platform.config import Settings
@@ -74,6 +75,59 @@ def test_incomplete_schema_rejects_new_work_and_history_still_replays(tmp_path, 
                 assert replay.text == ''.join(f'event: {kind}\ndata: {json.dumps(data, separators=(",", ":"))}\n\n'
                                               for kind, data in FRAMES)
             assert list(db.iterdump()) == before
+    finally:
+        knowledge.store.close()
+        turns.store.close()
+
+
+def test_readiness_check_reuses_a_pass_briefly_and_never_a_failure(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(qa_worker, 'monotonic', lambda: now[0])
+    calls = []
+
+    def check():
+        calls.append(now[0])
+        if len(calls) == 2:
+            raise ValueError('QA migration 003 required')
+
+    recheck = qa_worker._recent_check(check, 10)
+    recheck()
+    now[0] += 9
+    recheck()
+    assert calls == [100.0]
+    now[0] += 1
+    with pytest.raises(ValueError):
+        recheck()
+    recheck()
+    assert calls == [100.0, 110.0, 110.0]
+
+
+def test_suggestions_and_both_sync_routes_share_one_passed_schema_check(tmp_path, monkeypatch):
+    from preflight_ai.app import qa_api
+
+    checks = []
+    original = qa_worker.check_runtime_schema
+
+    def check(*args, **kwargs):
+        checks.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(qa_worker, 'check_runtime_schema', check)
+    monkeypatch.setattr(qa_api, 'check_runtime_schema', check)
+    settings = Settings(_env_file=None, qa_database_url=f'sqlite:///{tmp_path / "gate.db"}',
+                        qa_service_token='gate-api', qa_file_origin='https://files.example')
+    turns, knowledge = api_services(settings)
+    try:
+        turns.store.initialize()
+        knowledge.store.initialize()
+        turns.store.complete_faq_sync()
+        with TestClient(create_qa_app(settings, turns, knowledge),
+                        headers={'Authorization': 'Bearer gate-api'}) as api:
+            assert api.post('/suggestions', json={'query': 'Where'}).status_code == 200
+            for kind, item in PUSHES.items():
+                response = api.post('/sync/' + kind, json={'items': [item]})
+                assert response.status_code == 200 and response.json()['items'][0]['result'] == 'ok'
+        assert checks == [True]
     finally:
         knowledge.store.close()
         turns.store.close()

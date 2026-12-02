@@ -41,7 +41,8 @@ def read_engine(value):
                     raise ValueError
                 options += ' ' + schema
             # Pin the numeric address too: libpq also accepts a hostaddr from its environment.
-            return create_engine(url.set(drivername='postgresql+psycopg'), poolclass=NullPool, hide_parameters=True,
+            return create_engine(url.set(drivername='postgresql+psycopg', port=url.port or 5432),
+                                 poolclass=NullPool, hide_parameters=True,
                                  connect_args={'hostaddr': str(addr), 'options': options, 'connect_timeout': 3},
                                  isolation_level='REPEATABLE READ')
     except (ArgumentError, ValueError, OSError, RuntimeError):

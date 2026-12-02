@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from preflight_ai.platform.config import Settings
-from preflight_ai.platform.qa_provider import ProviderError, QaProvider
+from preflight_ai.platform.qa_provider import ProviderError, QaProvider, TemporaryError
 
 
 def settings(**overrides):
@@ -154,3 +154,19 @@ def test_snapshot_rejects_weak_or_changed_etag_and_callback_requires_204():
             provider.faq('"one"')
         with pytest.raises(ProviderError):
             provider.document_status({'document_id': 'doc', 'version': 'v1', 'status': 'completed'})
+
+
+@pytest.mark.parametrize('outcome, temporary', [
+    (httpx.Response(503), True), (httpx.Response(429), True), (httpx.Response(404), False),
+    (httpx.Response(403), False), (httpx.ConnectError('refused'), True), (httpx.ReadTimeout('slow'), True),
+])
+def test_file_failures_after_which_a_retry_may_succeed_are_temporary(outcome, temporary):
+    def handler(request):
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ProviderError) as failure:
+            QaProvider(settings(), client=client).file('https://files.example/v1.pdf')
+    assert isinstance(failure.value, TemporaryError) is temporary

@@ -1,10 +1,11 @@
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from threading import Event
 from os import getenv
 from threading import Barrier
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.engine import make_url
 from sqlalchemy.schema import CreateSchema, DropSchema
 
@@ -150,3 +151,101 @@ def test_concurrent_enable_publishes_both_ids_in_new_turns(database, turns):
         turns.submit(ask(faq_id, f'如何查看手册 {faq_id}？'))
         assert turns.once()
         assert turns.events(SESSION, faq_id)[-1][1]['sources'] == [{'type': 'faq', 'faq_id': faq_id, 'version': 'v1'}]
+
+
+@pytest.mark.parametrize('operation', ['suggest', 'turn', 'scoped-turn'])
+def test_snapshot_collection_cannot_remove_a_snapshot_between_read_and_pin(database, turns, operation):
+    from preflight_ai.modules.qa.knowledge import Knowledge as IndexedKnowledge
+    from preflight_ai.platform.qa_index_store import IndexStore
+
+    index = IndexStore(database, initialize=True)
+    try:
+        if operation == 'scoped-turn':
+            turns.knowledge = IndexedKnowledge(index, provider=None, parser=None)
+        assert turns.sync_item(dict(FAQ, version='v1', operation='create'))['result'] == 'ok'
+        assert turns.sync_item(dict(faq_id=FAQ['faq_id'], version='v2', operation='enable'))['result'] == 'ok'
+        turns.store.complete_faq_sync()
+        interleaved = []
+
+        def publish_twice(conn, cursor, statement, parameters, context, executemany):
+            if (interleaved or not statement.lstrip().startswith('SELECT')
+                    or 'qa_faq_head.etag' not in statement or 'qa_faq_snapshots' in statement):
+                return
+            interleaved.append(True)
+            for version in ('v3', 'v4'):
+                result = sync_faq_item(conn, dict(FAQ, version=version, operation='update', answer=version))
+                assert result['result'] == 'ok'
+
+        event.listen(turns.store.engine, 'after_cursor_execute', publish_twice)
+        try:
+            if operation == 'suggest':
+                assert turns.store.current_faq()[0]['answer'] == 'v4'
+            else:
+                turns.submit(ask())
+                assert turns.once()
+                assert turns.events(SESSION, 'ask-01')[-1][1]['answer'] == 'v4'
+            assert interleaved == [True]
+        finally:
+            event.remove(turns.store.engine, 'after_cursor_execute', publish_twice)
+    finally:
+        index.close()
+
+
+def test_missing_published_snapshot_rejects_submission_without_waiting_forever(turns):
+    from preflight_ai.platform.qa_turn_store import faq_head
+
+    with turns.store.engine.begin() as conn:
+        conn.execute(faq_head.update().values(etag='missing-snapshot'))
+    with pytest.raises(TurnError) as failure:
+        turns.submit(ask())
+    assert failure.value.status == 503
+    assert turns.store.recorded_question(SESSION, 'ask-01') is None
+
+
+def test_postgres_gc_waits_for_the_turn_snapshot_reference(database, turns):
+    if not turns.store.postgres:
+        pytest.skip('QA_TEST_INDEX_DATABASE_URL selects PostgreSQL snapshot pin regression')
+    peer = TurnStore(database)
+    pinned, release, collecting = Event(), Event(), Event()
+    updating = []
+
+    def pause_pin(conn, cursor, statement, parameters, context, executemany):
+        if 'FOR KEY SHARE' in statement and not pinned.is_set():
+            pinned.set()
+            assert release.wait(5)
+
+    def record_collection(conn, cursor, statement, parameters, context, executemany):
+        if updating == ['v4'] and statement.startswith('DELETE FROM qa_faq_snapshots'):
+            collecting.set()
+
+    def publish():
+        for version in ('v3', 'v4'):
+            updating[:] = [version]
+            assert peer.sync_item(dict(FAQ, version=version, operation='update', answer=version))['result'] == 'ok'
+
+    try:
+        turns.sync_item(dict(FAQ, version='v1', operation='create'))
+        turns.sync_item(dict(faq_id=FAQ['faq_id'], version='v2', operation='enable'))
+        turns.store.complete_faq_sync()
+        event.listen(turns.store.engine, 'after_cursor_execute', pause_pin)
+        event.listen(peer.engine, 'before_cursor_execute', record_collection)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            accepting = pool.submit(turns.submit, ask())
+            try:
+                assert pinned.wait(5)
+                publishing = pool.submit(publish)
+                assert collecting.wait(5)
+                with pytest.raises(FutureTimeout):
+                    publishing.result(0.1)
+            finally:
+                release.set()
+            accepting.result(5)
+            publishing.result(5)
+        assert turns.once()
+        assert turns.events(SESSION, 'ask-01')[-1][1]['answer'] == FAQ['answer']
+        assert turns.store.current_faq()[0]['answer'] == 'v4'
+    finally:
+        release.set()
+        event.remove(turns.store.engine, 'after_cursor_execute', pause_pin)
+        event.remove(peer.engine, 'before_cursor_execute', record_collection)
+        peer.close()

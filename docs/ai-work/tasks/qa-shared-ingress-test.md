@@ -9,6 +9,8 @@
 - [x] 锁定依赖下 QA HTTP 测试 2 项通过，独立 PostgreSQL + 真实 DocReader 全量 586 项通过、0 跳过。离线 API 镜像部署和 18117 复测尚待完成；Compose 只重建 API，保留旧镜像和配置回滚。
 - [x] 实测 18117 健康检查、SOP 查询、QA 联想、提问及同步鉴权；验证数据库和 Worker 无重建，不写入业务数据。2026-12-01 在 ingress 切换前后，用 HTTP 和 HTTPS 各测一遍：联想 无令牌/`SERVICE_TOKEN`/`QA_SERVICE_TOKEN`/`QA_PROVIDER_TOKEN` 为 `401/200/401/403`，SOP 查询 `200`（无令牌 `401`），两个同步入口的空操作项返回 `200` 和逐项 `error`（无令牌 `401`），已完成轮次的 SSE 重放逐帧一致。数据库总行数前后都是 11189，worker、sender、qa-worker 未重建。[发布记录](18117-release-20261201.md)
 
+QA 分支当时未复测服务器，保留其[只读基线核验](qa-embedding-rerank.md#基线)作为历史记录；不能用旧检出和镜像替代上面的后续发布证据，也不代表当前生产状态。
+
 ## 本地验证
 
 - TDD RED：共享开关打开、带现有 SOP 凭证访问 `POST /api/v1/qa/suggestions`，得到 `401`（期望 `200`）。

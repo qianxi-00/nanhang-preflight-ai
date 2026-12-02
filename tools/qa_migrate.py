@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import re
+import socket
 from pathlib import Path
 
 from sqlalchemy import create_engine
@@ -10,9 +11,12 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 
 from preflight_ai.platform import qa_migration
+from preflight_ai.platform.config import Settings
+from preflight_ai.platform.qa_provider import ProviderError, file_url
 
 
 def target_engine(*, sqlite_copy=None, postgres_schema=None):
+    connect_args = {}
     if (sqlite_copy is None) == (postgres_schema is None):
         raise ValueError('specify exactly one target')
     if sqlite_copy is not None:
@@ -31,8 +35,14 @@ def target_engine(*, sqlite_copy=None, postgres_schema=None):
             raise ValueError('explicit PostgreSQL host and database required')
         if set(url.query) - {'sslmode', 'sslrootcert', 'sslcert', 'sslkey', 'connect_timeout'}:
             raise ValueError('connection overrides must not redirect the target or search path')
-        url = url.set(drivername='postgresql+psycopg').update_query_dict({'options': '-csearch_path=' + postgres_schema})
-    return create_engine(url, hide_parameters=True)
+        url = url.set(drivername='postgresql+psycopg', port=url.port or 5432).update_query_dict(
+            {'options': '-csearch_path=' + postgres_schema})
+        try:
+            address = socket.getaddrinfo(url.host, url.port, type=socket.SOCK_STREAM)[0][4][0]
+        except OSError:
+            raise ValueError('cannot resolve the explicit PostgreSQL target host') from None
+        connect_args = {'hostaddr': address}
+    return create_engine(url, hide_parameters=True, connect_args=connect_args)
 
 
 def _unique(pairs):
@@ -64,6 +74,13 @@ def main(argv=None):
             result = qa_migration.inventory(engine)
         else:
             manifest = json.loads(args.manifest.read_text(encoding='utf-8-sig'), object_pairs_hook=_unique)
+            origin = Settings().qa_file_origin
+            if not origin or not isinstance(manifest, dict) or not isinstance(manifest.get('file_origin'), str):
+                raise ValueError('QA_FILE_ORIGIN and manifest file_origin must identify the deployed file service')
+            try:
+                file_url(manifest['file_origin'], origin)
+            except ProviderError:
+                raise ValueError('manifest file_origin differs from deployed QA_FILE_ORIGIN or is invalid') from None
             if args.action == 'apply':
                 result = qa_migration.apply(engine, manifest, confirm=args.confirm, confirm_empty=args.confirm_empty,
                                             writers_stopped=args.writers_stopped)
