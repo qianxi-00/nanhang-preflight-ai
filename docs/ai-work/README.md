@@ -1,8 +1,8 @@
 # 工作索引
 
-当前集成（候选 `634207d`，验收未通过，本地 `dev` 未更新）：[ABC 三线统一 dev 实施与验收方案](plans/2026-12-02-unified-dev-integration.md) · [执行记录](tasks/unified-dev-integration.md)。两后端真实主会回放均 `passed=false`：主会/补录终审成功，纪要生成 OpenAI 超时、Dify 模型回显 Schema；按门槛保留候选与诊断。
+当前集成（候选 `e589aea`，验收未通过，本地 `dev` 未更新）：[ABC 三线统一 dev 实施与验收方案](plans/2026-12-02-unified-dev-integration.md) · [执行记录](tasks/unified-dev-integration.md)。两后端真实主会回放均 `passed=false`：修复后纪要任务仍先超时、重跑在纪要扫描处触发 `MODEL_OUTPUT_LIMIT`；按门槛保留候选与诊断。
 
-回放可靠性修复（实施中，未提交）：[真实主会回放可靠性与性能修复方案](plans/2026-12-02-replay-reliability-repair.md)。有界修复预算、单要点不拆分、请求级 Schema、独立步骤并行与按生产并发回放；不改提示词、金标、评分器或时限。
+回放可靠性修复（已提交 `e589aea`，两后端复跑仍未通过）：[真实主会回放可靠性与性能修复方案](plans/2026-12-02-replay-reliability-repair.md)。有界修复预算、单要点不拆分、请求级 Schema、独立步骤并行与按生产并发回放；不改提示词、金标、评分器或时限。
 
 [SOP 与协作纪要架构图及源码入口](../modules/sop_review/design.md) · [本次文档核查](tasks/sop-design-source-map.md)。
 

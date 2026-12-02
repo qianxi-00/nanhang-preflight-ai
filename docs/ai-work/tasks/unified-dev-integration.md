@@ -148,3 +148,36 @@ QA 合成资料实模 HTTP 检查（一次性回环 PostgreSQL、随机 schema�
 2. 模型输出契约质量修复（Schema 回显、要点名改写），按 `plans/2026-12-02-supplement-quality-diagnosis.md` 先方案后改动。
 3. 实时轮在单 worker、1 倍速下的排队超时，需要确认生产并发配置是否足够。
 4. 若要一份无 HEAD 变动瑕疵的 OpenAI 回放，可在稳定提交上重跑一轮。
+
+## 回放可靠性修复后的两后端复跑（2026-12-03）
+
+按[回放可靠性修复方案](../plans/2026-12-02-replay-reliability-repair.md)提交 `e589aea`：每个（规则，要点，操作）最多一次初次请求加一次修复，单要点失败不再拆分，扫描/起草/逐点裁决并行，回放按 `worker_concurrency=2` 运行。工作树在回放期间保持干净，`candidate_code_unchanged` 通过。
+
+同一素材、同一模型（`deepseek/deepseek-flash`）、同一冻结配置（输入 64,000 字节、输出 32,768 token、单次 180 秒、任务 deadline 600 秒、`V08_FINAL_RERUNS=1`），两后端各跑一轮：
+
+| 指标 | OpenAI | Dify workflow |
+|---|---:|---:|
+| 结果 | `completed=true`、`passed=false` | `completed=true`、`passed=false` |
+| 业务调用 / 模型 HTTP / 探测 | 112 / 113 / 1 | 101 / 104 / 3 |
+| 已知 tokens | 1,214,963（不完整） | 1,165,104（不完整） |
+| 回放耗时 | 2,877.8 s | 3,028.6 s |
+| 纪要任务第 1 次尝试 | `TASK_DEADLINE`（28 次调用） | `TASK_DEADLINE`（35 次调用） |
+| 纪要任务第 2 次尝试 | `MODEL_OUTPUT_LIMIT`（20 次调用） | `MODEL_OUTPUT_LIMIT` |
+
+失败点相同：第 2 次尝试都卡在 `minutes/v08/aligned-3/rerun/1/scan/0/0`。OpenAI 该次调用 166.2 秒、`finish_reason=length`、completion 32,768 token，其中 reasoning 29,777 token，JSON 正文约 8,137 字符；Dify 同一调用先两次 180 秒超时，第三次 173.2 秒后 `finish_reason=length`、completion 32,768 token。两后端同模型、同请求、同上限，说明这不是适配器差异。
+
+修复的效果和边界：
+
+- 修复确实把流程推进了：上一轮 OpenAI 纪要任务 23 次调用全部耗在独立终审、未进入纪要；本轮重跑完成了剩余 19 个终审逐点裁决并进入纪要扫描。Dify 上一轮在补录阶段 `MODEL_INVALID_OUTPUT`，本轮同样进入纪要扫描。
+- 失败分类是**容量与输出契约**，不是集成回归：提示词、判定逻辑、金标和评分器相对 `0abd922` 未变；适配器如实把 `finish_reason=length` 映射为 `MODEL_OUTPUT_LIMIT`，没有重试掩盖。
+- 仍不能在 600 秒内完成：第 1 次尝试的独立终审在 deadline 前只发起了 4 个逐点裁决，其中 3 个因剩余预算超时；第 2 次尝试用并行完成其余 19 个后才进入纪要扫描，此时已接近上限；即使扫描通过，后续纪要起草/修复的时间也不足。
+- 扫描请求的输出上限被 reasoning 占用：32,768 token 中约 29,777 是 reasoning，只剩约 3,000 token 给 JSON；同一窗口在两次后端都触发同一上限。
+
+证据目录（本地、未入 Git）：`runtime/abc-replay-openai-reliability/`、`runtime/abc-replay-dify-reliability/` 下的 `report.json`、`report.html`、`evidence.json`、`inputs.json`、`database.sql`、`database-snapshot.json`。逐调用含完整 System/User、Schema、原始响应、校验结果、客户端与 HTTP 耗时、tokens、结束原因；未知用量为 null。
+
+按批准门槛，**本地 `dev` 仍不更新**，候选 `agent/abc-dev-integration-20261202`（`e589aea`）保留；未推送、未晋级、未部署 18117。下一步需要用户在以下方向中裁决，均超出本轮“不改提示词/算法判断/时限”的授权：
+
+1. 按输出预算拆分纪要扫描（以及起草）请求，减少单次 reasoning 与 JSON 体积；需要单独评审和回归。
+2. 调整任务 deadline 或内部重跑次数，让第 3 次尝试复用已缓存的终审结果；属于配置放宽，需要用户批准。
+3. 提高输出上限或改用不带 reasoning 的模型/参数；需要确认模型能力与成本。
+4. 接受当前候选不通过，停止本轮修复。
