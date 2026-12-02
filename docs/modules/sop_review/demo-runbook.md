@@ -45,6 +45,29 @@ docker logs --since 10m nanhang-sop-v07-ingress-1   # 每个连接一行：clien
 
 本地回归运行 `uv sync --locked`、`uv run --locked pytest -q`。通过 `SOP_V07_TEST_POSTGRES` 提供允许创建临时 schema 的测试连接后，单独运行 `uv run --locked pytest -q tests/test_sop_v07_postgres.py tests/test_sop_v08_postgres.py`，覆盖工作进程接管及并发发送器的事件重投。
 
+### Dify 文本后端（独立测试分支）
+
+`MODEL_BACKEND` 默认 `openai`。选择 `dify_workflow` 后，SOP、终审、纪要及 QA 文本调用使用同一共享客户端；提示词、逐次 JSON Schema、Pydantic 校验、引文核验、任务预算和原重试规则保留。当前 18117 仍使用上述直连配置，未因分支开发而切换。
+
+| 配置 | Dify 模式要求 |
+|---|---|
+| `DIFY_BASE_URL` | 专用应用的 Service API base，含 `/v1`；不含 userinfo、query 或 fragment |
+| `DIFY_API_KEY` | 该应用的 API Key，独立于 `MODEL_API_KEY` 和控制台登录口令 |
+| `DIFY_WORKFLOW_ID` | 已发布且通过验收的工作流版本 UUID，不是应用、任务或运行 ID |
+| `DIFY_PROFILE_ID` | 与工作流输出的 `profile_id` 一致；换模型或关键参数时换 profile |
+| `DIFY_CA_FILE` | 可选的容器内 CA 文件路径；HTTPS 保持证书校验 |
+| `DIFY_USER` | 固定技术身份，默认 `preflight-ai-test`，不放人员或会议原文 |
+| `MODEL_NAME` | 保留可读的模型身份；Dify 不使用 OpenAI base/key 发请求 |
+| `V07_MODEL_CONTEXT_TOKENS`、`V07_MODEL_OUTPUT_TOKENS` | 按已验收模型设置输入字节预算和输出 token 上限，不能直接照搬 18117 的 500000/64000 |
+
+从[工作流模板](../../ai-work/plans/2026-12-01-dify-model-gateway.workflow.yml)导入后选择本实例模型、填写 `gateway_profile_id`，保留协议 `nanhang-model-v1`。LLM 的 `max_tokens` 应引用开始节点 `output_tokens`，温度为 0，关闭记忆与节点重试，并在结束节点返回正文、结束原因、用量、协议和 profile。发布后先跑合成 probe、两档输出上限和截断验收，再使用固定版本地址。1.20.0 的验收与旧版 0.11.0 的已知差异见[实施记录](../../ai-work/tasks/dify-model-gateway-implementation.md)；不能只修改 DSL 版本号就认为旧实例具备新能力。
+
+本机合成环境入口为 `http://127.0.0.1:18190`，应用配置在根仓库忽略的 `runtime/dify-local/client.env`，控制台凭据在同目录 `admin.json`。本轮已验证模型插件支持动态 64/128 token 截断；本机 profile `nanhang-local-json-v2` 允许 C4 发送其原有 stage0 32768、其他阶段 16384 上限，worker 合成配置为 64000 输入字节预算和 32768 输出上限。8192 上限曾因底层模型推理耗尽额度导致纪要失败，不能照此认定适合业务负载。插件允许的参数范围须覆盖所有调用方，不把请求悄悄缩到插件默认值；小输出成功不等于已验证满额输出容量。协议联调和三条路由运行通过，但补录合成质量仍有漏覆盖和关键事实缺失，同模型直连也复现，详见实施记录；当前不构成业务上线验收。当前客户端不兼容旧实例 0.11.0 缺失的固定版本路径。
+
+客户端不跟随重定向、不使用系统代理、不自动切回 OpenAI。工作流失败、配置变化、输出截断及模型 JSON 不合规分别映射为原任务错误类型。实际输出超过请求上限时记录计数告警；这不代替平台参数验收。blocking 连接超时不代表平台已取消运行，重新尝试可能重复生成，第一版不承诺取消或 exactly-once。
+
+新认领任务冻结 backend/base/workflow/profile/contract 的非敏感绑定；租约恢复沿用旧 plan。无绑定的历史任务只允许按原 OpenAI 路径续跑。切换前结清在途任务，保持 SOP 与 QA 各自的重试策略；回退也须先结清 Dify 任务，不能把同一任务换后端接着运行。真实会议原文评测与 18117 切换须单独获准。
+
 ## 凭证台账
 
 只记变量名、用途和位置，不记值。下表 `<R7>` 指 `/data/caoke/.nanhang-sop-v07`，`<REL>` 指 `<R7>/releases/1f9ca2c00aacd0bc1b6b62bca0c49570f4f80372`。
@@ -59,6 +82,8 @@ docker logs --since 10m nanhang-sop-v07-ingress-1   # 每个连接一行：clien
 | `QA_PROVIDER_TOKEN` | 问答向业务回传文件进度时携带的 Bearer。api 也读取它，用来拒绝把它当入站令牌（`403`） | `<REL>/qa-release-api.env`、`<REL>/qa-release-worker.env` | api、qa-worker | 业务校验。2026-11-30 15:14 更新过 |
 | `QA_FILE_TOKEN` | 问答下载业务原件时携带的 Bearer，当前与 `QA_PROVIDER_TOKEN` 同值 | `<REL>/qa-release-worker.env` | qa-worker | 业务文件服务校验 |
 | `MODEL_BASE_URL`、`MODEL_API_KEY` | 调用 DeepSeek 官方接口的地址和密钥 | `<R7>/model.env`（`model.deepseek.env` 为同值副本） | worker、qa-worker | 不涉及 |
+| `DIFY_API_KEY` | Dify 专用工作流应用鉴权，仅 Dify 测试配置使用 | 本机 `runtime/dify-local/client.env`；用户原实例为 `runtime/dify-test.env`；服务器尚未配置 | 选择 Dify 的测试客户端/worker | 不涉及 |
+| `DIFY_WORKFLOW_ID`、`DIFY_PROFILE_ID` | 已验收发布版本和配置声明，非密钥 | 同上 | 选择 Dify 的测试客户端/worker | 不涉及 |
 | `DATABASE_URL` | 连 PostgreSQL 的连接串，含 `preflight` 角色口令 | `<R7>/database.env` | 全部应用服务 | 不涉及 |
 | `POSTGRES_PASSWORD` | postgres 容器初始化 `preflight` 角色的口令，须与 `DATABASE_URL` 一致 | `<R7>/postgres.env` | postgres | 不涉及 |
 | TLS 私钥 | `server.key` 是 18117 证书私钥，`ca.key` 是测试 CA 私钥 | `<R7>/tls/server.key`、`<R7>/ca.key` | ingress | 业务只需 `tls/ca.crt` |

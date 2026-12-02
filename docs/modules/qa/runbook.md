@@ -18,6 +18,8 @@
 
 问答与 SOP 入站默认使用各自 Bearer；只有明确启用共享凭证模式时，二者才共同使用 `SERVICE_TOKEN`。业务提供方的回调仍使用 `QA_PROVIDER_TOKEN`。预览引用沿用提交时保存的版本地址，应在引用保留期内可用。原件下载服务与业务回调服务分别鉴权。模型回答只接收必要的上下文、候选原文和分块 ID，引用地址与原件定位由算法组装。服务侧内网 CA 如有需要，可放入运行目录的 `qa-ca` 子目录，通过 `QA_PROVIDER_CA_FILE` 指定容器内 `/run/qa-ca` 下的文件。
 
+在 Dify 测试分支中，可用 `MODEL_BACKEND=dify_workflow` 选择文本中间层，配置及版本冻结约束见 [Dify 后端说明](../sop_review/demo-runbook.md#dify-文本后端独立测试分支)。此模式不要求 OpenAI base/key，QA 的输入预算、首调探测、失败不重试及 SSE 契约保持原行为。当前未启用 Embedding 的部署继续词法检索；若同时配置 Dify 文本后端和向量模型，启动将明确拒绝，待独立 Embedding workflow 完成契约和向量空间验收后再接入，不静默清空向量配置或直连底层嵌入模型。OpenAI 后端的既有 Embedding 配置不受此限制。
+
 已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 调用 `--init-db` 建立新库所需的 QA 表，已有 0.7.3 数据的库须先执行下文的 003 迁移。`qa-worker` 运行入库、问答和回调循环。DocReader 由部署环境提供。启用 PDF 入库前，用合成 PDF 验证 gRPC 返回物理页码。服务器现有 `WeKnora-docreader` 用合成 Word 验证通过，合成 PDF 缺少物理页码。[Compose 配置](../../../compose.qa.yaml)
 
 18117 使用运行目录里的部署脚本，它固定了 Compose 文件组合、发布层镜像标签和环境文件，各层说明见 [SOP 运行手册](../sop_review/demo-runbook.md#服务器部署)。

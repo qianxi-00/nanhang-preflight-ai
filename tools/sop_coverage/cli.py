@@ -216,17 +216,20 @@ def cmd_run(args: argparse.Namespace) -> int:
     paths = RunPaths(root=out_dir)
     paths.ensure()
     client = HttpChatClient(cfg)
-    judge = Judge(client, cfg, cache_dir=paths.cache, resume=not args.no_resume)
-    pipeline = Pipeline(
-        cfg=cfg,
-        rules=rules,
-        hints=hints,
-        glossary=glossary,
-        judge=judge,
-        paths=paths,
-        resume=not args.no_resume,
-    )
-    run = pipeline.run(transcripts, model_info=cfg.display())
+    try:
+        judge = Judge(client, cfg, cache_dir=paths.cache, resume=not args.no_resume)
+        pipeline = Pipeline(
+            cfg=cfg,
+            rules=rules,
+            hints=hints,
+            glossary=glossary,
+            judge=judge,
+            paths=paths,
+            resume=not args.no_resume,
+        )
+        run = pipeline.run(transcripts, model_info=cfg.display())
+    finally:
+        client.close()
     if load_failures:
         run["failures"].extend(load_failures)
         paths.run_json.write_text(

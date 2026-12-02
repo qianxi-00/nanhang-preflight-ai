@@ -15,7 +15,7 @@ from preflight_ai.modules.sop_review.v07_review import ReviewError, review
 from preflight_ai.modules.sop_review.v07_service import MINUTES, SopService
 from preflight_ai.modules.sop_review.v08_final_evidence import reconcile_final, validate_stage_prior
 from preflight_ai.platform.config import Settings
-from preflight_ai.platform.sop_v07_model import ExecutionError, StructuredModel
+from preflight_ai.platform.sop_v07_model import ExecutionError, create_structured_model
 from preflight_ai.platform.sop_v07_runtime import ModelSlots, TaskRuntime
 from preflight_ai.platform.sop_v07_store import LeaseLost, Store
 
@@ -91,7 +91,7 @@ class Worker:
 
     def build_result(self, claim):
         plan = claim['plan']
-        if plan['model'] != self.settings.model_name:
+        if not self.queue.model_matches(plan):
             raise ExecutionError('MODEL_CONFIGURATION_CHANGED', retryable=True)
         runtime = TaskRuntime(self.store, claim, self.slots, self.model)
         rules, sources, main, previous, supplement = self.store.execution_inputs(claim)
@@ -178,7 +178,7 @@ def main():
         if args.init_db:
             init_db(Store(settings.database_url))
             return
-        model = StructuredModel(settings)
+        model = create_structured_model(settings)
         try:
             log.info('structured_model method=%s', model.probe(settings.model_timeout_seconds))
             if not args.probe_model:

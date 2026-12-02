@@ -30,9 +30,74 @@
 - 独立复核：SPEC 和代码质量通过；额外 16 个状态/绑定场景、8 个 cap/日志场景通过。
 - 本地 Compose 预检通过；仅 nginx 发布 `127.0.0.1:18190`。PostgreSQL、Redis、sandbox、ssrf_proxy、web 已启动；其余镜像仍在拉取。
 
+## 2026-12-02：本地集成与真实 Dify 合成验收
+
+共享核心基线为 `28ce89f701767d7aba1820687415d2144d500e89`。本次将以下已交付提交以 `git cherry-pick --no-commit` 集成到同一 Dify 工作树，无冲突；根工作树 `dev` 及三个交付分支未改动，没有新增提交或推送。
+
+| 来源 | 提交 | 集成内容 |
+|---|---|---|
+| SOP/纪要 | `ea2e8990cf33b478f17a3b0556f5f98fdb0044e3` | 共享工厂、任务模型绑定冻结、租约恢复和结算前漂移检查 |
+| QA | `ca9d8b483136b65efcdeb22fdf3200ceb23598c9` | 按后端检查配置、共享工厂、拒绝尚未支持的 Dify Embedding 组合 |
+| C2/C4/评测 | `15ffeeef4dae4f1fe137b9761c4e1f8e5d94e2f0` | 共用 Dify transport、有序多轮转录、usage 校验、缓存绑定隔离和精确目的地 guard |
+
+分项实施证据分别见 [SOP](dify-sop-integration.md)、[QA](dify-qa-integration.md)、[工具](dify-tools-integration.md)。SOP 原独立审查通过；QA/工具的集成复核发现 `ModelConfig.display()` 仍输出未经校验的原始 Dify base，误填 userinfo/query/fragment 时可将凭据信息写进报告。新增三项公共配置输出测试，先得到 `3 failed, 52 deselected`；最小修复为复用非敏感 `model_binding()['base']`，非法地址显示为 `None`，请求仍由共享客户端拒绝。
+
+另外一次独立只读审查发现 `compare.py` 新增包导入破坏了原直接脚本入口，属于 P2 回归。新增子进程测试，在其他工作目录、无 `PYTHONPATH` 下直接执行脚本的 `--help`，红阶段为 `1 failed, 31 deselected`、错误 `ModuleNotFoundError: No module named 'evals'`。仅在直接脚本模式补齐仓库根路径后，评测 guard 测试 `32 passed`；模块执行模式不变。
+
+独立审查随后复核此修复及子进程回归测试，结论为原 P2 可关闭；独立运行该单测 `1 passed`。首次单测运行曾因系统临时目录权限在 setup 阶段失败，改用独立临时目录后通过。最终指定范围没有其他已确认的 SPEC 或质量问题。
+
+### 合并后离线回归
+
+| 命令 | 结果 |
+|---|---|
+| `uv sync --locked` | 成功，75 个锁定包解析、74 个已安装包检查；未增依赖 |
+| `uv run --locked pytest -q tests/test_dify_tools.py tests/test_dify_eval_guard.py tests/test_qa_dify_worker.py tests/test_sop_dify_integration.py tests/test_dify_model.py --tb=short` | `288 passed`，20.50 秒 |
+| `uv run --locked pytest -q -rs`（首轮集成） | `863 passed, 11 skipped`，64.69 秒 |
+| `uv run --locked pytest -q tests/test_dify_eval_guard.py --tb=short` | 入口修复后 `32 passed`，2.96 秒 |
+| `uv run --locked pytest -q -rs`（入口修复后最终回归） | `864 passed, 11 skipped`，69.92 秒 |
+| `node --test tools/qa_workbench/*.test.mjs` | `17 passed, 0 failed` |
+| `git -c core.whitespace=cr-at-eol diff --check` 及 `--cached --check` | 通过；保留工具文件原有 CRLF |
+
+11 个跳过项仍为真实 DocReader PDF 三项、未设置 `SOP_V07_TEST_POSTGRES` 的 PostgreSQL 八项。测试临时目录显式指向本工作树忽略的 `runtime/pytest-integration`。既有未跟踪 `pytest-of-hello_world/` 保留、不暂存；根目录 `.dsh-ops/` 未操作。
+
+### 本地 Dify 实例
+
+- 项目 `nanhang-dify-local`，运行目录为根仓库的 `runtime/dify-local/`；实际 `/info` 返回 `1.20.0`。唯一发布端口为 `127.0.0.1:18190`，数据库、Redis、API 和插件端口未对外发布。
+- 已完成控制台初始化、安装 `langgenius/openai_api_compatible:0.0.87`、配置容器访问宿主机模型网关、导入三节点 DSL、发布应用和签发应用 API key。模型为本机已配置的 `deepseek/deepseek-flash`；没有向模型发送业务原文。
+- 控制台发布名称最多 20 字符，最初把 21 字符的 profile 当作发布名称而得到 422，现使用独立短名称；导出接口默认返回二进制包，现显式指定 `format=yaml`。Agent 后台的本地随机服务密钥改为 URL-safe base64 编码的 32 字节，使服务正常启动；未打印密钥。
+- 首个 profile `nanhang-local-json-v1` 的模型插件输出声明为 8192，C4 首阶段请求 32768 时被明确拒绝：`Model Parameter max_tokens should be less than or equal to 8192.0.`。没有降低 C4 原预算；根据模型元数据更新本地插件配置、另发 profile `nanhang-local-json-v2` 后，C4 五阶段合成调用通过。后续 SOP/纪要合成复测使用 32768 输出上限，最终本地 `client.env` 同步为 64000 输入字节预算、32768 输出上限。此结果不证明模型持续输出满额 32768 token 的容量。
+- 运行凭据仅在 `runtime/dify-local/admin.json`、`client.env` 及 Compose `.env`；它们和全部本地测试脚本、回执均被根仓库 `runtime/` 忽略，不纳入提交。不要把 `admin.json` 或 `client.env` 内容贴入聊天或日志。
+
+### 真实模型的合成检查
+
+运行时将 `PYTHONPATH` 指向 Dify 工作树，使用该树 `.venv/Scripts/python.exe` 执行根仓库 `runtime/dify-local/` 中的脚本。
+
+| 检查 | 实测结果 |
+|---|---|
+| `live_acceptance.py all` | 在 v1/v2 两个 profile 上通过共享工厂启动 probe、两种动态枚举 Schema、C2 dict 返回、缺参数 400、错误 key、未知版本和 profile 漂移检查；最终 v2 同时通过五阶段检查 |
+| 动态输出上限 | 请求 64/128，实际 completion_tokens 为 64/128，均返回 `finish_reason=length`；共享客户端映射为可重试 `MODEL_OUTPUT_LIMIT` |
+| 长中文输入 | 合成载荷 50232 字节，首尾标记均完整取回；未据此声明 500000 字节上限可用 |
+| 多轮转录 | 一条合成纠错记录正确保留先前 marker 并按最后要求改值；三项 usage 为非负整数 |
+| 平台 SSE | 收到开始及成功结束事件，结束事件版本 ID 与请求一致；客户端生产路径仍是 blocking |
+| `publication_check.py` | 编辑 profile 后发布生成新版本；旧固定版本继续返回旧 profile；新版本配旧 profile 被拒绝，配新 profile 成功；最后恢复原 profile 并刷新 `client.env` |
+| `live_acceptance.py stages` | `stage0/a/b/c/d` 均一次调用通过原 JSON/引文校验；usage 分别为 897/1304/764/402/583 total_tokens |
+
+合成检查回执为 `runtime/dify-local/acceptance-*.json`，不包含 API key 或业务原文。发布后的 `client.env` 是当前运行配置来源，历史回执的 workflow ID 只标识当次测试版本，不能据其覆盖当前配置。
+
+### SOP/纪要业务合成路由与质量边界
+
+`flow_acceptance.py` 使用仓库自写的三条合成 fixture，通过本地真实 API、队列和 worker 调用 Dify；目的地 guard 仅批准本地 base、固定 workflow 和 profile，不运行 sender，不连接业务服务。
+
+- 首次输出上限 8192：七项事件中六项任务成功，补录后的纪要任务为 `MODEL_REQUEST_REJECTED`。检查 Dify 失败运行后确认是底层网关报告推理输出耗尽 8192 token 限额，平台以失败运行返回，未提供正常的 `finish_reason=length`。原始回执保留在 `acceptance-flow-cap8192.json`；没有篡改失败映射或增加隐式重试。
+- 将本地合成输出上限设为 32768 后复测：`all/skip/supplement` 三条路由均符合预期，七项终态均为 `succeeded`，用时 170.77 秒。此处的通过仅指运行和路由。
+- **质量门槛没有通过：** `supplement-all` 的补录终审漏覆盖一项、规则结论不符一项；最终纪要也漏一项覆盖及一项关键事实。其他两条路由的 fixture 质量计数无错误。任务成功不能当作内容全部正确。
+- 额外用相同本机模型、`json_mode`、32768 输出上限直接调用 OpenAI 后端，对补录 fixture 做对照。三项任务均成功，用时 86.09 秒，但复现相同的补录漏覆盖、规则结论和纪要关键事实缺失，回执为 `acceptance-baseline.json`。这提供了直连也存在问题的证据，不能据单样本断言所有质量差异已排除。
+- 本轮遵守保持算法和提示词不变的边界，未为使评测变绿而放松引用校验、改写 fixture/gold 或调整业务判定。进一步修正补录指代与事实召回、代表性质量/成本评测仍是切换前工作。
+
 ## 未验证与下一步
 
-- 共享核心尚未由本轮复核；业务 worker 当前仍直接构造 OpenAI `StructuredModel`。
-- 本地 Dify 完整启动、插件安装、真实模型参数转发及全链路合成运行尚未验证。
-- Embedding 目前未启用；其独立工作流不计入已完成的文本迁移。
-- 真实业务样本质量、18117 切换和生产内网平台协议不在本轮自动执行范围。
+- 离线契约、真实 Dify 合成调用和生产业务质量分别记录；已知补录合成质量问题仍未解决，未进行真实业务样本质量/成本基准，也不把一条转录纠错判成原生多轮语义等价。C4 全量切换仍以代表性样本五阶段质量评测为门槛。
+- 用户原 Dify 0.11.0 不具备当前客户端使用的固定版本运行路径，且已发现其动态上限不生效；本轮没有实现或宣称旧版兼容，也没有改动用户原实例或环境文件。使用该旧实例须另做独立兼容配置及验收。
+- Embedding 目前未启用；Dify 文本后端与向量配置组合会明确拒绝，其独立工作流不计入已完成的文本迁移。
+- blocking 超时后平台可能继续执行、产生费用；本轮未增加取消、exactly-once 或自动直连回退。
+- DocReader PDF 三项与 PostgreSQL 八项仍待相应测试环境。真实业务样本、推送晋级、18117 切换和生产内网平台协议不在本轮自动执行范围。

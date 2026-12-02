@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from preflight_ai.platform.config import Settings
+from preflight_ai.platform.sop_v07_model import model_binding
 
 
 def repo_root() -> Path:
@@ -41,12 +44,18 @@ class ModelConfig:
     concurrency: int = 5
     max_tokens: int = 16384
     json_mode: bool = True
+    settings: Settings | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def model_backend(self) -> str:
+        return self.settings.model_backend if self.settings is not None else "openai"
 
     @classmethod
     def from_env(cls, json_mode: bool = True) -> "ModelConfig":
-        base_url = os.getenv("MODEL_BASE_URL", "").strip()
-        model = os.getenv("MODEL_NAME", "").strip()
-        if not base_url or not model:
+        settings = Settings(_env_file=None, model_timeout_seconds=45)
+        base_url = settings.model_base_url.strip()
+        model = settings.model_name.strip()
+        if settings.model_backend == "openai" and (not base_url or not model):
             raise RuntimeError(
                 "未配置 MODEL_BASE_URL / MODEL_NAME；请在仓库根目录 .env 中填写"
                 "（字段参考 .env.example），或先运行 validate-sop / preview 做离线检查。"
@@ -66,14 +75,18 @@ class ModelConfig:
         return cls(
             base_url=base_url,
             model=model,
-            api_key=os.getenv("MODEL_API_KEY", "").strip(),
+            api_key=settings.model_api_key.get_secret_value().strip(),
             timeout_seconds=max(1.0, timeout_seconds),
             concurrency=max(1, concurrency),
             max_tokens=max(256, max_tokens),
             json_mode=json_mode,
+            settings=settings,
         )
 
-    def display(self) -> dict[str, str]:
+    def display(self) -> dict:
+        if self.model_backend == "dify_workflow":
+            binding = model_binding(self.settings)
+            return {"base_url": binding["base"], "model": self.model, "model_binding": binding}
         return {"base_url": self.base_url, "model": self.model}
 
 
