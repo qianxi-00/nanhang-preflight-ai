@@ -343,7 +343,9 @@ def run(args):
     parameters = {name: getattr(settings, name) for name in type(settings).model_fields
                   if name.startswith(('v07_', 'v08_', 'main_review_', 'supplement_review_'))}
     parameters.update(model_timeout_seconds=180, input_budget_unit='UTF-8 bytes plus existing protocol overhead',
-                      model_name=settings.model_name, worker_concurrency_used=1,
+                      model_name=settings.model_name, worker_concurrency_used=settings.worker_concurrency,
+                      worker_concurrency_note='Same-meeting business tasks remain serial; concurrency only runs '
+                                              'independent meetings side by side.',
                       main_batch_size=args.main_batch_size, supplement_batch_size=args.supplement_batch_size,
                       speed=1, delivery_clock='phase-local monotonic, absolute maximum batch end offsets',
                       main_audio_duration_seconds=audio_duration)
@@ -479,8 +481,10 @@ def run(args):
                     if not step():
                         stop.wait(.05)
 
-            pool = stack.enter_context(ThreadPoolExecutor(max_workers=3))
-            jobs = [pool.submit(loop, worker.run_one), pool.submit(loop, sender.once), pool.submit(observe)]
+            workers = settings.worker_concurrency
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers + 2))
+            jobs = ([pool.submit(loop, worker.run_one) for _ in range(workers)]
+                    + [pool.submit(loop, sender.once), pool.submit(observe)])
             stack.callback(stop.set)
 
             def healthy():

@@ -7,9 +7,9 @@ from pydantic import ConfigDict, Field, create_model
 from preflight_ai.platform.sop_v07_model import ExecutionError
 
 from .v07_review import (
-    V08_PEOPLE_FACTOR_GUIDANCE, V08_PEOPLE_POINT, ReviewError, _Findings, _ModelOutput, _Quote, _address, _assemble,
-    _digest, _evidence, _invalid_input, _invalid_output, _locked_segments, _model_result, _read_baseline,
-    _snapshot, _valid_text, _visible_refs,
+    V08_PEOPLE_FACTOR_GUIDANCE, V08_PEOPLE_POINT, ReviewError, _ModelOutput, _Quote, _address, _assemble,
+    _digest, _evidence, _finding_identity, _invalid_input, _invalid_output, _locked_segments, _model_result,
+    _ordered_parallel, _read_baseline, _schema_for, _snapshot, _valid_text, _visible_refs,
 )
 from .v07_windows import WindowBudgetError, transcript_windows
 
@@ -263,7 +263,7 @@ def _search_request(group, parts):
 
 def _search_plan(runtime, main, group):
     def fits(parts):
-        return runtime.fits(*_search_request(group, parts), _Findings)
+        return runtime.fits(*_search_request(group, parts), _schema_for(group, allow_needs_context=True))
 
     if not fits(main) and len(group) > 1:
         # When even a minimal contiguous window will not fit, split the rule list first.
@@ -283,15 +283,16 @@ def _search_window(runtime, key, group, parts, index):
     """Cache only checked rows. A missing row is a repair obligation, never a negative finding."""
     expected = [_identity(r)[:2] for r in group]
     prompt, payload = _search_request(group, parts)
+    schema = _schema_for(group, allow_needs_context=True)
     try:
-        result = _model_result(runtime, key, prompt, payload, _Findings)
+        result = _model_result(runtime, key, prompt, payload, schema)
     except (ExecutionError, ReviewError) as exc:
         if exc.code == 'MODEL_INVALID_OUTPUT' or exc.code == 'MODEL_OUTPUT_LIMIT' and len(group) > 1:
             return {'points': []}
         raise
     by_name = defaultdict(list)
     for row in result.points:
-        by_name[row.rule_id, row.point_name].append(row)
+        by_name[_finding_identity(row)].append(row)
     if by_name.keys() > set(expected):
         return {'points': []}  # Unsolicited rows without a missing owner: attribution is ambiguous.
     checked = []
@@ -304,9 +305,10 @@ def _search_window(runtime, key, group, parts, index):
             counters = _visible_refs(row.counterevidence, parts, index)
         except ReviewError:
             continue
+        rule_id, point_name = _finding_identity(row)
         if (_valid_text(row.explanation) and (row.status != 'covered' or refs)
                 and (row.status != 'needs_context' or refs or counters)):
-            checked.append(dict(rule_id=row.rule_id, point_name=row.point_name, evidence=refs, counterevidence=counters))
+            checked.append(dict(rule_id=rule_id, point_name=point_name, evidence=refs, counterevidence=counters))
     return {'points': checked}
 
 
@@ -512,10 +514,16 @@ def reconcile_final(*, runtime, rules, segments, prior, final, candidates=(), fi
     if not conflicts:
         return final
     searches = _main_search(runtime, seed, search_rules, main, index)
-    for name, conflict in conflicts.items():
+
+    def decide(item):
+        name, conflict = item
         key = f'final-evidence:{seed}:point:{_digest(name)}'
-        current[name] = runtime.memo(key, lambda: _decide(runtime, key, **conflict, segments=segments, index=index,
-                                                          search=searches.get(name)))
+        return runtime.memo(key, lambda: _decide(runtime, key, **conflict, segments=segments, index=index,
+                                                 search=searches.get(name)))
+
+    items = list(conflicts.items())
+    for (name, _), result in zip(items, _ordered_parallel(items, decide)):
+        current[name] = result
         preserved.pop(name[0], None)
     result = assemble()
     # Preserve untouched rule pools and their order verbatim, even on a wire-only call.

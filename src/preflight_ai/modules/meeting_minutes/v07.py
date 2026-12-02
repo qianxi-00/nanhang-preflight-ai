@@ -9,6 +9,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
 from preflight_ai.contracts.sop_v07 import MeetingInfo
+from preflight_ai.platform.parallel import ordered_parallel
 from preflight_ai.modules.sop_review.v07_windows import WindowBudgetError, transcript_windows
 
 from ._v07_content import (
@@ -546,27 +547,49 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
             scan_repair_used = False
             if inputs:
                 plans = _scan_plan(runtime, rules, inputs, spans=align_final_evidence)
+                items = []
                 for group, (batch, include_other, windows) in enumerate(plans):
                     _verify_scan_ranges(windows, sources)
                     for index, window in enumerate(windows):
-                        window_key = f'{prefix}/scan/{group}/{index}'
-                        repair_key = (f'{prefix}/scan-repair/{group}/{index}'
-                                      if align_final_evidence and not scan_repair_used else None)
-                        verified_key = f'{base_prefix}/verified/scan/{group}/{index}'
-                        result = runtime.memo(window_key, lambda: runtime.memo(
-                            verified_key, lambda: {**_scan_window(
-                                runtime, window_key, batch, include_other, window, sources,
-                                spans=align_final_evidence, repair_key=repair_key),
-                                'repair_generation': retry_generation},
-                            cache_if=lambda result: not result['issues']))
-                        # Rebuild the spent round from memoized windows when the scan node resumes.
+                        items.append((group, index, batch, include_other, window))
+
+                def run(item, repair_key=None):
+                    group, index, batch, include_other, window = item
+                    window_key = f'{prefix}/scan/{group}/{index}'
+                    verified_key = f'{base_prefix}/verified/scan/{group}/{index}'
+                    return runtime.memo(window_key, lambda: runtime.memo(
+                        verified_key, lambda: {**_scan_window(
+                            runtime, window_key, batch, include_other, window, sources,
+                            spans=align_final_evidence, repair_key=repair_key),
+                            'repair_generation': retry_generation},
+                        cache_if=lambda result: not result['issues']))
+
+                def repair_key_for(item):
+                    group, index, *_ = item
+                    return f'{prefix}/scan-repair/{group}/{index}'
+
+                if not align_final_evidence:
+                    results = ordered_parallel(items, run)
+                else:
+                    results = []
+                    for position, item in enumerate(items):
+                        if scan_repair_used:
+                            results.extend(ordered_parallel(items[position:], run))
+                            break
+                        result = run(item, repair_key_for(item))
+                        # A repair reused from an earlier generation does not spend this attempt's round.
                         scan_repair_used |= (result.get('repair_generation', 0) == retry_generation
                                              and result.get('scan_repair_used', False))
-                        all_candidates.extend(result['candidates'])
-                        for problem in result['issues']:
-                            position = (problem['rule_id'], address(problem), problem['kind'])
-                            problems.setdefault(position, problem)
-                        dropped += result['dropped_optional_evidence']
+                        results.append(result)
+                for result in results:
+                    # Rebuild the spent round from memoized windows when the scan node resumes.
+                    scan_repair_used |= (result.get('repair_generation', 0) == retry_generation
+                                         and result.get('scan_repair_used', False))
+                    all_candidates.extend(result['candidates'])
+                    for problem in result['issues']:
+                        position = (problem['rule_id'], address(problem), problem['kind'])
+                        problems.setdefault(position, problem)
+                    dropped += result['dropped_optional_evidence']
             result = {'candidates': all_candidates, 'issues': list(problems.values()), 'dropped_optional_evidence': dropped}
             if align_final_evidence:
                 result['scan_repair_used'] = scan_repair_used
@@ -604,8 +627,10 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
             scan_issues = defaultdict(list)
             for problem in load(state['scan_ref'])['issues']:
                 scan_issues[problem['rule_id']].append({key: val for key, val in problem.items() if key != 'rule_id'})
-            topics = []
-            for index, (rule, candidates, refs) in enumerate(topics_for(state)):
+            items = list(enumerate(topics_for(state)))
+
+            def run(item):
+                index, (rule, candidates, refs) = item
                 ident = rule['id'] if rule is not None else None
                 work = f'{prefix}/draft/{index}'
                 required_positions = {address(ref) for ref in refs}
@@ -618,11 +643,11 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                             and not _resolves(problem, topic['blocks'])]}
 
                 verified_key = verified_topic_key(state, index, (rule, candidates, refs))
-                topic = runtime.memo(work, lambda: runtime.memo(
+                return runtime.memo(work, lambda: runtime.memo(
                     verified_key, compute_topic,
                     cache_if=lambda result: not _validate_topics([result], [(rule, candidates, refs)])))
-                topics.append(topic)
-            return {'topics': topics, 'tried': []}
+
+            return {'topics': ordered_parallel(items, run), 'tried': []}
 
         runtime.memo(key, compute)
         return {'draft_ref': key}

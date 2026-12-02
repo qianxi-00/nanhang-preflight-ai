@@ -380,7 +380,7 @@ def test_budgeted_stage_subgroups_scan_every_window_and_read_distant_answer():
         windows = [[part['seq'] for part in payload['segments']]
                    for _, payload in runtime.calls if payload['operation'] == 'scan'
                    and payload['rules'][0]['id'] == rule_id]
-        assert windows == [[i, i + 1, i + 2] for i in range(1, 6)]
+        assert sorted(windows) == [[i, i + 1, i + 2] for i in range(1, 6)]
     assert sum(payload['operation'] == 'reread' for _, payload in runtime.calls) == 1
 
 
@@ -476,7 +476,7 @@ def test_missing_window_artifact_stops_review_even_if_siblings_succeed():
     with pytest.raises(ReviewError) as failure:
         review(runtime=runtime, rules=[rule('r', ['装备'])], segments=segments, phase='main', through_seq=4)
     assert failure.value.code == 'MODEL_INVALID_OUTPUT'
-    assert [payload['segments'][0]['seq'] for _, payload in runtime.calls] == [1, 2, 2]
+    assert sorted(payload['segments'][0]['seq'] for _, payload in runtime.calls) == [1, 2, 2]
     assert len(runtime.artifacts) == 1
 
 
@@ -647,3 +647,57 @@ def test_malformed_original_segment_gets_a_stable_input_error():
         review(runtime=runtime, rules=[rule('r', ['装备'])], segments=[None], phase='main', through_seq=1)
     assert (failure.value.code, failure.value.retryable) == ('INVALID_REVIEW_INPUT', False)
     assert not runtime.calls
+
+
+def test_single_point_structural_failure_never_sends_a_zero_point_request():
+    from preflight_ai.modules.sop_review.v07_review import ReviewError, review
+
+    runtime = ModelDouble(lambda payload: {'points': []})
+    with pytest.raises(ReviewError) as failure:
+        review(runtime=runtime, rules=[rule('r', ['装备'])], segments=[segment(1, '装备已确认')],
+               phase='main', through_seq=1)
+
+    assert failure.value.code == 'MODEL_INVALID_OUTPUT'
+    assert len(runtime.calls) == 2
+    assert all(rule['recognitionPoints'] for _, payload in runtime.calls for rule in payload['rules'])
+
+
+def test_repair_budget_blocks_a_third_request_for_the_same_point():
+    from preflight_ai.modules.sop_review.v07_review import ReviewError, _findings, _scan_request
+
+    current = segment(1, '装备已确认')
+    rules = [rule('r', ['装备'])]
+    prompt, payload = _scan_request('main', rules, [current], None, None, v08=False)
+    index = {('main', 'main-1', 1): current}
+    runtime = ModelDouble(literal_match)
+    quota = {'attempted': set(), 'repair': set()}
+
+    for key in ('quota:first', 'quota:repair'):
+        assert _findings(runtime, key, prompt, payload, index, v08=False,
+                         quota=quota, quota_prefix='quota')['points']
+    with pytest.raises(ReviewError) as failure:
+        _findings(runtime, 'quota:third', prompt, payload, index, v08=False,
+                  quota=quota, quota_prefix='quota')
+
+    assert failure.value.code == 'MODEL_INVALID_OUTPUT'
+    assert len(runtime.calls) == 2
+
+
+def test_split_keeps_every_point_and_shares_one_repair_budget():
+    from preflight_ai.modules.sop_review.v07_review import ReviewError, review
+
+    sent = []
+
+    def answer(payload):
+        points = [(rule['id'], point['name']) for rule in payload['rules'] for point in rule['recognitionPoints']]
+        sent.append(points)
+        if len(sent) == 1 or points == [('r', '清单')]:
+            return {'points': []}
+        return literal_match(payload)
+
+    with pytest.raises(ReviewError) as failure:
+        review(runtime=ModelDouble(answer), rules=[rule('r', ['装备', '清单'], mode='all')],
+               segments=[segment(1, '装备和清单已确认')], phase='main', through_seq=1)
+
+    assert failure.value.code == 'MODEL_INVALID_OUTPUT'
+    assert sent == [[('r', '装备'), ('r', '清单')], [('r', '装备')], [('r', '清单')]]

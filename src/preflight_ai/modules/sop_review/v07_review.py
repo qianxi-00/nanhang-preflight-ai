@@ -1,13 +1,15 @@
 import json
 import re
 from collections import defaultdict
+from functools import lru_cache
 from hashlib import sha256
 from typing import Annotated, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
+from preflight_ai.platform.parallel import ordered_parallel as _ordered_parallel
 from preflight_ai.platform.sop_v07_model import ExecutionError
 
 from .v07_windows import WindowBudgetError, transcript_windows
@@ -125,6 +127,40 @@ class _PointFinding(_ModelOutput):
 
 class _Findings(_ModelOutput):
     points: list[_PointFinding]
+
+
+def _literal(values):
+    values = tuple(values)
+    if not values:
+        raise ValueError('A model output schema needs at least one allowed value')
+    return Literal[values[0]] if len(values) == 1 else Literal[values]
+
+
+@lru_cache(maxsize=256)
+def _findings_schema(rule_ids, pairs, allow_needs_context):
+    """Build one request-specific schema without turning every point into a union branch."""
+    status = (Literal['covered', 'uncovered', 'needs_context'] if allow_needs_context
+              else Literal['covered', 'uncovered'])
+    fields = {
+        'status': (status, ...),
+        'explanation': (str, Field(min_length=1)),
+        'evidence': (list[_Quote], ...),
+        'counterevidence': (list[_Quote], ...),
+    }
+    fields['rule_id'] = (str, Field(min_length=1))
+    fields['point_name'] = (str, Field(min_length=1))
+    point = create_model('_PointFindingRequest', __base__=_ModelOutput, **fields)
+    return create_model('_FindingsRequest', points=(list[point], ...))
+
+
+def _schema_for(rules, *, allow_needs_context):
+    pairs = tuple((rule['id'], point['name']) for rule in rules for point in rule['recognitionPoints'])
+    return _findings_schema(tuple(rule['id'] for rule in rules), pairs, allow_needs_context)
+
+
+def _finding_identity(row):
+    pair = getattr(row, 'pair', None)
+    return tuple(pair.split('::', 1)) if pair is not None else (row.rule_id, row.point_name)
 
 
 class _Correction(_ModelOutput):
@@ -367,16 +403,31 @@ def _visible_refs(refs: list[_Quote], segments: list[dict], index: dict) -> list
 
 
 def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, v08: bool, retry: bool = True,
-              retry_malformed: bool = False) -> dict:
+              retry_malformed: bool = False, quota=None, quota_prefix: str | None = None) -> dict:
+    quota = quota if quota is not None else {'attempted': set(), 'repair': set()}
+    quota_prefix = quota_prefix or key
+
     def compute():
         rules = payload['rules']
         expected = {(rule['id'], point['name']) for rule in rules for point in rule['recognitionPoints']}
+        schema = _schema_for(rules, allow_needs_context=payload['operation'] != 'reread')
+        operation = payload['operation']
         contexts = {
             (scope['rule_id'], scope['point_name']): (
                 scope['segments'] if v08 else [payload['segments'][i] for i in scope['segment_indexes']]
             ) for scope in payload.get('point_context', [])
         }
         main_context = payload.get('main_context')
+
+        def reserve():
+            for rule_id, point_name in expected:
+                marker = (quota_prefix, rule_id, point_name, operation)
+                if marker in quota['repair']:
+                    raise _invalid_output('Repair budget exhausted for this point')
+                if marker in quota['attempted']:
+                    quota['repair'].add(marker)
+                else:
+                    quota['attempted'].add(marker)
 
         def split():
             if len(rules) > 1:
@@ -385,9 +436,13 @@ def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, v08
             else:
                 rule = rules[0]
                 points = rule['recognitionPoints']
+                if len(points) < 2:
+                    return None
                 middle = len(points) // 2
                 groups = ([{**rule, 'recognitionPoints': points[:middle]}],
                           [{**rule, 'recognitionPoints': points[middle:]}])
+            if any(not group[0]['recognitionPoints'] for group in groups):
+                return None
             findings = []
             for i, group in enumerate(groups):
                 if contexts:
@@ -397,36 +452,48 @@ def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, v08
                     child_prompt, child_payload = _scan_request(payload['phase'], group, payload['segments'],
                                                                payload.get('correction'), main_context, v08=v08)
                 child = _findings(runtime, f'{key}:split:{i}', child_prompt, child_payload, index,
-                                  v08=v08, retry_malformed=retry_malformed)
+                                  v08=v08, retry_malformed=retry_malformed, quota=quota, quota_prefix=quota_prefix)
                 findings.extend(child['points'])
             return {'points': findings}
 
         try:
-            result = _model_result(runtime, f'{key}:model', prompt, payload, _Findings)
+            if not runtime.fits(prompt, payload, schema):
+                raise WindowBudgetError('Review request does not fit its frozen model budget')
+            reserve()
+            result = _model_result(runtime, f'{key}:model', prompt, payload, schema)
         except WindowBudgetError:
             if contexts:
-                return split()
+                child = split()
+                if child is not None:
+                    return child
             raise
         except (ReviewError, ExecutionError) as exc:
             if contexts and exc.code in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT'):
-                return split()
+                child = split()
+                if child is not None:
+                    return child
             if retry and retry_malformed and exc.code == 'MODEL_INVALID_OUTPUT':
                 reminder = '\n只返回一个合法要点判断，逐字复制规则 ID、要点名与原文引文。'
-                if runtime.fits(prompt + reminder, payload, _Findings):
-                    return _findings(runtime, f'{key}:malformed', prompt + reminder, payload, index, v08=v08, retry=False)
+                if runtime.fits(prompt + reminder, payload, schema):
+                    return _findings(runtime, f'{key}:malformed', prompt + reminder, payload, index, v08=v08,
+                                     retry=False, quota=quota, quota_prefix=quota_prefix)
             raise
-        actual = {(row.rule_id, row.point_name) for row in result.points}
+        rows = [(_finding_identity(row), row) for row in result.points]
+        actual = {identity for identity, _ in rows}
         if actual != expected or len(actual) != len(result.points):
             if len(expected) > 1:
-                return split()
+                child = split()
+                if child is not None:
+                    return child
             rule_id, point_name = next(iter(expected))
             reminder = f'\n只返回一条判断，rule_id={rule_id!r}，point_name={point_name!r}。'
-            if retry and runtime.fits(prompt + reminder, payload, _Findings):
-                return _findings(runtime, f'{key}:retry', prompt + reminder, payload, index, v08=v08, retry=False)
+            if retry and runtime.fits(prompt + reminder, payload, schema):
+                return _findings(runtime, f'{key}:retry', prompt + reminder, payload, index, v08=v08,
+                                 retry=False, quota=quota, quota_prefix=quota_prefix)
             raise _invalid_output('Missing, duplicate, or unexpected model review point')
         checked = []
-        for row in result.points:
-            segments = contexts[row.rule_id, row.point_name] if contexts else payload['segments']
+        for (rule_id, point_name), row in rows:
+            segments = contexts[rule_id, point_name] if contexts else payload['segments']
             try:
                 refs = _visible_refs(row.evidence, segments, index)
                 counter = _visible_refs(row.counterevidence, segments, index)
@@ -437,21 +504,23 @@ def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, v08
             except ReviewError:
                 if not retry:
                     raise
-                rule = next(rule for rule in rules if rule['id'] == row.rule_id)
-                point = next(point for point in rule['recognitionPoints'] if point['name'] == row.point_name)
+                rule = next(rule for rule in rules if rule['id'] == rule_id)
+                point = next(point for point in rule['recognitionPoints'] if point['name'] == point_name)
                 repair_prompt, request = _reread_request(
                     payload['phase'], [{**rule, 'recognitionPoints': [point]}],
-                    {(row.rule_id, row.point_name): segments}, payload.get('correction'), main_context, v08=v08,
+                    {(rule_id, point_name): segments}, payload.get('correction'), main_context, v08=v08,
                 )
                 repair_prompt += ('\n逐字复制 id 和要点名称。引文须是同一段的连续原话，保留标点。'
                                   '若无法给出充分原文，输出 uncovered、说明原因，并使用空 evidence。'
                                   '没有明确反证时 counterevidence 为 []。若输入含 correction，请遵守其中的更正边界。')
-                if not runtime.fits(repair_prompt, request, _Findings):
+                repair_schema = _schema_for([{**rule, 'recognitionPoints': [point]}], allow_needs_context=False)
+                if not runtime.fits(repair_prompt, request, repair_schema):
                     raise
-                repair_key = f'{key}:validate:{_digest([row.rule_id, row.point_name])}'
-                checked.extend(_findings(runtime, repair_key, repair_prompt, request, index, v08=v08, retry=False)['points'])
+                repair_key = f'{key}:validate:{_digest([rule_id, point_name])}'
+                checked.extend(_findings(runtime, repair_key, repair_prompt, request, index, v08=v08, retry=False,
+                                         quota=quota, quota_prefix=quota_prefix)['points'])
                 continue
-            checked.append(dict(rule_id=row.rule_id, point_name=row.point_name, status=row.status,
+            checked.append(dict(rule_id=rule_id, point_name=point_name, status=row.status,
                                 explanation=row.explanation, evidence=refs, counterevidence=counter))
         return {'points': checked}
 
@@ -504,7 +573,7 @@ def _scan_plan(runtime, phase: str, segments: list[dict], candidates: list[dict]
     def split_group(group):
         def fits(window):
             prompt, payload = _scan_request(phase, group, window, correction, main_context, v08=v08)
-            return runtime.fits(prompt, payload, _Findings)
+            return runtime.fits(prompt, payload, _schema_for(group, allow_needs_context=True))
 
         if fits(originals):
             yield group, [originals]
@@ -669,7 +738,7 @@ def _combine_scans(runtime, key: str, phase: str, group: list[dict], scans: list
 
                 def fits(parts):
                     prompt, payload = _reread_request(phase, [read_rule], {point_key: parts}, correction, main_context, v08=v08)
-                    return runtime.fits(prompt, payload, _Findings)
+                    return runtime.fits(prompt, payload, _schema_for([read_rule], allow_needs_context=False))
 
                 contexts[point_key] = _readback(segments, anchors, fits)
         if read_points:
@@ -825,10 +894,11 @@ def review(*, runtime, rules: list[dict], segments: list[dict],
                 name = rule['recognitionPoints'][0]['name']
                 point = dict(baseline[rule['id'], name], rule_id=rule['id'], point_name=name)
                 return {'window_count': 0, 'points': [point]}
-            scans = []
-            for i, window in enumerate(windows):
+            def scan(item):
+                i, window = item
                 prompt, payload = _scan_request(phase, group, window, correction, main_context, v08=phase_seal)
-                scans.append(_findings(runtime, f'{key}:window:{i}', prompt, payload, index, v08=phase_seal))
+                return _findings(runtime, f'{key}:window:{i}', prompt, payload, index, v08=phase_seal)
+            scans = _ordered_parallel(enumerate(windows), scan)
             return {'window_count': len(scans), 'points': _combine_scans(
                 runtime, key, phase, group, scans, marked, index, correction, eligible, main_context,
                 v08=phase_seal, retry_malformed=phase_seal and phase_final and phase == 'main')}
