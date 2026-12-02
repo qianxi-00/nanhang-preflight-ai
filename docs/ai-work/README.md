@@ -1,6 +1,6 @@
 # 工作索引
 
-当前集成：[ABC 三线统一 dev 实施与验收方案](plans/2026-12-02-unified-dev-integration.md) · [执行记录](tasks/unified-dev-integration.md)。
+当前集成（候选 `634207d`，验收未通过，本地 `dev` 未更新）：[ABC 三线统一 dev 实施与验收方案](plans/2026-12-02-unified-dev-integration.md) · [执行记录](tasks/unified-dev-integration.md)。两后端真实主会回放均 `passed=false`：主会/补录终审成功，纪要生成 OpenAI 超时、Dify 模型回显 Schema；按门槛保留候选与诊断。
 
 [SOP 与协作纪要架构图及源码入口](../modules/sop_review/design.md) · [本次文档核查](tasks/sop-design-source-map.md)。
 
