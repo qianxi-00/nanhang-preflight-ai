@@ -79,8 +79,8 @@ def _competing_worker(settings, both_scanned, events, retry_claim, publish):
     candidates = worker.queue.candidates
     build_result = worker.build_result
 
-    def scan_together():
-        meetings = candidates()
+    def scan_together(**options):
+        meetings = candidates(**options)
         assert len(meetings) == 1
         both_scanned.wait(30)
         return meetings

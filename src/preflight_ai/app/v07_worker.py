@@ -1,9 +1,10 @@
 import argparse
 import logging
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event, Thread
-from time import sleep
+from time import monotonic, sleep
 
 import psycopg
 from langgraph.checkpoint.postgres import PostgresSaver
@@ -21,6 +22,13 @@ from preflight_ai.platform.sop_v07_store import LeaseLost, Store
 
 
 log = logging.getLogger('sop.v07.worker')
+CLAIM_COOLDOWN_SECONDS = 60
+STORAGE_BACKOFF_MAX_SECONDS = 5
+
+
+def stack(exc):
+    frames = traceback.extract_tb(exc.__traceback__)
+    return type(exc).__name__ + ''.join(f'\n  {frame.filename}:{frame.lineno} in {frame.name}' for frame in frames)
 
 
 def reconciliation(prior, final):
@@ -66,6 +74,9 @@ class Worker:
         self.settings = service.settings
         self.model = model
         self.slots = ModelSlots(self.store, self.settings)
+        self.cooldowns = {}
+        self.storage_failures = 0
+        self.storage_retry_at = 0
 
     @contextmanager
     def heartbeat(self, claim):
@@ -78,8 +89,11 @@ class Worker:
                     self.store.renew(claim, self.settings.v07_lease_seconds)
                 except LeaseLost:
                     return
-                except SQLAlchemyError:
+                except (SQLAlchemyError, psycopg.Error):
                     log.warning('lease_renew_failed task_id=%s', claim['id'])
+                except Exception as exc:
+                    log.error('lease_renew_error task_id=%s error=%s', claim['id'], stack(exc))
+                    return
 
         thread = Thread(target=renew, daemon=True)
         thread.start()
@@ -112,33 +126,63 @@ class Worker:
         return {'final_sop_coverage': coverage, 'minutes': minutes, 'main_omitted_rule_ids': main['omitted_rule_ids']}
 
     def execute(self, claim):
+        task_id, kind = claim['id'], claim['kind']
         log.info('task_start task_id=%s kind=%s through=%s recovery=%s',
-                 claim['id'], claim['kind'], claim['target'], claim['recoveries'])
+                 task_id, kind, claim['target'], claim['recoveries'])
         try:
             with self.heartbeat(claim):
                 try:
                     result = self.build_result(claim)
                 except (ReviewError, MinutesError, ExecutionError) as exc:
-                    log.warning('task_failure task_id=%s code=%s', claim['id'], exc.code)
+                    log.warning('task_failure task_id=%s kind=%s code=%s', task_id, kind, exc.code)
                     self.queue.fail(claim, exc.code, exc.retryable)
                 except (SQLAlchemyError, psycopg.Error, LeaseLost):
                     raise
-                except Exception:
-                    log.error('task_failure task_id=%s code=INTERNAL_ERROR', claim['id'])
+                except Exception as exc:
+                    log.error('task_failure task_id=%s kind=%s code=INTERNAL_ERROR error=%s', task_id, kind, stack(exc))
                     self.queue.fail(claim, 'INTERNAL_ERROR', True)
                 else:
                     self.queue.complete(claim, result)
-                    log.info('task_done task_id=%s kind=%s', claim['id'], claim['kind'])
+                    log.info('task_done task_id=%s kind=%s', task_id, kind)
         except LeaseLost:
-            log.info('task_lease_lost task_id=%s', claim['id'])
-        except (SQLAlchemyError, psycopg.Error):
-            log.warning('task_storage_error task_id=%s', claim['id'])
+            log.info('task_lease_lost task_id=%s kind=%s', task_id, kind)
+        except (SQLAlchemyError, psycopg.Error) as exc:
+            log.warning('task_storage_error task_id=%s kind=%s error=%s', task_id, kind, type(exc).__name__)
+        except Exception as exc:
+            log.error('task_settle_error task_id=%s kind=%s error=%s', task_id, kind, stack(exc))
+
+    def claims(self):
+        now = monotonic()
+        if now < self.storage_retry_at:
+            return
+        self.cooldowns = {meeting: until for meeting, until in self.cooldowns.items() if until > now}
+        try:
+            for meeting_id in self.queue.candidates(limit=32 + len(self.cooldowns)):
+                if meeting_id in self.cooldowns:
+                    continue
+                try:
+                    claim = self.queue.claim(meeting_id)
+                except (SQLAlchemyError, psycopg.Error):
+                    raise
+                except Exception as exc:
+                    self.cooldowns[meeting_id] = monotonic() + CLAIM_COOLDOWN_SECONDS
+                    log.error('task_claim_error meeting_id=%r error=%s', meeting_id, stack(exc))
+                    continue
+                if claim:
+                    self.storage_failures = 0
+                    yield claim
+        except (SQLAlchemyError, psycopg.Error) as exc:
+            self.storage_failures = min(self.storage_failures + 1, 4)
+            delay = min(STORAGE_BACKOFF_MAX_SECONDS, 2 ** (self.storage_failures - 1))
+            self.storage_retry_at = monotonic() + delay
+            log.warning('worker_storage_error error=%s delay=%s', type(exc).__name__, delay)
+            return
+        self.storage_failures = 0
 
     def run_one(self):
-        for meeting_id in self.queue.candidates():
-            if claim := self.queue.claim(meeting_id):
-                self.execute(claim)
-                return True
+        for claim in self.claims():
+            self.execute(claim)
+            return True
         return False
 
     def run(self):
@@ -148,12 +192,14 @@ class Worker:
             while True:
                 finished = {future for future in active if future.done()}
                 for future in finished:
-                    future.result()
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        log.error('worker_future_error error=%s', stack(exc))
                 active -= finished
                 if len(active) < count:
-                    for meeting_id in self.queue.candidates():
-                        if claim := self.queue.claim(meeting_id):
-                            active.add(executor.submit(self.execute, claim))
+                    for claim in self.claims():
+                        active.add(executor.submit(self.execute, claim))
                         if len(active) == count:
                             break
                 sleep(0.2)
