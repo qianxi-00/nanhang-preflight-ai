@@ -8,6 +8,7 @@ import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
 from contextlib import nullcontext
+from functools import partial
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -164,7 +165,8 @@ def main():
             samples.append(sample)
     args.scratch.mkdir(exist_ok=True, parents=True)
     with transport as client:
-        model = StructuredModel(settings, http_client=client) if args.approved_model else oracle
+        model = StructuredModel(settings, http_client_factory=partial(
+            approved_model_client, settings, 'https://api.deepseek.com/v1', asynchronous=True)) if args.approved_model else oracle
         rows = [dict(run_final(sample, settings, model, directory=args.scratch), repeat=i + 1)
                 for i in range(args.repeats) for sample in samples]
     with args.output.open('x', encoding='utf-8') as out:

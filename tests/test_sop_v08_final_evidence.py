@@ -904,7 +904,7 @@ def test_json_mode_enforces_verdict_and_focused_repair(status, malformed, correc
 
     settings = Settings(_env_file=None, model_base_url='https://example.test/v1', model_name='test-model',
                         model_api_key='test-key', v07_model_structure='json_mode')
-    model = StructuredModel(settings, http_client=httpx.Client(transport=httpx.MockTransport(transport)))
+    model = StructuredModel(settings, http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(transport)))
     model.method = 'json_mode'
 
     class JsonMode(ModelDouble):

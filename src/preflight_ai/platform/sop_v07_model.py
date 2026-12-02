@@ -1,5 +1,9 @@
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
+import socket
 from threading import Lock
+from time import monotonic
 from typing import Literal
 
 import httpx
@@ -7,6 +11,14 @@ from langchain_openai import ChatOpenAI
 from langsmith import tracing_context
 from openai import APIConnectionError, APIStatusError, APITimeoutError, LengthFinishReasonError
 from pydantic import BaseModel
+
+
+_MODEL_DNS = ThreadPoolExecutor(max_workers=4, thread_name_prefix='model-dns')
+
+
+class _ModelLoop(asyncio.SelectorEventLoop):
+    async def getaddrinfo(self, host, port, *, family=0, type=0, proto=0, flags=0):
+        return await self.run_in_executor(_MODEL_DNS, socket.getaddrinfo, host, port, family, type, proto, flags)
 
 
 class ExecutionError(Exception):
@@ -19,6 +31,13 @@ class ExecutionError(Exception):
 class TransportError(ExecutionError):
     def __init__(self, code):
         super().__init__(code, retryable=True)
+
+
+def _remaining(deadline):
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise TransportError('MODEL_TIMEOUT')
+    return seconds
 
 
 def encoded(value):
@@ -35,26 +54,21 @@ class ProbeResult(BaseModel):
 
 
 class StructuredModel:
-    def __init__(self, settings, *, http_client=None):
+    def __init__(self, settings, *, http_client_factory=None):
         self.settings = settings
         self.method = None
         self.lock = Lock()
         key = settings.model_api_key.get_secret_value()
 
-        def remove_dummy_key(request):
-            request.headers.pop('authorization', None)
-
         socket = settings.v07_model_unix_socket
-        if http_client is None:
-            transport = httpx.HTTPTransport(uds=socket) if socket else None
-            http_client = httpx.Client(transport=transport, trust_env=not socket)
-        self.http = http_client
-        if not key:
-            self.http.event_hooks['request'].append(remove_dummy_key)
+        self.http_client_factory = http_client_factory or (lambda: httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(uds=socket) if socket else None, trust_env=False))
+        self.closed = False
+        self.has_key = bool(key)
         self.key = key or 'no-key-configured'
 
     def close(self):
-        self.http.close()
+        self.closed = True
 
     @staticmethod
     def messages(prompt, payload, schema, method):
@@ -65,18 +79,37 @@ class StructuredModel:
     def _invoke(self, method, prompt, payload, schema, timeout, output_tokens):
         if not self.settings.model_base_url or not self.settings.model_name:
             raise ExecutionError('MODEL_NOT_CONFIGURED')
+        if self.closed:
+            raise TransportError('MODEL_UNAVAILABLE')
+        deadline = monotonic() + timeout
+
+        async def request():
+            async def remove_dummy_key(request):
+                request.headers.pop('authorization', None)
+
+            async with self.http_client_factory() as client:
+                if not self.has_key:
+                    client.event_hooks['request'].append(remove_dummy_key)
+                with httpx.Client(trust_env=False) as sync_client:
+                    extra_body = {'thinking': {'type': self.settings.v07_model_thinking}} if self.settings.v07_model_thinking else None
+                    model = ChatOpenAI(
+                        model=self.settings.model_name, base_url=self.settings.model_base_url.rstrip('/'), api_key=self.key,
+                        temperature=0, max_tokens=output_tokens, timeout=_remaining(deadline), max_retries=0,
+                        http_client=sync_client, http_async_client=client, use_responses_api=False, extra_body=extra_body,
+                    )
+                    options = {'strict': False} if method != 'json_mode' else {}
+                    with tracing_context(enabled=False):
+                        return await model.with_structured_output(schema, method=method, include_raw=True, **options).ainvoke(
+                            self.messages(prompt, payload, schema, method),
+                        )
+
+        async def bounded():
+            return await asyncio.wait_for(request(), timeout=_remaining(deadline))
+
         try:
-            extra_body = {'thinking': {'type': self.settings.v07_model_thinking}} if self.settings.v07_model_thinking else None
-            model = ChatOpenAI(
-                model=self.settings.model_name, base_url=self.settings.model_base_url.rstrip('/'), api_key=self.key,
-                temperature=0, max_tokens=output_tokens, timeout=timeout, max_retries=0, http_client=self.http,
-                use_responses_api=False, extra_body=extra_body,
-            )
-            options = {'strict': False} if method != 'json_mode' else {}
-            with tracing_context(enabled=False):
-                result = model.with_structured_output(schema, method=method, include_raw=True, **options).invoke(
-                    self.messages(prompt, payload, schema, method),
-                )
+            with asyncio.Runner(loop_factory=_ModelLoop) as runner:
+                result = runner.run(bounded())
+            _remaining(deadline)
             if result['raw'].response_metadata.get('finish_reason') == 'length':
                 raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True)
             if result['parsing_error'] or not isinstance(result['parsed'], schema):
@@ -84,7 +117,7 @@ class StructuredModel:
             return result['parsed']
         except LengthFinishReasonError:
             raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True) from None
-        except (APITimeoutError, httpx.TimeoutException):
+        except (TimeoutError, APITimeoutError, httpx.TimeoutException):
             raise TransportError('MODEL_TIMEOUT') from None
         except (APIConnectionError, httpx.TransportError):
             raise TransportError('MODEL_UNAVAILABLE') from None
@@ -98,9 +131,12 @@ class StructuredModel:
             raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True) from None
 
     def probe(self, timeout):
+        deadline = monotonic() + timeout
         if self.method is not None:
             return self.method
-        with self.lock:
+        if not self.lock.acquire(timeout=_remaining(deadline)):
+            raise TransportError('MODEL_TIMEOUT')
+        try:
             if self.method is not None:
                 return self.method
             configured = self.settings.v07_model_structure
@@ -109,7 +145,7 @@ class StructuredModel:
             for candidate in methods:
                 try:
                     self._invoke(candidate, '结构化能力探测。返回 items，内含一条 status 为 ok、quote 为合成的记录。',
-                                 {'sample': '合成'}, ProbeResult, timeout, 512)
+                                 {'sample': '合成'}, ProbeResult, _remaining(deadline), 512)
                 except ExecutionError as exc:
                     if exc.code not in ('MODEL_STRUCTURE_UNSUPPORTED', 'MODEL_INVALID_OUTPUT'):
                         raise
@@ -118,10 +154,13 @@ class StructuredModel:
                     self.method = candidate
                     return candidate
             raise last
+        finally:
+            self.lock.release()
 
     def __call__(self, key, prompt, payload, schema, *, timeout, output_tokens):
-        method = self.method or self.probe(timeout)
-        return self._invoke(method, prompt, payload, schema, timeout, output_tokens)
+        deadline = monotonic() + timeout
+        method = self.method or self.probe(_remaining(deadline))
+        return self._invoke(method, prompt, payload, schema, _remaining(deadline), output_tokens)
 
 
 def fit_input(prompt, payload, schema):
