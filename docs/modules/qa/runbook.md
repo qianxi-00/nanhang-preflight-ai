@@ -12,14 +12,14 @@
 |---|---|
 | `qa-api.env` | `QA_SERVICE_TOKEN` 默认用于后端调用算法问答接口。只有受控的共享凭证部署才设 `QA_SHARE_SOP_INGRESS_TOKEN=true`，此时问答 API 改为只接受 `SERVICE_TOKEN`，`QA_SERVICE_TOKEN` 不再参与入站鉴权。`QA_PROVIDER_TOKEN` 仍是出站业务接口凭证，不能当作入站 token。`QA_FILE_ORIGIN` 指定 HTTP 或 HTTPS 原件服务的源地址，仅含协议、主机和端口，如 `http://files.example.com:8080`。`QA_TURN_TIMEOUT_SECONDS` 从提交时刻起算，包含排队时间 |
 | `qa-worker.env` | `QA_PROVIDER_BASE_URL` 指向业务接收文件状态通知的 HTTP 或 HTTPS 源地址，如 `http://business.example.com:8081`。填写 `QA_PROVIDER_TOKEN`、`QA_FILE_ORIGIN` 和按需使用的 `QA_FILE_TOKEN`，其中 `QA_PROVIDER_TOKEN` 和 `QA_FILE_ORIGIN` 与 API 侧配置一致。`QA_TURN_CONCURRENCY` 控制问答循环数，默认 4，范围 1–8，入库与回调另各一个循环；多副本部署需结合模型网关与数据库连接上限设定 |
-| `qa-worker.env` | `QA_DOCREADER_ADDRESS` 使用 QA Worker 能访问的私网 gRPC `host:port`，`QA_DOCREADER_ENGINE` 选择已验证的解析引擎。PDF 解析器须返回物理页码，出入站服务由部署配置限制 |
+| `qa`（`config.yaml`） | 非敏感参数统一由 `config.yaml` 的 `qa` 节配置：默认留空 `qa.docreader.address`（即 `QA_DOCREADER_ADDRESS` 非必需）启用本地无 OCR 解析器（PDF 用 `pymupdf`，DOCX 用标准库 XML 含嵌套表/`w:sdt`，TXT/MD 线性计算行号且 MD 表格自动重复表头）；`chunk_max_chars=1000`、`chunk_overlap_chars=100`、`retrieval_top_k=10`、`file_max_bytes=100000000`（100 MB）、`file_timeout_seconds=300`。单文件切片上限 `_MAX_CHUNKS=4096`，DOCX `word/document.xml` 解压上限 `128 MiB`（压缩比上限 `200`，实测手册 `19,034,070` 字节 / `compress_size=1,804,137` / `ratio=10.55`），扫描件 PDF、`.doc`（无外部服务时）及超限文件均直接返回中文 `PARSE_FAILED`。仅当显式配置私网 gRPC `QA_DOCREADER_ADDRESS` 时才调用外部 DocReader |
 | `qa-worker.env` | 可选的 `QA_EMBEDDING_BASE_URL`、`QA_EMBEDDING_NAME`、`QA_EMBEDDING_API_KEY` 三项配套填写，`QA_EMBEDDING_DIMENSIONS` 指定输出维度。可选的 `QA_RERANK_BASE_URL`、`QA_RERANK_NAME`、`QA_RERANK_API_KEY` 同样配套填写。两类服务都使用获准的 HTTP 或 HTTPS 地址，直连、不读代理变量、不跟随跳转。`QA_EMBEDDING_TIMEOUT_SECONDS`（默认 15）和 `QA_RERANK_TIMEOUT_SECONDS`（默认 10）限制单次请求，超时按降级处理。配置和降级规则见下文「可选向量与重排」 |
 | `model.env` | QA Worker 和 SOP Worker 使用同一套模型配置约定。连接、模型和推理选项按部署准备 |
 
 问答与 SOP 入站默认使用各自 Bearer；只有明确启用共享凭证模式时，二者才共同使用 `SERVICE_TOKEN`。业务提供方的回调仍使用 `QA_PROVIDER_TOKEN`。预览引用沿用提交时保存的版本地址，应在引用保留期内可用。原件下载服务与业务回调服务分别鉴权。模型回答只接收必要的上下文、候选原文和分块 ID，引用地址与原件定位由算法组装。服务侧内网 CA 如有需要，可放入运行目录的 `qa-ca` 子目录，通过 `QA_PROVIDER_CA_FILE` 指定容器内 `/run/qa-ca` 下的文件。
 
-已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 调用 `--init-db` 建立新库所需的 QA 表，已有 0.7.3 数据的库须先执行下文的 003 迁移。`qa-worker` 运行入库、问答和回调循环。DocReader 由部署环境提供。启用 PDF 入库前，用合成 PDF 验证 gRPC 返回物理页码。服务器现有 `WeKnora-docreader` 用合成 Word 验证通过，合成 PDF 缺少物理页码。18117 的 QA Worker 已改用专用实例 `nanhang-qa-reader-091-1f9ca2c`，挂载含本仓库补丁（`_qa_list_pages`）的 `opendataloader_parser.py`。[Compose 配置](../../../compose.qa.yaml)
-统一开发版本可用 `MODEL_BACKEND=dify_workflow` 选择文本中间层，默认 `openai`。配置及版本冻结约束见 [Dify 后端说明](../sop_review/demo-runbook.md#dify-文本后端统一开发配置)。Dify 文本不要求 OpenAI base/key，QA 输入预算、首调探测、失败不重试及 SSE 契约保持原行为。Embedding 与 Reranker 分别通过自己的 `QA_EMBEDDING_*`、`QA_RERANK_*` 配置直连，独立于文本后端；没有配置则保持词项检索，不增加向量工作流。切换文本后端须先停止认领并处理在途任务，再有序重启 Worker，不支持热切换或自动回退。
+已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 调用 `--init-db` 建立新库所需的 QA 表，已有 0.7.3 数据的库须先执行下文的 003 迁移。`qa-worker` 运行入库、问答和回调循环。默认情况下无需部署 WeKnora 或设置 `QA_DOCREADER_ADDRESS`，本地无 OCR 解析器直接支持可复制文本 PDF、DOCX、TXT、Markdown（仅可选启用外部 DocReader 时才需验证 gRPC 物理页码；`192.168.16.69:18117` 上旧 `nanhang-qa-reader-091-1f9ca2c` 容器已停用）。[Compose 配置](../../../compose.qa.yaml)
+统一开发版本通过 `config.yaml` 的 `model.backend` 选择文本中间层（支持 `hiagent_workflow`、`openai`、`dify_workflow`）。配置及版本冻结约束见 [运行配置说明](../sop_review/demo-runbook.md)。Embedding 与 Reranker 分别通过 `qa.embedding.*` / `qa.rerank.*`（及对应 API Key）直连，独立于文本后端；没有配置则保持 `jieba` + BM25（含 `section`/`clause` 加权）词项检索，不增加向量工作流。切换文本后端须先停止认领并处理在途任务，再有序重启 Worker，不支持热切换或自动回退。
 
 
 18117 使用运行目录里的部署脚本，它固定了 Compose 文件组合、发布层镜像标签和环境文件，各层说明见 [SOP 运行手册](../sop_review/demo-runbook.md#服务器部署)。
@@ -27,7 +27,7 @@
 ```bash
 D=/data/caoke/.nanhang-sop-v07/deploy.sh
 $D ps api worker sender qa-worker ingress
-# 配齐业务后端、文件服务和 DocReader 后启动问答 Worker。
+# 确认配置、业务后端和文件服务就绪后启动问答 Worker（本地无 OCR 解析器无需额外 DocReader 容器）。
 $D up -d --no-deps qa-worker
 $D ps -a
 ```
@@ -49,7 +49,7 @@ uv run --locked python -m preflight_ai.app.v07_worker
 
 ## 首版范围与联调
 
-- 检索使用 PostgreSQL 保存词项、原文定位和可选向量。首版对选定版本做词项匹配和精确余弦排序，暂无 `pgvector` 索引。词项与向量候选按排名融合去重，每次最多返回 8 个分块；配置 Reranker 时先取融合后的前 24 块重排，再取前 8 块。问答内最多追加一次检索。
+- 检索使用 PostgreSQL 保存词项、原文定位和可选向量。词项召回采用 `jieba` 分词 + BM25 精排（含 `section`/`clause` 元数据加权），可选与向量候选按排名融合去重，每次默认最多返回 `retrieval_top_k=10` 个分块；配置 Reranker 时先取融合后的前 24 块重排，再取前 `retrieval_top_k` 块。问答内最多追加一次检索。引文校验严格要求模糊匹配的句窗包含引文中的全部数字 token 与否定词。
 
 ### 可选向量与重排
 
@@ -74,9 +74,9 @@ QA_RERANK_API_KEY=<由环境维护者填写>
 "${compose[@]}" exec qa-worker python -m preflight_ai.app.qa_worker --embedding-status
 "${compose[@]}" exec qa-worker python -m preflight_ai.app.qa_worker --backfill-embeddings
 ```
-- TXT 和 Markdown 记录原始行号。Word 通过 DocReader 正文和原文摘录定位。PDF 缺少可验证的物理页码时报告解析失败。跨页表格、真实文档召回质量以及业务页面跳转需按验收样本核对。
-- QA 专用 WeKnora v0.9.1 DocReader 可使用[物理页与 PDF 列表引文补丁](../../../tools/weknora-v0.9.1-qa-pdf.patch)。从干净的 WeKnora `71c32af9273482e0dad013d0e3bea2f4d719516c` 运行 `git apply --check <补丁绝对路径>`，再用 `git apply <补丁绝对路径>` 生成专用实例的解析器文件。本机验证的 OpenDataLoader PDF 版本为 `2.4.7`。软件保留页面映射，只在结构化正文能和整页内容对应时去除解析器多加的 `-` 列表标记。复杂页面沿用现有解析输出，需核对表格、嵌套列表与扫描件。
-- 可用 `QA_TEST_DOCREADER_ADDRESS=<本机 gRPC 地址> uv run --locked pytest -q tests/test_qa_weknora_pdf.py` 验证真实解析器。旧轮 SSE 按原样重放。已入库文档如需更新引文，由业务提交新的不可变版本并等待入库完成。
+- TXT 和 Markdown 记录原始行号；本地 `_text_chunks` 对 Markdown 表格拆分自动重复表头（远端 `QA_DOCREADER_ADDRESS` gRPC 路径表头重复行为保持原样）。DOCX 由本地 XML 解析（支持嵌套表格与 `w:sdt`），PDF 由 `pymupdf` 提取纯文本与物理页码；扫描件 PDF 与无外部服务时的 `.doc` 直接返回中文 `PARSE_FAILED`。跨页表格、真实文档召回质量以及业务页面跳转需按验收样本核对。
+- **升级重推提示**：索引分词从早期单字/双字切换为 `jieba` 分词、切片上限调整为 `1000` 字符，已运行旧版本的部署在升级后应通过业务端重新推送存量文档，刷新 `terms` 索引与切片粒度。
+- **许可与残余风险提示**：`pymupdf` 采用 AGPL-3.0 双许可协议，对外商业或生产正式交付前须确认法务/商业授权；若需使用可选外部 WeKnora v0.9.1 DocReader，可继续参考[物理页与 PDF 列表引文补丁](../../../tools/weknora-v0.9.1-qa-pdf.patch)（基于 `71c32af9273482e0dad013d0e3bea2f4d719516c`、OpenDataLoader PDF `2.4.7`），并通过 `QA_TEST_DOCREADER_ADDRESS=<本机 gRPC 地址> uv run --locked pytest -q tests/test_qa_weknora_pdf.py` 单独回归。旧轮 SSE 按原样重放。已入库文档如需更新引文，由业务提交新的不可变版本并等待入库完成。
 - 联调顺序为 FAQ 与文件推送、存量对账、联想与标准答案、文件进度回传、文档问答、版本预览和停用后的历史重放。业务端需要准备同一时点的全量清单、按内容版本可访问的原件，以及接收进度的测试回调。
 
 全仓验证使用 `uv run --locked pytest -q`。设置 `QA_TEST_INDEX_DATABASE_URL` 可在允许创建临时 schema 的 PostgreSQL 上重跑知识与统一 API 用例。SOP 的 PostgreSQL 恢复测试使用 `SOP_V07_TEST_POSTGRES`。[实施与验证记录](../../ai-work/tasks/qa-stable-implementation.md)
@@ -104,7 +104,7 @@ uv run --locked python -m tools.qa_workbench
 
 默认启动的是合成演示库。要使用已导入的本机资料，给服务端设置 `QA_WORKBENCH_LIBRARY_URL`，指向本机 QA 数据库和 schema。首页会自动从该库提问。「文档知识库」打开 `/library`，可查看文档和原文切片。问答复用正式检索、引文校验及 SSE 链路。本机摘录器只返回能从原文定位的回答。复杂推理、语义 FAQ 和生成质量需在获准的模型环境另验。问答会话保存在进程内，重启后清空，持久库中的文档和切片保留。
 
-要测试入库，再设置 `QA_WORKBENCH_UPLOAD_DIR` 为本机专用原件目录，`QA_WORKBENCH_DOCREADER_ADDRESS` 为本机 WeKnora DocReader 的回环地址。使用已初始化的 QA 0.8.0 库，PostgreSQL 连接要明确指定专用 schema。当前 18122 使用物理页解析器 `127.0.0.1:15122`。进入「文档知识库 → 新增文档」，选择文件并填写分类，保存后等列表显示「解析成功、已启用」，再回首页提问。支持 PDF、Word、TXT、Markdown，单件上限 20 MB。列表支持筛选、查看切片、改名及分类、替换、启用、停用、删除。只改元数据沿用原切片，换件按新的内容版本解析。解析与启停分栏显示，有文档在解析时列表会自动刷新。停用立即作用于新轮次。
+要测试入库，再设置 `QA_WORKBENCH_UPLOAD_DIR` 为本机专用原件目录（默认走本地无 OCR 解析器；仅需测试外部解析器时才设 `QA_WORKBENCH_DOCREADER_ADDRESS`）。使用已初始化的 QA 0.8.0 库，PostgreSQL 连接要明确指定专用 schema。进入「文档知识库 → 新增文档」，选择文件并填写分类，保存后等列表显示「解析成功、已启用」，再回首页提问。支持 PDF、DOCX、TXT、Markdown，单件上限 100 MB（`qa.file_max_bytes`）。列表支持筛选、查看切片、改名及分类、替换、启用、停用、删除。只改元数据沿用原切片，换件按新的内容版本解析。解析与启停分栏显示，有文档在解析时列表会自动刷新。停用立即作用于新轮次。
 
 工作台作业使用保留原件源 `https://qa-workbench-originals.invalid`，正式 Worker 的索引及回调认领、问答检索和补向量范围均排除该源，工作台仍按本机原件目录前缀认领自己的作业，并允许本机问答检索调试文档。管理入口只允许修改当前原件目录内且对象键有效的文档；其他来源只读，修改请求返回 `403`。专用库或 schema 的测试要求继续适用，隔离规则不作为共库运行许可。PostgreSQL 读写连接不继承 `PGHOSTADDR` 或 `PGPORT` 来选择目标；省略端口固定为 5432，其他本机端口须写入连接串。
 

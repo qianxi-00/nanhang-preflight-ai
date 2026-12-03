@@ -14,14 +14,14 @@
 | 成功响应 | `204 No Content`；只有事件去重记录和业务更新已可靠持久化后才能回 204。重复或已判定更旧的事件亦回 204 |
 | 重试 | 同一 `event_id`、同一 `event_seq`、同一 `task`，不可将旧事件改写后重发。接收侧先持久化事件和投影更新，再回 204；超时/断连可能造成至少一次投递 |
 
-算法在终态任务的持久化事务里同时建立 outbox 事件，事务提交后立即唤醒发送器；发送不阻塞 API 收稿或已提交识别结果。网络推送是近实时但不可能承诺物理零延迟。失败的回调重投不重新运行模型。阶段末检和纪要遇到可重试失败时，算法先在内部用同一任务重跑一次，仍失败才发布 `failed` 终态。最终任务仍可经 `GET /api/v1/sop/tasks/{task_id}` 补查；正常页面不依赖定时轮询。
+算法在终态任务的持久化事务里同时建立 outbox 事件，事务提交后立即唤醒发送器；发送不阻塞 API 收稿或已提交识别结果。网络推送是近实时但不可能承诺物理零延迟。失败的回调重投不重新运行模型。**仅补录末检（`supplement.final`）与纪要（`minutes.final`）**遇到可重试失败时，算法先用同一任务在内部重跑一次（期间 `status` 会由 `running` 回到 `queued` 且不推送事件），仍失败才发布 `failed` 终态；**主会末检（`main.final`）不进行内部重跑（时限 60 秒）**，失败直接发布供前端重提。`processing_duration_ms` 仅计量**最后一次执行尝试（final attempt）**的耗时（毫秒）。最终任务仍可经 `GET /api/v1/sop/tasks/{task_id}` 补查；正常页面不依赖定时轮询。
 
 ## 四类业务事件
 
 ### 1. 主会末检完成：`event_type=main.final`
 
 - **触发：** 主会最终 ASR 批已按连续游标持久化并封口，主会剩余要点末检完成（或已确认该阶段无待判要点）；不是普通主会中间预检。
-- **携带：** `task.kind=main_final_review`，终态 `succeeded` 时含 `result`：快照全部规则、每条规则的 `any/all` 聚合、全部要点状态和原文证据、全部尚未达标规则 ID，以及按规则总数计算的 `coverage_rate`。`failed` 时无 `result`，事件仍为 `main.final`。
+- **携带：** `task.kind=main_final_review`，终态 `succeeded` 时含 `result`：快照全部规则、每条规则的 `any/all` 聚合、全部要点状态和原文证据、全部尚未达标规则 ID，以及按规则总数计算的 `coverage_rate`。`failed` 时无 `result`，事件仍为 `main.final`。主会末检时限 `60` 秒、**不进行内部重跑**，失败即发布供业务前端重试；`processing_duration_ms` 计最后一次执行耗时。
 - **后端动作：** 首先显示主会最终覆盖和未覆盖规则，用户可决定是否进入补录。若全快照规则都达标，算法在同一阶段任务成功事务内自动创建纪要任务；主会事件含 `next_minutes_task_id`。不要再调用纪要生成接口。
 
 ### 2. 补录会中实时刷新：`event_type=supplement.live`
@@ -33,14 +33,136 @@
 ### 3. 补录末检完成：`event_type=supplement.final`
 
 - **触发：** 补录 `is_final=true` 封口，所有补录文本末检完成。
-- **携带：** 全规则累计覆盖、全部要点、遗漏和按全快照规则数计算的最终补录阶段覆盖率；即使游标与最后一次 `supplement.live` 相同，`phase_final=true` 的末检仍是独立终态事件。`failed` 终态也发送，保留已知阶段语义。
+- **携带：** 全规则累计覆盖、全部要点、遗漏和按全快照规则数计算的最终补录阶段覆盖率；即使游标与最后一次 `supplement.live` 相同，`phase_final=true` 的末检仍是独立终态事件。`failed` 终态也发送，保留已知阶段语义（补录末检遇可重试失败会先内部重跑一次，`status` 暂时由 `running` 回到 `queued`）。
 - **后端动作：** 更新补录末检总览和遗漏。末检成功后算法**自动启动整场协作纪要与终审**，即使仍有未覆盖的规则也会启动；不需后端再调用 `minutes/generate`。成功的补录终态包含 `next_minutes_task_id`。
 
 ### 4. 整场终审与纪要完成：`event_type=minutes.final`
 
 - **何时推送：** 整场纪要任务进入成功或失败终态时才推，不是在排队时推。该任务有三种发起方式：主会末检全覆盖时自动发起；主会有遗漏但用户明确跳过补录时由后端请求生成；补录封口末检成功后自动发起。
 - **携带：** 终态 `minutes_generate`。成功时同一结果同时带完整结构化 `minutes` 与整场 `final_sop_coverage`（可不同于阶段末检，因为会对完整阶段文本再审查），最终覆盖率按快照规则数计算；失败只含标准错误，不含虚构或部分正式结果。
-- **后端动作：** 成功后以纪要任务终态原子刷新 AI 纪要页覆盖率、规则细节、主会正文、真实补录内容和最终遗漏。失败显示生成失败，保留此前有效展示；可补查，算法推送失败前已内部重跑过，不用推送服务重调模型。
+- **后端动作：** 成功后以纪要任务终态原子刷新 AI 纪要页覆盖率、规则细节、主会正文、真实补录内容和最终遗漏。失败显示生成失败，保留此前有效展示；可补查，算法推送失败前已内部重跑过（期间状态可能由 `running` 回到 `queued`），不用推送服务重调模型。
+
+### 纪要块（`MinutesBlock`）与证据（`evidence.quote`）说明
+
+- **`evidence.quote`**：始终承载回绑后的**完整已呈现 VAD 分句原文**（authoritative VAD segment text），而非分句内部的截取切片。对于 `qa` 块和纯 `turns` 的 `case` 块，块级 `evidence` 等于各轮 `turn.evidence` 的有序并集。
+- **`qa` 轮次（`turns`）**：支持多轮 `Q -> A -> Q -> A...`，末尾的 `role="question"` 可表示乘务长总结或要求收口；`source_mode="dialogue"` 下单条 `[Q]` 表示会上提问但未作答的真实问题（不编造回答）。
+- **`case` 轮次（`turns`）**：使用双轮 `turns` 时，`question` 描述事件背景、`answer` 描述防控或处置要求；仅简短提及而未展开讲述的案例，使用单条 `question` 轮次或 `text` 明确写明“未展开讲述”。
+
+<details><summary>纪要块扩展样例：多轮 QA（Q → A → Q 收口）与双轮 Case（合成非 PII 数据）</summary>
+
+```json
+[
+  {
+    "kind": "qa",
+    "title": "应急灭火瓶复核与要求收口",
+    "source_mode": "dialogue",
+    "turns": [
+      {
+        "role": "question",
+        "text": "请确认客舱前部手提式灭火瓶的存放位置和检查要点。",
+        "evidence": [
+          {
+            "phase": "main",
+            "segment_id": "demo-seg-010",
+            "seq": 10,
+            "quote": "请大家再确认一下客舱前部手提式灭火瓶的存放位置和检查要点。"
+          }
+        ]
+      },
+      {
+        "role": "answer",
+        "text": "一号位确认前服务间右侧存放具，压力指针在绿区、铅封完好。",
+        "evidence": [
+          {
+            "phase": "main",
+            "segment_id": "demo-seg-011",
+            "seq": 11,
+            "quote": "前服务间右侧有一个，压力指针在绿区，铅封也确认完好。"
+          }
+        ]
+      },
+      {
+        "role": "question",
+        "text": "登机后各号位再次核对本区域灭火瓶铅封及防烟面罩位置，做好应急处置准备。",
+        "evidence": [
+          {
+            "phase": "main",
+            "segment_id": "demo-seg-012",
+            "seq": 12,
+            "quote": "好，登机后各号位再把本区域灭火瓶铅封和防烟面罩位置核对一遍，做好准备。"
+          }
+        ]
+      }
+    ],
+    "evidence": [
+      {
+        "phase": "main",
+        "segment_id": "demo-seg-010",
+        "seq": 10,
+        "quote": "请大家再确认一下客舱前部手提式灭火瓶的存放位置和检查要点。"
+      },
+      {
+        "phase": "main",
+        "segment_id": "demo-seg-011",
+        "seq": 11,
+        "quote": "前服务间右侧有一个，压力指针在绿区，铅封也确认完好。"
+      },
+      {
+        "phase": "main",
+        "segment_id": "demo-seg-012",
+        "seq": 12,
+        "quote": "好，登机后各号位再把本区域灭火瓶铅封和防烟面罩位置核对一遍，做好准备。"
+      }
+    ]
+  },
+  {
+    "kind": "case",
+    "title": "便携式电子设备冒烟处置案例",
+    "turns": [
+      {
+        "role": "question",
+        "text": "巡航阶段曾发生旅客便携式电子设备在座椅夹缝内受压冒烟事件，乘务组控制火情后航班安全落地。",
+        "evidence": [
+          {
+            "phase": "main",
+            "segment_id": "demo-seg-013",
+            "seq": 13,
+            "quote": "结合近期一例案例，巡航时旅客设备掉进座椅夹缝受压冒烟，机组及时控制后安全落地。"
+          }
+        ]
+      },
+      {
+        "role": "answer",
+        "text": "发现设备冒烟立即启动三人灭火小组并切断电源、隔离降温，同时提醒旅客勿擅自移动卡滞座椅。",
+        "evidence": [
+          {
+            "phase": "main",
+            "segment_id": "demo-seg-014",
+            "seq": 14,
+            "quote": "遇到这种情况要立刻启动三人灭火小组，隔离降温并提醒旅客不要自己调座椅。"
+          }
+        ]
+      }
+    ],
+    "evidence": [
+      {
+        "phase": "main",
+        "segment_id": "demo-seg-013",
+        "seq": 13,
+        "quote": "结合近期一例案例，巡航时旅客设备掉进座椅夹缝受压冒烟，机组及时控制后安全落地。"
+      },
+      {
+        "phase": "main",
+        "segment_id": "demo-seg-014",
+        "seq": 14,
+        "quote": "遇到这种情况要立刻启动三人灭火小组，隔离降温并提醒旅客不要自己调座椅。"
+      }
+    ]
+  }
+]
+```
+
+</details>
 
 ## 通用 JSON 请求示例
 

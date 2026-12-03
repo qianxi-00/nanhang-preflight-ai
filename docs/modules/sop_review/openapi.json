@@ -902,7 +902,7 @@
       "get": {
         "operationId": "getTask",
         "summary": "按任务 ID 补查进度与结果",
-        "description": "正常业务接收算法主动推送。本接口用于补查/排障，终态结构与推送中的 task 完全相同。主会会中任务不对外；阶段末检成功且已自动建立纪要时同时提供 next_minutes_task_id。",
+        "description": "正常业务接收算法主动推送。本接口用于补查/排障，终态结构与推送中的 task 完全相同。主会会中任务不对外；补录末检与纪要任务在内部重跑期间 status 可能从 running 回到 queued，主会末检不内部重跑；阶段末检成功且已自动建立纪要时同时提供 next_minutes_task_id。",
         "parameters": [
           {
             "name": "task_id",
@@ -3859,7 +3859,7 @@
           },
           "status": {
             "type": "string",
-            "description": "已排队或运行中；同一手动决定重提时复用原任务。阶段末检和纪要内部重跑时会从运行中回到已排队。",
+            "description": "已排队或运行中；同一手动决定重提时复用原任务。仅补录末检与纪要内部重跑时会从 running 回到 queued；主会末检不进行内部重跑。",
             "example": "queued",
             "enum": [
               "queued",
@@ -4248,7 +4248,7 @@
           },
           "quote": {
             "type": "string",
-            "description": "从已确认分句中截取的连续原文，不得改写成模型总结。",
+            "description": "引用的权威已确认 VAD 分句完整原文（presented segment text，非分句内截取切片），不得改写成模型总结。",
             "example": "大家仪容检查完成，手表和飞行装具也都确认符合要求。"
           }
         }
@@ -4850,14 +4850,14 @@
           },
           "text": {
             "type": "string",
-            "description": "正文或案例整理后的内容，保留原话的限定条件及行动状态。",
+            "description": "正文或案例整理后的内容，保留原话的限定条件及行动状态；简短提及未展开的案例可用 text 或单条 question 轮次注明“未展开讲述”。",
             "example": "乘务组确认已完成仪容仪表和飞行装具检查。",
             "minLength": 1
           },
           "turns": {
             "type": "array",
             "minItems": 1,
-            "description": "有序提问和回答。真实问答允许只问未答或一问多答。归纳问答的问题主题与答案事实均由原文支撑。",
+            "description": "有序轮次列表（role 为 question/answer）。qa 块支持多轮问答 Q -> A -> Q -> A...，末尾 role=\"question\" 可代表乘务长总结/要求收口；source_mode=\"dialogue\" 下单条 [Q] 表示未作答的真实提问。case 块使用 turns 时，question 描述事件背景、answer 描述防控或处置要求；未展开讲述的简短案例用单条 question 轮次或 text 注明“未展开讲述”。",
             "items": {
               "$ref": "#/components/schemas/MinutesTurn"
             },
@@ -4879,7 +4879,7 @@
           "evidence": {
             "type": "array",
             "minItems": 1,
-            "description": "本条的原文引用与对应分句，问答的逐条引用也出现在 turns 中。",
+            "description": "本条的原文引用与对应分句；qa 块和纯 turns 的 case 块由各轮 turn.evidence 汇总去重而成，且仅以 turn.evidence 计入覆盖依据。",
             "items": {
               "$ref": "#/components/schemas/Evidence"
             },
@@ -4898,7 +4898,7 @@
               "dialogue",
               "summarized"
             ],
-            "description": "问答来源。dialogue 整理原有问答，summarized 将有证据的发言组织成问答格式。",
+            "description": "问答来源（仅用于 qa 块）。dialogue 整理原有问答（允许单条 [Q] 未答真问及多轮 Q -> A -> Q -> A... 收口），summarized 将有证据的发言组织成问答格式（至少含 1 条 answer）。",
             "example": "summarized"
           },
           "title": {
@@ -4999,7 +4999,7 @@
               "question",
               "answer"
             ],
-            "description": "此段发言是提问或回答。",
+            "description": "轮次角色（question 或 answer）。qa 块中末尾 question 可代表乘务长总结/要求收口；case 块中 question 描述事件背景，answer 描述防控或处置要求。",
             "example": "question"
           },
           "text": {
@@ -5113,7 +5113,7 @@
               "queued",
               "running"
             ],
-            "description": "任务处理状态；模型故障属于任务失败，不等同于 SOP 未覆盖。",
+            "description": "任务处理状态；模型故障属于任务失败，不等同于 SOP 未覆盖。补录末检与纪要任务内部重跑时可能从 running 回到 queued（期间不推送）；主会末检不进行内部重跑。",
             "example": "running"
           }
         },
@@ -5161,7 +5161,7 @@
           "processing_duration_ms": {
             "type": "integer",
             "minimum": 0,
-            "description": "本任务执行开始到终态的处理耗时，单位为毫秒。含本次执行内的模型重试，排队和等待 ASR 尾段的时间另计；阶段末检和纪要在内部重跑后只计最后一次执行。",
+            "description": "最后一次执行尝试（final attempt）从开始到终态的处理耗时，单位为毫秒；不含排队等待或此前失败重跑尝试的耗时。",
             "example": 17300
           },
           "result": {
@@ -5397,7 +5397,7 @@
           "processing_duration_ms": {
             "type": "integer",
             "minimum": 0,
-            "description": "本任务执行开始到终态的处理耗时，单位为毫秒。含本次执行内的模型重试，排队和等待 ASR 尾段的时间另计；阶段末检和纪要在内部重跑后只计最后一次执行。",
+            "description": "最后一次执行尝试（final attempt）从开始到终态的处理耗时，单位为毫秒；不含排队等待或此前失败重跑尝试的耗时。",
             "example": 17300
           },
           "result": {
@@ -5597,7 +5597,7 @@
           "processing_duration_ms": {
             "type": "integer",
             "minimum": 0,
-            "description": "本任务执行开始到终态的处理耗时，单位为毫秒。含本次执行内的模型重试，排队和等待 ASR 尾段的时间另计；阶段末检和纪要在内部重跑后只计最后一次执行。",
+            "description": "最后一次执行尝试（final attempt）从开始到终态的处理耗时，单位为毫秒；不含排队等待或此前失败重跑尝试的耗时。",
             "example": 17300
           },
           "error_code": {

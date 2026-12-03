@@ -23,7 +23,7 @@ flowchart LR
     C <-->|"认领和确认通知"| DB
     K -->|"GET 固定版本原件"| F
     C -->|"POST 文档状态，业务返回 204"| B
-    K -->|"gRPC Read · PDF 或 Word"| D["WeKnora DocReader v0.9.1"]
+    K -->|"默认本地解析（可选外部 gRPC DocReader）"| D["本地无 OCR 解析器（PyMuPDF / stdlib XML）"]
     Q -->|"FAQ 判同义、改写、生成"| M["获准的结构化模型服务"]
     Q -->|"可选 · 查询向量"| E["Embedding 服务"]
     Q -->|"可选 · 候选重排"| RR["Reranker 服务"]
@@ -136,10 +136,10 @@ sequenceDiagram
     Note over P,N: processing 与 completed / failed 分开入列，业务按内容版本处理重复或晚到通知
 ```
 
-- **下载和格式。** 直连固定源，要求 `200`、非空和大小上限。PDF 查文件签名及尾部标记，DOCX 查 Word 包结构，DOC 查复合文件头及 Word 流，TXT／Markdown 校验 UTF-8 文本。新推送不传摘要，迁移保留的旧内容按已登记摘要核对。下载、解析和向量请求在事务外运行。[下载实现](../../../src/preflight_ai/platform/qa_provider.py#L118) · [格式与入库校验](../../../src/preflight_ai/modules/qa/knowledge.py#L138)
-- **实际分块。** TXT／Markdown 由 Python 按原件行号处理，Markdown 围栏代码块内的 `#` 不作为标题。PDF 经 WeKnora DocReader gRPC `Read` 返回正文和 `source_blocks`，每个块校验无重叠的字符范围和正整数物理页，再在该页内切分。Word 取解析正文切片，以格式及摘录定位。通用切片上限 1,200 字符，长段优先在后半窗最后一个换行或句末断开，相邻块重叠 120 字符；重叠不跨 Markdown 章节或 PDF 来源块，引用仍取原始字符和行号。PDF 缺可用页定位时解析失败。跨页表格结构重建仍属专项评测。[解析适配与切块](../../../src/preflight_ai/platform/qa_docreader.py#L60)
-- **PDF 保真。** 仓库提供对应 WeKnora v0.9.1 的 OpenDataLoader 补丁，以页标记生成物理页块，并在结构化同源内容能证明时修复部分 Markdown 列表外加符号。源码通过 `source_blocks` 消费页信息，部署需使用带相应物理页能力的 DocReader。[解析补丁](../../../tools/weknora-v0.9.1-qa-pdf.patch) · [解析回归](../../../tests/test_qa_weknora_pdf.py)
-- **提交与回调。** 入库在下载、解析和向量请求进行期间按租约三分之一心跳续租，并在步骤间校验归属，终态事务再次检查租约、最新内容及墓碑。作废的迟到作业终止为 `superseded`，不能再次占用队列。文件服务超时、限流、部分 5xx，以及 DocReader 不可用或超时等临时故障按 30、60、120 秒延迟重试，耗尽三次重试才登记失败；格式、摘要及内容错误直接失败。成功原子提交切片、索引元数据、必要的检索指针及回调；失败保留旧成功指针，登记 `FILE_FETCH_FAILED`、`PARSE_FAILED` 或 `INDEX_FAILED`。通知按 `(document_id, 内容版本, status)` 唯一记录，收到 `204` 确认，否则按指数退避重发，上限 60 秒。失败日志仅含文档 ID、版本、状态、尝试次数及异常类，第三次起记 ERROR，不输出异常消息中的原文、URL 或凭证。Worker 连续步骤异常按 1、2、4、8、16、32、60 秒退避，正常执行后复位。业务持久化后再确认，忽略过时状态对最新内容的覆盖。[入库及通知循环](../../../src/preflight_ai/modules/qa/knowledge.py#L273) · [作业与通知租约](../../../src/preflight_ai/platform/qa_index_store.py#L226)
+- **下载和格式。** 直连固定源（下载超时由 `qa.file_timeout_seconds` 默认 `300` 秒控制，单件大小上限 `qa.file_max_bytes` 默认 `100,000,000` 字节 / 100 MB），要求 `200`、非空和大小上限。PDF 查文件签名及尾部标记，DOCX 查 Word 包结构及 `word/document.xml` 解压防炸弹校验（`_DOCX_XML_MAX_BYTES = 128 MiB`，按 ElementTree DOM 约 10 倍内存开销控制峰值约 1.3 GB；最大压缩比 `_DOCX_XML_MAX_RATIO = 200`；实测《客舱乘务员手册》`word/document.xml` 为 `19,034,070` 字节、`compress_size=1,804,137`、`ratio=10.55`），DOC 查复合文件头及 Word 流，TXT／Markdown 校验 UTF-8 文本。新推送不传摘要，迁移保留的旧内容按已登记摘要核对。下载、解析和向量请求在事务外运行。[下载实现](../../../src/preflight_ai/platform/qa_provider.py#L118) · [格式与入库校验](../../../src/preflight_ai/modules/qa/knowledge.py#L138)
+- **实际分块与本地无 OCR 解析。** 默认 `QA_DOCREADER_ADDRESS` 留空时不依赖外部 WeKnora 服务，直接走本地无 OCR 解析器：TXT／Markdown 由 Python 线性计算行号切分，其中 Markdown 会按节识别围栏代码块与表格并在跨块拆分时重复表头；PDF 由 `pymupdf` 提取纯文本块与物理页码，去除页眉页脚与孤立页码并修复换行；DOCX 由 Python 标准库 `xml.etree.ElementTree` 流式解压（每次 64 KiB）后解析段落、多列 Markdown 表格及嵌套表格/`w:sdt` 控件。`chunk_max_chars` 默认 `1,000` 字符、`chunk_overlap_chars` 默认 `100` 字符（均通过 `config.yaml` 的 `qa` 节可配）；单文件切块上限 `_MAX_CHUNKS = 4096`。纯扫描件 PDF（无可提取文本）、老式 `.doc`（未配外部解析服务时）、超出 `4096` 块或触发 DOCX XML 大小/压缩比限制时，均直接登记中文 `PARSE_FAILED` 错误提示而不重试。[解析适配与切块](../../../src/preflight_ai/platform/qa_docreader.py#L60)
+- **可选外部 DocReader（非必需）。** 仅当显式配置 `QA_DOCREADER_ADDRESS` 时才调用外部 gRPC `DocReader`（可配合 `tools/weknora-v0.9.1-qa-pdf.patch` 提供物理页 `source_blocks`），当前集成部署默认不启用外部 DocReader。[解析补丁](../../../tools/weknora-v0.9.1-qa-pdf.patch) · [解析回归](../../../tests/test_qa_weknora_pdf.py)
+- **提交与回调。** 入库在下载、解析和向量请求进行期间按租约三分之一心跳续租，并在步骤间校验归属，终态事务再次检查租约、最新内容及墓碑。作废的迟到作业终止为 `superseded`，不能再次占用队列。文件服务超时、限流、部分 5xx，以及可选外部 DocReader 不可用或超时等临时故障按 30、60、120 秒延迟重试，耗尽三次重试才登记失败；格式、扫描件/`.doc`/切片超限/`word/document.xml` 解压异常及内容错误直接登记 `FILE_FETCH_FAILED`、`PARSE_FAILED` 或 `INDEX_FAILED`（`PARSE_FAILED` 保留具体中文失败原因）。通知按 `(document_id, 内容版本, status)` 唯一记录，收到 `204` 确认，否则按指数退避重发，上限 60 秒。失败日志仅含文档 ID、版本、状态、尝试次数及异常类，第三次起记 ERROR，不输出异常消息中的原文、URL 或凭证。Worker 连续步骤异常按 1、2、4、8、16、32、60 秒退避，正常执行后复位。业务持久化后再确认，忽略过时状态对最新内容的覆盖。[入库及通知循环](../../../src/preflight_ai/modules/qa/knowledge.py#L273) · [作业与通知租约](../../../src/preflight_ai/platform/qa_index_store.py#L226)
 
 ## 4. 在线问答、出处与重放
 
@@ -197,7 +197,7 @@ flowchart TD
     R --> V["可选 · 兼容向量精确余弦，向量服务故障时跳过"]
     L --> B["RRF 按排名融合"]
     V --> B
-    B --> K["可选 · 重排融合前 24 块取 8，失败或未配置取融合前 8"]
+    B --> K["可选 · 重排融合前 24 块取 top_k（默认 10），失败或未配置取融合前 top_k"]
     K --> E{"有证据？"}
     E -->|"首次无证据且尚未改写"| W["改写确有变化时再搜一次"]
     W --> G{"补查取得证据？"}
@@ -217,17 +217,17 @@ flowchart TD
 | 阶段 | 当前实现 |
 |---|---|
 | 输入联想 | `/suggestions` 对当前启用 FAQ 的标准问及关键词做子串和词项匹配，最多返回 5 项 ID、版本和问题。该接口可按需用于客户端展示。调试台也可使用已加载的标题在浏览器本地过滤 |
-| FAQ 精确与同义 | 精确匹配做 NFC、首尾空白及尾部问号处理，唯一命中直接返回原答案。没有精确命中时按中文双字词、拉丁词项和关键词召回最多 8 条，交模型判定是否完全同义。无词项重叠时可能无法进入候选。模型选中的 ID 必须属于候选，候选规范化问题须唯一 |
-| 文档词项检索 | NFKC 后生成中文词项和字母数字词项，保留条款号。每次查询最多取 48 个词项，在数据库按带边界的词项匹配次数排序，限定冻结版本及 `completed` 内容 |
-| 文档向量检索 | 可选 Embedding。切片向量归一化后存入 SQLAlchemy JSON 列。数据库流式读取同标识、同维度的兼容向量，Python 计算精确余弦并取正分候选。未配置重排时每路最多 8 块，以 `1/(60 + rank)` 做 RRF 融合和去重。入库时向量失败按纯词项完成，可用 `--backfill-embeddings` 补齐；查询时向量失败只用词项路 |
-| 可选重排 | 配置 Reranker 时每路取 24 块，融合后的前 24 块交重排服务打分，按分数取 8 块，同分保持融合顺序。服务故障或返回不完整时取每路前 8 块的融合结果，与未配置一致 |
+| FAQ 精确与同义 | 精确匹配做 NFC、首尾空白及尾部问号处理，唯一命中直接返回原答案。没有精确命中时按中文词项、拉丁词项和关键词召回最多 8 条，交模型判定是否完全同义。无词项重叠时可能无法进入候选。模型选中的 ID 必须属于候选，候选规范化问题须唯一 |
+| 文档词项检索 | 入库与查询对中文正文使用 `jieba`（预置民航专业词典与去停用词）结合字母数字、条款号及 `section`/`clause` 元数据建索引；查询时先在数据库筛出含词项候选，再由 Python 执行 BM25 精排（含长度归一化、短语邻接加权与 `section`/`clause` 命中加权），默认返回 `retrieval_top_k=10` 条，限定冻结版本及 `completed` 内容 |
+| 文档向量检索 | 可选 Embedding。切片向量归一化后存入 SQLAlchemy JSON 列。数据库流式读取同标识、同维度的兼容向量，Python 计算精确余弦并取正分候选。未配置重排时每路最多取 `retrieval_top_k`（默认 `10`）块，以 `1/(60 + rank)` 做 RRF 融合和去重。入库时向量失败按纯词项完成，可用 `--backfill-embeddings` 补齐；查询时向量失败只用词项路 |
+| 可选重排 | 配置 Reranker 时每路取 24 块，融合后的前 24 块交重排服务打分，按分数取 `retrieval_top_k`（默认 `10`）块，同分保持融合顺序。服务故障或返回不完整时取每路前 `retrieval_top_k` 块的融合结果，与未配置一致 |
 | 内部查询与补查 | 有历史指代时可先生成独立查询。首次无证据且尚未改写时可再搜一次。首次生成若无段落或有未覆盖项，且模型给出不同查询，剩余检索额度可用于补证，再次生成需要找到新块。每次认领执行最多发起两次文档检索。租约到期后重新认领仍沿用该轮冻结的版本范围 |
 
 结构化模型的异常按 FAQ 匹配、检索改写和答案生成分别记录为 `FAQ_MATCH_FAILED`、`RETRIEVAL_FAILED`、`GENERATION_FAILED`；文档检索的数据库故障也记为 `RETRIEVAL_FAILED`，可选向量和重排服务故障只降级、不报错。轮次到期为 `TURN_TIMEOUT`。FAQ 未发布或文档分支缺少任何可检索版本时为 `KNOWLEDGE_NOT_READY`。具备文档范围并完成检索或生成后确定无依据时为 `unsupported`。[FAQ 排序和问答编排](../../../src/preflight_ai/modules/qa/turns.py#L430) · [融合与向量计算](../../../src/preflight_ai/modules/qa/knowledge.py#L363) · [SQL 检索](../../../src/preflight_ai/platform/qa_index_store.py#L349)
 
 ### 4.2 引文校验与 SSE
 
-生成请求包含问题、近期会话和候选证据。证据只传 `chunk_id` 与片段正文，模型返回回答段落、实际引用和未覆盖项。程序验证引用 ID 属于本轮候选，在允许空白差异的情况下把引文定位回块内原文，再从保存的元数据读取格式、版本、标题、预览地址及位置。PDF 引用是从 1 开始的物理页，TXT／Markdown 行区间是切片范围，Word 可用原文摘录定位。模型不得在正文自写引用编号。编号由程序按来源顺序分配，部分覆盖追加未覆盖项。引文可回找只证明引用文字存在，正文主张与引文语义是否充分对应仍属于质量评测。[来源校验与响应组装](../../../src/preflight_ai/modules/qa/turns.py#L219)
+生成请求包含问题、近期会话和候选证据。证据只传 `chunk_id` 与片段正文，模型返回回答段落、实际引用和未覆盖项。程序验证引用 ID 属于本轮候选，在允许空白差异和标点容忍的前提下通过 `_ground_quote` 把引文定位回块内原文，再从保存的元数据读取格式、版本、标题、预览地址及位置；在模糊双字词句窗兜底匹配阶段，严格要求引文中的**所有数字 token**（`\d+(?:\.\d+)?`）与**所有否定词**（`不`/`未`/`无`/`非`/`禁止`/`严禁`/`不得`/`勿`/`否`）必须在候选句窗中同时出现，否则判定 `SOURCE_VALIDATION_FAILED`，防止模型改写数字或反转否定含义。PDF 引用是从 1 开始的物理页，TXT／Markdown 行区间是切片范围，Word 可用 `section`/`clause` 与原文摘录定位。模型不得在正文自写引用编号。编号由程序按来源顺序分配，部分覆盖追加未覆盖项。引文可回找只证明引用文字存在，正文主张与引文语义是否充分对应仍属于质量评测。[来源校验与响应组装](../../../src/preflight_ai/modules/qa/turns.py#L219)
 
 `progress` 的阶段帧按处理进度保存，连接空闲约 10 秒发 SSE 注释心跳。程序先完成生成和出处校验，再在终态事务保存 `delta` 与 `done`，API 逐帧发送。正文以答案段为单位，FAQ 原答案整段发送。原 `session_id`、`request_id`、`question` 重发从第一个持久化事件开始播放，保留原内容版本、原标题及引文。新一轮或显式重试使用新的 `request_id`。[SSE 读取](../../../src/preflight_ai/app/qa_api.py#L99) · [持久化与超时](../../../src/preflight_ai/platform/qa_turn_store.py#L351)
 
@@ -260,6 +260,10 @@ erDiagram
 
 调试台和真实业务服务的路由与数据边界各自独立。上传测试使用专用库或 schema 与原件目录；工作台认领仅限自己原件目录对应的前缀，正式 Worker 认领索引和回调时排除保留原件源 `https://qa-workbench-originals.invalid`。正式新轮的检索范围、显式旧范围的切片查询和补向量范围也排除该源，避免误共用 schema 时调试原文进入正式问答或外部向量服务；本机工作台明确允许读取自己的调试文档。该源只作本机原件标识，不发 HTTP 请求。管理入口加锁后核对当前原件目录前缀及对象键，仅允许修改本目录内的文档；其他来源只读，修改请求返回 `403`。仍须使用专用测试库或 schema。PostgreSQL 读写连接固定回环数值地址及显式端口，省略端口固定为 5432，避免环境变量重定向。浏览器在同一提问入口发问，按当前模式呈现帧、结果和来源。实际上传记录及解析结果在工作台文档管理中核对。[调试台服务](../../../tools/qa_workbench/server.py) · [本机问答](../../../tools/qa_workbench/library_chat.py) · [本机文件管理](../../../tools/qa_workbench/uploads.py) · [调试台验收记录](../../ai-work/tasks/qa-debug-workbench.md)
 
-本分支运行时直接复用 WeKnora v0.9.1 DocReader，应用侧由 Python 实现切片、双路召回、可选重排、有限补查及引用组织。仓库现有 PostgreSQL 环境可带 `pgvector` 扩展，当前 QA 索引的物理列仍是 JSON 向量和文本词项。可选 Embedding 与 Reranker 只在获准的 dev 和测试环境使用。WeKnora 原生 Agent、向量索引（如 HNSW）、PageIndex 类目录检索以及跨页表格重建是独立评测候选。采用前需要用同组样本对照召回、答案引用、时延和调用成本，验证内容版本切换及原件定位。[上游版本](https://github.com/Tencent/WeKnora/releases/tag/v0.9.1) · [上游 DocReader IDL](https://github.com/Tencent/WeKnora/blob/v0.9.1/docreader/proto/docreader.proto) · [早期设计与选型](../../ai-work/tasks/qa-agentic-rag.md)
+当前运行时默认采用本地无 OCR 解析器（PDF 用 `pymupdf`，DOCX 用标准库 XML 解析，无需依赖 WeKnora `QA_DOCREADER_ADDRESS`），应用侧由 Python 实现语义/结构切片、`jieba` + BM25 词项精排（含 `section`/`clause` 加权）、可选向量双路召回与重排、有限补查及严格引文校验。仓库现有 PostgreSQL 环境可带 `pgvector` 扩展，当前 QA 索引的物理列仍是 JSON 向量和文本词项。可选 Embedding 与 Reranker 只在获准的 dev 和测试环境使用。
 
-已有自动回归覆盖同步回执、启停和索引切换、引文、SSE 重放、迁移及与 SOP／纪要同入口。真实 PDF 解析的本机验收使用隔离 PostgreSQL 和 WeKnora，业务与模型使用替身。业务验收需另行核对实际原件下载、状态落库、版本预览授权及真实模型效果。18117 已切换到 0.8.0，dev 主会话完成了与业务后端的接口连通测试，当前部署状态以环境核验为准。[合成与真实解析器测试](../../../tests/test_qa_integration.py) · [运行回归记录](../../ai-work/tasks/qa-v08-runtime.md) · [本地 dev 集成交接](../../ai-work/handoffs/qa-local-dev.md)
+**升级迁移与存量重推提示：** 由于检索分词已从早期单字/双字切分升级为 `jieba` 分词与 `1,000` 字符硬上限切块，存量已部署环境升级后应通过业务接口重新推送既有文档，以刷新 `qa_index_chunks` 中的 `terms` 词项与 `1,000` 字符切片边界。
+
+**已知限制与合规提示：** `pymupdf` 采用 AGPL-3.0 双许可，对外商业或正式生产交付前须完成法务/商业授权核查或替换方案确认；若部署仍显式配置外部 `QA_DOCREADER_ADDRESS`，其远端 gRPC 路径的 Markdown 表格表头重复行为保持原样未改（仅本地 `_text_chunks` 的 `md` 解析路径支持表头重复）。WeKnora 原生 Agent、向量索引（如 HNSW）、PageIndex 类目录检索以及跨页表格重建是独立评测候选，采用前需要用同组样本对照召回、答案引用、时延和调用成本，验证内容版本切换及原件定位。[上游版本](https://github.com/Tencent/WeKnora/releases/tag/v0.9.1) · [上游 DocReader IDL](https://github.com/Tencent/WeKnora/blob/v0.9.1/docreader/proto/docreader.proto) · [早期设计与选型](../../ai-work/tasks/qa-agentic-rag.md)
+
+已有自动回归覆盖同步回执、启停和索引切换、引文、SSE 重放、迁移及与 SOP／纪要同入口。真实文档解析验收覆盖本地 `DocReader()` 对真实手册的解析与 Gate-2 实网验收；业务验收需另行核对实际原件下载、状态落库、版本预览授权及真实模型效果。当前部署状态以环境核验为准。[合成与真实解析器测试](../../../tests/test_qa_integration.py) · [运行回归记录](../../ai-work/tasks/qa-v08-runtime.md) · [本地 dev 集成交接](../../ai-work/handoffs/qa-local-dev.md)
