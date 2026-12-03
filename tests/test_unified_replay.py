@@ -137,10 +137,11 @@ def test_dual_model_seams_use_real_http_and_capture_probe_business_io_and_task(t
                                       approved_workflow_id=settings.dify_workflow_id,
                                       approved_profile_id=settings.dify_profile_id,
                                       ca_file=str(certificate) if backend == 'openai' else None)
+        from threading import Event
         token = model_task.set('task-synthetic')
         try:
             assert model('sample', 'Return JSON', {'phase': 'main', 'operation': 'scan'}, Answer,
-                         timeout=3, output_tokens=256).items == []
+                         timeout=3, output_tokens=256, cancel_event=Event()).items == []
         finally:
             model_task.reset(token)
             model.close()

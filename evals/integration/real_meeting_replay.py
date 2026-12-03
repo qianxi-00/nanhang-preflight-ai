@@ -184,7 +184,8 @@ class RecordingModel:
             'phase': payload.get('phase'), 'operation': payload.get('operation') or
                 (key.removeprefix('qa:') if key.startswith('qa:') else None), 'task_id': task_id,
             'execution_context': execution,
-            'prompt': prompt, 'input': payload, 'schema': schema.model_json_schema(), 'limits': limits,
+            'prompt': prompt, 'input': payload, 'schema': schema.model_json_schema(),
+            'limits': {k: v for k, v in limits.items() if k != 'cancel_event'},
             'started_at': timestamp(), 'status': 'running', 'result': None,
             'client_elapsed_seconds': None})
         token = active_call.set(ident)
