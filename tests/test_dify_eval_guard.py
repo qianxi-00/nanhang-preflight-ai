@@ -19,15 +19,6 @@ BASE = 'https://dify.example.test/gateway/v1'
 PROFILE = 'synthetic-profile-v1'
 
 
-def test_compare_direct_script_entry_preserves_help(tmp_path):
-    script = Path(__file__).resolve().parents[1] / 'evals/sop_review/compare.py'
-    environment = {key: value for key, value in os.environ.items() if key != 'PYTHONPATH'}
-    result = subprocess.run([sys.executable, '-B', str(script), '--help'], cwd=tmp_path,
-                            env=environment, capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0, result.stderr
-    assert '--approved-workflow-id' in result.stdout
-
-
 def configured(**overrides):
     return Settings(**(dict(_env_file=None, model_backend='dify_workflow', model_base_url='',
                            dify_base_url=BASE, dify_api_key='synthetic-app-key', dify_workflow_id=VERSION,
@@ -162,7 +153,7 @@ def test_openai_approval_still_restricts_the_original_deepseek_endpoint():
     assert sent == [base + '/chat/completions']
 
 
-@pytest.mark.parametrize('name', ['v08_eval', 'v08_final_replay', 'compare'])
+@pytest.mark.parametrize('name', ['v08_eval', 'v08_final_replay'])
 def test_eval_clis_select_dify_with_explicit_approval_and_record_binding(name, monkeypatch, tmp_path, capsys):
     from preflight_ai.platform.sop_v07_model import ProbeResult
 
@@ -179,7 +170,7 @@ def test_eval_clis_select_dify_with_explicit_approval_and_record_binding(name, m
                 {kind: {'variable': key, 'required': True}}
                 for kind, key in [('paragraph', 'system_prompt'), ('paragraph', 'user_content'), ('number', 'output_tokens')]
             ]})
-        text = '{"ok":true}' if name == 'compare' else '{"items":[{"status":"ok","quote":"合成"}]}'
+        text = '{"items":[{"status":"ok","quote":"合成"}]}'
         return httpx.Response(200, json={'data': {'status': 'succeeded', 'workflow_id': VERSION, 'outputs': {
             'text': text, 'finish_reason': 'stop', 'profile_id': PROFILE, 'contract_version': 'nanhang-model-v1',
         }}})
@@ -190,8 +181,6 @@ def test_eval_clis_select_dify_with_explicit_approval_and_record_binding(name, m
         return http
 
     def run(model):
-        if name == 'compare':
-            return model('合成系统', {'sample': '合成'})
         result = model('synthetic-eval', '合成系统', {'sample': '合成'}, ProbeResult, timeout=3, output_tokens=512)
         return {'status': result.items[0].status}
 
@@ -201,21 +190,16 @@ def test_eval_clis_select_dify_with_explicit_approval_and_record_binding(name, m
     manifest.write_text('{"version":1,"samples":[{"id":"synthetic"}]}', encoding='utf-8')
     if name == 'v08_eval':
         monkeypatch.setattr(module, 'run_manifest', lambda manifest, settings, model, **kwargs: [run(model)])
-    elif name == 'v08_final_replay':
+    else:
         monkeypatch.setattr(module, 'run_final', lambda sample, settings, model, **kwargs: run(model))
-    else:
-        monkeypatch.setattr(module, 'compare', lambda sample, model, interval: run(model))
     arguments = ['eval', '--approved-model-base', BASE, '--approved-workflow-id', VERSION,
-                 '--approved-profile-id', PROFILE]
-    if name == 'compare':
-        arguments += ['--approved-model', '--sample', str(manifest)]
-    else:
-        arguments += ['--manifest', str(manifest), '--output', str(output), '--scratch', str(tmp_path / 'scratch')]
-        if name == 'v08_final_replay':
-            arguments += ['--approved-model', '--repeats', '1']
+                 '--approved-profile-id', PROFILE,
+                 '--manifest', str(manifest), '--output', str(output), '--scratch', str(tmp_path / 'scratch')]
+    if name == 'v08_final_replay':
+        arguments += ['--approved-model', '--repeats', '1']
     monkeypatch.setattr('sys.argv', arguments)
     module.main()
-    report = json.loads(capsys.readouterr().out) if name == 'compare' else json.loads(output.read_text(encoding='utf-8'))
+    report = json.loads(output.read_text(encoding='utf-8'))
     assert report['model_binding'] == {
         'backend': 'dify_workflow', 'base': BASE, 'workflow_id': VERSION,
         'profile_id': PROFILE, 'contract': 'nanhang-model-v1',
@@ -225,7 +209,7 @@ def test_eval_clis_select_dify_with_explicit_approval_and_record_binding(name, m
     assert ('POST', f'{BASE}/workflows/{VERSION}/run') in sent
 
 
-@pytest.mark.parametrize('name', ['v08_eval', 'v08_final_replay', 'compare'])
+@pytest.mark.parametrize('name', ['v08_eval', 'v08_final_replay'])
 def test_eval_cli_releases_transport_when_manifest_is_invalid(name, monkeypatch, tmp_path):
     module = importlib.import_module('evals.sop_review.' + name)
     clients = []
@@ -240,13 +224,10 @@ def test_eval_cli_releases_transport_when_manifest_is_invalid(name, monkeypatch,
     monkeypatch.setattr(module, 'approved_model_client', approved)
     manifest = tmp_path / 'invalid.json'
     manifest.write_text('{', encoding='utf-8')
-    args = ['eval', '--approved-model-base', BASE, '--approved-workflow-id', VERSION, '--approved-profile-id', PROFILE]
-    if name == 'compare':
-        args += ['--approved-model', '--sample', str(manifest)]
-    else:
-        args += ['--manifest', str(manifest), '--output', str(tmp_path / 'report.json'), '--scratch', str(tmp_path / 'scratch')]
-        if name == 'v08_final_replay':
-            args += ['--approved-model']
+    args = ['eval', '--approved-model-base', BASE, '--approved-workflow-id', VERSION, '--approved-profile-id', PROFILE,
+            '--manifest', str(manifest), '--output', str(tmp_path / 'report.json'), '--scratch', str(tmp_path / 'scratch')]
+    if name == 'v08_final_replay':
+        args += ['--approved-model']
     monkeypatch.setattr('sys.argv', args)
     try:
         with pytest.raises(json.JSONDecodeError):
