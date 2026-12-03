@@ -72,6 +72,7 @@ sop:
   supplement_overlap_segments: 2
   review_deadline_seconds: 180
   final_deadline_seconds: 300
+  main_final_deadline_seconds: 60
 
 minutes:
   deadline_seconds: 600
@@ -84,6 +85,7 @@ qa:
   chunk_overlap_chars: 100      # 句边界滑窗重叠 0..500
   retrieval_top_k: 10           # 检索召回条数 1..50
   file_max_bytes: 100000000
+  file_timeout_seconds: 300
   turn_timeout_seconds: 90
   turn_concurrency: 4
   lease_seconds: 180

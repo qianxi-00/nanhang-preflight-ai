@@ -20,7 +20,7 @@ import uvicorn
 
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.hiagent_model import HiAgentStructuredModel, HiAgentWorkflowClient
-from preflight_ai.platform.sop_v07_model import ExecutionError, TransportError, create_structured_model
+from preflight_ai.platform.sop_v07_model import CallCancelled, ExecutionError, TransportError, create_structured_model
 from tools.hiagent_mock_proxy import API_PREFIX, ProxyConfig, RunRecord, RunStore, create_app
 
 
@@ -342,7 +342,7 @@ def test_stop_run_app_workflow_active_cancel():
                     canceller = Thread(target=trigger_cancel, daemon=True)
                     canceller.start()
                     started = monotonic()
-                    with pytest.raises(ExecutionError) as caught:
+                    with pytest.raises(CallCancelled):
                         client.run(
                             'sys',
                             '{}',
@@ -356,8 +356,6 @@ def test_stop_run_app_workflow_active_cancel():
                 finally:
                     client.close()
 
-                assert caught.value.code == 'TASK_CANCELLED'
-                assert caught.value.retryable is True
                 assert elapsed < 2.5
                 assert len(events) == 1
                 run_id = events[0]['run_id']
@@ -556,4 +554,44 @@ def test_cli_entrypoint_starts_and_serves_healthz():
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_safer_defaults_require_upstream_base_url_and_loopback_host(monkeypatch):
+    monkeypatch.delenv('UPSTREAM_BASE_URL', raising=False)
+    monkeypatch.delenv('HIAGENT_MOCK_HOST', raising=False)
+    assert ProxyConfig().upstream_base_url == ''
+    with pytest.raises(ValueError, match='UPSTREAM_BASE_URL'):
+        ProxyConfig.from_env()
+
+    monkeypatch.setenv('UPSTREAM_BASE_URL', '   ')
+    with pytest.raises(ValueError, match='UPSTREAM_BASE_URL'):
+        ProxyConfig.from_env()
+
+    script = Path(__file__).resolve().parents[1] / 'tools' / 'hiagent_mock_proxy.py'
+    env = dict(os.environ)
+    env.pop('UPSTREAM_BASE_URL', None)
+    env.pop('HIAGENT_MOCK_HOST', None)
+    res = subprocess.run(
+        [sys.executable, str(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res.returncode != 0
+    assert 'UPSTREAM_BASE_URL' in res.stderr
+
+    # Verify default CLI --host binds to 127.0.0.1 when HIAGENT_MOCK_HOST is unset
+    import tools.hiagent_mock_proxy as proxy_mod
+
+    recorded: dict = {}
+
+    def fake_run(app, *, host, port, access_log):
+        recorded['host'] = host
+        recorded['port'] = port
+
+    monkeypatch.setenv('UPSTREAM_BASE_URL', 'http://127.0.0.1:9/v1')
+    monkeypatch.setattr(proxy_mod.uvicorn, 'run', fake_run)
+    proxy_mod.main(['--port', '18099'])
+    assert recorded == {'host': '127.0.0.1', 'port': 18099}
 

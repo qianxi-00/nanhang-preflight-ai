@@ -54,6 +54,8 @@ def test_config_example_yaml_loads_cleanly():
     assert (settings.main_review_min_segments, settings.main_review_max_wait_seconds, settings.main_review_overlap_segments) == (50, 300, 10)
     assert (settings.supplement_review_min_segments, settings.supplement_review_max_wait_seconds, settings.supplement_review_overlap_segments) == (5, 30, 2)
     assert (settings.qa_chunk_max_chars, settings.qa_chunk_overlap_chars, settings.qa_retrieval_top_k) == (1000, 100, 10)
+    assert settings.v08_main_final_deadline_seconds == 60
+    assert settings.qa_file_timeout_seconds == 300
     assert settings.capability_route('sop_review').thinking == 'disabled'
     assert settings.capability_route('sop_final_review').thinking == 'enabled'
     assert settings.capability_route('minutes_compose').thinking == 'disabled'
@@ -117,6 +119,7 @@ def test_yaml_sections_map_all_structured_settings(tmp_path):
                     'supplement_overlap_segments': 1,
                     'review_deadline_seconds': 150,
                     'final_deadline_seconds': 260,
+                    'main_final_deadline_seconds': 90,
                 },
                 'minutes': {
                     'deadline_seconds': 540,
@@ -129,6 +132,7 @@ def test_yaml_sections_map_all_structured_settings(tmp_path):
                     'chunk_overlap_chars': 80,
                     'retrieval_top_k': 15,
                     'file_max_bytes': 50_000_000,
+                    'file_timeout_seconds': 240,
                     'turn_timeout_seconds': 60,
                     'turn_concurrency': 2,
                     'lease_seconds': 120,
@@ -170,11 +174,11 @@ def test_yaml_sections_map_all_structured_settings(tmp_path):
     assert (s.supplement_review_min_segments, s.supplement_review_max_wait_seconds, s.supplement_review_overlap_segments) == (
         4, 20, 1,
     )
-    assert (s.v07_review_deadline_seconds, s.v07_final_deadline_seconds) == (150, 260)
+    assert (s.v07_review_deadline_seconds, s.v07_final_deadline_seconds, s.v08_main_final_deadline_seconds) == (150, 260, 90)
     assert (s.v07_minutes_deadline_seconds, s.v08_final_reruns, s.v08_final_rerun_delay_seconds) == (540, 2, 15)
     assert (s.qa_enabled, s.qa_chunk_max_chars, s.qa_chunk_overlap_chars, s.qa_retrieval_top_k) == (True, 800, 80, 15)
-    assert (s.qa_file_max_bytes, s.qa_turn_timeout_seconds, s.qa_turn_concurrency, s.qa_lease_seconds, s.qa_poll_seconds) == (
-        50_000_000, 60, 2, 120, 0.5,
+    assert (s.qa_file_max_bytes, s.qa_file_timeout_seconds, s.qa_turn_timeout_seconds, s.qa_turn_concurrency, s.qa_lease_seconds, s.qa_poll_seconds) == (
+        50_000_000, 240, 60, 2, 120, 0.5,
     )
     assert (s.qa_docreader_address, s.qa_docreader_engine, s.qa_docreader_timeout_seconds) == ('127.0.0.1:50051', 'local', 30)
     assert (s.qa_embedding_base_url, s.qa_embedding_name, s.qa_embedding_dimensions, s.qa_embedding_timeout_seconds) == (
@@ -243,7 +247,7 @@ def test_cwd_config_yaml_and_env_file_none_isolation(tmp_path, monkeypatch):
     assert (absent.qa_chunk_max_chars, absent.qa_retrieval_top_k) == (1000, 10)
 
 
-def test_removed_obsolete_fields_absent_and_ignored(tmp_path):
+def test_removed_obsolete_fields_absent_and_rejected_in_yaml(tmp_path):
     for field in REMOVED_FIELDS:
         assert field not in Settings.model_fields
 
@@ -257,9 +261,16 @@ def test_removed_obsolete_fields_absent_and_ignored(tmp_path):
         ),
         encoding='utf-8',
     )
+    with pytest.raises(ValueError) as exc_info:
+        Settings(_env_file=None, config_file=cfg)
+    msg = str(exc_info.value)
+    assert 'project.precheck_seconds' in msg
+    assert 'project.supplement_pause_seconds' in msg
+    assert 'model.v07_model_max_tokens' in msg
+    assert 'model.v07_model_unix_socket' in msg
+
     settings = Settings(
         _env_file=None,
-        config_file=cfg,
         precheck_seconds=999,
         risk_workflow_id='legacy',
         sop_adjudicate_thinking='disabled',
@@ -268,6 +279,103 @@ def test_removed_obsolete_fields_absent_and_ignored(tmp_path):
     )
     for field in REMOVED_FIELDS:
         assert not hasattr(settings, field)
+
+
+def test_unknown_yaml_keys_fail_fast_with_all_paths(tmp_path):
+    cfg = tmp_path / 'unknown.yaml'
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                'bogus_root': {'x': 1},
+                'project': {'unknown_proj': 1, 'worker_concurrency': 2},
+                'model': {
+                    'timeout_second': 30,
+                    'hiagent': {'extra_hi': True},
+                    'capabilities': {
+                        'unknown_cap': {'thinking': 'enabled'},
+                        'sop_review': {'bad_cap_key': 123},
+                    },
+                },
+                'qa': {'docreader': {'unknown_doc': 'x'}},
+            }
+        ),
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError) as exc_info:
+        Settings(_env_file=None, config_file=cfg)
+    msg = str(exc_info.value)
+    for expected in (
+        'bogus_root',
+        'project.unknown_proj',
+        'model.timeout_second',
+        'model.hiagent.extra_hi',
+        'model.capabilities.unknown_cap',
+        'model.capabilities.sop_review.bad_cap_key',
+        'qa.docreader.unknown_doc',
+    ):
+        assert expected in msg
+
+
+@pytest.mark.parametrize(
+    'content',
+    [
+        ['not', 'a', 'mapping'],
+        {'project': 'not-a-mapping'},
+        {'model': {'hiagent': ['not', 'a', 'mapping']}},
+        {'model': {'capabilities': 'not-a-mapping'}},
+        {'model': {'capabilities': {'sop_review': 42}}},
+        {'qa': {'embedding': 'not-a-mapping'}},
+    ],
+)
+def test_non_mapping_yaml_sections_rejected_while_none_allowed(tmp_path, content):
+    cfg = tmp_path / 'bad-type.yaml'
+    cfg.write_text(yaml.safe_dump(content), encoding='utf-8')
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, config_file=cfg)
+
+
+def test_none_yaml_sections_treated_as_empty(tmp_path):
+    cfg = tmp_path / 'null-sections.yaml'
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                'project': None,
+                'model': {'hiagent': None, 'capabilities': None},
+                'qa': {'docreader': None},
+            }
+        ),
+        encoding='utf-8',
+    )
+    s = Settings(_env_file=None, config_file=cfg)
+    assert s.worker_concurrency == 2
+
+
+def test_missing_explicit_config_file_fails_fast(tmp_path, monkeypatch):
+    missing = tmp_path / 'does-not-exist.yaml'
+
+    with pytest.raises(ValueError, match='config file not found'):
+        Settings(_env_file=None, config_file=missing)
+
+    monkeypatch.setenv('CONFIG_FILE', str(missing))
+    with pytest.raises(ValueError, match='config file not found'):
+        Settings(_env_file=None)
+    monkeypatch.delenv('CONFIG_FILE')
+
+    dotenv_path = tmp_path / '.env'
+    dotenv_path.write_text(f'CONFIG_FILE={missing}\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='config file not found'):
+        Settings(_env_file=dotenv_path)
+
+
+def test_new_deadline_and_file_timeout_bounds():
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, v08_main_final_deadline_seconds=9)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, v08_main_final_deadline_seconds=301)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, qa_file_timeout_seconds=0)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, qa_file_timeout_seconds=1801)
 
 
 @pytest.mark.parametrize(

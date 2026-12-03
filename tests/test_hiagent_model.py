@@ -17,6 +17,7 @@ from preflight_ai.platform.hiagent_model import (
     binding,
 )
 from preflight_ai.platform.sop_v07_model import (
+    CallCancelled,
     ExecutionError,
     ProbeResult,
     TransportError,
@@ -216,7 +217,7 @@ def test_sync_mode_over_mock_http_server_and_node_token_fallback():
         assert recorder.items[1]['mode'] == 'sync'
 
 
-def test_async_cancel_event_stops_workflow_and_raises_task_cancelled():
+def test_async_cancel_event_stops_workflow_and_raises_call_cancelled():
     first_poll_seen = Event()
     stop_called = Event()
 
@@ -243,15 +244,13 @@ def test_async_cancel_event_stops_workflow_and_raises_task_cancelled():
             t = Thread(target=trigger, daemon=True)
             t.start()
             started = monotonic()
-            with pytest.raises(ExecutionError) as caught:
+            with pytest.raises(CallCancelled):
                 client.run('sys', '{}', timeout=5, output_tokens=512, capability='sop_review', cancel_event=cancel_event)
             elapsed = monotonic() - started
             t.join(timeout=1)
         finally:
             client.close()
 
-        assert caught.value.code == 'TASK_CANCELLED'
-        assert caught.value.retryable is True
         assert elapsed < 1.5
         assert stop_called.is_set()
         stop_reqs = [r for r in srv.requests if r['path'] == '/api/proxy/api/v1/stop_run_app_workflow']
@@ -269,11 +268,10 @@ def test_preset_cancel_event_aborts_before_submit():
     with _MockHiAgentServer(handle) as srv:
         client = HiAgentWorkflowClient(_settings(srv.base_url))
         try:
-            with pytest.raises(ExecutionError) as caught:
+            with pytest.raises(CallCancelled):
                 client.run('sys', '{}', timeout=3, output_tokens=256, cancel_event=cancel_event)
         finally:
             client.close()
-        assert (caught.value.code, caught.value.retryable) == ('TASK_CANCELLED', True)
         assert srv.requests == []
 
 
@@ -364,8 +362,9 @@ def test_hiagent_sop_final_review_route_and_identity():
         (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'error_code': 'LLMAuthorizationError'}), 'MODEL_REQUEST_REJECTED', False, False),
         (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'error_code': 'LLMNotSupportedError'}), 'MODEL_STRUCTURE_UNSUPPORTED', False, False),
         (httpx.Response(200, json={'runId': 'r', 'status': 'timeout'}), 'MODEL_TIMEOUT', True, True),
-        (httpx.Response(200, json={'runId': 'r', 'status': 'stopped'}), 'MODEL_REQUEST_REJECTED', False, False),
-        (httpx.Response(200, json={'runId': 'r', 'status': 'interrupted'}), 'MODEL_REQUEST_REJECTED', False, False),
+        (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'message': 'unknown transient error'}), 'MODEL_UNAVAILABLE', True, True),
+        (httpx.Response(200, json={'runId': 'r', 'status': 'stopped'}), 'MODEL_UNAVAILABLE', True, True),
+        (httpx.Response(200, json={'runId': 'r', 'status': 'interrupted'}), 'MODEL_UNAVAILABLE', True, True),
         (httpx.Response(401, json={'message': 'unauthorized'}), 'MODEL_REQUEST_REJECTED', False, False),
         (httpx.Response(422, json={'message': 'unprocessable'}), 'MODEL_STRUCTURE_UNSUPPORTED', False, False),
     ],
@@ -373,7 +372,7 @@ def test_hiagent_sop_final_review_route_and_identity():
         'http-429-rate-limit', 'http-504-timeout', 'http-503-unavail',
         'wf-rate-limit', 'wf-timeout-err', 'wf-unavail-msg', 'wf-node-network', 'wf-internal',
         'wf-workflow-err', 'wf-tool-err', 'wf-bad-request', 'wf-auth', 'wf-not-supported',
-        'wf-status-timeout', 'wf-status-stopped', 'wf-status-interrupted',
+        'wf-status-timeout', 'wf-status-failed-unknown', 'wf-status-stopped', 'wf-status-interrupted',
         'http-401', 'http-422',
     ],
 )
@@ -390,12 +389,14 @@ def test_error_code_mapping(response, expected_code, is_transport, retryable):
     assert caught.value.retryable is retryable
 
 
-def test_polling_timeout_raises_model_timeout():
+def test_polling_timeout_raises_model_timeout_and_stops_run():
     def handle(req):
         if req['path'] == '/api/proxy/api/v1/run_app_workflow':
             return 200, {'runId': 'run-slow'}, {}
         if req['path'] == '/api/proxy/api/v1/query_run_app_process':
             return 200, {'runId': 'run-slow', 'status': 'processing'}, {}
+        if req['path'] == '/api/proxy/api/v1/stop_run_app_workflow':
+            return 200, {}, {}
         return 404, {}, {}
 
     with _MockHiAgentServer(handle) as srv:
@@ -406,6 +407,138 @@ def test_polling_timeout_raises_model_timeout():
         finally:
             client.close()
         assert caught.value.code == 'MODEL_TIMEOUT'
+        stop_reqs = [r for r in srv.requests if r['path'] == '/api/proxy/api/v1/stop_run_app_workflow']
+        assert len(stop_reqs) == 1
+        assert stop_reqs[0]['body']['RunId'] == 'run-slow'
+
+
+def test_polling_transient_errors_retry_same_run_id_with_backoff(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr('preflight_ai.platform.hiagent_model.sleep', lambda s: sleeps.append(s))
+
+    paths: list[str] = []
+    poll_count = [0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        paths.append(req.url.path)
+        if req.url.path.endswith('/run_app_workflow'):
+            return httpx.Response(200, json={'runId': 'run-transient'})
+        if req.url.path.endswith('/query_run_app_process'):
+            poll_count[0] += 1
+            if poll_count[0] == 1:
+                return httpx.Response(503, json={'error_code': 'LLMUnavailableError'})
+            if poll_count[0] == 2:
+                return httpx.Response(429, json={'error_code': 'LLMRateLimitError'})
+            if poll_count[0] == 3:
+                raise httpx.ConnectError('transient socket drop')
+            if poll_count[0] == 4:
+                return httpx.Response(200, json={'runId': 'run-transient', 'status': 'processing'})
+            return httpx.Response(200, json={'runId': 'run-transient', 'status': 'success', 'output': '{"decision":"retain"}'})
+        return httpx.Response(404, json={})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    client = HiAgentWorkflowClient(_settings('https://hiagent.example.test', hiagent_poll_interval_seconds=0.2), http_client=http)
+    try:
+        completion = client.run('sys', '{}', timeout=10, output_tokens=256)
+    finally:
+        client.close()
+
+    assert completion.status == 'success'
+    assert completion.run_id == 'run-transient'
+    assert sum(1 for p in paths if p.endswith('/run_app_workflow')) == 1
+    assert sum(1 for p in paths if p.endswith('/query_run_app_process')) == 5
+    assert sum(1 for p in paths if p.endswith('/stop_run_app_workflow')) == 0
+    # 3 transient backoffs (0.5, 1.0, 2.0) + 1 normal poll backoff (0.2)
+    assert sleeps == pytest.approx([0.5, 1.0, 2.0, 0.2], abs=1e-6)
+
+
+def test_normal_polling_interval_uses_exponential_backoff_capped_at_3s(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr('preflight_ai.platform.hiagent_model.sleep', lambda s: sleeps.append(s))
+
+    poll_count = [0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith('/run_app_workflow'):
+            return httpx.Response(200, json={'runId': 'run-backoff'})
+        if req.url.path.endswith('/query_run_app_process'):
+            poll_count[0] += 1
+            if poll_count[0] <= 7:
+                return httpx.Response(200, json={'runId': 'run-backoff', 'status': 'processing'})
+            return httpx.Response(200, json={'runId': 'run-backoff', 'status': 'success', 'output': '{"decision":"retain"}'})
+        return httpx.Response(404, json={})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    client = HiAgentWorkflowClient(_settings('https://hiagent.example.test', hiagent_poll_interval_seconds=0.5), http_client=http)
+    try:
+        completion = client.run('sys', '{}', timeout=30, output_tokens=256)
+    finally:
+        client.close()
+
+    assert completion.status == 'success'
+    expected = [0.5, 0.75, 1.125, 1.6875, 2.53125, 3.0, 3.0]
+    assert sleeps == pytest.approx(expected, abs=1e-6)
+
+
+@pytest.mark.parametrize(('status_code', 'error_code'), [(503, 'LLMUnavailableError'), (429, 'LLMRateLimitError')])
+def test_polling_5xx_and_429_exhaustion_stops_run(status_code, error_code):
+    stop_reqs: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith('/run_app_workflow'):
+            return httpx.Response(200, json={'runId': f'run-{status_code}'})
+        if req.url.path.endswith('/query_run_app_process'):
+            return httpx.Response(status_code, json={'error_code': error_code})
+        if req.url.path.endswith('/stop_run_app_workflow'):
+            stop_reqs.append(json.loads(req.content.decode('utf-8')))
+            return httpx.Response(200, json={})
+        return httpx.Response(404, json={})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    client = HiAgentWorkflowClient(_settings('https://hiagent.example.test', hiagent_poll_interval_seconds=0.05), http_client=http)
+    try:
+        with pytest.raises(TransportError) as caught:
+            client.run('sys', '{}', timeout=0.15, output_tokens=256)
+    finally:
+        client.close()
+
+    assert caught.value.code == 'MODEL_UNAVAILABLE'
+    assert caught.value.status == status_code
+    assert len(stop_reqs) == 1
+    assert stop_reqs[0]['RunId'] == f'run-{status_code}'
+
+
+def test_budget_expiry_and_stop_failure_swallowed(caplog):
+    caplog.set_level(logging.WARNING)
+    stop_calls = [0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith('/run_app_workflow'):
+            return httpx.Response(200, json={'runId': 'run-budget-expire'})
+        if req.url.path.endswith('/query_run_app_process'):
+            # Delay long enough for budget to expire before _handle_terminal checks budget.remaining()
+            from time import sleep as real_sleep
+            real_sleep(0.18)
+            return httpx.Response(200, json={'runId': 'run-budget-expire', 'status': 'success', 'output': '{"decision":"retain"}'})
+        if req.url.path.endswith('/stop_run_app_workflow'):
+            stop_calls[0] += 1
+            raise httpx.ConnectError('stop endpoint down')
+        return httpx.Response(404, json={})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    client = HiAgentWorkflowClient(
+        _settings('https://hiagent.example.test', hiagent_api_key='hi-top-secret-stop'),
+        http_client=http,
+    )
+    try:
+        with pytest.raises(TransportError) as caught:
+            client.run('sys', '{}', timeout=0.1, output_tokens=256)
+    finally:
+        client.close()
+
+    assert caught.value.code == 'MODEL_TIMEOUT'
+    assert stop_calls[0] == 1
+    assert 'hi-top-secret-stop' not in caplog.text
 
 
 @pytest.mark.parametrize(

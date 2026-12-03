@@ -14,6 +14,7 @@ import httpx
 from pydantic import ValidationError
 
 from preflight_ai.platform.sop_v07_model import (
+    CallCancelled,
     ExecutionError,
     ProbeResult,
     StructuredModel,
@@ -343,7 +344,7 @@ class HiAgentWorkflowClient:
                 timeout=httpx.Timeout(5.0),
                 follow_redirects=False,
             )
-        except (httpx.HTTPError, ExecutionError, OSError):
+        except Exception:
             log.warning('hiagent_stop_failed run=%s', run_id if _SAFE_ID.match(run_id) else '-')
 
     @staticmethod
@@ -416,7 +417,7 @@ class HiAgentWorkflowClient:
             error_code = _detect_error_code(body)
             if error_code:
                 _raise_for_hiagent_error(error_code)
-            raise ExecutionError('MODEL_REQUEST_REJECTED')
+            raise TransportError('MODEL_UNAVAILABLE')
         raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
 
     def _run(
@@ -452,9 +453,22 @@ class HiAgentWorkflowClient:
             'InputData': input_data,
         }
 
+        stopped = False
+        is_async = route.transport_mode != 'sync'
+
+        def stop_once() -> None:
+            nonlocal stopped
+            if run_id and not stopped:
+                stopped = True
+                try:
+                    self._stop_run(run_id, route)
+                except Exception:
+                    safe = run_id if _SAFE_ID.match(run_id) else '-'
+                    log.warning('hiagent_stop_failed run=%s', safe)
+
         try:
             if cancel_event is not None and cancel_event.is_set():
-                raise ExecutionError('TASK_CANCELLED', retryable=True)
+                raise CallCancelled
 
             if route.transport_mode == 'sync':
                 response = self._send('/sync_run_app_workflow', budget, payload, route=route)
@@ -465,7 +479,8 @@ class HiAgentWorkflowClient:
                 cost_token = _extract_cost_token(body)
                 cost_ms = _extract_cost_ms(body)
                 if cancel_event is not None and cancel_event.is_set():
-                    raise ExecutionError('TASK_CANCELLED', retryable=True)
+                    stop_once()
+                    raise CallCancelled
                 completion = self._handle_terminal(body, run_id, budget)
             else:
                 response = self._send('/run_app_workflow', budget, payload, route=route)
@@ -478,16 +493,38 @@ class HiAgentWorkflowClient:
                         _raise_for_hiagent_error(error_code, http_status=http_status)
                     raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
                 run_id = submitted_id
-                poll_interval = self.settings.hiagent_poll_interval_seconds
+                poll_interval = float(self.settings.hiagent_poll_interval_seconds)
+                transient_backoff = 0.5
                 poll_body = {'RunID': run_id, 'UserID': self.settings.hiagent_user_id}
 
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
-                        self._stop_run(run_id, route)
-                        raise ExecutionError('TASK_CANCELLED', retryable=True)
-                    poll_response = self._send('/query_run_app_process', budget, poll_body, route=route)
-                    http_status = poll_response.status_code
-                    body = self._json(poll_response)
+                        stop_once()
+                        raise CallCancelled
+                    try:
+                        poll_response = self._send('/query_run_app_process', budget, poll_body, route=route)
+                        http_status = poll_response.status_code
+                        body = self._json(poll_response)
+                    except TransportError as exc:
+                        rem = budget.deadline - monotonic()
+                        if rem <= 0:
+                            raise exc from None
+                        retry_after = getattr(exc, 'retry_after', None)
+                        wait_s = min(transient_backoff, 4.0)
+                        if retry_after is not None:
+                            wait_s = min(max(wait_s, retry_after), 4.0)
+                        delay = min(wait_s, rem)
+                        if cancel_event is not None:
+                            if cancel_event.wait(delay):
+                                stop_once()
+                                raise CallCancelled
+                        else:
+                            sleep(delay)
+                        if budget.deadline - monotonic() <= 0:
+                            raise exc from None
+                        transient_backoff = min(transient_backoff * 2.0, 4.0)
+                        continue
+                    transient_backoff = 0.5
                     state = body.get('status') if isinstance(body.get('status'), str) else '-'
                     cost_token = _extract_cost_token(body)
                     cost_ms = _extract_cost_ms(body)
@@ -500,20 +537,31 @@ class HiAgentWorkflowClient:
                             _raise_for_hiagent_error(error_code, http_status=http_status)
                         raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
                     if cancel_event is not None and cancel_event.is_set():
-                        self._stop_run(run_id, route)
-                        raise ExecutionError('TASK_CANCELLED', retryable=True)
+                        stop_once()
+                        raise CallCancelled
                     delay = min(poll_interval, budget.remaining())
                     if cancel_event is not None:
                         if cancel_event.wait(delay):
-                            self._stop_run(run_id, route)
-                            raise ExecutionError('TASK_CANCELLED', retryable=True)
+                            stop_once()
+                            raise CallCancelled
                     else:
                         sleep(delay)
+                    poll_interval = min(poll_interval * 1.5, 3.0)
 
             code = 'ok'
             return completion
+        except CallCancelled:
+            code = 'CANCELLED'
+            stop_once()
+            raise
         except ExecutionError as exc:
             code = exc.code
+            if is_async:
+                stop_once()
+            raise
+        except BaseException:
+            if is_async:
+                stop_once()
             raise
         finally:
             elapsed_ms = round((perf_counter() - started) * 1000, 1)

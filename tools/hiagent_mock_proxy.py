@@ -5,15 +5,15 @@ fixed-thinking LLM nodes -> `End` node `OutputType: Variable`) backed by an
 OpenAI-compatible upstream `/chat/completions` endpoint.
 
 Run directly:
-    python tools/hiagent_mock_proxy.py --host 0.0.0.0 --port 18095
+    python tools/hiagent_mock_proxy.py --host 127.0.0.1 --port 18095
 
 Environment variables:
-    HIAGENT_MOCK_HOST           Bind host (default: 0.0.0.0)
+    HIAGENT_MOCK_HOST           Bind host (default: 127.0.0.1)
     HIAGENT_MOCK_PORT           Bind port (default: 18095)
     HIAGENT_MOCK_API_KEY        Primary HiAgent Apikey accepted by the proxy
     HIAGENT_MOCK_EXTRA_KEYS     Optional comma-separated extra Apikey values
     HIAGENT_MOCK_MAX_RUNS       Max completed/active runs retained in LRU (default: 500)
-    UPSTREAM_BASE_URL           OpenAI-compatible base URL (default: https://api.deepseek.com/v1)
+    UPSTREAM_BASE_URL           Required OpenAI-compatible base URL
     UPSTREAM_API_KEY            Upstream Bearer API key
     UPSTREAM_MODEL              Upstream model name (default: deepseek-flash)
     UPSTREAM_TIMEOUT_SECONDS    Upstream request timeout in seconds (default: 180)
@@ -30,6 +30,7 @@ import hmac
 import json
 import logging
 import os
+import sys
 from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
@@ -53,7 +54,7 @@ _ENABLED_FALLBACK_CAPABILITIES = frozenset({'sop_final_review'})
 class ProxyConfig:
     api_key: str = ''
     extra_keys: tuple[str, ...] = ()
-    upstream_base_url: str = 'https://api.deepseek.com/v1'
+    upstream_base_url: str = ''
     upstream_api_key: str = ''
     upstream_model: str = 'deepseek-flash'
     upstream_timeout_seconds: float = 180.0
@@ -83,6 +84,9 @@ class ProxyConfig:
 
     @classmethod
     def from_env(cls) -> ProxyConfig:
+        upstream_base_url = os.environ.get('UPSTREAM_BASE_URL', '').strip()
+        if not upstream_base_url:
+            raise ValueError('UPSTREAM_BASE_URL must be set and non-empty')
         extra_raw = os.environ.get('HIAGENT_MOCK_EXTRA_KEYS', '')
         extra_keys = tuple(part.strip() for part in extra_raw.split(',') if part.strip())
         timeout_raw = os.environ.get('UPSTREAM_TIMEOUT_SECONDS', '180').strip() or '180'
@@ -90,8 +94,7 @@ class ProxyConfig:
         return cls(
             api_key=os.environ.get('HIAGENT_MOCK_API_KEY', '').strip(),
             extra_keys=extra_keys,
-            upstream_base_url=os.environ.get('UPSTREAM_BASE_URL', 'https://api.deepseek.com/v1').strip()
-            or 'https://api.deepseek.com/v1',
+            upstream_base_url=upstream_base_url,
             upstream_api_key=os.environ.get('UPSTREAM_API_KEY', '').strip(),
             upstream_model=os.environ.get('UPSTREAM_MODEL', 'deepseek-flash').strip() or 'deepseek-flash',
             upstream_timeout_seconds=max(1.0, float(timeout_raw)),
@@ -611,15 +614,21 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description='HiAgent 2.6 Workflow Mock Proxy')
-    parser.add_argument('--host', default=os.environ.get('HIAGENT_MOCK_HOST', '0.0.0.0'))
+    parser.add_argument('--host', default=os.environ.get('HIAGENT_MOCK_HOST', '127.0.0.1'))
     parser.add_argument('--port', type=int, default=int(os.environ.get('HIAGENT_MOCK_PORT', '18095')))
     args = parser.parse_args(argv)
+
+    try:
+        cfg = ProxyConfig.from_env()
+    except ValueError as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        raise SystemExit(2) from None
 
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s %(levelname)s %(name)s %(message)s',
     )
-    app = create_app(ProxyConfig.from_env())
+    app = create_app(cfg)
     uvicorn.run(app, host=args.host, port=args.port, access_log=False)
 
 

@@ -68,6 +68,7 @@ _YAML_SECTION_MAP: dict[str, dict[str, str]] = {
         'supplement_overlap_segments': 'supplement_review_overlap_segments',
         'review_deadline_seconds': 'v07_review_deadline_seconds',
         'final_deadline_seconds': 'v07_final_deadline_seconds',
+        'main_final_deadline_seconds': 'v08_main_final_deadline_seconds',
     },
     'minutes': {
         'deadline_seconds': 'v07_minutes_deadline_seconds',
@@ -80,6 +81,7 @@ _YAML_SECTION_MAP: dict[str, dict[str, str]] = {
         'chunk_overlap_chars': 'qa_chunk_overlap_chars',
         'retrieval_top_k': 'qa_retrieval_top_k',
         'file_max_bytes': 'qa_file_max_bytes',
+        'file_timeout_seconds': 'qa_file_timeout_seconds',
         'turn_timeout_seconds': 'qa_turn_timeout_seconds',
         'turn_concurrency': 'qa_turn_concurrency',
         'lease_seconds': 'qa_lease_seconds',
@@ -148,37 +150,64 @@ def _flatten_yaml_config(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError('config.yaml root must be a YAML mapping')
 
+    nested_sections: dict[str, set[str]] = {}
+    for section, sub in _YAML_NESTED_MAP:
+        nested_sections.setdefault(section, set()).add(sub)
+    allowed_roots = set(_YAML_SECTION_MAP) | set(nested_sections) | {'model'}
+    allowed_cap_fields = set(_YAML_CAPABILITY_FIELDS)
+
+    unknown_paths: list[str] = []
     out: dict[str, Any] = {}
-    for section, mapping in _YAML_SECTION_MAP.items():
-        block = raw.get(section)
-        if not isinstance(block, dict):
-            continue
-        for key, field_name in mapping.items():
-            if key in block:
-                _put_yaml_value(out, field_name, block[key])
 
-    for (section, sub), mapping in _YAML_NESTED_MAP.items():
-        parent = raw.get(section)
-        if not isinstance(parent, dict):
+    for section, section_val in raw.items():
+        if section not in allowed_roots:
+            unknown_paths.append(str(section))
             continue
-        block = parent.get(sub)
-        if not isinstance(block, dict):
+        if section_val is None:
             continue
-        for key, field_name in mapping.items():
-            if key in block:
-                _put_yaml_value(out, field_name, block[key])
+        if not isinstance(section_val, dict):
+            raise ValueError(f'config.yaml section {section!r} must be a YAML mapping')
 
-    model_block = raw.get('model')
-    if isinstance(model_block, dict):
-        caps = model_block.get('capabilities')
-        if isinstance(caps, dict):
-            for cap_name, prefix in _YAML_CAPABILITY_PREFIX.items():
-                cap_block = caps.get(cap_name)
-                if not isinstance(cap_block, dict):
+        section_map = _YAML_SECTION_MAP.get(section, {})
+        sub_names = nested_sections.get(section, set())
+        for key, val in section_val.items():
+            if key in section_map:
+                _put_yaml_value(out, section_map[key], val)
+            elif key in sub_names:
+                if val is None:
                     continue
-                for key in _YAML_CAPABILITY_FIELDS:
-                    if key in cap_block:
-                        _put_yaml_value(out, f'{prefix}_{key}', cap_block[key])
+                if not isinstance(val, dict):
+                    raise ValueError(f'config.yaml section {section}.{key} must be a YAML mapping')
+                sub_map = _YAML_NESTED_MAP[(section, key)]
+                for sub_key, sub_val in val.items():
+                    if sub_key in sub_map:
+                        _put_yaml_value(out, sub_map[sub_key], sub_val)
+                    else:
+                        unknown_paths.append(f'{section}.{key}.{sub_key}')
+            elif section == 'model' and key == 'capabilities':
+                if val is None:
+                    continue
+                if not isinstance(val, dict):
+                    raise ValueError("config.yaml section 'model.capabilities' must be a YAML mapping")
+                for cap_name, cap_val in val.items():
+                    if cap_name not in _YAML_CAPABILITY_PREFIX:
+                        unknown_paths.append(f'model.capabilities.{cap_name}')
+                        continue
+                    if cap_val is None:
+                        continue
+                    if not isinstance(cap_val, dict):
+                        raise ValueError(f"config.yaml section 'model.capabilities.{cap_name}' must be a YAML mapping")
+                    prefix = _YAML_CAPABILITY_PREFIX[cap_name]
+                    for cap_key, cap_field_val in cap_val.items():
+                        if cap_key in allowed_cap_fields:
+                            _put_yaml_value(out, f'{prefix}_{cap_key}', cap_field_val)
+                        else:
+                            unknown_paths.append(f'model.capabilities.{cap_name}.{cap_key}')
+            else:
+                unknown_paths.append(f'{section}.{key}')
+
+    if unknown_paths:
+        raise ValueError(f"unknown config.yaml keys: {', '.join(unknown_paths)}")
 
     return out
 
@@ -186,31 +215,35 @@ def _flatten_yaml_config(raw: Any) -> dict[str, Any]:
 def _resolve_yaml_path(
     init_settings: PydanticBaseSettingsSource,
     dotenv_settings: PydanticBaseSettingsSource,
-) -> Path | None:
+) -> tuple[Path | None, bool]:
     init_kwargs = getattr(init_settings, 'init_kwargs', {}) or {}
     if 'config_file' in init_kwargs:
         explicit = init_kwargs.get('config_file')
         if explicit is None or str(explicit).strip() == '':
-            return None
-        return Path(explicit)
+            return None, False
+        return Path(explicit), True
 
     env_path = os.environ.get('CONFIG_FILE', '').strip()
     if env_path:
-        return Path(env_path)
+        return Path(env_path), True
 
     if getattr(dotenv_settings, 'env_file', None) is None:
-        return None
+        return None, False
 
     dotenv_values = dotenv_settings()
     dotenv_path = str(dotenv_values.get('config_file') or '').strip()
     if dotenv_path:
-        return Path(dotenv_path)
+        return Path(dotenv_path), True
 
-    return Path('config.yaml')
+    return Path('config.yaml'), False
 
 
-def _load_yaml_config(path: Path | None) -> dict[str, Any]:
-    if path is None or not path.is_file():
+def _load_yaml_config(path: Path | None, *, explicit: bool = False) -> dict[str, Any]:
+    if path is None:
+        return {}
+    if not path.is_file():
+        if explicit:
+            raise ValueError(f'config file not found: {path}')
         return {}
     raw = yaml.safe_load(path.read_text(encoding='utf-8'))
     return _flatten_yaml_config(raw)
@@ -276,6 +309,7 @@ class Settings(BaseSettings):
     v07_lease_seconds: float = Field(75, gt=0)
     v07_review_deadline_seconds: int = Field(180, ge=1)
     v07_final_deadline_seconds: int = Field(300, ge=1)
+    v08_main_final_deadline_seconds: int = Field(60, ge=10, le=300)
     v07_minutes_deadline_seconds: int = Field(600, ge=1)
     v07_max_recoveries: int = Field(2, ge=0)
     v08_final_reruns: int = Field(1, ge=0, le=3)
@@ -349,6 +383,7 @@ class Settings(BaseSettings):
     qa_file_origin: str = ''
     qa_file_token: SecretStr = SecretStr('')
     qa_file_max_bytes: int = Field(100_000_000, ge=1, le=200_000_000)
+    qa_file_timeout_seconds: float = Field(300, gt=0, le=1800)
     qa_provider_timeout_seconds: float = Field(15, gt=0, le=60)
     qa_poll_seconds: float = Field(0.25, gt=0, le=5)
     qa_lease_seconds: float = Field(180, gt=0)
@@ -385,8 +420,8 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        yaml_path = _resolve_yaml_path(init_settings, dotenv_settings)
-        yaml_data = _load_yaml_config(yaml_path)
+        yaml_path, explicit = _resolve_yaml_path(init_settings, dotenv_settings)
+        yaml_data = _load_yaml_config(yaml_path, explicit=explicit)
         return (
             init_settings,
             env_settings,

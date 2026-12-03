@@ -8,6 +8,8 @@ services:
     env_file:
       - path: ${SOP_V07_RUNTIME_DIR:-./.runtime}/hiagent-mock.env
         format: raw
+    environment:
+      UPSTREAM_BASE_URL: ${UPSTREAM_BASE_URL:-https://api.deepseek.com/v1}
     volumes:
       - './tools/hiagent_mock_proxy.py:/app/tools/hiagent_mock_proxy.py:ro'
     command: [python, /app/tools/hiagent_mock_proxy.py, --host, 0.0.0.0, --port, '18095']
