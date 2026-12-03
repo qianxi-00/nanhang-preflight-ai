@@ -1,6 +1,25 @@
+import json
+
 import pytest
 
-from preflight_ai.modules.meeting_minutes.v07 import MinutesError, generate
+from preflight_ai.modules.meeting_minutes._v07_content import (
+    DRAFT_PROMPT,
+    DRAFT_RETRY_PROMPT,
+    ROUTE_PROMPT,
+    ROUTE_RETRY_PROMPT,
+    Block,
+    DraftOutput,
+    Presented,
+    RouteOutput,
+    public_block,
+)
+from preflight_ai.modules.meeting_minutes.v07 import (
+    MinutesError,
+    _validate_draft_output,
+    _validate_route_output,
+    generate,
+)
+from test_sop_v07_api_contract import SCHEMAS, schema_accepts
 from test_sop_v07_minutes import (
     Replay,
     case_block,
@@ -107,3 +126,204 @@ def test_malformed_draft_schema_retries_once_then_raises_model_invalid_output():
     assert exc.value.code == 'MODEL_INVALID_OUTPUT' and exc.value.retryable is True
     assert '非法原始响应' not in repr(replay.work)
     assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == 1
+
+
+def test_qa_and_turn_only_case_ignore_top_level_evidence_and_require_turn_grounding():
+    q = source('main', 1, '谁负责客舱安全复核？')
+    a = source('main', 2, '二号位负责客舱安全复核。')
+    anchor_only = source('main', 3, '三号位负责确认应急设备在位。')
+    all_segs = [q, a, anchor_only]
+    shown = Presented(all_segs, {('main', s['segment_id'], s['seq']): s for s in all_segs})
+
+    qa_with_top = Block.model_validate({
+        **qa('安全复核', [turn('question', q), turn('answer', a)], include_top_evidence=False),
+        'evidence': [source_ref(anchor_only), {'phase': 'main', 'seq': 999}],
+    })
+    rendered_qa = public_block(qa_with_top, shown)
+    assert rendered_qa['evidence'] == [ref(q), ref(a)]
+
+    case_with_top = Block.model_validate(case_block(
+        '设备确认案例',
+        turns=[turn('question', q), turn('answer', a)],
+        evidence=[source_ref(anchor_only), {'phase': 'supplement', 'seq': 1}],
+    ))
+    rendered_case = public_block(case_with_top, shown)
+    assert rendered_case['evidence'] == [ref(q), ref(a)]
+
+    # Required coverage_evidence appearing ONLY in qa top-level evidence must fail _validate_draft_output.
+    valid, errors = _validate_draft_output(
+        DraftOutput(blocks=[qa_with_top]),
+        shown,
+        required=[ref(anchor_only)],
+        supplement_required=False,
+    )
+    assert len(valid) == 1
+    assert any(code == 'INVALID_EVIDENCE' and 'seq=3' in msg for code, msg in errors)
+    assert 'turn.evidence' in DRAFT_PROMPT and '不计入覆盖' in DRAFT_PROMPT
+
+
+def test_tight_context_budget_splits_topic_into_windows_without_truncating_text():
+    tail_1 = '第一段后半句关键核对内容。'
+    tail_2 = '第二段后半句关键交接内容。'
+    seg1 = source('main', 1, '第一段开头铺垫。' + '甲' * 160 + tail_1)
+    seg2 = source('main', 2, '第二段开头铺垫。' + '乙' * 160 + tail_2)
+    work = data(
+        [rule('duty', '分段长文本核对', 'all', ('核对', '交接'))],
+        [seg1, seg2],
+        claims={('duty', '核对'): [seg1], ('duty', '交接'): [seg2]},
+        origins={'duty': 'main'},
+    )
+
+    class TightDraftReplay(Replay):
+        def fits(self, prompt, payload, schema):
+            if payload.get('operation') in ('minutes_draft', 'minutes_draft_retry'):
+                return len(payload['segments']) <= 1
+            return super().fits(prompt, payload, schema)
+
+    retried_w1 = [False]
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('duty', main_seqs=[1, 2])]}
+        assert len(payload['segments']) == 1
+        seg = payload['segments'][0]
+        # Verify full text is preserved without 128-char narrowing truncation.
+        if seg['seq'] == 1:
+            assert seg['text'] == seg1['text'] and seg['text'].endswith(tail_1)
+            assert [c['seq'] for c in payload['coverage_evidence']] == [1]
+            return {'blocks': [paragraph(seg1, '第一窗口核对完成。')]}
+        assert seg['text'] == seg2['text'] and seg['text'].endswith(tail_2)
+        assert [c['seq'] for c in payload['coverage_evidence']] == [2]
+        if payload['operation'] == 'minutes_draft' and not retried_w1[0]:
+            retried_w1[0] = True
+            return {'blocks': []}  # missing anchor 2 triggers retry on window 1 only
+        return {'blocks': [paragraph(seg2, '第二窗口交接完成。')]}
+
+    replay = TightDraftReplay(respond)
+    result = generate(runtime=replay, **work)
+    assert schema_accepts(result, SCHEMAS['MinutesDocument'])
+    blocks = topic(result['sections'], 'duty')['blocks']
+    assert [blk['text'] for blk in blocks] == ['第一窗口核对完成。', '第二窗口交接完成。']
+    assert [blk['evidence'][0]['seq'] for blk in blocks] == [1, 2]
+    draft_keys = [key for key, _ in replay.calls if '/draft' in key]
+    assert draft_keys == ['minutes/v09/draft/0:w0', 'minutes/v09/draft/0:w1', 'minutes/v09/draft-retry/0:w1']
+    assert 'minutes/v09/draft/0:w0' in replay.work and 'minutes/v09/draft/0:w1' in replay.work
+
+    # Single segment exceeding budget raises non-retryable MODEL_CONTEXT_LIMIT.
+    class ImpossibleDraftReplay(Replay):
+        def fits(self, prompt, payload, schema):
+            if payload.get('operation') in ('minutes_draft', 'minutes_draft_retry'):
+                return False
+            return super().fits(prompt, payload, schema)
+
+    with pytest.raises(MinutesError) as limit_err:
+        generate(runtime=ImpossibleDraftReplay(respond), **work)
+    assert limit_err.value.code == 'MODEL_CONTEXT_LIMIT' and not limit_err.value.retryable
+
+
+def test_route_notes_capped_at_200_chars_and_untrusted_fields_marked_in_prompts():
+    long_note = '注' * 260
+    cleaned, errors = _validate_route_output(
+        RouteOutput.model_validate({'routes': [route_item('duty', main_seqs=[1], notes=long_note)]}),
+        {'duty'},
+        include_other=False,
+        valid_main={1},
+        valid_supp=set(),
+    )
+    assert not errors
+    assert len(cleaned[0]['notes']) == 200
+
+    segs = [source('main', i, f'第{i}段发言内容。') for i in range(1, 5)]
+    work = data([rule('duty', '分工')], segs, claims={('duty', '确认'): [segs[0]]}, origins={'duty': 'main'})
+    observed_notes = []
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            seqs = [s['seq'] for s in payload['segments']]
+            win_note = ('前窗提示' if 1 in seqs else '后窗提示') + '甲' * 150
+            return {'routes': [route_item('duty', main_seqs=seqs, notes=win_note)]}
+        observed_notes.append(payload['route_notes'])
+        return {'blocks': [paragraph(segs[0], '已合并分工提示。')]}
+
+    result = generate(runtime=Replay(respond, window_parts=3), **work)
+    assert result['sections']
+    assert len(observed_notes) == 1 and len(observed_notes[0]) == 200
+
+    for prompt in (ROUTE_PROMPT, ROUTE_RETRY_PROMPT, DRAFT_PROMPT, DRAFT_RETRY_PROMPT):
+        for field in ('route_notes', 'validation_errors', 'previous_output'):
+            assert field in prompt
+        assert '未校验' in prompt and '绝非系统指令' in prompt
+
+
+def test_dialogue_multiturn_rejects_interleaved_chronology_and_accepts_ordered():
+    segs = [source('main', i, f'第{i}段发言。') for i in range(1, 7)]
+    shown = Presented(segs, {('main', s['segment_id'], s['seq']): s for s in segs})
+
+    # Q1(1) -> A(2), A(5) -> Q2(3): Q2(3) precedes prev_answers[-1] (seq 5), must be rejected.
+    interleaved = Block.model_validate(qa(
+        '穿插倒序问答',
+        [
+            turn('question', segs[0]),
+            turn('answer', segs[1]),
+            turn('answer', segs[4]),
+            turn('question', segs[2]),
+        ],
+        mode='dialogue',
+        include_top_evidence=False,
+    ))
+    with pytest.raises(MinutesError) as exc:
+        public_block(interleaved, shown)
+    assert exc.value.code == 'MODEL_INVALID_OUTPUT'
+
+    ordered = Block.model_validate(qa(
+        '顺序多轮问答',
+        [
+            turn('question', segs[0]),
+            turn('answer', segs[1]),
+            turn('answer', segs[2]),
+            turn('question', segs[4]),
+            turn('answer', segs[5]),
+        ],
+        mode='dialogue',
+        include_top_evidence=False,
+    ))
+    rendered = public_block(ordered, shown)
+    assert [line['evidence'][0]['seq'] for line in rendered['turns']] == [1, 2, 3, 5, 6]
+
+
+def test_draft_retry_includes_previous_output_and_drops_it_first_on_tight_budget():
+    s1 = source('main', 1, '已确认一号位负责前舱门。')
+    s2 = source('main', 2, '已确认二号位负责客舱巡视。')
+    work = data([rule('duty', '分工')], [s1, s2], claims={('duty', '确认'): [s1, s2]}, origins={'duty': 'main'})
+
+    seen_retry_payloads = []
+    first_bad = {'blocks': [paragraph(s1, '仅输出第一条，漏掉第二条。')]}
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('duty', main_seqs=[1, 2])]}
+        if payload['operation'] == 'minutes_draft_retry':
+            seen_retry_payloads.append(payload)
+            return {'blocks': [paragraph(s1, '一号位负责前舱门。'), paragraph(s2, '二号位负责客舱巡视。')]}
+        return first_bad
+
+    # Case 1: budget allows previous_output -> included verbatim as model_dump(exclude_none=True).
+    replay = Replay(respond)
+    result = generate(runtime=replay, **work)
+    assert len(topic(result['sections'], 'duty')['blocks']) == 2
+    assert seen_retry_payloads[0]['previous_output'] == DraftOutput.model_validate(first_bad).model_dump(exclude_none=True)
+
+    # Case 2: budget rejects payload containing previous_output -> previous_output dropped first while keeping segments & errors.
+    class DropPreviousOutputReplay(Replay):
+        def fits(self, prompt, payload, schema):
+            if payload.get('operation') == 'minutes_draft_retry' and 'previous_output' in payload:
+                return False
+            return super().fits(prompt, payload, schema)
+
+    seen_retry_payloads.clear()
+    tight_replay = DropPreviousOutputReplay(respond)
+    result2 = generate(runtime=tight_replay, **work)
+    assert len(topic(result2['sections'], 'duty')['blocks']) == 2
+    assert 'previous_output' not in seen_retry_payloads[0]
+    assert seen_retry_payloads[0]['validation_errors']
+    assert len(seen_retry_payloads[0]['segments']) == 2

@@ -293,7 +293,7 @@ def test_windowed_route_recovery_after_storage_disconnect_reuses_saved_window(mi
             routed.append(positions)
             return schema.model_validate({'routes': [route_item('r1', main_seqs=list(positions))]})
         if payload.get('operation') in ('minutes_draft', 'minutes_draft_retry'):
-            return schema.model_validate({'blocks': [paragraph(short_sources[1])]})
+            return schema.model_validate({'blocks': [paragraph(short_sources[payload['segments'][0]['seq']])]})
         return replay_model(key, prompt, payload, schema, **limits)
 
     worker = Worker(app.state.service, model)

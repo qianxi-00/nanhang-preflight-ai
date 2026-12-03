@@ -169,7 +169,7 @@ def _validate_route_output(output: RouteOutput, allowed: set[str | None], includ
                 'rule_id': entry.rule_id,
                 'main_seqs': main_unique,
                 'supplement_seqs': supp_unique,
-                'notes': (entry.notes or '').strip(),
+                'notes': (entry.notes or '').strip()[:200],
             })
     return cleaned, errors
 
@@ -216,8 +216,13 @@ def _route_window(runtime, work_key: str, rules: list[dict], include_other: bool
     raise MinutesError(code, f'议题路由校验失败：{"; ".join(msg for _, msg in errors[:3])}', retryable=True)
 
 
+def _scope_required(win_segments: list[dict], required: list[dict]) -> list[dict]:
+    win_keys = {address(seg) for seg in win_segments}
+    return [ref for ref in required if address(ref) in win_keys]
+
+
 def _topic_segments(runtime, prompt: str, payload: dict, main_seqs: list[int], supplement_seqs: list[int],
-                    required: list[dict], sources: dict, by_position: dict) -> list[dict]:
+                    required: list[dict], by_position: dict) -> tuple[list[list[dict]], list[dict]]:
     primary_positions = {('main', seq) for seq in main_seqs} | {('supplement', seq) for seq in supplement_seqs}
     for ref in required:
         primary_positions.add((ref['phase'], ref['seq']))
@@ -234,37 +239,37 @@ def _topic_segments(runtime, prompt: str, payload: dict, main_seqs: list[int], s
                 expanded[address(neighbor)] = neighbor
 
     full = sorted(expanded.values(), key=order)
-    if runtime.fits(prompt, {**payload, 'segments': _llm_segments(full)}, DraftOutput):
-        return full
-
     compact = sorted(primary.values(), key=order)
-    if runtime.fits(prompt, {**payload, 'segments': _llm_segments(compact)}, DraftOutput):
-        return compact
+    if runtime.fits(prompt, {**payload, 'segments': _llm_segments(full)}, DraftOutput):
+        return [full], compact
 
-    # Final budget fallback: narrow slices around required anchor quotes or segment starts.
-    anchor_spans: dict[tuple[str, str, int], list[tuple[int, int]]] = {}
-    for ref in required:
-        key = address(ref)
-        text = sources[key]['text']
-        start = text.find(ref['quote'])
-        if start >= 0:
-            anchor_spans.setdefault(key, []).append((max(0, start - 64), min(len(text), start + len(ref['quote']) + 64)))
-    narrow = []
+    if runtime.fits(prompt, {**payload, 'segments': _llm_segments(compact)}, DraftOutput):
+        return [compact], compact
+
+    def window_fits(win: list[dict]) -> bool:
+        win_req = _scope_required(win, required)
+        return runtime.fits(
+            prompt,
+            {**payload, 'coverage_evidence': win_req, 'segments': _llm_segments(win)},
+            DraftOutput,
+        )
+
+    windows: list[list[dict]] = []
+    current: list[dict] = []
     for seg in compact:
-        key = address(seg)
-        text = seg['text']
-        bounds = sorted(anchor_spans.get(key) or [(0, min(len(text), 128))])
-        merged: list[tuple[int, int]] = []
-        for start, end in bounds:
-            if merged and start <= merged[-1][1]:
-                first, last = merged.pop()
-                merged.append((first, max(last, end)))
-            else:
-                merged.append((start, end))
-        narrow.extend({**seg, 'text': text[start:end], 'source_start': start, 'source_end': end} for start, end in merged)
-    if runtime.fits(prompt, {**payload, 'segments': _llm_segments(narrow)}, DraftOutput):
-        return narrow
-    raise _context_limit()
+        candidate = [*current, seg]
+        if window_fits(candidate):
+            current = candidate
+            continue
+        if not current or not window_fits([seg]):
+            raise _context_limit()
+        windows.append(current)
+        current = [seg]
+    if current:
+        windows.append(current)
+    if not windows:
+        raise _context_limit()
+    return windows, compact
 
 
 def _validate_draft_output(output: DraftOutput, presented: Presented, *,
@@ -292,6 +297,69 @@ def _validate_draft_output(output: DraftOutput, presented: Presented, *,
     return valid, errors
 
 
+def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
+                  win_segments: list[dict], win_required: list[dict], *,
+                  supplement_required: bool, sources: dict, rule: dict | None,
+                  compact_fallback: list[dict] | None = None) -> dict:
+    win_base = {**base_payload, 'coverage_evidence': win_required}
+    payload = {**win_base, 'segments': _llm_segments(win_segments)}
+    presented = Presented(win_segments, sources)
+
+    def attempt(call_key: str, call_prompt: str, call_payload: dict,
+                call_presented: Presented) -> tuple[list[dict], list[tuple[str, str]], DraftOutput | None]:
+        try:
+            output = _call_minutes(runtime, call_key, call_prompt, call_payload, DraftOutput)
+        except Exception as exc:
+            if not isinstance(exc, ValidationError) and getattr(exc, 'code', None) != 'MODEL_INVALID_OUTPUT':
+                raise
+            return [], [('MODEL_INVALID_OUTPUT', '模型输出不符合 DraftOutput JSON 结构规范')], None
+        valid, errors = _validate_draft_output(
+            output, call_presented, required=win_required, supplement_required=supplement_required,
+        )
+        return valid, errors, output
+
+    valid, errors, prev_output = attempt(draft_key, DRAFT_PROMPT, payload, presented)
+    if not errors:
+        return {'blocks': valid}
+
+    # Run 1 targeted rewrite retry for this window with explicit validation feedback.
+    retry_base = {
+        **win_base,
+        'operation': 'minutes_draft_retry',
+        'validation_errors': [msg for _, msg in errors],
+    }
+    if prev_output is not None:
+        retry_base['previous_output'] = prev_output.model_dump(exclude_none=True)
+
+    retry_presented = presented
+    retry_payload = {**retry_base, 'segments': _llm_segments(win_segments)}
+    if not runtime.fits(DRAFT_RETRY_PROMPT, retry_payload, DraftOutput) and 'previous_output' in retry_base:
+        retry_base = {k: v for k, v in retry_base.items() if k != 'previous_output'}
+        retry_payload = {**retry_base, 'segments': _llm_segments(win_segments)}
+    if not runtime.fits(DRAFT_RETRY_PROMPT, retry_payload, DraftOutput):
+        retry_base = {**retry_base, 'validation_errors': [msg for _, msg in errors[:3]]}
+        retry_payload = {**retry_base, 'segments': _llm_segments(win_segments)}
+    if not runtime.fits(DRAFT_RETRY_PROMPT, retry_payload, DraftOutput):
+        if compact_fallback is None:
+            raise _context_limit()
+        retry_payload = {**retry_base, 'segments': _llm_segments(compact_fallback)}
+        if not runtime.fits(DRAFT_RETRY_PROMPT, retry_payload, DraftOutput):
+            raise _context_limit()
+        retry_presented = Presented(compact_fallback, sources)
+
+    valid, retry_errors, _ = attempt(retry_key, DRAFT_RETRY_PROMPT, retry_payload, retry_presented)
+    if not retry_errors:
+        return {'blocks': valid}
+
+    topic_label = rule['name'] if rule is not None else _OTHER
+    code = 'INVALID_EVIDENCE' if any(c == 'INVALID_EVIDENCE' for c, _ in retry_errors) else 'MODEL_INVALID_OUTPUT'
+    raise MinutesError(
+        code,
+        f'议题「{topic_label}」重写校验仍失败：{"; ".join(msg for _, msg in retry_errors[:3])}',
+        retryable=True,
+    )
+
+
 def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
                  route_entry: dict, required: list[dict], *,
                  supplement_required: bool, final_review: dict | None,
@@ -310,57 +378,33 @@ def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
         'routed_seqs': {'main': main_seqs, 'supplement': supp_seqs},
         'route_notes': route_entry['notes'],
     }
-    reading = _topic_segments(
-        runtime, DRAFT_PROMPT, base_payload, main_seqs, supp_seqs, required, sources, by_position,
+    windows, compact = _topic_segments(
+        runtime, DRAFT_PROMPT, base_payload, main_seqs, supp_seqs, required, by_position,
     )
-    payload = {**base_payload, 'segments': _llm_segments(reading)}
-    presented = Presented(reading, sources)
-
-    def attempt(call_key: str, call_prompt: str, call_payload: dict) -> tuple[list[dict], list[tuple[str, str]]]:
-        try:
-            output = _call_minutes(runtime, call_key, call_prompt, call_payload, DraftOutput)
-        except Exception as exc:
-            if not isinstance(exc, ValidationError) and getattr(exc, 'code', None) != 'MODEL_INVALID_OUTPUT':
-                raise
-            return [], [('MODEL_INVALID_OUTPUT', '模型输出不符合 DraftOutput JSON 结构规范')]
-        return _validate_draft_output(output, presented, required=required, supplement_required=supplement_required)
-
-    valid, errors = attempt(draft_key, DRAFT_PROMPT, payload)
-    if not errors:
-        return {'blocks': valid}
-
-    # Run 1 targeted rewrite retry for this single topic with explicit validation feedback.
-    retry_payload = {
-        **payload,
-        'operation': 'minutes_draft_retry',
-        'validation_errors': [msg for _, msg in errors],
-    }
-    if not runtime.fits(DRAFT_RETRY_PROMPT, retry_payload, DraftOutput):
-        retry_payload = {
-            **payload,
-            'operation': 'minutes_draft_retry',
-            'validation_errors': [msg for _, msg in errors[:3]],
-        }
-    if not runtime.fits(DRAFT_RETRY_PROMPT, retry_payload, DraftOutput):
-        compact_reading = _topic_segments(
-            runtime, DRAFT_RETRY_PROMPT,
-            {k: v for k, v in retry_payload.items() if k != 'segments'},
-            main_seqs, supp_seqs, required, sources, by_position,
+    if len(windows) == 1:
+        win = windows[0]
+        fallback = compact if len(win) > len(compact) else None
+        return _draft_window(
+            runtime, draft_key, retry_key, base_payload, win, required,
+            supplement_required=supplement_required, sources=sources, rule=rule,
+            compact_fallback=fallback,
         )
-        retry_payload = {**retry_payload, 'segments': _llm_segments(compact_reading)}
-        presented = Presented(compact_reading, sources)
 
-    valid, retry_errors = attempt(retry_key, DRAFT_RETRY_PROMPT, retry_payload)
-    if not retry_errors:
-        return {'blocks': valid}
-
-    topic_label = rule['name'] if rule is not None else _OTHER
-    code = 'INVALID_EVIDENCE' if any(c == 'INVALID_EVIDENCE' for c, _ in retry_errors) else 'MODEL_INVALID_OUTPUT'
-    raise MinutesError(
-        code,
-        f'议题「{topic_label}」重写校验仍失败：{"; ".join(msg for _, msg in retry_errors[:3])}',
-        retryable=True,
-    )
+    combined: list[dict] = []
+    for i, win in enumerate(windows):
+        win_draft_key = f'{draft_key}:w{i}'
+        win_retry_key = f'{retry_key}:w{i}'
+        win_required = _scope_required(win, required)
+        res = runtime.memo(
+            win_draft_key,
+            lambda dk=win_draft_key, rk=win_retry_key, w=win, wreq=win_required: _draft_window(
+                runtime, dk, rk, base_payload, w, wreq,
+                supplement_required=supplement_required, sources=sources, rule=rule,
+                compact_fallback=None,
+            ),
+        )
+        combined.extend(res['blocks'])
+    return {'blocks': combined}
 
 
 def _assemble(items: list[tuple[dict | None, dict, list[dict]]], topics: list[dict], phase: str) -> list[dict]:
@@ -490,7 +534,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                 merged[merged_key] = {
                     'main_seqs': sorted(by_rule_main[ident]),
                     'supplement_seqs': sorted(by_rule_supp[ident]) if ident in supplement_allowed else [],
-                    'notes': '；'.join(by_rule_notes[ident]),
+                    'notes': '；'.join(by_rule_notes[ident])[:200],
                 }
             return {'routes': merged}
 
