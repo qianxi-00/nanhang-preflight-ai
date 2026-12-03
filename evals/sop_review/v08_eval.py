@@ -52,19 +52,19 @@ def approved_model_client(settings, approved, ca_file=None, *, approved_workflow
         allowed_profiles = {item for item in (approved_profile_ids or ()) if item}
         if approved_profile_id:
             allowed_profiles.add(approved_profile_id)
-        configured = settings.configured_workflow_routes()
-        if not configured and settings.dify_workflow_id:
-            configured = {'default': settings.dify_workflow_id}
-        valid_routes = bool(base_value and base_value == (approved or '').rstrip('/') and configured
+        bindings = []
+        if settings.dify_workflow_id:
+            bindings.append((settings.dify_workflow_id, settings.dify_profile_id))
+        for info in settings.configured_workflow_routes().values():
+            bindings.append((info['workflow_id'], info['profile_id']))
+        valid_routes = bool(base_value and base_value == (approved or '').rstrip('/') and bindings
                             and not settings.v07_model_unix_socket)
         if valid_routes:
-            for cap, wf_id in configured.items():
+            for wf_id, profile in bindings:
                 try:
                     is_uuid = str(UUID(wf_id)) == wf_id
                 except ValueError:
                     is_uuid = False
-                route = settings.capability_route('default' if cap == 'default' else cap)
-                profile = route.profile_id if cap != 'default' else settings.dify_profile_id
                 if (not is_uuid or wf_id not in allowed_workflows
                         or not profile or profile.startswith('__') or profile not in allowed_profiles):
                     valid_routes = False

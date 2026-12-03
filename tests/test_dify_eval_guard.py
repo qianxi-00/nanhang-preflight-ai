@@ -236,3 +236,32 @@ def test_eval_cli_releases_transport_when_manifest_is_invalid(name, monkeypatch,
     finally:
         for http in clients:
             http.close()
+
+
+def test_approved_model_client_validates_multi_workflow_streaming_routes():
+    wf2 = '11111111-1111-4111-8111-111111111112'
+    prof2 = 'dify-minutes-deepseek-flash-v1'
+    multi = configured(
+        dify_transport_mode='streaming',
+        minutes_workflow_id=wf2,
+        minutes_api_key='app-minutes-key',
+        minutes_profile_id=prof2,
+    )
+    client = approved_model_client(
+        multi, BASE,
+        approved_workflow_ids={VERSION, wf2},
+        approved_profile_ids={PROFILE, prof2},
+        http_transport=httpx.MockTransport(lambda req: httpx.Response(200)),
+    )
+    try:
+        res = client.post(
+            f'{BASE}/workflows/{wf2}/run',
+            json={'inputs': {'system_prompt': 's', 'user_content': 'u', 'output_tokens': 16},
+                  'response_mode': 'streaming', 'user': multi.dify_user},
+        )
+        assert res.status_code == 200
+    finally:
+        client.close()
+
+    with pytest.raises(ValueError, match='approved Dify base, workflow and profile'):
+        approved_model_client(multi, BASE, approved_workflow_id=VERSION, approved_profile_id=PROFILE)
