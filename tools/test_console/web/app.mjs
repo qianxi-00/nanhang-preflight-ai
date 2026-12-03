@@ -293,10 +293,20 @@ async function bootstrapModules() {
   const meetingRoot = document.getElementById('module-meeting');
   const qaRoot = document.getElementById('module-qa');
   if (!state.meetingApi && meetingRoot) {
-    state.meetingApi = initMeetingModule(meetingRoot, { showToast });
+    try {
+      state.meetingApi = initMeetingModule(meetingRoot, { showToast });
+    } catch (err) {
+      meetingRoot.innerHTML = `<div class="card card-pad"><div class="alert alert-danger">会议流程模块初始化失败：${escapeHtml(err?.message || String(err))}</div></div>`;
+      console.error('initMeetingModule failed:', err);
+    }
   }
   if (!state.qaApi && qaRoot) {
-    state.qaApi = initQaModule(qaRoot, { showToast });
+    try {
+      state.qaApi = initQaModule(qaRoot, { showToast });
+    } catch (err) {
+      qaRoot.innerHTML = `<div class="card card-pad"><div class="alert alert-danger">智能问答模块初始化失败：${escapeHtml(err?.message || String(err))}</div></div>`;
+      console.error('initQaModule failed:', err);
+    }
   }
   await Promise.allSettled([
     state.meetingApi?.loadInitialData?.(),

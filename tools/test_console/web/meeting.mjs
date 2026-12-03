@@ -704,7 +704,7 @@ export function initMeetingModule(root, { showToast }) {
           <div class="toolbar">
             <div>
               <h3 class="card-title">主会转写文本输入</h3>
-              <p class="card-subtitle">支持拖拽上传 `.txt` / `.json` 转写文件，或直接粘贴后解析为标准分句。</p>
+              <p class="card-subtitle">支持拖拽上传 <code class="inline-code">.txt</code> / <code class="inline-code">.json</code> 转写文件，或直接粘贴后解析为标准分句。</p>
             </div>
             <button type="button" class="btn btn-secondary btn-sm" data-parse-phase="main">解析转写</button>
           </div>
