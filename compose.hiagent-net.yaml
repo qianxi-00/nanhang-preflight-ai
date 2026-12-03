@@ -1,0 +1,18 @@
+# Lightweight overlay attaching main-stack workers to the standalone hiagent-mock network.
+# Apply with compose.v07.yaml + compose.qa.yaml (+ compose.primary.yaml) so
+# http://hiagent-mock:18095 resolves from worker and qa-worker.
+services:
+  worker:
+    networks:
+      - default
+      - hiagent_net
+  qa-worker:
+    networks:
+      - default
+      - hiagent_net
+
+networks:
+  default: {}
+  hiagent_net:
+    name: nanhang-hiagent-net
+    external: true

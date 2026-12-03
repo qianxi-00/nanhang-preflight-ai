@@ -370,6 +370,16 @@ def test_stop_run_app_workflow_active_cancel():
                     )
                     assert polled.status_code == 200
                     assert polled.json()['status'] == 'stopped'
+
+                    logs = http.get(
+                        f'{proxy.base_url}/admin/logs',
+                        headers={'Apikey': 'mock-unified-key'},
+                    )
+                    assert logs.status_code == 200
+                    log_data = logs.json()
+                    assert log_data['summary']['stopped'] == 1
+                    assert log_data['items'][0]['run_id'] == run_id
+                    assert log_data['items'][0]['status'] == 'stopped'
         finally:
             release_upstream.set()
 
@@ -594,4 +604,213 @@ def test_safer_defaults_require_upstream_base_url_and_loopback_host(monkeypatch)
     monkeypatch.setattr(proxy_mod.uvicorn, 'run', fake_run)
     proxy_mod.main(['--port', '18099'])
     assert recorded == {'host': '127.0.0.1', 'port': 18099}
+
+
+def test_admin_logs_jsonl_persistence_reload_rotation_and_redaction(tmp_path, monkeypatch):
+    log_file = tmp_path / 'nested' / 'logs' / 'runs.jsonl'
+    secret_apikey = 'proxy-secret-apikey-777'
+    secret_upstream = 'sk-upstream-secret-666'
+    secret_system = 'CONFIDENTIAL_SYSTEM_PROMPT_LOG_GUARD'
+    secret_user = 'CONFIDENTIAL_TRANSCRIPT_LOG_GUARD_CZ3101'
+    secret_llm_output = 'CONFIDENTIAL_RAW_LLM_RESPONSE_SENTINEL'
+
+    mode = {'status': 200}
+
+    def custom_handler(req: dict):
+        if mode['status'] == 429:
+            return 429, {'error': {'message': 'too many requests'}}
+        return 200, {
+            'id': 'chatcmpl-log-test',
+            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': json.dumps({'note': secret_llm_output})}}],
+            'usage': {'prompt_tokens': 120, 'completion_tokens': 80, 'total_tokens': 200},
+        }
+
+    # Verify ProxyConfig.from_env() reads HIAGENT_MOCK_LOG_FILE (default empty)
+    monkeypatch.setenv('UPSTREAM_BASE_URL', 'http://127.0.0.1:9/v1')
+    monkeypatch.delenv('HIAGENT_MOCK_LOG_FILE', raising=False)
+    assert ProxyConfig.from_env().log_file == ''
+    monkeypatch.setenv('HIAGENT_MOCK_LOG_FILE', str(log_file))
+    assert ProxyConfig.from_env().log_file == str(log_file)
+
+    with _FakeOpenAIUpstream(custom_handler) as upstream:
+        cfg = ProxyConfig(
+            api_key=secret_apikey,
+            extra_keys=('extra-admin-key',),
+            upstream_base_url=upstream.base_url,
+            upstream_api_key=secret_upstream,
+            upstream_model='deepseek-flash',
+            log_file=str(log_file),
+            max_runs=50,
+        )
+        with _RunningProxy(cfg) as proxy:
+            with httpx.Client(trust_env=False) as http:
+                # 1. /admin/logs requires Apikey (401 without or with wrong key)
+                assert http.get(f'{proxy.base_url}/admin/logs').status_code == 401
+                assert http.get(f'{proxy.base_url}/admin/logs', headers={'Apikey': 'wrong'}).status_code == 401
+
+                # 2. Execute sync success (sop_final_review -> thinking=enabled)
+                r1 = http.post(
+                    f'{proxy.base_url}{API_PREFIX}/sync_run_app_workflow',
+                    headers={'Apikey': secret_apikey},
+                    json={
+                        'UserID': 'u1',
+                        'NoDebug': True,
+                        'InputData': json.dumps({
+                            'system_prompt': secret_system,
+                            'user_content': secret_user,
+                            'capability': 'sop_final_review',
+                            'thinking': 'enabled',
+                        }),
+                    },
+                )
+                assert r1.status_code == 200 and r1.json()['status'] == 'success'
+                run1_id = r1.json()['runId']
+
+                # 3. Execute async success (qa -> thinking=disabled)
+                r2_start = http.post(
+                    f'{proxy.base_url}{API_PREFIX}/run_app_workflow',
+                    headers={'Apikey': secret_apikey},
+                    json={
+                        'UserID': 'u2',
+                        'NoDebug': True,
+                        'InputData': json.dumps({
+                            'system_prompt': secret_system,
+                            'user_content': secret_user,
+                            'capability': 'qa',
+                            'thinking': 'disabled',
+                        }),
+                    },
+                )
+                assert r2_start.status_code == 200
+                run2_id = r2_start.json()['runId']
+                for _ in range(50):
+                    q = http.post(
+                        f'{proxy.base_url}{API_PREFIX}/query_run_app_process',
+                        headers={'Apikey': secret_apikey},
+                        json={'RunID': run2_id},
+                    ).json()
+                    if q['status'] != 'processing':
+                        break
+                    sleep(0.02)
+                assert q['status'] == 'success'
+
+                # 4. Execute sync failed (upstream 429)
+                mode['status'] = 429
+                r3 = http.post(
+                    f'{proxy.base_url}{API_PREFIX}/sync_run_app_workflow',
+                    headers={'Apikey': secret_apikey},
+                    json={
+                        'UserID': 'u3',
+                        'NoDebug': True,
+                        'InputData': json.dumps({
+                            'system_prompt': secret_system,
+                            'user_content': secret_user,
+                            'capability': 'sop_review',
+                            'thinking': 'disabled',
+                        }),
+                    },
+                )
+                assert r3.status_code == 200 and r3.json()['status'] == 'failed'
+                run3_id = r3.json()['runId']
+
+                # 5. Query /admin/logs with extra key -> 200, newest first, exact summary
+                admin_resp = http.get(
+                    f'{proxy.base_url}/admin/logs',
+                    headers={'Apikey': 'extra-admin-key'},
+                    params={'limit': 50},
+                )
+                assert admin_resp.status_code == 200
+                payload = admin_resp.json()
+                summary = payload['summary']
+                items = payload['items']
+                assert summary['total'] == 3
+                assert summary['success'] == 2
+                assert summary['stopped'] == 0
+                assert summary['failed'] == 1
+                assert summary['total_tokens'] == 400
+                assert isinstance(summary['avg_cost_ms'], float)
+                assert summary['by_capability'] == {'sop_final_review': 1, 'qa': 1, 'sop_review': 1}
+                assert summary['by_thinking'] == {'enabled': 1, 'disabled': 2}
+                assert [it['run_id'] for it in items] == [run3_id, run2_id, run1_id]
+                assert items[0]['http_status'] == 429
+                assert items[0]['error_code'] == 'LLMRateLimitError'
+                assert items[1]['transport'] == 'async'
+                assert items[2]['transport'] == 'sync'
+                assert items[2]['upstream_model'] == 'deepseek-flash'
+
+                # Filter by capability / status / limit
+                cap_only = http.get(
+                    f'{proxy.base_url}/admin/logs',
+                    headers={'Apikey': secret_apikey},
+                    params={'capability': 'qa', 'status': 'success', 'limit': 1},
+                ).json()
+                assert cap_only['summary']['total'] == 1
+                assert len(cap_only['items']) == 1
+                assert cap_only['items'][0]['run_id'] == run2_id
+
+                # Redaction check on /admin/logs response
+                raw_admin_text = admin_resp.text
+                for forbidden in (secret_apikey, secret_upstream, secret_system, secret_user, secret_llm_output):
+                    assert forbidden not in raw_admin_text
+
+        # Verify JSONL file persisted cleanly with zero secrets/transcripts/LLM output
+        assert log_file.is_file()
+        raw_jsonl = log_file.read_text(encoding='utf-8')
+        lines = [json.loads(line) for line in raw_jsonl.splitlines() if line.strip()]
+        assert len(lines) == 3
+        expected_keys = {
+            'timestamp', 'run_id', 'capability', 'thinking', 'transport',
+            'status', 'cost_ms', 'cost_token', 'code', 'http_status',
+            'error_code', 'upstream_model',
+        }
+        for row in lines:
+            assert set(row.keys()) == expected_keys
+        for forbidden in (secret_apikey, secret_upstream, secret_system, secret_user, secret_llm_output):
+            assert forbidden not in raw_jsonl
+
+        # 6. Restart a fresh proxy pointing at the same log_file -> startup tail reload works
+        reloaded_cfg = ProxyConfig(
+            api_key=secret_apikey,
+            upstream_base_url=upstream.base_url,
+            upstream_api_key=secret_upstream,
+            upstream_model='deepseek-flash',
+            log_file=str(log_file),
+            max_runs=2,  # Tail reload honors max_runs bound
+        )
+        with _RunningProxy(reloaded_cfg) as proxy2:
+            with httpx.Client(trust_env=False) as http:
+                reloaded = http.get(
+                    f'{proxy2.base_url}/admin/logs',
+                    headers={'Apikey': secret_apikey},
+                )
+                assert reloaded.status_code == 200
+                data = reloaded.json()
+                assert data['summary']['total'] == 2
+                assert [it['run_id'] for it in data['items']] == [run3_id, run2_id]
+
+    # 7. Verify safe size-based rotation creates .1 backup and keeps writing
+    from tools.hiagent_mock_proxy import RunLogStore
+
+    rot_file = tmp_path / 'rot' / 'runs.jsonl'
+    log_store = RunLogStore(str(rot_file), max_entries=50, max_bytes=1024)
+    for i in range(15):
+        log_store.append({
+            'timestamp': '2026-12-03T00:00:00.000Z',
+            'run_id': f'run-rot-{i}',
+            'capability': 'sop_review',
+            'thinking': 'disabled',
+            'transport': 'async',
+            'status': 'success',
+            'cost_ms': 123,
+            'cost_token': 50,
+            'code': 0,
+            'http_status': 200,
+            'error_code': '',
+            'upstream_model': 'deepseek-flash',
+        })
+    backup = rot_file.with_name(rot_file.name + '.1')
+    assert rot_file.is_file()
+    assert backup.is_file()
+    assert backup.stat().st_size > 0
+    assert rot_file.stat().st_size <= 1024
 

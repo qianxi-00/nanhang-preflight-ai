@@ -1,7 +1,7 @@
 """Validate one pushed item before opening its database transaction."""
 import re
 
-from preflight_ai.platform.qa_provider import ProviderError, file_url, http_origin, http_url
+from preflight_ai.platform.qa_provider import ProviderError, file_url, http_origins, http_url
 from preflight_ai.platform.qa_sync_ledger import InvalidChange
 
 
@@ -40,7 +40,7 @@ def validate_item(kind, item, origin):
 
 
 def _check_origin(item, origin):
-    http_origin(origin)  # Missing or invalid deployment configuration is a service error.
+    http_origins(origin)  # Missing or invalid deployment configuration is a service error.
     try:
         file_url(item['file_url'], origin)
     except ProviderError:

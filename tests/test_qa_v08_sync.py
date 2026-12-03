@@ -149,3 +149,80 @@ def test_faq_batch_publishes_once_and_keeps_only_referenced_snapshots(tmp_path):
     finally:
         turns.store.close()
         knowledge.store.close()
+
+
+def test_document_sync_supports_multi_origin_allowlist_and_rejects_unlisted_or_bad_config(tmp_path):
+    settings = Settings(
+        _env_file=None,
+        database_url=f'sqlite:///{tmp_path / "multi_origin.db"}',
+        qa_enabled=True,
+        qa_service_token='sync-api',
+        qa_provider_token='sync-provider',
+        qa_file_origin='http://192.168.16.102:8088,http://test-console:18118',
+    )
+    turns, knowledge = api_services(settings)
+    turns.store.initialize()
+    knowledge.store.initialize()
+    path = '/api/v1/qa/sync/documents'
+    try:
+        with TestClient(create_app(settings, qa=(turns, knowledge)), headers={'Authorization': 'Bearer sync-api'}) as client:
+            batch = {
+                'items': [
+                    {
+                        'document_id': 'doc-biz',
+                        'operation': 'create',
+                        'version': 'v1',
+                        'file_url': 'http://192.168.16.102:8088/manuals/a.pdf',
+                        'file_name': 'a.pdf',
+                        'category': '手册',
+                    },
+                    {
+                        'document_id': 'doc-console',
+                        'operation': 'create',
+                        'version': 'v1',
+                        'file_url': 'http://test-console:18118/files/b.docx',
+                        'file_name': 'b.docx',
+                        'category': '手册',
+                    },
+                    {
+                        'document_id': 'doc-ssrf',
+                        'operation': 'create',
+                        'version': 'v1',
+                        'file_url': 'http://169.254.169.254/secret.txt',
+                        'file_name': 'secret.txt',
+                        'category': '手册',
+                    },
+                    {
+                        'document_id': 'doc-wrong-port',
+                        'operation': 'create',
+                        'version': 'v1',
+                        'file_url': 'http://test-console:18119/files/c.txt',
+                        'file_name': 'c.txt',
+                        'category': '手册',
+                    },
+                ]
+            }
+            resp = client.post(path, json=batch)
+            assert resp.status_code == 200
+            results = resp.json()['items']
+            assert [r['result'] for r in results] == ['ok', 'ok', 'error', 'error']
+
+            # Misconfigured allowlist (e.g., wildcard or trailing comma) fails closed as 503.
+            for bad_origin in (
+                'http://192.168.16.102:8088,http://*.example',
+                'http://192.168.16.102:8088,',
+                'http://192.168.16.102:8088/path,http://test-console:18118',
+            ):
+                settings.qa_file_origin = bad_origin
+                bad_resp = client.post(path, json={'items': [{
+                    'document_id': 'doc-bad-cfg',
+                    'operation': 'create',
+                    'version': 'v1',
+                    'file_url': 'http://192.168.16.102:8088/manuals/d.pdf',
+                    'file_name': 'd.pdf',
+                    'category': '手册',
+                }]})
+                assert bad_resp.status_code == 503
+    finally:
+        turns.store.close()
+        knowledge.store.close()

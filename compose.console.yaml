@@ -1,0 +1,36 @@
+# Optional unified Test Console (Meeting Flow + QA + HiAgent Mock Log Viewer).
+# Apply as an overlay with compose.v07.yaml + compose.qa.yaml + compose.primary.yaml
+# (+ compose.hiagent-net.yaml) so test-console shares `default` with postgres/api/qa-worker
+# and `nanhang-hiagent-net` with hiagent-mock.
+services:
+  test-console:
+    image: ${SOP_PRIMARY_IMAGE:-nanhang-sop-v07:local}
+    restart: unless-stopped
+    env_file:
+      - path: ${SOP_V07_RUNTIME_DIR:-./.runtime}/console.env
+        format: raw
+    environment:
+      PYTHONPATH: /app
+      CONSOLE_UPLOAD_DIR: ${CONSOLE_UPLOAD_DIR:-/var/lib/test-console/uploads}
+      CONSOLE_STATIC_SOP_PATH: /app/docs/静态SOP.json
+    volumes:
+      - './tools/test_console:/app/tools/test_console:ro'
+      - './docs/静态SOP.json:/app/docs/静态SOP.json:ro'
+      - '${CONSOLE_DATA_DIR:-./.runtime/console-data}:/var/lib/test-console'
+    ports:
+      - '${CONSOLE_BIND:-0.0.0.0}:${CONSOLE_PORT:-18118}:18118'
+    command: [python, -m, tools.test_console, --host, 0.0.0.0, --port, '18118']
+    networks:
+      - default
+      - hiagent_net
+    healthcheck:
+      test: [CMD, python, -c, 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:18118/healthz", timeout=3)']
+      interval: 5s
+      timeout: 4s
+      retries: 10
+
+networks:
+  default: {}
+  hiagent_net:
+    name: nanhang-hiagent-net
+    external: true

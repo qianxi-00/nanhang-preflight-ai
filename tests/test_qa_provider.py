@@ -6,12 +6,16 @@ import httpx
 import pytest
 
 from preflight_ai.platform.config import Settings
-from preflight_ai.platform.qa_provider import ProviderError, QaProvider, TemporaryError
+from preflight_ai.platform.qa_provider import ProviderError, QaProvider, TemporaryError, file_url, http_origin, http_origins
 
 
 def settings(**overrides):
-    return Settings(_env_file=None, qa_provider_base_url='https://business.example',
-                    qa_file_origin='https://files.example', qa_provider_token='provider-only', **overrides)
+    defaults = {
+        'qa_provider_base_url': 'https://business.example',
+        'qa_file_origin': 'https://files.example',
+        'qa_provider_token': 'provider-only',
+    }
+    return Settings(_env_file=None, **(defaults | overrides))
 
 
 def test_business_snapshot_and_callback_use_provider_credential_only():
@@ -193,3 +197,74 @@ def test_file_download_uses_qa_file_timeout_seconds_separately_from_provider_tim
     assert seen[0][1]['read'] == 12.0
     assert seen[1][0] == '/manual.pdf'
     assert seen[1][1]['read'] == 245.0
+
+
+def test_file_origin_multi_origin_allowlist_and_ssrf_rejection():
+    allowlist = 'http://192.168.16.102:8088,http://test-console:18118'
+    parsed = http_origins(allowlist)
+    assert [(u.scheme, u.host, u.port) for u in parsed] == [
+        ('http', '192.168.16.102', 8088),
+        ('http', 'test-console', 18118),
+    ]
+    # Single origin continues to work identically.
+    assert file_url('http://192.168.16.102:8088/doc.pdf', 'http://192.168.16.102:8088').host == '192.168.16.102'
+
+    # Whitespace around commas is tolerated; both listed origins are accepted.
+    spaced = 'http://192.168.16.102:8088, http://test-console:18118'
+    observed = []
+
+    def handler(request):
+        observed.append((request.url.scheme, request.url.host, request.url.port, request.url.path))
+        return httpx.Response(200, content=b'ok-bytes')
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        provider = QaProvider(settings(qa_file_origin=spaced), client=client)
+        assert provider.file('http://192.168.16.102:8088/files/a.pdf') == b'ok-bytes'
+        assert provider.file('http://test-console:18118/files/b.docx') == b'ok-bytes'
+        for forbidden_url in (
+            'http://192.168.16.102:8089/files/a.pdf',
+            'https://192.168.16.102:8088/files/a.pdf',
+            'http://test-console:18119/files/b.docx',
+            'https://test-console:18118/files/b.docx',
+            'http://169.254.169.254/latest/meta-data/',
+            'http://evil.example/files/a.pdf',
+            'http://user@test-console:18118/files/b.docx',
+        ):
+            with pytest.raises(ProviderError):
+                provider.file(forbidden_url)
+
+    assert observed == [
+        ('http', '192.168.16.102', 8088, '/files/a.pdf'),
+        ('http', 'test-console', 18118, '/files/b.docx'),
+    ]
+
+
+@pytest.mark.parametrize('bad_origin', [
+    '',
+    '   ',
+    ',',
+    'http://192.168.16.102:8088,',
+    ',http://test-console:18118',
+    'http://192.168.16.102:8088,,http://test-console:18118',
+    'http://192.168.16.102:8088, ,http://test-console:18118',
+    '*',
+    'http://*',
+    'http://*.example.com',
+    'http://192.168.16.102:8088,http://*.example.com',
+    'http://192.168.16.102:8088/prefix,http://test-console:18118',
+    'http://user@192.168.16.102:8088,http://test-console:18118',
+    'http://192.168.16.102:8088?a=1,http://test-console:18118',
+    'http://192.168.16.102:8088#frag,http://test-console:18118',
+    'ftp://192.168.16.102:8088,http://test-console:18118',
+])
+def test_http_origins_rejects_invalid_and_wildcard_entries(bad_origin):
+    with pytest.raises(ProviderError):
+        http_origins(bad_origin)
+    with pytest.raises(ProviderError):
+        file_url('http://192.168.16.102:8088/a.pdf', bad_origin)
+
+
+def test_http_origin_rejects_comma_and_wildcard():
+    for bad in ('http://*', 'http://*.example.com', 'http://a.example,http://b.example'):
+        with pytest.raises(ProviderError):
+            http_origin(bad)

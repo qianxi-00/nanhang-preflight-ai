@@ -18,7 +18,7 @@ from preflight_ai.platform.config import Settings
 from preflight_ai.platform.qa_docreader import DocReader
 from preflight_ai.platform.qa_index_store import IndexStore
 from preflight_ai.platform.qa_migration import check_runtime_schema
-from preflight_ai.platform.qa_provider import QaProvider, http_origin, http_url
+from preflight_ai.platform.qa_provider import QaProvider, http_origin, http_origins, http_url
 from preflight_ai.platform.qa_rerank import Reranker
 from preflight_ai.platform.qa_turn_store import TurnStore
 from preflight_ai.platform.sop_v07_model import ExecutionError, create_structured_model, fit_input
@@ -207,7 +207,7 @@ def main():
                 settings.hiagent_base_url, route.api_key)):
             parser.error('HIAGENT_BASE_URL and HIAGENT_API_KEY (or HIAGENT_QA_API_KEY) must be configured.')
         http_origin(settings.qa_provider_base_url)
-        http_origin(settings.qa_file_origin)
+        http_origins(settings.qa_file_origin)
         reranker = _reranker(settings)
         provider = QaProvider(settings)
         model = create_structured_model(settings)

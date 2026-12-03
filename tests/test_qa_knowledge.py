@@ -608,9 +608,17 @@ def test_index_lease_is_renewed_while_one_parser_call_is_still_running(index):
 
 @pytest.mark.parametrize('operation', ['snapshot', 'retrieval', 'backfill'])
 def test_formal_retrieval_and_backfill_exclude_workbench_originals(index, operation):
+    from contextlib import nullcontext
     from preflight_ai.modules.qa.knowledge import _record
-    from preflight_ai.platform.qa_index_store import WORKBENCH_FILE_ORIGIN, chunks
-    from tools.qa_workbench.library_chat import LibraryIndex
+    from preflight_ai.platform.qa_index_store import WORKBENCH_FILE_ORIGIN, IndexStore, chunks
+
+    class _LocalIndex(IndexStore):
+        include_workbench = True
+
+        def __init__(self, engine):
+            self.engine = engine
+            self._connection_lock = nullcontext()
+            self.postgres = engine.dialect.name == 'postgresql'
 
     qa = make_knowledge(index, Provider())
     try:
@@ -624,7 +632,7 @@ def test_formal_retrieval_and_backfill_exclude_workbench_originals(index, operat
                                   'locator': {'format': 'txt', 'start_line': 1, 'end_line': 1}}, 'txt')
                 conn.execute(chunks.insert().values(document_id=document_id, version=1, position=0, **record))
 
-        local = Knowledge(LibraryIndex(qa.store.engine), provider=None, parser=None)
+        local = Knowledge(_LocalIndex(qa.store.engine), provider=None, parser=None)
         assert {row[0] for row in local.snapshot()} == {'formal', 'local'}
         if operation == 'snapshot':
             assert [row[0] for row in qa.snapshot()] == ['formal']

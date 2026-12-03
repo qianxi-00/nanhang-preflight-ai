@@ -10,8 +10,10 @@ services:
         format: raw
     environment:
       UPSTREAM_BASE_URL: ${UPSTREAM_BASE_URL:-https://api.deepseek.com/v1}
+      HIAGENT_MOCK_LOG_FILE: ${HIAGENT_MOCK_LOG_FILE:-/var/log/hiagent-mock/runs.jsonl}
     volumes:
       - './tools/hiagent_mock_proxy.py:/app/tools/hiagent_mock_proxy.py:ro'
+      - '${HIAGENT_MOCK_LOG_DIR:-./.runtime/hiagent-mock-logs}:/var/log/hiagent-mock'
     command: [python, /app/tools/hiagent_mock_proxy.py, --host, 0.0.0.0, --port, '18095']
     healthcheck:
       test: [CMD, python, -c, 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:18095/healthz", timeout=3)']

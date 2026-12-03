@@ -13,6 +13,8 @@ Environment variables:
     HIAGENT_MOCK_API_KEY        Primary HiAgent Apikey accepted by the proxy
     HIAGENT_MOCK_EXTRA_KEYS     Optional comma-separated extra Apikey values
     HIAGENT_MOCK_MAX_RUNS       Max completed/active runs retained in LRU (default: 500)
+    HIAGENT_MOCK_LOG_FILE       Optional JSONL file path for sanitized run summaries
+    HIAGENT_MOCK_LOG_MAX_BYTES  Max bytes before rotating JSONL log to .1 (default: 20971520)
     UPSTREAM_BASE_URL           Required OpenAI-compatible base URL
     UPSTREAM_API_KEY            Upstream Bearer API key
     UPSTREAM_MODEL              Upstream model name (default: deepseek-flash)
@@ -23,14 +25,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hmac
 import json
 import logging
 import os
+from pathlib import Path
 import sys
+from threading import Lock
 from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
@@ -48,6 +53,25 @@ _LOOPBACK_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
 _ENABLED_BRANCH_MAX_TOKENS = 16384
 _DISABLED_BRANCH_MAX_TOKENS = 8192
 _ENABLED_FALLBACK_CAPABILITIES = frozenset({'sop_final_review'})
+_DEFAULT_LOG_MAX_BYTES = 20 * 1024 * 1024
+_LOG_ENTRY_KEYS = (
+    'timestamp',
+    'run_id',
+    'capability',
+    'thinking',
+    'transport',
+    'status',
+    'cost_ms',
+    'cost_token',
+    'code',
+    'http_status',
+    'error_code',
+    'upstream_model',
+)
+
+
+def _utc_timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
 
 @dataclass(frozen=True)
@@ -59,6 +83,8 @@ class ProxyConfig:
     upstream_model: str = 'deepseek-flash'
     upstream_timeout_seconds: float = 180.0
     max_runs: int = 500
+    log_file: str = ''
+    log_max_bytes: int = _DEFAULT_LOG_MAX_BYTES
 
     @property
     def allowed_keys(self) -> tuple[str, ...]:
@@ -91,6 +117,8 @@ class ProxyConfig:
         extra_keys = tuple(part.strip() for part in extra_raw.split(',') if part.strip())
         timeout_raw = os.environ.get('UPSTREAM_TIMEOUT_SECONDS', '180').strip() or '180'
         max_runs_raw = os.environ.get('HIAGENT_MOCK_MAX_RUNS', '500').strip() or '500'
+        log_max_raw = os.environ.get('HIAGENT_MOCK_LOG_MAX_BYTES', str(_DEFAULT_LOG_MAX_BYTES)).strip()
+        log_max_bytes = int(log_max_raw) if log_max_raw else _DEFAULT_LOG_MAX_BYTES
         return cls(
             api_key=os.environ.get('HIAGENT_MOCK_API_KEY', '').strip(),
             extra_keys=extra_keys,
@@ -99,6 +127,8 @@ class ProxyConfig:
             upstream_model=os.environ.get('UPSTREAM_MODEL', 'deepseek-flash').strip() or 'deepseek-flash',
             upstream_timeout_seconds=max(1.0, float(timeout_raw)),
             max_runs=max(1, int(max_runs_raw)),
+            log_file=os.environ.get('HIAGENT_MOCK_LOG_FILE', '').strip(),
+            log_max_bytes=max(1024, log_max_bytes),
         )
 
 
@@ -119,18 +149,40 @@ class RunRecord:
     capability: str
     thinking: str
     started_at: float
+    transport: str = 'async'
+    upstream_model: str = ''
+    started_iso: str = ''
     status: str = 'processing'
     output: str = ''
     cost_ms: int = 0
     cost_token: int = 0
     code: int = 0
+    http_status: int | None = None
     message: str = ''
     error_code: str = ''
     stop_requested: bool = False
+    logged: bool = False
     task: asyncio.Task[None] | None = None
 
     def elapsed_ms(self) -> int:
         return max(0, int(round((monotonic() - self.started_at) * 1000)))
+
+    def to_log_entry(self, *, timestamp: str | None = None) -> dict[str, Any]:
+        cost_ms = self.elapsed_ms() if self.status == 'processing' else self.cost_ms
+        return {
+            'timestamp': timestamp or self.started_iso or _utc_timestamp(),
+            'run_id': self.run_id,
+            'capability': self.capability,
+            'thinking': self.thinking,
+            'transport': self.transport,
+            'status': self.status,
+            'cost_ms': cost_ms,
+            'cost_token': self.cost_token,
+            'code': self.code,
+            'http_status': self.http_status,
+            'error_code': self.error_code,
+            'upstream_model': self.upstream_model,
+        }
 
     def to_response(self) -> dict[str, Any]:
         cost_ms = self.elapsed_ms() if self.status == 'processing' else self.cost_ms
@@ -166,6 +218,9 @@ class RunStore:
             self._runs.move_to_end(run_id)
         return record
 
+    def active_runs(self) -> list[RunRecord]:
+        return [rec for rec in self._runs.values() if rec.status == 'processing' and not rec.logged]
+
     def active_tasks(self) -> list[asyncio.Task[None]]:
         return [
             rec.task
@@ -183,6 +238,151 @@ class RunStore:
                     break
             if not evicted:
                 self._runs.popitem(last=False)
+
+
+def _sanitize_log_entry(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    run_id = raw.get('run_id')
+    status = raw.get('status')
+    if not isinstance(run_id, str) or not run_id or not isinstance(status, str) or not status:
+        return None
+    http_status = raw.get('http_status')
+    if http_status is not None and type(http_status) is not int:
+        http_status = None
+    cost_ms = raw.get('cost_ms', 0)
+    cost_token = raw.get('cost_token', 0)
+    code = raw.get('code', 0)
+    return {
+        'timestamp': str(raw.get('timestamp', '')),
+        'run_id': run_id,
+        'capability': str(raw.get('capability', '')),
+        'thinking': str(raw.get('thinking', '')),
+        'transport': str(raw.get('transport', '')),
+        'status': status,
+        'cost_ms': cost_ms if type(cost_ms) is int and cost_ms >= 0 else 0,
+        'cost_token': cost_token if type(cost_token) is int and cost_token >= 0 else 0,
+        'code': code if type(code) is int else 0,
+        'http_status': http_status,
+        'error_code': str(raw.get('error_code', '')),
+        'upstream_model': str(raw.get('upstream_model', '')),
+    }
+
+
+class RunLogStore:
+    """Bounded sanitized run-log ring buffer with optional JSONL persistence and size rotation."""
+
+    def __init__(self, log_file: str = '', *, max_entries: int = 500, max_bytes: int = _DEFAULT_LOG_MAX_BYTES):
+        self._path = Path(log_file) if log_file else None
+        self._max_entries = max(1, int(max_entries))
+        self._max_bytes = max(1024, int(max_bytes))
+        self._lock = Lock()
+        self._entries: deque[dict[str, Any]] = deque(maxlen=self._max_entries)
+        self._load_tail()
+
+    def _load_tail(self) -> None:
+        if self._path is None or not self._path.is_file():
+            return
+        try:
+            tail: deque[dict[str, Any]] = deque(maxlen=self._max_entries)
+            with self._path.open('r', encoding='utf-8', errors='replace') as fh:
+                for line in fh:
+                    text = line.strip()
+                    if not text:
+                        continue
+                    try:
+                        parsed = json.loads(text)
+                    except ValueError:
+                        continue
+                    entry = _sanitize_log_entry(parsed)
+                    if entry is not None:
+                        tail.append(entry)
+            self._entries.extend(tail)
+        except OSError as exc:
+            log.warning('hiagent_mock_log_load_failed error=%s', type(exc).__name__)
+
+    def append(self, entry: dict[str, Any]) -> None:
+        sanitized = _sanitize_log_entry(entry)
+        if sanitized is None:
+            return
+        line = json.dumps({k: sanitized[k] for k in _LOG_ENTRY_KEYS}, ensure_ascii=False, separators=(',', ':')) + '\n'
+        encoded = line.encode('utf-8')
+        with self._lock:
+            self._entries.append(sanitized)
+            if self._path is None:
+                return
+            try:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                if self._path.exists() and self._path.stat().st_size + len(encoded) > self._max_bytes:
+                    backup = self._path.with_name(self._path.name + '.1')
+                    os.replace(self._path, backup)
+                with self._path.open('ab') as fh:
+                    fh.write(encoded)
+                    fh.flush()
+            except OSError as exc:
+                log.warning('hiagent_mock_log_write_failed error=%s', type(exc).__name__)
+
+    def query(
+        self,
+        *,
+        limit: int = 50,
+        capability: str = '',
+        status: str = '',
+        active: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            combined = list(self._entries)
+        if active:
+            combined.extend(active)
+
+        cap_filter = capability.strip()
+        status_filter = status.strip()
+        filtered = [
+            item
+            for item in combined
+            if (not cap_filter or item['capability'] == cap_filter)
+            and (not status_filter or item['status'] == status_filter)
+        ]
+
+        total = len(filtered)
+        success = 0
+        stopped = 0
+        failed = 0
+        total_cost_ms = 0
+        total_tokens = 0
+        by_capability: dict[str, int] = {}
+        by_thinking: dict[str, int] = {}
+
+        for item in filtered:
+            st = item['status']
+            if st == 'success':
+                success += 1
+            elif st == 'stopped':
+                stopped += 1
+            elif st in ('failed', 'timeout'):
+                failed += 1
+            total_cost_ms += item['cost_ms']
+            total_tokens += item['cost_token']
+            cap_key = item['capability'] or 'unknown'
+            by_capability[cap_key] = by_capability.get(cap_key, 0) + 1
+            think_key = item['thinking'] or 'unknown'
+            by_thinking[think_key] = by_thinking.get(think_key, 0) + 1
+
+        clamped_limit = max(1, min(500, int(limit)))
+        newest_first = list(reversed(filtered))[:clamped_limit]
+        return {
+            'summary': {
+                'total': total,
+                'success': success,
+                'stopped': stopped,
+                'failed': failed,
+                'avg_cost_ms': round(total_cost_ms / total, 2) if total else 0.0,
+                'total_tokens': total_tokens,
+                'by_capability': by_capability,
+                'by_thinking': by_thinking,
+            },
+            'items': newest_first,
+        }
 
 
 def resolve_thinking_branch(thinking: str, capability: str) -> str:
@@ -324,6 +524,11 @@ class _ProxyRuntime:
     def __init__(self, config: ProxyConfig):
         self.config = config
         self.store = RunStore(max_runs=config.max_runs)
+        self.log_store = RunLogStore(
+            log_file=config.log_file,
+            max_entries=config.max_runs,
+            max_bytes=config.log_max_bytes,
+        )
         self.client: httpx.AsyncClient | None = None
 
     async def start(self) -> None:
@@ -358,6 +563,7 @@ class _ProxyRuntime:
                 record.status = 'stopped'
                 record.cost_ms = record.elapsed_ms()
                 record.message = 'stopped'
+                self._log_run(record)
                 return
 
             response = await self.client.post(
@@ -370,8 +576,10 @@ class _ProxyRuntime:
                 record.status = 'stopped'
                 record.cost_ms = record.elapsed_ms()
                 record.message = 'stopped'
+                self._log_run(record)
                 return
 
+            record.http_status = response.status_code
             record.cost_ms = record.elapsed_ms()
             if not 200 <= response.status_code < 300:
                 status, code, error_code, message = _map_upstream_http_error(response.status_code)
@@ -438,8 +646,11 @@ class _ProxyRuntime:
         finally:
             record.task = None
 
-    @staticmethod
-    def _log_run(record: RunRecord) -> None:
+    def _log_run(self, record: RunRecord) -> None:
+        if record.logged:
+            return
+        record.logged = True
+        self.log_store.append(record.to_log_entry(timestamp=_utc_timestamp()))
         log.info(
             'hiagent_mock_run run_id=%s capability=%s thinking=%s status=%s costMs=%d costToken=%d code=%s',
             record.run_id,
@@ -471,6 +682,32 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     async def healthz() -> dict[str, str]:
         return {'status': 'ok'}
 
+    @app.get('/admin/logs')
+    async def admin_logs(request: Request):
+        auth_error = _check_apikey(request, cfg.allowed_keys)
+        if auth_error is not None:
+            return auth_error
+        raw_limit = request.query_params.get('limit', '').strip()
+        if not raw_limit:
+            limit = 50
+        else:
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                return JSONResponse(
+                    status_code=400,
+                    content={'code': 400, 'error_code': 'LLMBadRequestError', 'message': 'limit must be an integer'},
+                )
+        capability = request.query_params.get('capability', '')
+        status = request.query_params.get('status', '')
+        active_entries = [rec.to_log_entry() for rec in runtime.store.active_runs()]
+        return runtime.log_store.query(
+            limit=limit,
+            capability=capability,
+            status=status,
+            active=active_entries,
+        )
+
     @app.post(f'{API_PREFIX}/run_app_workflow')
     async def run_app_workflow(request: Request):
         auth_error = _check_apikey(request, cfg.allowed_keys)
@@ -500,6 +737,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             capability=wf_input.capability,
             thinking=branch,
             started_at=monotonic(),
+            transport='async',
+            upstream_model=cfg.upstream_model,
+            started_iso=_utc_timestamp(),
         )
         runtime.store.put(record)
         record.task = asyncio.create_task(runtime.execute_run(record, wf_input))
@@ -568,6 +808,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             capability=wf_input.capability,
             thinking=branch,
             started_at=monotonic(),
+            transport='sync',
+            upstream_model=cfg.upstream_model,
+            started_iso=_utc_timestamp(),
         )
         runtime.store.put(record)
         await runtime.execute_run(record, wf_input)
@@ -605,6 +848,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             record.status = 'stopped'
             record.cost_ms = record.elapsed_ms()
             record.message = 'stopped'
+            runtime._log_run(record)
             if record.task is not None and not record.task.done():
                 record.task.cancel()
         return {}

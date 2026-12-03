@@ -39,14 +39,27 @@ def http_url(value: str) -> httpx.URL:
 
 def http_origin(value: str) -> httpx.URL:
     origin = http_url(value)
-    if not re.fullmatch(r'https?://[^/?]+/?', value):
+    if not re.fullmatch(r'https?://[^/?*,]+/?', value) or '*' in origin.host or ',' in origin.host:
         raise ProviderError('服务源地址只能包含协议、主机和端口。')
     return origin
 
 
+def http_origins(value: str) -> tuple[httpx.URL, ...]:
+    if not isinstance(value, str) or not value.strip():
+        raise ProviderError('需要有效的 HTTP 或 HTTPS 地址。')
+    origins = []
+    for part in value.split(','):
+        item = part.strip()
+        if not item:
+            raise ProviderError('服务源地址只能包含协议、主机和端口。')
+        origins.append(http_origin(item))
+    return tuple(origins)
+
+
 def file_url(value: str, allowed_origin: str) -> httpx.URL:
-    url, origin = http_url(value), http_origin(allowed_origin)
-    if (url.scheme, url.host, url.port) != (origin.scheme, origin.host, origin.port):
+    url = http_url(value)
+    origins = http_origins(allowed_origin)
+    if not any((url.scheme, url.host, url.port) == (origin.scheme, origin.host, origin.port) for origin in origins):
         raise ProviderError('原件不在配置的文件服务范围内。')
     return url
 
