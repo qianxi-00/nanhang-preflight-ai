@@ -181,3 +181,17 @@ QA 合成资料实模 HTTP 检查（一次性回环 PostgreSQL、随机 schema�
 2. 调整任务 deadline 或内部重跑次数，让第 3 次尝试复用已缓存的终审结果；属于配置放宽，需要用户批准。
 3. 提高输出上限或改用不带 reasoning 的模型/参数；需要确认模型能力与成本。
 4. 接受当前候选不通过，停止本轮修复。
+
+### 拆分扫描与重跑实验（2026-12-03，已停止继续测试）
+
+用户批准尝试“按输出预算拆分扫描/起草”和“调整 deadline 或重跑次数”。提交 `13e0d11` 把纪要扫描按最多 4 条规则拆批；默认全仓 **1272 passed / 27 skipped**。
+
+| 运行 | 代码/配置 | 结果 |
+| --- | --- | --- |
+| OpenAI | `e589aea`，600 秒，reruns=1 | 第 1 次 `TASK_DEADLINE`（28 次调用），第 2 次 `MODEL_OUTPUT_LIMIT` |
+| Dify | `e589aea`，600 秒，reruns=1 | 第 1 次 `TASK_DEADLINE`（35 次调用），第 2 次 `MODEL_OUTPUT_LIMIT` |
+| OpenAI | `13e0d11`，600 秒，reruns=2 | 三次尝试均 `TASK_DEADLINE`（29 / 18 / 4 次调用） |
+| OpenAI | `13e0d11`，600 秒，reruns=3 | 四次尝试均 `TASK_DEADLINE`；第 4 次完成扫描并进入起草，起草只剩约 22 秒 |
+| OpenAI | `13e0d11`，1200 秒，reruns=2 | 第 1 次 1,508.6 秒时 `RemoteProtocolError` 中止，无任务结论；第 2 次按用户要求停止 |
+
+拆分后单批 4 条规则仍要约 130–180 秒、20,000–30,000 reasoning token，说明 reasoning 主要随扫描段落和提示词复杂度增长。`v08_final_reruns` 上限为 3，不能继续加。详细状态、证据目录和下一步建议见[回放可靠性与容量修复交接](../handoffs/replay-reliability-20261203.md)。
