@@ -424,9 +424,29 @@ def test_document_miss_and_dependency_failures_preserve_their_contract(service, 
         '1、客舱乘务员执勤时，须随身携带有效的《体检合格证》和《训练合格证》。',
     ),
     (
-        '客舱乘务员执勤时……须随身携带有效的体检合格证和训练合格证，不得遗漏',
+        '客舱乘务员执勤时……须随身携带有效的体检合格证和训练合格证',
+        'supported',
+        '客舱乘务员执勤时，须随身携带有效的《体检合格证》和《训练合格证》。',
+    ),
+    (
+        '1、客舱乘务员执勤时，须随身携带有效体检合格证及训练合格证',
         'supported',
         '1、客舱乘务员执勤时，须随身携带有效的《体检合格证》和《训练合格证》。',
+    ),
+    (
+        '客舱乘务员执勤时……须随身携带有效的体检合格证和训练合格证，不得遗漏',
+        'failed',
+        None,
+    ),
+    (
+        '1、客舱乘务员执勤时，须随身携带有效的5本体检合格证和训练合格证',
+        'failed',
+        None,
+    ),
+    (
+        '2、证件遗失或过期时，应3日内向乘务部报告并按规定补办',
+        'failed',
+        None,
     ),
     (
         '乘务员必须在航班起飞前三小时完成体能跑步测试。',
@@ -470,3 +490,48 @@ def test_citation_grounding_tolerates_minor_punctuation_but_rejects_unrelated_qu
     else:
         assert terminal['error']['code'] == 'SOURCE_VALIDATION_FAILED'
         assert terminal['sources'] == []
+
+
+def test_citation_grounding_keeps_valid_q1_q2_q3_manual_patterns(service):
+    _, store, turns = service
+    turns.refresh_faq(snapshot())
+    docx_chunk = {
+        'chunk_id': 'cabin/v1/1',
+        'document_id': 'cabin',
+        'version': 'v1',
+        'file_name': '客舱乘务员手册.docx',
+        'preview_url': 'https://files.example.com/qa/cabin.docx',
+        'quote': '2.1.1.3 客舱乘务员在执勤中应携带现行有效证件，严禁擅自涂改证照内容。',
+        'locator': {'format': 'docx', 'section': '2 工作标准 / 2.1 资质管理', 'clause': '2.1.1.3'},
+    }
+    pdf_chunk = {
+        'chunk_id': 'safety/v1/3',
+        'document_id': 'safety',
+        'version': 'v1',
+        'file_name': '客舱机组操作手册.pdf',
+        'preview_url': 'https://files.example.com/qa/safety.pdf',
+        'quote': '3.2.1 开关舱门前必须严格落实双人制确认与交叉核对，不得单人操作或未确认即解除滑梯预位。',
+        'locator': {'format': 'pdf', 'page': 3, 'section': '3.2 舱门风险', 'clause': '3.2.1'},
+    }
+
+    def model(operation, payload, schema):
+        assert operation == 'answer'
+        return schema(paragraphs=[
+            {
+                'text': '执勤期间需携带有效证件且严禁涂改。',
+                'citations': [{'chunk_id': 'cabin/v1/1', 'quote': '2.1.1.3 客舱乘务员在执勤中应携带现行有效证件，严禁擅自涂改证照内容'}],
+            },
+            {
+                'text': '开关舱门前须双人确认，不得单人操作或未确认即解除预位。',
+                'citations': [{'chunk_id': 'safety/v1/3', 'quote': '3.2.1 开关舱门前必须严格落实双人制确认与交叉核对，不得单人操作'}],
+            },
+        ], uncovered=['国际航线客舱机组驻外期间的每日餐补标准'])
+
+    turns = Turns(store, knowledge=Knowledge(['v1'], [docx_chunk, pdf_chunk]), model=model)
+    turns.submit(ask(question='证件、舱门操作及国际航线驻外餐补标准有哪些要求？'))
+    assert turns.once()
+    terminal = turns.events(SESSION, 'ask-01')[-1][1]
+    assert terminal['status'] == 'partially_supported'
+    assert [s['format'] for s in terminal['sources']] == ['docx', 'pdf']
+    assert terminal['sources'][1]['page'] == 3
+    assert terminal['uncovered'] == ['国际航线客舱机组驻外期间的每日餐补标准']

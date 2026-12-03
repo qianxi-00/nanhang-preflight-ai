@@ -446,3 +446,71 @@ def test_model_adapter_passes_qa_capability_safely():
 
     assert qa_worker._model_adapter(legacy_double, settings)('answer', {'q': 'test'}, DummySchema) == 'legacy-ok'
     assert seen_legacy == [('qa:answer', 30, settings.v07_model_output_tokens)]
+
+
+def test_local_docx_extracts_nested_tables_and_sdt_inside_table_cells():
+    body = (
+        '<w:p><w:r><w:t>6 应急设备分布</w:t></w:r></w:p>'
+        '<w:tbl>'
+        '  <w:tr>'
+        '    <w:tc><w:p><w:r><w:t>区域</w:t></w:r></w:p></w:tc>'
+        '    <w:tc><w:p><w:r><w:t>配置与子表</w:t></w:r></w:p></w:tc>'
+        '  </w:tr>'
+        '  <w:tr>'
+        '    <w:tc>'
+        '      <w:sdt><w:sdtContent>'
+        '        <w:p><w:r><w:t>前客舱</w:t></w:r></w:p>'
+        '      </w:sdtContent></w:sdt>'
+        '    </w:tc>'
+        '    <w:tc>'
+        '      <w:p><w:r><w:t>主设备清单如下：</w:t></w:r></w:p>'
+        '      <w:tbl>'
+        '        <w:tr>'
+        '          <w:tc><w:p><w:r><w:t>海伦灭火瓶</w:t></w:r></w:p></w:tc>'
+        '          <w:tc><w:p><w:r><w:t>2具</w:t></w:r></w:p></w:tc>'
+        '        </w:tr>'
+        '        <w:tr>'
+        '          <w:tc><w:sdt><w:sdtContent><w:p><w:r><w:t>便携式氧气瓶</w:t></w:r></w:p></w:sdtContent></w:sdt></w:tc>'
+        '          <w:tc><w:p><w:r><w:t>4瓶</w:t></w:r></w:p></w:tc>'
+        '        </w:tr>'
+        '      </w:tbl>'
+        '    </w:tc>'
+        '  </w:tr>'
+        '</w:tbl>'
+    )
+    reader = DocReader()
+    chunks = reader('nested.docx', _make_docx(body))
+    assert len(chunks) >= 1
+    for chunk in chunks:
+        _record(chunk, 'docx')
+        assert len(chunk['quote']) <= 1000
+    combined = '\n'.join(c['quote'] for c in chunks)
+    assert '前客舱' in combined
+    assert '海伦灭火瓶' in combined and '2具' in combined
+    assert '便携式氧气瓶' in combined and '4瓶' in combined
+
+
+def test_local_docx_rejects_zip_bomb_ratio_and_streaming_xml_limit(monkeypatch):
+    from zipfile import ZIP_DEFLATED
+    from preflight_ai.platform import qa_docreader
+
+    bomb_xml = (
+        f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<w:document xmlns:w="{_W_NS}">'
+        f'<w:body><w:p><w:r><w:t>{" " * (512 * 1024)}</w:t></w:r></w:p></w:body>'
+        f'</w:document>'
+    ).encode('utf-8')
+    buf = BytesIO()
+    with ZipFile(buf, 'w', compression=ZIP_DEFLATED) as zf:
+        zf.writestr('[Content_Types].xml', _CT_XML)
+        zf.writestr('word/document.xml', bomb_xml)
+
+    reader = DocReader()
+    with pytest.raises(ParseError, match='DOCX 正文过大或压缩异常'):
+        reader('bomb.docx', buf.getvalue())
+
+    # Spoofed/low-limit streaming test without allocating >128 MB: tighten cap via monkeypatch.
+    normal_docx = _make_docx('<w:p><w:r><w:t>' + ('客舱安全检查规范。' * 400) + '</w:t></w:r></w:p>')
+    monkeypatch.setattr(qa_docreader, '_DOCX_XML_MAX_BYTES', 2048)
+    with pytest.raises(ParseError, match='DOCX 正文过大或压缩异常'):
+        reader('oversized_xml.docx', normal_docx)

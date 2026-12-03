@@ -132,3 +132,58 @@ def test_unreachable_reader_is_temporary_but_other_rpc_failures_are_not():
         assert not isinstance(failure.value, TemporaryError)
     finally:
         parser.close()
+
+
+def test_text_chunks_linear_line_numbers_match_exact_offsets_on_large_text():
+    parser = DocReader('')
+    # > 80k chars across 2000 lines to ensure linear-time line tracking matches exact newline positions.
+    lines = [f'第{i:04d}行：客舱安全检查记录说明内容。' for i in range(1, 2001)]
+    text = '\n'.join(lines)
+    chunks = parser('large.txt', text.encode())
+    assert len(chunks) > 40
+    cursor = 0
+    for chunk in chunks:
+        quote = chunk['quote']
+        pos = text.find(quote, cursor)
+        if pos < 0:
+            # Overlap can start slightly before previous chunk end; search from last start.
+            pos = text.index(quote)
+        expected_start = text[:pos].count('\n') + 1
+        expected_end = expected_start + quote.count('\n')
+        assert chunk['locator']['start_line'] == expected_start
+        assert chunk['locator']['end_line'] == expected_end
+        cursor = pos
+
+
+def test_markdown_text_chunks_repeat_table_headers_and_bound_chunk_size():
+    parser = DocReader('', chunk_max_chars=400, chunk_overlap_chars=50)
+    header = '| 序号 | 处置科目 | 具体操作要求 |\n| --- | --- | --- |'
+    rows = [f'| {i:02d} | 科目{i:02d} | 执行第{i:02d}项客舱安全核对步骤并报告。 |' for i in range(1, 61)]
+    md = '# 应急处置表\n' + header + '\n' + '\n'.join(rows) + '\n\n表后补充说明。'
+
+    chunks = parser('table.md', md.encode())
+    table_chunks = [c for c in chunks if '| 序号 | 处置科目 | 具体操作要求 |' in c['quote']]
+    assert len(table_chunks) >= 5
+    for chunk in chunks:
+        assert len(chunk['quote']) <= 400
+        assert chunk['locator']['format'] == 'md'
+        assert chunk['locator']['section'] == '应急处置表'
+        assert 1 <= chunk['locator']['start_line'] <= chunk['locator']['end_line']
+    for chunk in table_chunks:
+        lines = chunk['quote'].splitlines()
+        hdr_idx = next(i for i, ln in enumerate(lines) if ln == '| 序号 | 处置科目 | 具体操作要求 |')
+        assert lines[hdr_idx + 1] == '| --- | --- | --- |'
+    combined = '\n'.join(c['quote'] for c in chunks)
+    for i in range(1, 61):
+        assert f'执行第{i:02d}项客舱安全核对步骤并报告。' in combined
+    assert '表后补充说明。' in combined
+
+    # Pure Markdown table without heading: every single chunk must carry the table header.
+    pure_md = header + '\n' + '\n'.join(rows)
+    pure_chunks = parser('pure_table.md', pure_md.encode())
+    assert len(pure_chunks) >= 5
+    for chunk in pure_chunks:
+        assert len(chunk['quote']) <= 400
+        lines = chunk['quote'].splitlines()
+        assert lines[0] == '| 序号 | 处置科目 | 具体操作要求 |'
+        assert lines[1] == '| --- | --- | --- |'

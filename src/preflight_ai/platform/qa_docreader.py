@@ -65,6 +65,11 @@ _DEFAULT_CHUNK_OVERLAP_CHARS = 100
 _MAX_CHARS = _DEFAULT_CHUNK_MAX_CHARS
 _OVERLAP = _DEFAULT_CHUNK_OVERLAP_CHARS
 
+# ElementTree DOM memory is ~10x XML byte size, so 128 MiB caps peak DOM memory around ~1.3 GB.
+_DOCX_XML_MAX_BYTES = 128 * 1024 * 1024
+_DOCX_XML_MAX_RATIO = 200
+_DOCX_STREAM_CHUNK = 65536
+
 # Local structured parser & semantic chunker parameters.
 _SEMANTIC_MIN = 500
 _SEMANTIC_TARGET = 780
@@ -230,6 +235,57 @@ def _pieces(text, *, max_chars=_DEFAULT_CHUNK_MAX_CHARS, overlap=_DEFAULT_CHUNK_
             start = snap[0] if snap else raw_start
 
 
+def _emit_text_pieces(chunks, block, base_line, fmt, section, *, max_chars, overlap):
+    prev_low = 0
+    line_acc = base_line
+    for low, high in _pieces(block, max_chars=max_chars, overlap=overlap):
+        line_acc += block[prev_low:low].count('\n')
+        prev_low = low
+        quote = block[low:high].rstrip('\r\n')
+        if not quote.strip():
+            continue
+        start = line_acc + 1
+        locator = {'format': fmt, 'start_line': start, 'end_line': start + quote.count('\n')}
+        if section:
+            locator['section'] = section
+        chunks.append({'quote': quote, 'locator': locator})
+
+
+def _split_md_section_segments(section_lines: list[str]) -> list[tuple[int, int, bool]]:
+    segments: list[tuple[int, int, bool]] = []
+    fence = None
+    prose_start = 0
+    i = 0
+    n = len(section_lines)
+    while i < n:
+        value = section_lines[i]
+        marker = _FENCE.match(value)
+        if fence is not None:
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                fence = None
+            i += 1
+            continue
+        if marker and (marker[1][0] == '~' or '`' not in marker[2]):
+            fence = marker[1]
+            i += 1
+            continue
+        if i + 1 < n and '|' in value and _MD_TABLE_SEP.match(section_lines[i + 1]):
+            if prose_start < i:
+                segments.append((prose_start, i, False))
+            j = i + 2
+            while (j < n and section_lines[j].strip() and '|' in section_lines[j]
+                   and not _FENCE.match(section_lines[j]) and not _HEADING.match(section_lines[j])):
+                j += 1
+            segments.append((i, j, True))
+            i = j
+            prose_start = j
+            continue
+        i += 1
+    if prose_start < n:
+        segments.append((prose_start, n, False))
+    return segments
+
+
 def _text_chunks(data, fmt, *, max_chars=_DEFAULT_CHUNK_MAX_CHARS, overlap=_DEFAULT_CHUNK_OVERLAP_CHARS):
     text = data.decode('utf-8-sig')
     if '\0' in text:
@@ -254,16 +310,56 @@ def _text_chunks(data, fmt, *, max_chars=_DEFAULT_CHUNK_MAX_CHARS, overlap=_DEFA
                     sections.append((line, match[1].strip()))
     chunks = []
     for (line, section), (end_line, _) in zip(sections, sections[1:] + [(len(lines), None)]):
-        block = ''.join(lines[line:end_line]).rstrip('\r\n')
-        for low, high in _pieces(block, max_chars=max_chars, overlap=overlap):
-            quote = block[low:high].rstrip('\r\n')
-            if not quote.strip():
+        section_lines = lines[line:end_line]
+        block = ''.join(section_lines).rstrip('\r\n')
+        if fmt != 'md' or len(block) <= max_chars:
+            _emit_text_pieces(chunks, block, line, fmt, section, max_chars=max_chars, overlap=overlap)
+            continue
+
+        segments = _split_md_section_segments(section_lines)
+        if not any(is_table for _, _, is_table in segments):
+            _emit_text_pieces(chunks, block, line, fmt, section, max_chars=max_chars, overlap=overlap)
+            continue
+
+        idx = 0
+        while idx < len(segments):
+            seg_start, seg_end, is_table = segments[idx]
+            if not is_table:
+                prose_block = ''.join(section_lines[seg_start:seg_end]).rstrip('\r\n')
+                prose_stripped = prose_block.strip()
+                # Merge a leading section heading into the first table chunk when it fits max_chars.
+                if (seg_start == 0 and section is not None and prose_stripped
+                        and '\n' not in prose_stripped and _HEADING.match(prose_stripped)
+                        and idx + 1 < len(segments) and segments[idx + 1][2]):
+                    t_start, t_end, _ = segments[idx + 1]
+                    t_block = ''.join(section_lines[t_start:t_end]).rstrip('\r\n')
+                    t_spans = _split_markdown_table_spans(t_block, max_chars=max_chars, overlap=overlap)
+                    if t_spans and len(prose_stripped) + 1 + len(t_spans[0][0]) <= max_chars:
+                        for piece_idx, (piece, off_start, off_end) in enumerate(t_spans):
+                            quote = f'{prose_stripped}\n{piece}' if piece_idx == 0 else piece
+                            start = (line + seg_start + 1) if piece_idx == 0 else (line + t_start + off_start + 1)
+                            end = line + t_start + off_end + 1
+                            locator = {'format': fmt, 'start_line': start, 'end_line': max(start, end)}
+                            if section:
+                                locator['section'] = section
+                            chunks.append({'quote': quote, 'locator': locator})
+                        idx += 2
+                        continue
+                _emit_text_pieces(chunks, prose_block, line + seg_start, fmt, section,
+                                  max_chars=max_chars, overlap=overlap)
+                idx += 1
                 continue
-            start = line + block[:low].count('\n') + 1
-            locator = {'format': fmt, 'start_line': start, 'end_line': start + quote.count('\n')}
-            if section:
-                locator['section'] = section
-            chunks.append({'quote': quote, 'locator': locator})
+
+            t_block = ''.join(section_lines[seg_start:seg_end]).rstrip('\r\n')
+            for piece, off_start, off_end in _split_markdown_table_spans(
+                    t_block, max_chars=max_chars, overlap=overlap):
+                start = line + seg_start + off_start + 1
+                end = line + seg_start + off_end + 1
+                locator = {'format': fmt, 'start_line': start, 'end_line': max(start, end)}
+                if section:
+                    locator['section'] = section
+                chunks.append({'quote': piece, 'locator': locator})
+            idx += 1
     return chunks
 
 
@@ -383,63 +479,90 @@ def _semantic_split(text: str, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
     return parts
 
 
-def _split_markdown_table(table_text: str, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
-                          overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS,
-                          target: int | None = None,
-                          hard_max: int | None = None) -> list[str]:
+def _split_markdown_table_spans(table_text: str, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
+                                overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS,
+                                target: int | None = None,
+                                hard_max: int | None = None) -> list[tuple[str, int, int]]:
     cap = hard_max if hard_max is not None else max_chars
-    lines = [line for line in table_text.splitlines() if line.strip()]
-    if not lines:
+    numbered = [(idx, line) for idx, line in enumerate(table_text.splitlines()) if line.strip()]
+    if not numbered:
         return []
+    lines = [line for _, line in numbered]
+    first_idx, last_idx = numbered[0][0], numbered[-1][0]
     normalized = '\n'.join(lines)
     if len(normalized) <= cap:
-        return [normalized]
+        return [(normalized, first_idx, last_idx)]
 
-    header = lines[:2] if len(lines) >= 2 and _MD_TABLE_SEP.match(lines[1]) else []
-    body = lines[len(header):]
+    has_header = len(lines) >= 2 and bool(_MD_TABLE_SEP.match(lines[1]))
+    header = lines[:2] if has_header else []
+    body = numbered[len(header):]
     if not body:
-        return _semantic_split(normalized, max_chars=cap, overlap=overlap, target=target)
+        return [(piece, first_idx, last_idx)
+                for piece in _semantic_split(normalized, max_chars=cap, overlap=overlap, target=target)]
 
     header_text = '\n'.join(header)
     eff_target = min(cap, max(1, int(cap * 0.78))) if target is None else min(cap, max(1, target))
     min_flush_len = min(eff_target // 2, max(1, int(cap * 0.25)))
     if header_text and len(header_text) + 1 >= cap - 20:
-        return _semantic_split(normalized, max_chars=cap, overlap=overlap, target=eff_target)
+        return [(piece, first_idx, last_idx)
+                for piece in _semantic_split(normalized, max_chars=cap, overlap=overlap, target=eff_target)]
 
-    chunks: list[str] = []
+    chunks: list[tuple[str, int, int]] = []
     buf = list(header)
+    buf_indices: list[int] = []
     buf_len = len(header_text)
-    for row in body:
+    includes_header_span = has_header
+
+    def flush_buf():
+        nonlocal buf, buf_indices, buf_len, includes_header_span
+        if len(buf) > len(header) or (not header and buf):
+            start_off = first_idx if includes_header_span else buf_indices[0]
+            end_off = buf_indices[-1]
+            chunks.append(('\n'.join(buf), start_off, end_off))
+            includes_header_span = False
+        buf = list(header)
+        buf_indices = []
+        buf_len = len(header_text)
+
+    for row_idx, row in body:
         if header_text and len(header_text) + 1 + len(row) > cap:
             if len(buf) > len(header):
-                chunks.append('\n'.join(buf))
-                buf = list(header)
-                buf_len = len(header_text)
+                flush_buf()
             row_prefix = header_text + '\n'
             row_budget = cap - len(row_prefix)
             row_overlap = min(overlap, max(0, row_budget // 4))
             for sub in _semantic_split(row, max_chars=row_budget, overlap=row_overlap, target=row_budget):
-                chunks.append(row_prefix + sub)
+                start_off = first_idx if includes_header_span else row_idx
+                chunks.append((row_prefix + sub, start_off, row_idx))
+                includes_header_span = False
             continue
         if not header_text and len(row) > cap:
             if buf:
-                chunks.append('\n'.join(buf))
-                buf = []
-                buf_len = 0
-            chunks.extend(_semantic_split(row, max_chars=cap, overlap=overlap, target=eff_target))
+                flush_buf()
+            for sub in _semantic_split(row, max_chars=cap, overlap=overlap, target=eff_target):
+                chunks.append((sub, row_idx, row_idx))
             continue
 
         needed = (1 if buf else 0) + len(row)
         if len(buf) > len(header):
             if buf_len + needed > cap or (buf_len + needed > eff_target and buf_len >= min_flush_len):
-                chunks.append('\n'.join(buf))
-                buf = list(header)
-                buf_len = len(header_text)
+                flush_buf()
         buf.append(row)
+        buf_indices.append(row_idx)
         buf_len = len('\n'.join(buf))
-    if len(buf) > len(header) or (not header and buf):
-        chunks.append('\n'.join(buf))
+    flush_buf()
     return chunks
+
+
+def _split_markdown_table(table_text: str, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
+                          overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS,
+                          target: int | None = None,
+                          hard_max: int | None = None) -> list[str]:
+    return [
+        piece for piece, _, _ in _split_markdown_table_spans(
+            table_text, max_chars=max_chars, overlap=overlap, target=target, hard_max=hard_max,
+        )
+    ]
 
 
 def _format_section(stack: dict[int, str], *, max_level: int | None = None) -> str | None:
@@ -815,18 +938,38 @@ def _escape_md_cell(text: str) -> str:
     return text.replace('|', '\\|').replace('\n', ' ').strip()
 
 
+def _extract_docx_nested_table_lines(tbl_el: ET.Element) -> list[str]:
+    lines: list[str] = []
+    for tr in tbl_el.findall(f'{_W_TAG}tr'):
+        nested_cells: list[str] = []
+        for tc in tr.findall(f'{_W_TAG}tc'):
+            cell_text = _extract_docx_cell_text(tc)
+            if cell_text:
+                nested_cells.append(cell_text.replace('\n', ' '))
+        if nested_cells:
+            lines.append(' | '.join(nested_cells))
+    return lines
+
+
+def _extract_docx_cell_text(tc_el: ET.Element) -> str:
+    parts: list[str] = []
+    for child in _iter_docx_body_children(tc_el):
+        if child.tag == f'{_W_TAG}p':
+            pt, _ = _extract_docx_paragraph(child)
+            if pt:
+                parts.append(pt)
+        elif child.tag == f'{_W_TAG}tbl':
+            parts.extend(_extract_docx_nested_table_lines(child))
+    return '\n'.join(parts).strip()
+
+
 def _extract_docx_table_items(tbl_el: ET.Element) -> list[tuple[str, bool]]:
     """Extract a <w:tbl> into clean prose (for 1-col layout boxes) and Markdown pipe tables (for >=2-col grids)."""
     rows: list[list[str]] = []
     for tr in tbl_el.findall(f'{_W_TAG}tr'):
         cells: list[str] = []
         for tc in tr.findall(f'{_W_TAG}tc'):
-            p_texts = []
-            for p in tc.findall(f'{_W_TAG}p'):
-                pt, _ = _extract_docx_paragraph(p)
-                if pt:
-                    p_texts.append(pt)
-            cells.append('\n'.join(p_texts).strip())
+            cells.append(_extract_docx_cell_text(tc))
         if any(c for c in cells):
             rows.append(cells)
 
@@ -882,7 +1025,22 @@ def _parse_docx_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                       overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS) -> list[dict]:
     try:
         with ZipFile(BytesIO(data)) as zf:
-            xml_bytes = zf.read('word/document.xml')
+            info = zf.getinfo('word/document.xml')
+            if info.file_size > _DOCX_XML_MAX_BYTES or (
+                    info.compress_size > 0 and info.file_size / info.compress_size > _DOCX_XML_MAX_RATIO):
+                raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
+            chunks_buf = bytearray()
+            with zf.open(info) as stream:
+                while True:
+                    chunk = stream.read(_DOCX_STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    if len(chunks_buf) + len(chunk) > _DOCX_XML_MAX_BYTES:
+                        raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
+                    chunks_buf.extend(chunk)
+            xml_bytes = bytes(chunks_buf)
+    except ParseError:
+        raise
     except (BadZipFile, KeyError, OSError):
         raise ParseError('DOCX 文件损坏或缺少正文内容。') from None
 

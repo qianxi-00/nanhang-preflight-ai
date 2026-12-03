@@ -120,7 +120,7 @@ class QaProvider:
         url = file_url(url, self.settings.qa_file_origin)
         token = self.settings.qa_file_token.get_secret_value()
         headers = {'Authorization': 'Bearer ' + token} if token else {}
-        timeout = self.settings.qa_provider_timeout_seconds
+        timeout = self.settings.qa_file_timeout_seconds
         deadline = monotonic() + timeout
         try:
             with self.client.stream('GET', url, headers=headers, timeout=timeout, follow_redirects=False) as response:

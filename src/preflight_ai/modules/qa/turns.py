@@ -55,6 +55,8 @@ _CITATION_MARK = re.compile(r'\[\s*[0-9]+\s*\]')
 _POINT_ENDINGS = '。．.；;，,、？?！!：:…'
 _ALNUM_CHAR = re.compile(r'[\u3400-\u9fffa-z0-9]')
 _QUOTE_TOKEN = re.compile(r'[\u3400-\u9fff]+|[a-z0-9]+(?:\.[a-z0-9]+)*')
+_NUMERIC_TOKEN = re.compile(r'\d+(?:\.\d+)?')
+_NEGATION_TERMS = ('严禁', '禁止', '不得', '不', '未', '无', '非', '勿', '否')
 _SENTENCE_SPLIT = re.compile(r'(?<=[。！？；!?;])|\n+')
 _TRAILING_CLOSERS = '。．.!！?？”’」』)）]】》'
 _HISTORY_TURNS = 4
@@ -282,6 +284,10 @@ def _ground_quote(original, cited):
                 orig_end += 1
             return original[orig_start:orig_end].strip()
 
+    cited_norm = normalize('NFKC', cited)
+    cited_numbers = set(_NUMERIC_TOKEN.findall(cited_norm))
+    cited_negations = [term for term in _NEGATION_TERMS if term in cited_norm]
+
     cited_tokens = _quote_tokens(cited)
     if len(cited_tokens) < 2:
         raise _TurnFailure('SOURCE_VALIDATION_FAILED')
@@ -290,6 +296,11 @@ def _ground_quote(original, cited):
     for win_start, win_end in _sentence_windows(original):
         candidate = original[win_start:win_end].strip()
         if not candidate:
+            continue
+        cand_norm = normalize('NFKC', candidate)
+        if cited_numbers and not cited_numbers.issubset(_NUMERIC_TOKEN.findall(cand_norm)):
+            continue
+        if cited_negations and any(term not in cand_norm for term in cited_negations):
             continue
         cand_tokens = _quote_tokens(candidate)
         if not cand_tokens:

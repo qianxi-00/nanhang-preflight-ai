@@ -170,3 +170,26 @@ def test_file_failures_after_which_a_retry_may_succeed_are_temporary(outcome, te
         with pytest.raises(ProviderError) as failure:
             QaProvider(settings(), client=client).file('https://files.example/v1.pdf')
     assert isinstance(failure.value, TemporaryError) is temporary
+
+
+def test_file_download_uses_qa_file_timeout_seconds_separately_from_provider_timeout():
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.path, request.extensions.get('timeout')))
+        if request.url.path.endswith('/snapshot'):
+            return httpx.Response(200, headers={'ETag': '"v1"'}, json={'faqs': []})
+        return httpx.Response(200, content=b'pdf-bytes')
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        provider = QaProvider(
+            settings(qa_provider_timeout_seconds=12.0, qa_file_timeout_seconds=245.0),
+            client=client,
+        )
+        assert provider.faq(None) == ('"v1"', {'faqs': []})
+        assert provider.file('https://files.example/manual.pdf') == b'pdf-bytes'
+
+    assert seen[0][0] == '/api/v1/qa-provider/snapshot'
+    assert seen[0][1]['read'] == 12.0
+    assert seen[1][0] == '/manual.pdf'
+    assert seen[1][1]['read'] == 245.0

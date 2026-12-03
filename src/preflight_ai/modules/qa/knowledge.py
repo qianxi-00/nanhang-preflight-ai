@@ -14,7 +14,7 @@ from zipfile import ZipFile
 import jieba
 from sqlalchemy.exc import SQLAlchemyError
 
-from preflight_ai.platform.qa_docreader import ParseError
+from preflight_ai.platform.qa_docreader import ParseError, _DOCX_XML_MAX_BYTES, _DOCX_XML_MAX_RATIO
 from preflight_ai.platform.qa_provider import TemporaryError
 
 
@@ -108,8 +108,12 @@ def _checked_format(name, data):
         with ZipFile(BytesIO(data)) as package:
             # Generic ZIP, XLSX and PPTX all have the same magic number as DOCX.
             manifest = package.getinfo('[Content_Types].xml')
-            if manifest.file_size > 1024 * 1024 or not package.getinfo('word/document.xml').file_size:
+            doc_xml = package.getinfo('word/document.xml')
+            if manifest.file_size > 1024 * 1024 or not doc_xml.file_size:
                 raise ValueError('invalid Word package')
+            if doc_xml.file_size > _DOCX_XML_MAX_BYTES or (
+                    doc_xml.compress_size > 0 and doc_xml.file_size / doc_xml.compress_size > _DOCX_XML_MAX_RATIO):
+                raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
             types = ElementTree.fromstring(package.read(manifest))
             overrides = types.findall('{http://schemas.openxmlformats.org/package/2006/content-types}Override')
             main_type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'
@@ -425,8 +429,10 @@ class Knowledge:
         try:
             fmt = _checked_format(body['file_name'], data)
             parsed = self.parser(body['file_name'], data)
-            if not 0 < len(parsed) <= _MAX_CHUNKS:
+            if not parsed:
                 raise ValueError('invalid number of parsed chunks')
+            if len(parsed) > _MAX_CHUNKS:
+                raise ParseError('文档切片数超过上限（4096），请拆分文档后上传。')
             records = [_record(chunk, fmt) for chunk in parsed]
         except Exception as exc:
             return self._failed(claim, 'PARSE_FAILED', exc, fmt)

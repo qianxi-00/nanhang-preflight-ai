@@ -825,3 +825,76 @@ def test_configurable_retrieval_top_k_controls_result_count_with_and_without_rer
         with pytest.raises(ValueError, match='retrieval_top_k'):
             Knowledge(published.store, provider=provider, parser=parse, retrieval_top_k=bad)
     published.store.close()
+
+
+def test_exceeding_max_chunks_fails_with_clear_chinese_parse_error(index):
+    from preflight_ai.modules.qa.knowledge import _MAX_CHUNKS
+
+    provider = Provider()
+
+    def too_many_chunks(name, data):
+        return [
+            {'quote': f'chunk {i}', 'locator': {'format': 'txt', 'start_line': i, 'end_line': i}}
+            for i in range(1, _MAX_CHUNKS + 2)
+        ]
+
+    qa = make_knowledge(index, provider, parser=too_many_chunks)
+    try:
+        qa.submit('huge', 'v1', provider.publish('synthetic large document'))
+        assert qa.once()
+        assert qa.notify_once()
+        notice = provider.notifications[-1]
+        assert notice['status'] == 'failed'
+        assert notice['error'] == {
+            'code': 'PARSE_FAILED',
+            'message': '文档切片数超过上限（4096），请拆分文档后上传。',
+        }
+    finally:
+        qa.store.close()
+
+
+def test_high_compression_docx_is_rejected_before_parsing(index):
+    from io import BytesIO
+    from zipfile import ZIP_DEFLATED, ZipFile
+
+    ct_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Override PartName="/word/document.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '</Types>'
+    )
+    # 512 KiB of spaces compresses to < 1 KiB (ratio > 500 > 200) without large memory allocation.
+    bomb_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:body><w:p><w:r><w:t>{" " * (512 * 1024)}</w:t></w:r></w:p></w:body>'
+        '</w:document>'
+    ).encode('utf-8')
+    buf = BytesIO()
+    with ZipFile(buf, 'w', compression=ZIP_DEFLATED) as zf:
+        zf.writestr('[Content_Types].xml', ct_xml)
+        zf.writestr('word/document.xml', bomb_xml)
+    bomb_bytes = buf.getvalue()
+
+    class RawProvider(Provider):
+        def publish_bytes(self, raw, *, name='bomb.docx'):
+            digest = sha256(raw).hexdigest()
+            url = f'https://files.example.test/{digest}'
+            self.files[url] = raw
+            return {'file_name': name, 'file_url': url, 'sha256': digest}
+
+    provider = RawProvider()
+    parser_calls = []
+    qa = make_knowledge(index, provider, parser=lambda name, data: parser_calls.append(name) or [])
+    try:
+        qa.submit('bomb', 'v1', provider.publish_bytes(bomb_bytes))
+        assert qa.once()
+        assert qa.notify_once()
+        assert parser_calls == []
+        notice = provider.notifications[-1]
+        assert notice['status'] == 'failed'
+        assert notice['error']['code'] == 'PARSE_FAILED'
+        assert 'DOCX 正文过大或压缩异常' in notice['error']['message']
+    finally:
+        qa.store.close()
