@@ -1,0 +1,146 @@
+DLVersion: v2
+Depends:
+  AppMap: {}
+  DataSourceMap: {}
+  DatabaseMap: {}
+  KnowledgeMap: {}
+  ModelMap:
+    d1d5s2idh3tris10begg:
+      Desc: 深度思考模式（SOP独立终审与分歧复核）
+      ID: d1d5s2idh3tris10begg
+      LogoPath: ""
+      Name: Qwen3-30B-A3B
+  PluginMap: {}
+  QADataSetMap: {}
+  SkillMap: {}
+  TermDatasetMap: {}
+  ToolMap: {}
+  WorkflowMap: {}
+Desc: 航前协作AI-深度思考终审工作流（专用于 sop_final_review 独立终审与分歧复核）
+DisplayName: 航前协作-深度思考终审
+FlowType: Workflow
+ID: nhpf261203thnk000001
+LogoPath: ""
+MetaType: Workflow
+Nodes:
+- Code: nhst261203thnk000001
+  Configs:
+    Start:
+      InputSchema:
+      - Desc: 系统提示词及JSON结构约束
+        Name: system_prompt
+        Required: true
+        Type: 0
+      - Desc: 业务输入内容
+        Name: user_content
+        Required: true
+        Type: 0
+      - Desc: 能力标识（sop_final_review）
+        Name: capability
+        Required: false
+        Type: 0
+      - Desc: 思考开关（enabled）
+        Name: thinking
+        Required: false
+        Type: 0
+      OutputSchema:
+      - Desc: 系统提示词及JSON结构约束
+        Name: system_prompt
+        Required: true
+        Type: 0
+      - Desc: 业务输入内容
+        Name: user_content
+        Required: true
+        Type: 0
+      - Desc: 能力标识（sop_final_review）
+        Name: capability
+        Required: false
+        Type: 0
+      - Desc: 思考开关（enabled）
+        Name: thinking
+        Required: false
+        Type: 0
+  ErrorConfig:
+    ErrorConfigType: None
+  ID: nhst261203thnk000002
+  Layout:
+    X: 185.0
+    "Y": 0.0
+  Name: Start
+  Type: Start
+- Code: nhed261203thnk000001
+  Configs:
+    End:
+      InputVariables:
+      - Name: output
+        NodeCode: nhlm261203thnk000001
+        Path: raw_output
+        RefType: node_field
+      OutputType: Variable
+  Depends:
+  - NodeCode: nhlm261203thnk000001
+  ErrorConfig:
+    ErrorConfigType: None
+  ID: nhed261203thnk000002
+  Layout:
+    X: 1000.0
+    "Y": 0.0
+  Name: End
+  Type: End
+- Code: nhlm261203thnk000001
+  Configs:
+    LLM:
+      ApiProtocolType: chat
+      CurrentTimeEnabled: false
+      EnableChatHistories: false
+      ImageUnderstand: null
+      InputVariables:
+      - Name: system_prompt
+        NodeCode: nhst261203thnk000001
+        Path: system_prompt
+        RefType: node_field
+      - Name: user_content
+        NodeCode: nhst261203thnk000001
+        Path: user_content
+        RefType: node_field
+      MaxTokens: 16384
+      ModelFeatureList:
+      - reasoning
+      ModelID: d1d5s2idh3tris10begg
+      ModelInteractiveMode: direct
+      ModelName: Qwen3-30B-A3B
+      OutputFormat: json
+      OutputSchema:
+      - Name: raw_output
+        Type: 0
+      - Name: reasoning_content
+        Type: 0
+      Prompt: |-
+        {{system_prompt}}
+
+        ---
+        {{user_content}}
+      PromptConfig: null
+      ReasoningEffortType: null
+      ReasoningMode: true
+      ReasoningSwitch: null
+      ReasoningSwitchType: null
+      Retries: 0
+      SystemPromptConfig: null
+      Temperature: 0
+      TimeoutSeconds: 180
+      TopP: 0.8
+  Depends:
+  - NodeCode: nhst261203thnk000001
+  ErrorConfig:
+    ErrorConfigType: None
+  ID: nhlm261203thnk000002
+  Layout:
+    X: 590.0
+    "Y": 0.0
+  Name: 大模型_深度思考
+  Type: LLM
+UniqueName: nhpf261203thnk000001
+UpdatedAt: 0
+VersionCode: '-'
+VersionName: '-'
