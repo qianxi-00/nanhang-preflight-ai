@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict
 
 from preflight_ai.modules.sop_review.v07_review import evidence_for
 
+
 Phase = Literal['main', 'supplement']
 
 
@@ -20,8 +21,8 @@ class _Output(BaseModel):
 
 class SourceRef(_Output):
     phase: Phase
-    segment_id: str
     seq: int
+    segment_id: str | None = None
 
 
 class Quote(SourceRef):
@@ -37,20 +38,6 @@ class Candidate(_Output):
 
 class ScanOutput(_Output):
     candidates: list[Candidate]
-
-
-class ScanSpan(SourceRef):
-    source_start: int
-    first_clause: int
-    last_clause: int
-
-
-class SpanCandidate(Candidate):
-    evidence: list[Quote | ScanSpan]
-
-
-class SpanScanOutput(_Output):
-    candidates: list[SpanCandidate]
 
 
 class Turn(_Output):
@@ -86,15 +73,11 @@ _SCAN_GUIDE = _SAFETY + '''
 只有 include_other 为真时才追踪其他有效主会事项，rule_id 用 null。其余候选使用所给规则 ID。
 '''
 _SCAN_FINISH = '\n仅返回当前窗口可直接支持的纪要候选，无候选时返回空列表。'
-SCAN_PROMPT = (_SCAN_GUIDE + '每条证据给出原址 phase、segment_id、seq 与该段内连续逐字引用 quote，不得改写或拼接。'
+SCAN_PROMPT = (_SCAN_GUIDE + '每条证据给出原址 phase、seq 与该段内连续逐字引用 quote，不得改写或拼接。'
                + _SCAN_FINISH)
-SPAN_SCAN_PROMPT = _SCAN_GUIDE + '''每条证据给出 phase、segment_id、seq，优先选择已呈现片段的 source_start 与分句范围。
-clause_ends 列出 text 内各分句的结束偏移；按标点或换行顺序数句，first_clause 和 last_clause 从 1 开始且都包含。
-单句时两者相同；只选足够支持该发言的连续范围，区分同段的问句、答复和无关发言。不可跨片段拼接。
-仅当需要分句内更精细的取证时，可只给原址和连续逐字 quote，两种格式不得混用在同一条证据。''' + _SCAN_FINISH
 
 DRAFT_PROMPT = _SAFETY + '''
-证据只返回 phase、segment_id、seq 三个原址，不返回 quote；系统会从已提供的原文窗口附加逐字原文。
+证据只返回 phase 与 seq，不返回 quote；系统会从已提供的原文窗口附加逐字原文。
 根据重读的原文和跨窗候选组织当前 rule 的纪要块。rule 为 null 时组织其他主会事项。
 核对远距回答、补答、案例、反证与更正，合并重复事实。后文明确更正时保留问答经过，正文采用更正后的事实。
 coverage_evidence 是独立终审已经验证的关键引文，每条都要在本区的纪要正文、案例正文或答复轮次中呈现依据，
@@ -146,37 +129,24 @@ class Presented:
 
     def __init__(self, segments: list[dict], sources: dict, *, carried_questions: list[dict] | None = None):
         self.parts = {}
-        self.scan_parts = {}
+        self.by_pos = {(phase, seq): ident for (phase, ident, seq) in sources}
         for segment in segments:
-            key = address(segment)
+            ident = segment.get('segment_id') or self.by_pos.get((segment['phase'], segment['seq']), '')
+            key = (segment['phase'], ident, segment['seq'])
+            self.by_pos[segment['phase'], segment['seq']] = ident
             self.parts.setdefault(key, []).append(segment['text'])
-            if 'clause_ends' in segment:
-                self.scan_parts[(*key, segment['source_start'])] = segment
         self.carried_questions = {}
         for ref in carried_questions or []:
             self.carried_questions.setdefault(address(ref), []).append(ref['quote'])
         self.sources = sources
-
-    def scan_evidence(self, citations: list[Quote | ScanSpan], phase: str | None) -> list[dict]:
-        quotes = []
-        for citation in citations:
-            if isinstance(citation, ScanSpan):
-                ref = citation.model_dump(include={'phase', 'segment_id', 'seq'})
-                part = self.scan_parts.get((*address(ref), citation.source_start))
-                first, last = citation.first_clause, citation.last_clause
-                if part is None or not 1 <= first <= last <= len(part['clause_ends']):
-                    raise MinutesError('INVALID_EVIDENCE', 'Scan span is outside the presented passage', retryable=True)
-                start = part['clause_ends'][first - 2] if first > 1 else 0
-                end = part['clause_ends'][last - 1]
-                citation = Quote(**ref, quote=part['text'][start:end])
-            quotes.append(citation)
-        return self.evidence(quotes, phase)
 
     def evidence(self, citations: list[SourceRef], phase: str | None = None, *,
                  question_addresses: set[tuple[str, str, int]] | None = None) -> list[dict]:
         unique = {}
         for citation in citations:
             ref = citation.model_dump()
+            if not ref.get('segment_id'):
+                ref['segment_id'] = self.by_pos.get((ref['phase'], ref['seq']), '')
             key = address(ref)
             source = self.sources.get(key)
             parts = self.parts.get(key, [])
@@ -186,8 +156,6 @@ class Presented:
                      if source is not None and isinstance(part, str) and part and part in source.get('text', '')]
             if (phase is not None and citation.phase != phase) or not parts:
                 raise MinutesError('INVALID_EVIDENCE', 'Citation is outside the presented passage', retryable=True)
-            # The model selects only a source address. Quote text is reconstructed from the exact passage
-            # presented to that model so paraphrased or malformed citations cannot leak into the result.
             if isinstance(citation, Quote):
                 if not citation.quote.strip() or not any(citation.quote in part for part in parts):
                     raise MinutesError('INVALID_EVIDENCE', 'Scan quote is outside the presented passage', retryable=True)
@@ -205,13 +173,13 @@ def public_block(block: Block, presented: Presented) -> dict:
 
     question_addresses = None
     if block.kind == 'qa' and block.source_mode == 'dialogue':
-        # Carried passages can only cite this block's own real question.
-        question_addresses = {address(cite.model_dump()) for turn in block.turns or []
-                              if turn.role == 'question' for cite in turn.evidence}
+        question_addresses = {
+            (cite.phase, cite.segment_id or presented.by_pos.get((cite.phase, cite.seq), ''), cite.seq)
+            for turn in block.turns or [] if turn.role == 'question' for cite in turn.evidence
+        }
     spans = presented.evidence(block.evidence, block.phase, question_addresses=question_addresses)
     result = {'kind': block.kind, 'evidence': spans}
     if block.kind == 'paragraph':
-        # Metadata from the shared draft schema has no meaning in a public paragraph.
         if not (block.text and block.text.strip()) or block.turns:
             raise invalid()
         return {**result, 'text': block.text.strip()}
@@ -260,7 +228,6 @@ def align_block(block: dict, *, literal: bool, anchors: list[dict], sources: dic
     def grounded(text: str, citations: list[dict]) -> list[dict]:
         if not literal and not any(covers(citations, anchor) for anchor in anchors):
             return citations
-        # The model selects addresses, not quotes. A whole VAD segment can contain unrelated facts.
         proof = [cite for cite in citations if cite['phase'] == 'main'
                  and text == cite['quote'].strip() == sources[address(cite)]['text'].strip()]
         proof.extend(anchor for anchor in anchors if text == anchor['quote'].strip() and covers(citations, anchor))
@@ -274,7 +241,6 @@ def align_block(block: dict, *, literal: bool, anchors: list[dict], sources: dic
         if literal and spans[0]['phase'] == 'main' and not any(covers(spans, anchor) for anchor in anchors):
             block['text'] = '主会发言摘录（非终审结论）：' + block['text']
     if 'text' in block and 'turns' in block:
-        # The public union also includes question turns, which cannot establish a factual claim.
         block['_prose_evidence'] = spans.copy()
     for turn in block.get('turns', []):
         turn['evidence'] = grounded(turn['text'], turn['evidence'])

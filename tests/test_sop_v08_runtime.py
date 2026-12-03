@@ -155,9 +155,37 @@ def test_failed_v08_operation_replay_keeps_original_terminal_task(tmp_path, targ
             assert event['task'] == terminal
 
 
-@pytest.mark.parametrize(('phase', 'mode'), [('main', 'all'), ('main', 'any'), ('supplement', 'all')])
+@pytest.mark.parametrize(('phase', 'mode'), [('main', 'all'), ('supplement', 'all')])
 def test_same_cursor_seal_rechecks_pending_points(tmp_path, phase, mode):
     assert_same_cursor_seal(api(tmp_path, main_review_min_segments=2, supplement_review_min_segments=2), phase, mode)
+
+
+def test_same_cursor_seal_skips_already_covered_any_rule(tmp_path):
+    from preflight_ai.app.v07_worker import Worker
+    app = api(tmp_path, main_review_min_segments=2)
+    rule = {**RULE, 'coverageMode': 'any', 'recognitionPoints': [
+        *RULE['recognitionPoints'], {'name': '清点', 'description': '确认已清点'},
+    ]}
+    scans = []
+
+    def model(key, prompt, payload, schema, **limits):
+        if payload.get('operation') == 'scan':
+            scans.append(payload)
+        return replay_model(key, prompt, payload, schema, **limits)
+
+    worker = Worker(app.state.service, model)
+    with TestClient(app, headers=TOKEN) as client:
+        assert open_meeting(client, 'skip-any', [rule]).status_code == 201
+        assert ingest(client, 'skip-any', [], phase='main',
+                      segments=[source(1, '已确认核对岗位。'), source(2, '进入下一项。')]).status_code == 200
+        assert worker.run_one()
+        assert len(scans) == 1
+        scans.clear()
+        seal = ingest(client, 'skip-any', [], phase='main', final=True, batch='seal').json()
+        assert worker.run_one()
+        assert scans == []
+        task = client.get(f"{BASE}/tasks/{seal['review_task_id']}").json()
+        assert task['status'] == 'succeeded' and task['result']['coverage_rate'] == 1
 
 
 def assert_same_cursor_seal(app, phase, mode):
@@ -180,9 +208,12 @@ def assert_same_cursor_seal(app, phase, mode):
         scans.append(payload)
         if running_live:
             # Simulate the live model missing a point whose evidence is already present.
+            code_for_check = next(
+                p['point_code'] for r in payload['rules'] for p in r['recognitionPoints'] if p['name'] == '清点'
+            )
             response = result.model_dump()
             for row in response['points']:
-                if row['point_name'] == '清点':
+                if row['point_code'] == code_for_check:
                     row.update(status='uncovered', evidence=[])
             return schema.model_validate(response)
         return result
@@ -253,3 +284,49 @@ def assert_same_cursor_seal(app, phase, mode):
         for seq, event in enumerate(events, 1):
             assert event['event_seq'] == seq
             assert event['task'] == client.get(f"{BASE}/tasks/{event['task']['task_id']}").json()
+
+
+def test_running_main_live_is_absorbed_and_cooperatively_cancelled_on_main_final(tmp_path):
+    from threading import Event, Thread
+    from preflight_ai.app.v07_worker import Worker
+    from preflight_ai.platform.sop_v07_model import CallCancelled
+    from preflight_ai.platform.sop_v07_store import attempts
+    from sqlalchemy import select
+
+    app = api(tmp_path, main_review_min_segments=1, sop_v07_lease_seconds=3)
+    entered, released, sealed_sent = Event(), Event(), Event()
+
+    def model(key, prompt, payload, schema, **limits):
+        cancel_event = limits.get('cancel_event')
+        if payload.get('operation') == 'scan' and not sealed_sent.is_set() and cancel_event is not None:
+            entered.set()
+            if cancel_event.wait(4):
+                raise CallCancelled('aborted by main final preemption')
+            released.set()
+        return replay_model(key, prompt, payload, schema, **limits)
+
+    worker = Worker(app.state.service, model)
+    with TestClient(app, headers=TOKEN) as client:
+        assert open_meeting(client, 'preempt', [RULE]).status_code == 201
+        resp = ingest(client, 'preempt', [], segments=[source(1, '已确认核对岗位。')])
+        assert resp.status_code == 200, resp.text
+        claimed = worker.queue.claim('preempt')
+        assert claimed and claimed['kind'] == 'main_live_review'
+        live_task_id = claimed['id']
+        runner = Thread(target=lambda: worker.execute(claimed))
+        runner.start()
+        assert entered.wait(2)
+        sealed_sent.set()
+        seal = ingest(client, 'preempt', [], final=True, batch='seal')
+        assert seal.status_code == 200
+        runner.join(timeout=3)
+        assert not runner.is_alive() and not released.is_set()
+        with app.state.service.store.engine.connect() as conn:
+            live_row = app.state.service.store.task(conn, live_task_id)
+            outcomes = conn.scalars(
+                select(attempts.c.outcome).where(attempts.c.task_id == live_task_id)
+            ).all()
+        assert live_row['status'] == 'absorbed' and outcomes == ['ABSORBED']
+        assert worker.run_one()
+        final_row = client.get(f"{BASE}/tasks/{seal.json()['review_task_id']}").json()
+        assert final_row['status'] == 'succeeded'

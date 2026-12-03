@@ -481,8 +481,8 @@ def test_graph_resume_reuses_completed_repairs_and_counts_previous_locations():
     result = generate(runtime=replay, **work)
     assert len(result['sections'][0]['topics']) == 4
     assert [key for key, _ in replay.calls if '/repair/' in key] == [
-        'minutes/v07/repair/1/0', 'minutes/v07/repair/1/1', 'minutes/v07/repair/1/1',
-        'minutes/v07/repair/1/2', 'minutes/v07/repair/2/3',
+        'minutes/v08/repair/1/0', 'minutes/v08/repair/1/1', 'minutes/v08/repair/1/1',
+        'minutes/v08/repair/1/2', 'minutes/v08/repair/2/3',
     ]
     checkpoints = repr(list(replay.saver.list(None)))
     assert all(seg['text'] not in checkpoints for seg in parts)
@@ -598,7 +598,7 @@ def test_minutes_model_returns_source_addresses_not_quotes_and_runtime_attaches_
 def test_minutes_scan_splits_rule_batches_to_bound_each_request():
     from preflight_ai.modules.meeting_minutes.v07 import generate
 
-    rules = [rule(f'r{index}', f'规则{index}') for index in range(6)]
+    rules = [rule(f'r{index}', f'规则{index}') for index in range(8)]
     segment = source('main', 1, '全部确认。')
     work = data(rules, [segment])
     seen = []
@@ -612,7 +612,26 @@ def test_minutes_scan_splits_rule_batches_to_bound_each_request():
     generate(runtime=Replay(respond), **work)
 
     assert len(seen) >= 2
-    assert all(len(identifiers) <= 4 for identifiers in seen)
+    assert all(len(identifiers) <= 5 for identifiers in seen)
     assert sorted(identifier for identifiers in seen for identifier in identifiers) == [
-        f'r{index}' for index in range(6)
+        f'r{index}' for index in range(8)
     ]
+
+
+def test_minutes_draft_skips_rules_with_no_candidates_or_evidence():
+    from preflight_ai.modules.meeting_minutes.v07 import generate
+
+    rules = [rule('r1', '有内容'), rule('r2', '无内容')]
+    segment = source('main', 1, '已核对设备。')
+    work = data(rules, [segment])
+    drafted = []
+
+    def respond(key, payload):
+        if '/scan/' in key:
+            return {'candidates': [candidate('r1', 'statement', segment)]}
+        drafted.append(payload['rule']['id'] if payload['rule'] else None)
+        return {'blocks': [paragraph(segment)] if payload['rule'] and payload['rule']['id'] == 'r1' else []}
+
+    result = generate(runtime=Replay(respond), **work)
+    assert drafted == ['r1']
+    assert [t['rule_id'] for s in result['sections'] for t in s['topics']] == ['r1']

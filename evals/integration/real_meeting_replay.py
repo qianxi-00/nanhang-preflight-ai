@@ -203,8 +203,19 @@ class RecordingModel:
                                  client_elapsed_seconds=time.perf_counter() - started)
 
 
+def _parse_approved_list(raw):
+    if not raw:
+        return ()
+    if isinstance(raw, (list, tuple, set)):
+        items = raw
+    else:
+        items = [part.strip() for part in str(raw).split(',') if part.strip()]
+    return tuple(item.split('=', 1)[1].strip() if '=' in item else item for item in items)
+
+
 def create_recorded_model(settings, evidence, *, approved_base, approved_workflow_id=None,
-                          approved_profile_id=None, ca_file=None):
+                          approved_workflow_ids=None, approved_profile_id=None, approved_profile_ids=None,
+                          ca_file=None):
     evidence.protect([value.get_secret_value() for value in settings.__dict__.values()
                       if hasattr(value, 'get_secret_value')])
     ca = ca_file or (settings.dify_ca_file if settings.model_backend == 'dify_workflow' else None)
@@ -218,7 +229,10 @@ def create_recorded_model(settings, evidence, *, approved_base, approved_workflo
     else:
         transport = RecordingTransport(httpx.HTTPTransport(verify=verify, trust_env=False), evidence, role='model')
         client = approved_model_client(settings, approved_base, ca, approved_workflow_id=approved_workflow_id,
-                                       approved_profile_id=approved_profile_id, http_transport=transport)
+                                       approved_workflow_ids=_parse_approved_list(approved_workflow_ids),
+                                       approved_profile_id=approved_profile_id,
+                                       approved_profile_ids=_parse_approved_list(approved_profile_ids),
+                                       http_transport=transport)
         try:
             model = create_structured_model(settings, http_client=client)
         except BaseException:
@@ -414,7 +428,10 @@ def run(args):
                 timeout=10, headers={'Authorization': 'Bearer ' + ingress},
                 transport=RecordingTransport(httpx.HTTPTransport(verify=tls, trust_env=False), evidence, role='api')))
             model = create_recorded_model(settings, evidence, approved_base=args.approved_model_base,
-                approved_workflow_id=args.approved_workflow_id, approved_profile_id=args.approved_profile_id,
+                approved_workflow_id=args.approved_workflow_id,
+                approved_workflow_ids=getattr(args, 'approved_workflow_ids', None),
+                approved_profile_id=args.approved_profile_id,
+                approved_profile_ids=getattr(args, 'approved_profile_ids', None),
                 ca_file=args.model_ca)
             stack.callback(model.close)
 

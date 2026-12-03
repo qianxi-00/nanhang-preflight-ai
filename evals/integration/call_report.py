@@ -143,6 +143,43 @@ def decoded(content):
         return content.decode('utf-8', errors='replace') if content else None
 
 
+def _parse_sse_dify(raw: bytes):
+    text = raw.decode('utf-8', errors='replace')
+    finished = None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith('data:'):
+            continue
+        chunk = line[5:].strip()
+        if not chunk or chunk == '[DONE]':
+            continue
+        try:
+            event = json.loads(chunk)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get('event') == 'workflow_finished':
+            finished = event
+    if finished is not None:
+        return {**finished, 'transport': 'streaming'}
+    return decoded(raw)
+
+
+class TeeSyncStream(httpx.SyncByteStream):
+    def __init__(self, stream, on_close):
+        self.stream, self.on_close, self.buffer = stream, on_close, bytearray()
+
+    def __iter__(self):
+        for chunk in self.stream:
+            self.buffer.extend(chunk)
+            yield chunk
+
+    def close(self):
+        try:
+            self.stream.close()
+        finally:
+            self.on_close(bytes(self.buffer))
+
+
 class RecordingTransport(httpx.BaseTransport):
     def __init__(self, transport, evidence, *, role, read_response=True):
         self.transport, self.evidence = transport, evidence
@@ -171,8 +208,15 @@ class RecordingTransport(httpx.BaseTransport):
             self.evidence.update('http', ident, http_status=response.status_code,
                                  headers_elapsed_seconds=perf_counter() - started)
             if self.read_response:
-                response.read()
-                self.finish(ident, started, response=decoded(response.content))
+                content_type = (response.headers.get('content-type') or '').lower()
+                if 'text/event-stream' in content_type:
+                    response.stream = TeeSyncStream(
+                        response.stream,
+                        lambda raw: self.finish(ident, started, response=_parse_sse_dify(raw)),
+                    )
+                else:
+                    response.read()
+                    self.finish(ident, started, response=decoded(response.content))
             else:
                 response.stream = ClosingStream(response.stream, lambda: self.finish(ident, started))
             return response

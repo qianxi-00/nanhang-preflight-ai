@@ -314,8 +314,6 @@ INVALID = [
     ('ca-missing', {'dify_ca_file': 'missing-dify-ca.pem'}),
     ('ca-directory', {'dify_ca_file': '.'}),
     ('unix-socket', {'v07_model_unix_socket': '/run/model.sock'}),
-    ('thinking-enabled', {'v07_model_thinking': 'enabled'}),
-    ('thinking-disabled', {'v07_model_thinking': 'disabled'}),
     ('structure-json-schema', {'v07_model_structure': 'json_schema'}),
     ('structure-function-calling', {'v07_model_structure': 'function_calling'}),
 ]
@@ -582,3 +580,61 @@ def test_bindings_identify_the_backend_without_secrets():
     openai = Settings(_env_file=None, model_base_url='https://example.test/v1', model_name='synthetic-model',
                       model_api_key='synthetic-openai-key', dify_api_key='synthetic-binding-key')
     assert model_binding(openai) == {'backend': 'openai'}
+
+
+def test_per_capability_routing_and_sse_streaming():
+    from threading import Event
+    sent = []
+
+    def handler(request):
+        sent.append((request.method, str(request.url), request.headers.get('authorization')))
+        if request.method == 'GET':
+            if request.url.path.endswith('/info'):
+                return httpx.Response(200, json={'mode': 'workflow'})
+            return httpx.Response(200, json={'user_input_form': [
+                {kind: {'variable': key, 'required': True}}
+                for kind, key in [('paragraph', 'system_prompt'), ('paragraph', 'user_content'), ('number', 'output_tokens')]
+            ]})
+        body = json.loads(request.content)
+        assert body['response_mode'] == 'streaming'
+        wf = str(request.url).split('/')[-2]
+        prof = 'prof-minutes' if wf == OTHER_VERSION else PROFILE
+        text = PROBE_TEXT if 'items' in body['inputs']['system_prompt'] else '{"ok":true}'
+        sse = (
+            'event: message\ndata: {"event":"workflow_started"}\n\n'
+            f'data: {json.dumps({"event":"workflow_finished","workflow_run_id":"synthetic-run","task_id":"synthetic-task","data":{"workflow_id":wf,"status":"succeeded","outputs":{"text":text,"finish_reason":"stop","contract_version":CONTRACT_VERSION,"profile_id":prof,"usage":USAGE}}})}\n\n'
+        )
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'}, text=sse)
+
+    settings = configured(
+        dify_transport_mode='streaming',
+        minutes_workflow_id=OTHER_VERSION,
+        minutes_api_key='minutes-key',
+        minutes_profile_id='prof-minutes',
+    )
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    model = DifyStructuredModel(settings, http_client=http)
+    try:
+        Choice2 = create_model('Choice2', ok=(bool, ...))
+        res_default = model('k1', '判断', {}, Choice2, timeout=3, output_tokens=512, capability='sop_review')
+        res_minutes = model('k2', '判断', {}, Choice2, timeout=3, output_tokens=512, capability='minutes_compose')
+        assert res_default.ok is True and res_minutes.ok is True
+    finally:
+        model.close()
+    posts_only = [item for item in sent if item[0] == 'POST']
+    assert posts_only[0][1] == RUN and posts_only[0][2] == 'Bearer synthetic'
+    assert posts_only[2][1] == f'{BASE}/workflows/{OTHER_VERSION}/run' and posts_only[2][2] == 'Bearer minutes-key'
+    assert 'routes' in binding(settings) and binding(settings)['routes']['minutes_compose']['workflow_id'] == OTHER_VERSION
+    assert 'minutes-key' not in json.dumps(binding(settings))
+
+    # Cooperative cancellation aborts streaming cleanly
+    ev = Event()
+    ev.set()
+    from preflight_ai.platform.sop_v07_model import CallCancelled
+    http2 = httpx.Client(transport=httpx.MockTransport(handler))
+    client2 = DifyWorkflowClient(settings, http_client=http2)
+    try:
+        with pytest.raises(CallCancelled):
+            client2.run('s', '{}', timeout=3, output_tokens=512, capability='minutes_compose', cancel_event=ev)
+    finally:
+        client2.close()

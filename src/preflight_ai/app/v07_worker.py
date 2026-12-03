@@ -13,7 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from preflight_ai.modules.meeting_minutes.v07 import MinutesError, generate
 from preflight_ai.modules.sop_review.v07_queue import Queue
 from preflight_ai.modules.sop_review.v07_review import ReviewError, review
-from preflight_ai.modules.sop_review.v07_service import MINUTES, SopService
+from preflight_ai.modules.sop_review.v07_service import MAIN_LIVE, MINUTES, SopService
 from preflight_ai.modules.sop_review.v08_final_evidence import reconcile_final, validate_stage_prior
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.sop_v07_model import ExecutionError, create_structured_model
@@ -79,15 +79,17 @@ class Worker:
         self.storage_retry_at = 0
 
     @contextmanager
-    def heartbeat(self, claim):
+    def heartbeat(self, claim, *, cancel_event=None):
         done = Event()
-        period = self.settings.v07_lease_seconds / 3
+        period = min(1.5, self.settings.v07_lease_seconds / 3) if claim['kind'] == MAIN_LIVE else self.settings.v07_lease_seconds / 3
 
         def renew():
             while not done.wait(period):
                 try:
                     self.store.renew(claim, self.settings.v07_lease_seconds)
                 except LeaseLost:
+                    if cancel_event is not None:
+                        cancel_event.set()
                     return
                 except (SQLAlchemyError, psycopg.Error):
                     log.warning('lease_renew_failed task_id=%s', claim['id'])
@@ -103,11 +105,11 @@ class Worker:
             done.set()
             thread.join()
 
-    def build_result(self, claim):
+    def build_result(self, claim, *, cancel_event=None):
         plan = claim['plan']
         if not self.queue.model_matches(plan):
             raise ExecutionError('MODEL_CONFIGURATION_CHANGED', retryable=True)
-        runtime = TaskRuntime(self.store, claim, self.slots, self.model)
+        runtime = TaskRuntime(self.store, claim, self.slots, self.model, cancel_event=cancel_event)
         rules, sources, main, previous, supplement = self.store.execution_inputs(claim)
         coverage = review_coverage(
             runtime=runtime, rules=rules, segments=sources, phase=claim['phase'], through_seq=claim['target'],
@@ -130,10 +132,11 @@ class Worker:
         task_id, kind = claim['id'], claim['kind']
         log.info('task_start task_id=%s kind=%s through=%s recovery=%s',
                  task_id, kind, claim['target'], claim['recoveries'])
+        cancel_event = Event()
         try:
-            with self.heartbeat(claim):
+            with self.heartbeat(claim, cancel_event=cancel_event):
                 try:
-                    result = self.build_result(claim)
+                    result = self.build_result(claim, cancel_event=cancel_event)
                 except (ReviewError, MinutesError, ExecutionError) as exc:
                     log.warning('task_failure task_id=%s kind=%s code=%s', task_id, kind, exc.code)
                     self.queue.fail(claim, exc.code, exc.retryable)

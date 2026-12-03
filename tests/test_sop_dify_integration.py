@@ -56,17 +56,19 @@ def synthetic_answer(payload):
             {key: segment[key] for key in ('phase', 'seq', 'segment_id')} | {'quote': segment['text']}
             for segment in payload['segments'] if '核对岗位' in segment['text']
         ]
-        return {'points': [dict(rule_id='r1', point_name='核对岗位',
+        code = payload['rules'][0]['recognitionPoints'][0].get('point_code', 'P01')
+        return {'points': [dict(point_code=code,
                                 status='covered' if evidence else 'uncovered', explanation='合成离线判定。',
                                 evidence=evidence, counterevidence=[])]}
     if operation == 'final_evidence_reread':
-        return {'verdict': {
+        return {
             'status': 'covered', 'explanation': '合成原文明示核对岗位。',
-            'old_checks': {candidate['candidate_id']: {
+            'old_checks': [{
+                'group_id': candidate['candidate_id'],
                 'disposition': 'supports', 'reason': '有对应原文。', 'counterevidence': [],
-            } for candidate in payload['prior_candidates']},
+            } for candidate in payload['prior_candidates']],
             'additional_evidence': [],
-        }}
+        }
     if 'include_other' in payload:
         return {'candidates': []}
     if 'coverage_evidence' in payload:

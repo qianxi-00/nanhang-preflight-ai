@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from preflight_ai.platform.config import Settings
-from preflight_ai.platform.sop_v07_model import ExecutionError, ProbeResult, StructuredModel, TransportError, fit_input
+from preflight_ai.platform.sop_v07_model import CallCancelled, ExecutionError, ProbeResult, StructuredModel, TransportError, fit_input
 from preflight_ai.platform.sop_v07_runtime import TaskRuntime
 
 
@@ -306,3 +306,61 @@ def test_slow_dns_does_not_hold_the_model_worker_after_its_deadline(monkeypatch,
             release_resolver.set()
             assert resolver_finished.wait(1)
             model.close()
+
+
+def test_per_capability_thinking_setting_controls_request_payload():
+    sent = []
+
+    def transport(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            'id': 'synthetic', 'model': 'deepseek-flash',
+            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant',
+                        'content': '{"items": [{"status": "ok", "quote": "test"}]}'}}],
+        })
+
+    settings = Settings(
+        _env_file=None, model_base_url='https://example.test/v1', model_name='deepseek-flash',
+        model_api_key='test-key', v07_model_structure='json_schema',
+        sop_review_thinking='disabled', sop_adjudicate_thinking='enabled',
+    )
+    model = StructuredModel(settings, http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(transport)))
+    model.method = 'json_schema'
+    try:
+        model('k1', 'p', {'a': 1}, ProbeResult, timeout=5, output_tokens=128, capability='sop_review')
+        model('k2', 'p', {'a': 2}, ProbeResult, timeout=5, output_tokens=128, capability='sop_adjudicate')
+        assert sent[0].get('thinking') == {'type': 'disabled'}
+        assert sent[1].get('thinking') == {'type': 'enabled'}
+    finally:
+        model.close()
+
+
+def test_cooperative_cancel_event_aborts_inflight_call():
+    import asyncio
+
+    cancel_event = Event()
+    entered = Event()
+
+    class SlowAsyncTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            entered.set()
+            await asyncio.sleep(5)
+            return httpx.Response(200, json={'choices': []})
+
+    settings = Settings(_env_file=None, model_base_url='https://example.test/v1', model_name='deepseek-flash',
+                        model_api_key='test-key', v07_model_structure='json_schema')
+    model = StructuredModel(settings, http_client_factory=lambda: httpx.AsyncClient(transport=SlowAsyncTransport()))
+    model.method = 'json_schema'
+    try:
+        def trigger():
+            if entered.wait(2):
+                cancel_event.set()
+
+        t = Thread(target=trigger, daemon=True)
+        t.start()
+        started = monotonic()
+        with pytest.raises(CallCancelled):
+            model('k', 'p', {'a': 1}, ProbeResult, timeout=5, output_tokens=128, cancel_event=cancel_event)
+        assert monotonic() - started < 1.5
+    finally:
+        model.close()

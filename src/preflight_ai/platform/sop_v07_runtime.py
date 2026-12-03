@@ -1,15 +1,16 @@
-import logging
-import random
 from contextlib import contextmanager
 from hashlib import sha256
+import inspect
+import logging
+import random
 from threading import BoundedSemaphore
 from time import monotonic, sleep
 
-import psycopg
 from langgraph.checkpoint.postgres import PostgresSaver
 from langsmith import tracing_context
-
-from preflight_ai.platform.sop_v07_model import ExecutionError, TransportError, fit_input, model_task
+from preflight_ai.platform.sop_v07_model import CallCancelled, ExecutionError, TransportError, fit_input, model_task
+from preflight_ai.platform.sop_v07_store import LeaseLost
+import psycopg
 
 
 log = logging.getLogger('sop.v07.runtime')
@@ -71,17 +72,33 @@ class ModelSlots:
             yield  # Closing the dedicated connection releases its locks, including after a worker exit.
 
 
+def _accepted_kwargs(model):
+    if model is None:
+        return set()
+    try:
+        params = inspect.signature(model).parameters
+    except (TypeError, ValueError):
+        return set()
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return {'capability', 'cancel_event'}
+    return {name for name in ('capability', 'cancel_event') if name in params}
+
+
 class TaskRuntime:
-    def __init__(self, store, claim, slots, model):
+    def __init__(self, store, claim, slots, model, *, cancel_event=None):
         self.store = store
         self.claim = claim
         self.slots = slots
         self.model = model
+        self.cancel_event = cancel_event
+        self._model_kwargs = _accepted_kwargs(model)
         self.limits = claim['plan']['limits']
         self.deadline = (claim['clock_monotonic'] + claim['started_at'] + claim['plan']['deadline_seconds']
                          - claim['claimed_at'])
 
     def remaining(self):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise LeaseLost
         remaining = self.deadline - monotonic()
         if remaining <= 0:
             raise ExecutionError('TASK_DEADLINE', retryable=True)
@@ -101,11 +118,18 @@ class TaskRuntime:
             return value
         return self.store.save_artifact(self.claim, key, value)
 
-    def call(self, key, prompt, payload, schema):
+    def call(self, key, prompt, payload, schema, *, capability=None):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise LeaseLost
         input_cost = fit_input(prompt, payload, schema)
         if input_cost > self.limits['context']:
             raise ExecutionError('INPUT_BUDGET_EXCEEDED')
         cost = input_cost + self.limits['output']
+        extra = {}
+        if 'capability' in self._model_kwargs:
+            extra['capability'] = capability
+        if 'cancel_event' in self._model_kwargs:
+            extra['cancel_event'] = self.cancel_event
         for attempt in range(self.limits['retries'] + 1):
             try:
                 with self.slots.take(self.claim['meeting_id'], self.remaining):
@@ -116,10 +140,15 @@ class TaskRuntime:
                     token = model_task.set(self.claim.get('id'))
                     try:
                         with tracing_context(enabled=False):
-                            return self.model(key, prompt, payload, schema, timeout=timeout, output_tokens=self.limits['output'])
+                            return self.model(key, prompt, payload, schema, timeout=timeout,
+                                              output_tokens=self.limits['output'], **extra)
+                    except CallCancelled:
+                        raise LeaseLost from None
                     finally:
                         model_task.reset(token)
             except TransportError as exc:
+                if self.cancel_event is not None and self.cancel_event.is_set():
+                    raise LeaseLost from None
                 if attempt == self.limits['retries']:
                     raise
                 # Wait outside the model slot. A gateway hint wins over jittered exponential backoff.

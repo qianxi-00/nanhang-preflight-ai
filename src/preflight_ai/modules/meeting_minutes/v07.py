@@ -1,31 +1,30 @@
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from hashlib import sha256
+import inspect
 import json
-import re
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
 from preflight_ai.contracts.sop_v07 import MeetingInfo
-from preflight_ai.platform.parallel import ordered_parallel
 from preflight_ai.modules.sop_review.v07_windows import WindowBudgetError, transcript_windows
+from preflight_ai.platform.parallel import ordered_parallel
 
 from ._v07_content import (
-    DRAFT_PROMPT, REPAIR_PROMPT, SCAN_PROMPT, SPAN_SCAN_PROMPT, Candidate, DraftOutput, MinutesError, Presented,
-    ScanOutput, SourceRef, SpanScanOutput, address, align_block, covers, normalize_evidence, order, public_block, quote_key,
+    DRAFT_PROMPT, REPAIR_PROMPT, SCAN_PROMPT, Candidate, DraftOutput, MinutesError, Presented,
+    ScanOutput, SourceRef, address, align_block, covers, normalize_evidence, order, public_block, quote_key,
 )
 from ._v07_coverage import final_contexts, locked_sources, review_anchors
 
-_PREFIX = 'minutes/v07'
+_PREFIX = 'minutes/v08'
 _OTHER = '其他会议事项'
 _ROUNDS = 2
 _LOCATIONS = 3
-_SCAN_RULE_CHUNK = 4
-_CLAUSE_BREAK = re.compile(r'[，,。！？!?；;\r\n]+')
-_SCAN_REPAIR_PROMPT = SPAN_SCAN_PROMPT + '''
-本次仅定向回读 problems，跳过常规窗口遍历。每项保留原 rule_id、kind 和全部 locations，优先用分句范围取证。
+_SCAN_RULE_CHUNK = 5
+_SCAN_REPAIR_PROMPT = SCAN_PROMPT + '''
+本次仅定向回读 problems，跳过常规窗口遍历。每项保留原 rule_id、kind 和全部 locations，给出段内连续逐字 quote。
 不得调换段址或增加其他候选。若无法确认某项的事实或发言，无需返回该项。'''
 
 
@@ -46,21 +45,32 @@ def _missing_work():
     raise MinutesError('MINUTES_WORK_MISSING', 'A minutes work reference is unavailable')
 
 
-def _clause_ends(text: str) -> list[int]:
-    ends = [match.end() for match in _CLAUSE_BREAK.finditer(text)]
-    if not ends or ends[-1] != len(text):
-        ends.append(len(text))
-    return ends
+def _parallel_limit(runtime) -> int:
+    slots = getattr(runtime, 'slots', None)
+    return getattr(slots, 'per_meeting', 6) or 6
 
 
-def _scan_payload(rules: list[dict], include_other: bool, window: list[dict], *, spans: bool) -> dict:
-    segments = [dict(part, clause_ends=_clause_ends(part['text'])) for part in window] if spans else window
-    return {'rules': rules, 'include_other': include_other, 'segments': segments}
+def _call_minutes(runtime, key: str, prompt: str, payload: dict, schema):
+    try:
+        params = inspect.signature(runtime.call).parameters
+        supports = 'capability' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        supports = False
+    if supports:
+        return runtime.call(key, prompt, payload, schema, capability='minutes_compose')
+    return runtime.call(key, prompt, payload, schema)
 
 
-def _scan_plan(runtime, rules: list[dict], segments: list[dict], *, spans: bool, include_other: bool = True):
-    prompt, schema = (SPAN_SCAN_PROMPT, SpanScanOutput) if spans else (SCAN_PROMPT, ScanOutput)
-    fits = lambda window: runtime.fits(prompt, _scan_payload(rules, include_other, window, spans=spans), schema)
+def _llm_segments(window: list[dict]) -> list[dict]:
+    return [{k: part[k] for k in ('phase', 'segment_id', 'seq', 'text', 'speaker_ref') if k in part} for part in window]
+
+
+def _scan_payload(rules: list[dict], include_other: bool, window: list[dict]) -> dict:
+    return {'rules': rules, 'include_other': include_other, 'segments': _llm_segments(window)}
+
+
+def _scan_plan(runtime, rules: list[dict], segments: list[dict], *, include_other: bool = True):
+    fits = lambda window: runtime.fits(SCAN_PROMPT, _scan_payload(rules, include_other, window), ScanOutput)
     if fits([]):
         try:
             return [(rules, include_other, transcript_windows(segments, fits))]
@@ -68,11 +78,11 @@ def _scan_plan(runtime, rules: list[dict], segments: list[dict], *, spans: bool,
             pass
     if len(rules) > 1:
         middle = len(rules) // 2
-        return (_scan_plan(runtime, rules[:middle], segments, spans=spans, include_other=include_other)
-                + _scan_plan(runtime, rules[middle:], segments, spans=spans, include_other=False))
+        return (_scan_plan(runtime, rules[:middle], segments, include_other=include_other)
+                + _scan_plan(runtime, rules[middle:], segments, include_other=False))
     if rules and include_other:
-        return (_scan_plan(runtime, rules, segments, spans=spans, include_other=False)
-                + _scan_plan(runtime, [], segments, spans=spans, include_other=True))
+        return (_scan_plan(runtime, rules, segments, include_other=False)
+                + _scan_plan(runtime, [], segments, include_other=True))
     raise _context_limit()
 
 
@@ -94,35 +104,37 @@ def _verify_scan_ranges(windows: list[list[dict]], sources: dict) -> None:
         raise _context_limit()
 
 
-def _scan_identity(candidate: Candidate) -> tuple:
-    positions = tuple(sorted((ref.phase, ref.segment_id, ref.seq) for ref in candidate.evidence))
-    return candidate.rule_id, candidate.kind, positions
+def _scan_identity(candidate: Candidate, by_pos: dict) -> str:
+    positions = sorted([ref.phase, ref.segment_id or by_pos.get((ref.phase, ref.seq), ''), ref.seq]
+                       for ref in candidate.evidence)
+    return json.dumps([candidate.rule_id, candidate.kind, positions], ensure_ascii=False, separators=(',', ':'))
 
 
-def _reread_scan(runtime, key: str, payload: dict, targets: dict, positions: set, sources: dict) -> dict | None:
-    slices = [part for part in payload['segments'] if address(part) in positions]
-    repair_payload = {**payload, 'segments': slices, 'problems': list(targets.values())}
-    if not runtime.fits(_SCAN_REPAIR_PROMPT, repair_payload, SpanScanOutput):
+def _reread_scan(runtime, key: str, window: list[dict], rules: list[dict], include_other: bool,
+                 targets: dict, positions: set, sources: dict) -> dict | None:
+    slices = [part for part in window if address(part) in positions]
+    repair_payload = {**_scan_payload(rules, include_other, slices), 'problems': list(targets.values())}
+    if not runtime.fits(_SCAN_REPAIR_PROMPT, repair_payload, ScanOutput):
         return None
     try:
-        output = runtime.call(key, _SCAN_REPAIR_PROMPT, repair_payload, SpanScanOutput)
+        output = _call_minutes(runtime, key, _SCAN_REPAIR_PROMPT, repair_payload, ScanOutput)
     except Exception as exc:
         if not isinstance(exc, ValidationError) and getattr(exc, 'code', None) != 'MODEL_INVALID_OUTPUT':
             raise
         return {}
+    presented = Presented(slices, sources)
     proposals = defaultdict(list)
     for candidate in output.candidates:
-        identity = _scan_identity(candidate)
+        identity = _scan_identity(candidate, presented.by_pos)
         if identity in targets:
             proposals[identity].append(candidate)
     fixed = {}
-    presented = Presented(slices, sources)
     for identity, options in proposals.items():
         if len(options) != 1:
             continue
         candidate = options[0]
         try:
-            cites = presented.scan_evidence(candidate.evidence, 'main' if candidate.rule_id is None else None)
+            cites = presented.evidence(candidate.evidence, 'main' if candidate.rule_id is None else None)
         except ValueError:
             continue
         fixed[identity] = {**candidate.model_dump(exclude={'evidence'}), 'evidence': cites}
@@ -130,17 +142,16 @@ def _reread_scan(runtime, key: str, payload: dict, targets: dict, positions: set
 
 
 def _scan_window(runtime, work_key: str, rules: list[dict], include_other: bool, window: list[dict], sources: dict,
-                 *, spans: bool, repair_key: str | None = None):
-    payload = _scan_payload(rules, include_other, window, spans=spans)
-    prompt, schema = (SPAN_SCAN_PROMPT, SpanScanOutput) if spans else (SCAN_PROMPT, ScanOutput)
-    if not runtime.fits(prompt, payload, schema):
+                 *, collect_repairs: bool = False):
+    payload = _scan_payload(rules, include_other, window)
+    if not runtime.fits(SCAN_PROMPT, payload, ScanOutput):
         raise _context_limit()
     allowed = {rule['id'] for rule in rules}
     if include_other:
         allowed.add(None)
-    output = runtime.call(work_key, prompt, payload, schema)
-    presented = Presented(payload['segments'], sources)
-    identities = Counter(_scan_identity(candidate) for candidate in output.candidates) if repair_key else {}
+    output = _call_minutes(runtime, work_key, SCAN_PROMPT, payload, ScanOutput)
+    presented = Presented(window, sources)
+    identities = Counter(_scan_identity(candidate, presented.by_pos) for candidate in output.candidates) if collect_repairs else {}
     candidates, rejected, targets = [], [], {}
     target_positions = set()
     dropped = 0
@@ -150,42 +161,43 @@ def _scan_window(runtime, work_key: str, rules: list[dict], include_other: bool,
                                retryable=True)
         phase = 'main' if candidate.rule_id is None else None
         try:
-            cites = presented.scan_evidence(candidate.evidence, phase)
+            cites = presented.evidence(candidate.evidence, phase)
         except ValueError:
             if candidate.kind == 'case':
                 dropped += 1
                 continue
-            refs = [ref.model_dump(include={'phase', 'segment_id', 'seq'}) for ref in candidate.evidence]
+            refs = []
+            for ref in candidate.evidence:
+                sid = ref.segment_id or presented.by_pos.get((ref.phase, ref.seq), '')
+                refs.append({'phase': ref.phase, 'segment_id': sid, 'seq': ref.seq})
             if not refs or any(address(ref) not in presented.parts for ref in refs):
                 raise MinutesError('INVALID_EVIDENCE', 'A scan candidate has no valid location to repair',
                                    retryable=True) from None
-            identity = _scan_identity(candidate) if repair_key else None
+            identity = _scan_identity(candidate, presented.by_pos) if collect_repairs else None
             rejected.append((identity, [
                 {**_issue('INVALID_EVIDENCE', ref, detail='候选引文不符，按段址回读',
                           kind='question' if candidate.kind == 'question' and ref['phase'] == 'main' else None),
                  'rule_id': candidate.rule_id} for ref in refs
             ]))
-            if repair_key and identities[identity] == 1:
+            if collect_repairs and identities[identity] == 1:
                 positions = target_positions | {address(ref) for ref in refs}
-                if len(positions) > _LOCATIONS:
-                    continue
-                # Recheck locations independently of the rejected quote or span.
-                try:
-                    presented.evidence([SourceRef(**ref) for ref in refs], phase)
-                except ValueError:
-                    continue
-                targets[identity] = {'rule_id': candidate.rule_id, 'kind': candidate.kind, 'locations': refs}
-                target_positions = positions
+                if len(positions) <= _LOCATIONS:
+                    try:
+                        presented.evidence([SourceRef(**ref) for ref in refs], phase)
+                    except ValueError:
+                        pass
+                    else:
+                        targets[identity] = {'rule_id': candidate.rule_id, 'kind': candidate.kind, 'locations': refs}
+                        target_positions = positions
             continue
         candidates.append({**candidate.model_dump(exclude={'evidence'}), 'evidence': cites})
-    reread = _reread_scan(runtime, repair_key, payload, targets, target_positions, sources) if targets else None
-    fixed = reread or {}
-    candidates.extend(fixed.values())
-    problems = [problem for identity, issues in rejected if identity not in fixed for problem in issues]
-    result = {'candidates': candidates, 'issues': problems, 'dropped_optional_evidence': dropped}
-    if repair_key:
-        result['scan_repair_used'] = reread is not None
-    return result
+    return {
+        'candidates': candidates,
+        'rejected': [[identity, issues] for identity, issues in rejected],
+        'targets': targets,
+        'target_positions': [list(pos) for pos in sorted(target_positions)],
+        'dropped_optional_evidence': dropped,
+    }
 
 
 def _merge_candidates(items: list[dict]) -> dict[str | None, list[dict]]:
@@ -207,10 +219,9 @@ def _source_reads(runtime, prompt: str, payload: dict, refs: list[dict],
             if segment is not None:
                 reading[address(segment)] = segment
     full = sorted(reading.values(), key=order)
-    if runtime.fits(prompt, {**payload, 'segments': full}, DraftOutput):
+    if runtime.fits(prompt, {**payload, 'segments': _llm_segments(full)}, DraftOutput):
         return full
 
-    # Large original segments were scanned in parts. Read the decisive spans with local context.
     spans = defaultdict(list)
     for ref in refs:
         key = address(ref)
@@ -231,7 +242,7 @@ def _source_reads(runtime, prompt: str, payload: dict, refs: list[dict],
                 union.append((start, end))
         narrow.extend({**segment, 'text': text[start:end], 'source_start': start, 'source_end': end}
                       for start, end in union)
-    if runtime.fits(prompt, {**payload, 'segments': narrow}, DraftOutput):
+    if runtime.fits(prompt, {**payload, 'segments': _llm_segments(narrow)}, DraftOutput):
         return narrow
     raise _context_limit()
 
@@ -253,7 +264,6 @@ def _draft_topic(runtime, key: str, rule: dict | None, candidates: list[dict], r
         payload['locations'] = [dict(phase=phase, segment_id=ident, seq=seq) for phase, ident, seq in locations]
         payload['problems'] = problems
         payload['prior_questions'] = prior_questions
-        # Only re-read the indicated source sites and their immediate same-phase neighbors.
         refs = [ref for ref in refs if address(ref) in locations]
         located = {address(ref) for ref in refs}
         for location in locations:
@@ -270,16 +280,15 @@ def _draft_topic(runtime, key: str, rule: dict | None, candidates: list[dict], r
                    '主会仅记录实际发言。该主会和引用终审依据的主会正文/轮次须逐字呈现完整原段或该条终审引文。'
                    '补录只取对应的终审引文。每项单独成段，不得借同段其他事项、风险名称或补录事实推断主会结论。')
     reading = _source_reads(runtime, prompt, payload, refs, sources, by_position)
-    payload['segments'] = reading
+    payload['segments'] = _llm_segments(reading)
     try:
-        output = runtime.call(key, prompt, payload, DraftOutput)
+        output = _call_minutes(runtime, key, prompt, payload, DraftOutput)
     except Exception as exc:
         if not isinstance(exc, ValidationError) and getattr(exc, 'code', None) != 'MODEL_INVALID_OUTPUT':
             raise
         sites = {address(ref): ref for ref in refs if ref['phase'] == 'main' or supplement}
         issues = [_issue('MODEL_INVALID_OUTPUT', ref, detail='纪要块响应结构非法') for ref in sites.values()]
         return {'blocks': [], 'issues': issues, 'dropped_optional': []}
-    # Existing questions can anchor a new turn without re-reading their original segments.
     carried = [ref for turn in prior_questions for ref in turn['evidence']]
     presented = Presented(reading, sources, carried_questions=carried)
     questions = carried + [ref for item in candidates if item['kind'] == 'question' for ref in item['evidence']]
@@ -309,12 +318,12 @@ def _draft_topic(runtime, key: str, rule: dict | None, candidates: list[dict], r
             valid.append(public)
         except ValueError as exc:
             code = getattr(exc, 'code', 'MODEL_INVALID_OUTPUT')
-            proposal = [cite.model_dump() for cite in block.evidence]
+            proposal = [{**cite.model_dump(), 'segment_id': cite.segment_id or presented.by_pos.get((cite.phase, cite.seq), '')}
+                        for cite in block.evidence]
             location = next((ref for ref in proposal if address(ref) in presented.parts and ref['phase'] == block.phase),
                             next((ref for ref in refs if ref['phase'] == block.phase), refs[0]))
             optional = block.kind == 'case' or (block.kind == 'qa' and block.source_mode == 'summarized')
             if optional:
-                # Required anchors are checked independently, even if such a block was their only candidate.
                 dropped.append({'code': code, 'kind': block.kind})
             else:
                 issues.append(_issue(code, location, detail='纪要块证据或结构非法', kind=block.kind))
@@ -344,7 +353,6 @@ def _covers_anchor(blocks: list[dict], scanned_questions: list[dict], ref: dict)
     if any(covers(_fact_evidence(block), ref) or
            (block.get('_verified_anchor') and ref in block['evidence']) for block in blocks):
         return True
-    # A VAD segment can include a question followed by an unrelated statement.
     return covers(scanned_questions, ref) and covers(_question_evidence(blocks), ref)
 
 
@@ -415,7 +423,6 @@ def _extract_verified(topic: dict, candidates: list[dict], required: list[dict],
             if not supports_anchor and not main_speech:
                 continue
             if contested_main and main_speech:
-                # A scan excerpt may have clipped a condition or negation in this disputed passage.
                 ref = {**ref, 'quote': sources[address(ref)]['text']}
             excerpts = ([anchor for anchor in missing if covers([ref], anchor)]
                         if contested_main and ref['phase'] == 'supplement' else [ref])
@@ -427,13 +434,10 @@ def _extract_verified(topic: dict, candidates: list[dict], required: list[dict],
                     block['_verified_question'] = True
                 if block not in blocks:
                     blocks.append(block)
-    # The independent review can verify an anchor the minutes scan missed.
-    # Preserve the literal passage without inferring its role in a dialogue.
     for ref in missing:
         if _covers_anchor(blocks, questions, ref) or (ref['phase'] != 'main' and not align_final_evidence):
             continue
         nearby_questions = [question for question in questions if address(question) == address(ref)]
-        # A neutral excerpt can retain a complete question as context without calling it an answer.
         if nearby_questions and (not align_final_evidence or not _can_excerpt_with_questions(ref, nearby_questions, sources)):
             continue
         cite = normalize_evidence(ref, sources)
@@ -441,8 +445,6 @@ def _extract_verified(topic: dict, candidates: list[dict], required: list[dict],
                        'evidence': [cite], '_verified_anchor': True})
     if not blocks:
         return topic
-    # Rejected drafts contributed no content. The final check still requires each verified source
-    # and retains unresolved issues from scanning the transcript.
     draft_errors = {'纪要块响应结构非法', '纪要块证据或结构非法', '真实问句缺少提问候选支持'}
     return {**topic, 'blocks': blocks, 'issues': [p for p in topic['issues'] if p['detail'] not in draft_errors]}
 
@@ -521,10 +523,11 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     required = review_anchors(rules, sources, through, main_baseline=main_baseline,
                               final_coverage=final_coverage, supplement_used=supplement_used)
 
-    base_prefix = 'minutes/v08/aligned-3' if align_final_evidence else _PREFIX
+    base_prefix = 'minutes/v08/aligned-4' if align_final_evidence else _PREFIX
     prefix = f'{base_prefix}/rerun/{retry_generation}' if retry_generation else base_prefix
     document_key = f'{base_prefix}/verified/document'
     contexts = final_contexts(main_baseline, final_coverage) if align_final_evidence else {}
+    parallel_limit = _parallel_limit(runtime)
 
     def review_for(rule):
         return contexts.get(rule['id']) if rule else None
@@ -547,7 +550,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
             all_candidates, problems, dropped = [], {}, 0
             scan_repair_used = False
             if inputs:
-                plans = _scan_plan(runtime, rules, inputs, spans=align_final_evidence)
+                plans = _scan_plan(runtime, rules, inputs)
                 items = []
                 for group, (batch, include_other, windows) in enumerate(plans):
                     _verify_scan_ranges(windows, sources)
@@ -557,42 +560,50 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                         for chunk, rules_chunk in enumerate(chunks):
                             items.append((group, index, chunk, rules_chunk, include_other and chunk == 0, window))
 
-                def run(item, repair_key=None):
+                def run(item):
                     group, index, chunk, batch, include_other, window = item
                     window_key = f'{prefix}/scan/{group}/{index}/{chunk}'
                     verified_key = f'{base_prefix}/verified/scan/{group}/{index}/{chunk}'
                     return runtime.memo(window_key, lambda: runtime.memo(
-                        verified_key, lambda: {**_scan_window(
+                        verified_key, lambda: _scan_window(
                             runtime, window_key, batch, include_other, window, sources,
-                            spans=align_final_evidence, repair_key=repair_key),
-                            'repair_generation': retry_generation},
-                        cache_if=lambda result: not result['issues']))
+                            collect_repairs=align_final_evidence),
+                        cache_if=lambda result: not result['rejected']))
 
-                def repair_key_for(item):
-                    group, index, chunk, *_ = item
-                    return f'{prefix}/scan-repair/{group}/{index}/{chunk}'
-
-                if not align_final_evidence:
-                    results = ordered_parallel(items, run)
-                else:
-                    results = []
-                    for position, item in enumerate(items):
-                        if scan_repair_used:
-                            results.extend(ordered_parallel(items[position:], run))
-                            break
-                        result = run(item, repair_key_for(item))
-                        # A repair reused from an earlier generation does not spend this attempt's round.
-                        scan_repair_used |= (result.get('repair_generation', 0) == retry_generation
-                                             and result.get('scan_repair_used', False))
-                        results.append(result)
-                for result in results:
-                    # Rebuild the spent round from memoized windows when the scan node resumes.
-                    scan_repair_used |= (result.get('repair_generation', 0) == retry_generation
-                                         and result.get('scan_repair_used', False))
-                    all_candidates.extend(result['candidates'])
-                    for problem in result['issues']:
-                        position = (problem['rule_id'], address(problem), problem['kind'])
-                        problems.setdefault(position, problem)
+                # Run every scan batch concurrently, then run at most one bounded post-scan repair pass.
+                results = ordered_parallel(items, run, limit=parallel_limit)
+                for item, result in zip(items, results):
+                    group, index, chunk, batch, include_other, window = item
+                    candidates = list(result['candidates'])
+                    targets = dict(result['targets'])
+                    fixed = {}
+                    if align_final_evidence and not scan_repair_used and targets:
+                        repair_key = f'{prefix}/scan-repair/{group}/{index}/{chunk}'
+                        positions = {tuple(pos) for pos in result['target_positions']}
+                        reread = runtime.memo(repair_key, lambda: _reread_scan(
+                            runtime, repair_key, window, batch, include_other, targets, positions, sources))
+                        if reread is not None:
+                            fixed = reread
+                            scan_repair_used = True
+                            candidates.extend(fixed.values())
+                    all_candidates.extend(candidates)
+                    remaining_rejected = []
+                    for identity, issues in result['rejected']:
+                        if identity not in fixed:
+                            remaining_rejected.append([identity, issues])
+                            for problem in issues:
+                                position = (problem['rule_id'], address(problem), problem['kind'])
+                                problems.setdefault(position, problem)
+                    if align_final_evidence and fixed and not remaining_rejected:
+                        verified_key = f'{base_prefix}/verified/scan/{group}/{index}/{chunk}'
+                        clean_result = {
+                            'candidates': candidates,
+                            'rejected': [],
+                            'targets': {},
+                            'target_positions': [],
+                            'dropped_optional_evidence': result['dropped_optional_evidence'],
+                        }
+                        runtime.memo(verified_key, lambda clean=clean_result: clean)
                     dropped += result['dropped_optional_evidence']
             result = {'candidates': all_candidates, 'issues': list(problems.values()), 'dropped_optional_evidence': dropped}
             if align_final_evidence:
@@ -636,6 +647,8 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
             def run(item):
                 index, (rule, candidates, refs) = item
                 ident = rule['id'] if rule is not None else None
+                if not candidates and not refs and not scan_issues[ident]:
+                    return {'blocks': [], 'issues': [], 'dropped_optional': []}
                 work = f'{prefix}/draft/{index}'
                 required_positions = {address(ref) for ref in refs}
 
@@ -651,7 +664,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                     verified_key, compute_topic,
                     cache_if=lambda result: not _validate_topics([result], [(rule, candidates, refs)])))
 
-            return {'topics': ordered_parallel(items, run), 'tried': []}
+            return {'topics': ordered_parallel(items, run, limit=parallel_limit), 'tried': []}
 
         runtime.memo(key, compute)
         return {'draft_ref': key}
@@ -758,6 +771,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     graph.add_edge('repair', 'check')
     graph.add_edge('extract', 'assemble')
     graph.add_edge('assemble', END)
+
     def build_document():
         completed = runtime.run_graph(prefix, graph, {'repair_round': 0})
         return load(completed['result_ref'])

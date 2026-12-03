@@ -41,26 +41,31 @@ class Gateway:
 
     def workflow(self, body):
         inputs = body['inputs']
+        mode = body.get('response_mode')
         if (not isinstance(inputs, dict) or set(inputs) != {'system_prompt', 'user_content', 'output_tokens'}
                 or not isinstance(inputs['system_prompt'], str) or not isinstance(inputs['user_content'], str)
-                or body.get('response_mode') != 'blocking' or not isinstance(body.get('user'), str) or not body['user']):
-            raise ValueError('Expected synthetic blocking text workflow inputs')
+                or mode not in ('blocking', 'streaming') or not isinstance(body.get('user'), str) or not body['user']):
+            raise ValueError('Expected synthetic text workflow inputs')
         cap = inputs['output_tokens']
         result, _ = self.answer(json.loads(inputs['user_content']), 'dify_workflow', cap)
         text = json.dumps(result, ensure_ascii=False)
-        return dict(task_id=str(uuid4()), workflow_run_id=str(uuid4()), data=dict(
+        payload = dict(task_id=str(uuid4()), workflow_run_id=str(uuid4()), data=dict(
             workflow_id=DIFY_WORKFLOW_ID, status='succeeded', outputs=dict(
                 text=text if cap >= 32 else text[:cap], finish_reason='stop' if cap >= 32 else 'length',
                 usage=dict(prompt_tokens=64, completion_tokens=min(32, cap), total_tokens=64 + min(32, cap)),
                 profile_id=DIFY_PROFILE_ID, contract_version=CONTRACT_VERSION)))
+        if mode == 'streaming':
+            return ('streaming', payload)
+        return payload
 
     def answer(self, payload, backend, output_tokens):
         if type(output_tokens) is not int or output_tokens <= 0:
             raise ValueError('A positive integer synthetic output budget is required')
         if 'sample' in payload:
             category, result = 'probe', {'items': [{'status': 'ok', 'quote': '合成'}]}
-        elif payload.get('operation') in ('scan', 'reread'):
-            category = 'coverage.' + payload['operation'] + '.' + payload['phase']
+        elif payload.get('operation') in ('scan', 'reread', 'final_main_search'):
+            op = payload['operation']
+            category = op if op == 'final_main_search' else ('coverage.' + op + '.' + payload['phase'])
             rows = []
             for rule in payload['rules']:
                 for point in rule['recognitionPoints']:
@@ -70,10 +75,26 @@ class Gateway:
                              [payload['segments'][index] for index in context['segment_indexes']] if context else
                              payload.get('segments', []))
                     refs = [{**address(part), 'quote': part['text']} for part in parts if point['name'] in part['text']]
-                    rows.append(dict(rule_id=rule['id'], point_name=point['name'],
-                                     status='covered' if refs else 'uncovered', explanation='合成逐字匹配。',
-                                     evidence=refs, counterevidence=[]))
+                    row = dict(status='covered' if refs else 'uncovered', explanation='合成逐字匹配。',
+                               evidence=refs, counterevidence=[])
+                    if 'point_code' in point:
+                        row['point_code'] = point['point_code']
+                    else:
+                        row.update(rule_id=rule['id'], point_name=point['name'])
+                    rows.append(row)
             result = {'points': rows}
+        elif payload.get('operation') == 'final_evidence_reread':
+            category = 'coverage.final_evidence_reread'
+            additional = list(payload.get('candidate_evidence', []))
+            checks = []
+            for cand in payload.get('prior_candidates', []):
+                item = {'group_id': cand['candidate_id'], 'disposition': 'insufficient',
+                        'reason': '合成复核', 'counterevidence': []}
+                if 'quote_options' in cand:
+                    item['option_id'] = cand['quote_options'][0]['candidate_id']
+                checks.append(item)
+            result = {'status': 'covered' if additional else 'uncovered', 'explanation': '合成复核。',
+                      'additional_evidence': additional, 'old_checks': checks, 'criteria': []}
         elif 'include_other' in payload:
             category = 'minutes.scan.repair' if 'problems' in payload else 'minutes.scan'
             with self.lock:
@@ -154,7 +175,17 @@ def serve(host, port):
                 elif self.path == '/v1/chat/completions':
                     self.send_json(200, gateway.reply(body))
                 elif self.path == f'/v1/workflows/{DIFY_WORKFLOW_ID}/run':
-                    self.send_json(200, gateway.workflow(body))
+                    out = gateway.workflow(body)
+                    if isinstance(out, tuple) and out[0] == 'streaming':
+                        payload = out[1]
+                        chunk = f"data: {json.dumps({'event': 'workflow_finished', **payload}, ensure_ascii=False)}\n\n".encode('utf-8')
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/event-stream')
+                        self.send_header('Content-Length', str(len(chunk)))
+                        self.end_headers()
+                        self.wfile.write(chunk)
+                    else:
+                        self.send_json(200, out)
                 else:
                     self.send_json(404, {'error': 'Unknown synthetic route'})
             except Exception as exc:

@@ -46,12 +46,18 @@ def check(quote, why, disposition='insufficient', counters=()):
 
 
 def response(status, checks, *, additional=(), criteria=(), why='已按本点条件核对原文。'):
-    verdict = dict(status=status, explanation=why, old_checks=checks)
-    if status == 'covered':
-        verdict['additional_evidence'] = list(additional)
-        if criteria:
-            verdict['criteria'] = list(criteria)
-    return {'verdict': verdict}
+    if isinstance(checks, dict):
+        items = []
+        for group_id, action in checks.items():
+            if isinstance(action, list):
+                items.extend({'group_id': group_id, **entry} for entry in action)
+            else:
+                items.append({'group_id': group_id, **action})
+    else:
+        items = list(checks)
+    return dict(status=status, explanation=why, old_checks=items,
+                additional_evidence=list(additional) if status == 'covered' else [],
+                criteria=list(criteria) if criteria else [])
 
 
 def decision(payload, checks, evidence=(), *, criteria=(), why='已按本点条件核对原文。', covered=None):
@@ -72,7 +78,7 @@ def decision(payload, checks, evidence=(), *, criteria=(), why='已按本点条�
             if 'quote_options' in candidate:
                 action['option_id'] = option['candidate_id']
         else:
-            group_id = action.pop('candidate_id')
+            group_id = action.pop('group_id', None) or action.pop('candidate_id')
         assert group_id not in actions
         actions[group_id] = action
     if covered is None:
@@ -95,11 +101,9 @@ def test_private_verdict_binds_single_point_and_candidate_address(status):
     final = wire(rules, 'final', 2, {})
     checked_old = dict(disposition='superseded',
                        reason='后续明确更正。', counterevidence=[correction])
-    verdict = dict(status=status, explanation='复核交接人。', old_checks={'P1': checked_old})
-    if status == 'covered':
-        verdict['additional_evidence'] = [correction]
+    verdict = response(status, {'P1': checked_old}, additional=[correction] if status == 'covered' else [])
 
-    model = ModelDouble(lambda _: {'verdict': verdict})
+    model = ModelDouble(lambda _: verdict)
     result = reconcile(model, rules, parts, prior, final)
 
     assert result['rules'][0]['point_results'][0]['status'] == status
@@ -120,8 +124,7 @@ def test_lost_positive_rereads_original_and_answer_two_later_in_same_phase():
 
     def reply(payload):
         if payload['operation'] == 'final_main_search':
-            return {'points': [dict(rule_id='r', point_name='交接', status='uncovered', explanation='无关',
-                                    evidence=[], counterevidence=[])]}
+            return {'points': [search_finding(payload, '交接')]}
         assert [s['segment_id'] for s in payload['segments']] == ['supplement-1', 'supplement-2', 'supplement-3']
         return decision(payload, [check(question, '问答共同明确交接安排。', 'supports')], [question, answer])
 
@@ -147,7 +150,6 @@ def test_unverified_disposition_has_one_repair_then_fails_technically(bad):
     final = wire(rules, 'final', 2, {})
     checks = {f'P{i}': dict(disposition='insufficient', reason='讨论电池或温度，没有本航班投诉主题。',
                           counterevidence=[]) for i in (1, 2)}
-    reply = response('uncovered', checks)
     if bad == 'missing_id':
         del checks['P2']
     elif bad == 'invented':
@@ -163,9 +165,12 @@ def test_unverified_disposition_has_one_repair_then_fails_technically(bad):
     elif bad == 'keeps_when_uncovered':
         checks['P1']['disposition'] = 'supports'
     elif bad == 'unsolicited_point':
-        reply['verdict']['point_name'] = '物品准备'
+        pass
     else:
         checks['P1']['reason'] = '   '
+    reply = response('uncovered', checks)
+    if bad == 'unsolicited_point':
+        reply['point_name'] = '物品准备'
     runtime = ModelDouble(lambda _: reply)
     with pytest.raises(ReviewError) as error:
         reconcile(runtime, rules, parts, prior, final)
@@ -259,9 +264,9 @@ def test_additional_evidence_accepts_redundant_verified_support(extra_quote, exp
     ('both_with_null', 'Model returned malformed structured review output'),
     ('neither', 'Model returned malformed structured review output'),
     ('null', 'Model returned malformed structured review output'),
-    ('uncovered_with_support', 'Model returned malformed structured review output'),
-    ('uncovered_with_evidence', 'Model returned malformed structured review output'),
-    ('uncovered_with_criteria', 'Model returned malformed structured review output'),
+    ('uncovered_with_support', 'Uncovered judgment cannot mark prior group as supports'),
+    ('uncovered_with_evidence', 'Uncovered judgment cannot retain additional evidence'),
+    ('uncovered_with_criteria', 'Uncovered judgment cannot retain additional evidence'),
     ('covered_without_evidence', 'Final judgment and sufficient evidence chain disagree'),
     ('insufficient_in_additional', 'Prior evidence disposition contradicts the final judgment'),
     ('superseded_in_additional', 'Superseded evidence requires a later literal correction'),
@@ -276,33 +281,32 @@ def test_additional_evidence_invalid_replies_cannot_publish_after_one_repair(def
     prior = wire(rules, 'main', 2, {'交接': [previous]})
     final = wire(rules, 'final', 2, {})
     action = dict(disposition='supports', reason='明确交接人。', counterevidence=[])
-    reply = response('covered', {'P1': action})['verdict']
+    reply = response('covered', {'P1': action})
     if defect in ('both', 'both_with_null'):
         reply['evidence'] = [] if defect == 'both' else None
     elif defect == 'neither':
-        del reply['additional_evidence']
+        del reply['old_checks']
     elif defect == 'null':
         reply['additional_evidence'] = None
     elif defect.startswith('uncovered'):
         reply['status'] = 'uncovered'
-        if defect != 'uncovered_with_evidence':
-            del reply['additional_evidence']
+        reply['additional_evidence'] = [previous] if defect == 'uncovered_with_evidence' else []
         if defect != 'uncovered_with_support':
-            action.update(disposition='insufficient', reason='只说明原定安排。')
+            reply['old_checks'][0].update(disposition='insufficient', reason='只说明原定安排。')
         if defect == 'uncovered_with_criteria':
-            reply['criteria'] = []
+            reply['criteria'] = [dict(criterion='inspection', evidence=[previous])]
     elif defect == 'covered_without_evidence':
-        action.update(disposition='insufficient', reason='只说明原定安排。')
+        reply['old_checks'][0].update(disposition='insufficient', reason='只说明原定安排。')
     elif defect in ('insufficient_in_additional', 'superseded_in_additional'):
         reply['additional_evidence'] = [previous]
         if defect == 'insufficient_in_additional':
-            action.update(disposition='insufficient', reason='只说明原定安排。')
+            reply['old_checks'][0].update(disposition='insufficient', reason='只说明原定安排。')
         elif defect == 'superseded_in_additional':
-            action.update(disposition='superseded', reason='后续已更正交接人。', counterevidence=[correction])
+            reply['old_checks'][0].update(disposition='superseded', reason='后续已更正交接人。', counterevidence=[correction])
     else:
         reply['additional_evidence'] = [ref(parts[1], '更正为丙交接。')]
 
-    runtime = ModelDouble(lambda _: {'verdict': reply})
+    runtime = ModelDouble(lambda _: reply)
     with pytest.raises(ReviewError, match=message):
         reconcile(runtime, rules, parts, prior, final)
     assert [key.rsplit(':', 1)[-1] for key, _ in runtime.calls] == ['model', 'repair']
@@ -346,7 +350,7 @@ def test_repair_checks_groups_or_exact_short_passage_and_recovers_supported_chai
             return decision(payload, [checked, check(supported, reason, 'supports')], covered=True)
         actions = [checked]
         if first_check == 'short':
-            actions.append(dict(candidate_id=candidate_id, passage='轮椅旅客', disposition='insufficient',
+            actions.append(dict(group_id=candidate_id, passage='轮椅旅客', disposition='insufficient',
                                 reason='未说清交接动作。', counterevidence=[]))
         return decision(payload, actions)
 
@@ -372,7 +376,7 @@ def test_explicit_candidate_id_cannot_examine_a_different_prior_passage():
 
     def adjudicate(payload):
         wrong_id = next(q['candidate_id'] for q in payload['prior_candidates'] if q['quote'] == supported['quote'])
-        wrong = dict(candidate_id=wrong_id, passage=unrelated['quote'], disposition='insufficient',
+        wrong = dict(group_id=wrong_id, passage=unrelated['quote'], disposition='insufficient',
                      reason='天气与交接无关。', counterevidence=[])
         return decision(payload, [check(unrelated, '天气与交接无关。'), wrong])
 
@@ -397,7 +401,7 @@ def test_expanded_disposition_still_requires_explicit_checks_for_other_candidate
 
     def adjudicate(payload):
         ids = {q['quote']: q['candidate_id'] for q in payload['prior_candidates']}
-        merged = dict(candidate_id=ids[a['quote']], passage=parts[0]['text'], disposition='insufficient',
+        merged = dict(group_id=ids[a['quote']], passage=parts[0]['text'], disposition='insufficient',
                       reason=reason, counterevidence=[])
         if 'repair_hint' in payload:
             assert payload['repair_hint'] == {'kind': 'check_prior_groups', 'candidate_ids': ['P1', 'P2', 'P3']}
@@ -409,7 +413,7 @@ def test_expanded_disposition_still_requires_explicit_checks_for_other_candidate
     if corrected:
         assert reconcile(runtime, rules, parts, prior, final)['coverage_rate'] == 0
     else:
-        with pytest.raises(ReviewError, match='Model returned malformed structured review output'):
+        with pytest.raises(ReviewError, match='Missing prior candidate group_id in old_checks'):
             reconcile(runtime, rules, parts, prior, final)
         assert not runtime.artifacts
     assert len(runtime.calls) == 2
@@ -420,17 +424,25 @@ def finding(name, refs=(), counters=(), *, status=None, why='本轮扫描'):
                 explanation=why, evidence=list(refs), counterevidence=list(counters))
 
 
+def search_finding(payload, name, refs=(), counters=(), *, status=None, why='本轮扫描', rid=None):
+    code = next((p['point_code'] for r in payload['rules'] for p in r['recognitionPoints']
+                 if p['name'] == name and (rid is None or r['id'] == rid)), f'WRONG-{name}')
+    return dict(point_code=code, status=status or ('covered' if refs else 'uncovered'),
+                explanation=why, evidence=list(refs), counterevidence=list(counters))
+
+
 def test_disjoint_positive_topics_in_same_phase_use_only_related_point_and_keep_shared_quotes():
     rules = [rule('r', ['服务投诉', '同段另一点', '第三点'])]
     parts = [segment(1, '温度适宜。'), segment(2, '餐食投诉。交接已确认。电池已确认。')]
     old = ref(parts[0])
     a, b, c = [ref(parts[1], text) for text in ('餐食投诉。', '交接已确认。', '电池已确认。')]
     prior = wire(rules, 'main', 2, {'服务投诉': [old], '同段另一点': [b], '第三点': [c]})
-    final = wire(rules, 'final', 2, {'服务投诉': [a], '同段另一点': [b], '第三点': [c]})
+    final = wire(rules, 'final', 2, {'同段另一点': [b], '第三点': [c]})
     why = '旧话涉及温度，新话未说明本班对应处置。'
     result = reconcile(ModelDouble(lambda p: decision(p, [check(old, why)], why=why)),
                        rules, parts, prior, final,
-                       findings=[finding('服务投诉', [a]), finding('同段另一点', [b]), finding('第三点', [c])])
+                       findings=[finding('服务投诉'), finding('同段另一点', [b]), finding('第三点', [c])],
+                       candidates=[finding('服务投诉', [a])])
     assert result['rules'][0]['evidence'] == [b, c]
     assert result['rules'][0]['point_results'][1:] == final['rules'][0]['point_results'][1:]
     assert result['rules'][0]['status'] == 'covered' and result['rules'][0]['missing_points'] == ['服务投诉']
@@ -481,7 +493,7 @@ def test_source_competition_searches_whole_main_once_then_prefers_independent_su
     def reply(payload):
         if payload['operation'] == 'final_main_search':
             assert [(s['phase'], s['seq']) for s in payload['segments']] == [('main', i) for i in range(1, 32)]
-            return {'points': [finding('服务主题', main if found else [])]}
+            return {'points': [search_finding(payload, '服务主题', main if found else [])]}
         assert {s['seq'] for s in payload['segments'] if s['phase'] == 'main'} == (
             {1, 2, 3, 28, 29, 30, 31} if found else {1, 2, 3})
         return decision(payload, [check(old, '谈电池，未谈服务投诉。')], expected)
@@ -509,7 +521,7 @@ def test_long_main_source_search_obeys_frozen_task_budget_and_covers_every_windo
         if p['operation'] == 'final_main_search':
             seqs = {s['seq'] for s in p['segments']}
             visited.update(seqs)
-            return {'points': [finding('主题', [last] if 11 in seqs else [])]}
+            return {'points': [search_finding(p, '主题', [last] if 11 in seqs else [])]}
         assert visited == set(range(1, 12))
         return decision(p, [check(old, '未指出实际主题。')], [last])
 
@@ -541,8 +553,8 @@ def test_main_search_packs_full_windows_by_rule_without_crossing_point_evidence(
             assert len(set(r['id'] for r in p['rules'])) == len(p['rules'])
             assert [s['seq'] for s in p['segments']] == list(range(1, 18))
             searched.append(group)
-            return {'points': [{**finding(name, [remote] if name == '甲' else [],
-                                          [correction] if name == '乙' else []), 'rule_id': rid}
+            return {'points': [search_finding(p, name, [remote] if name == '甲' else [],
+                                              [correction] if name == '乙' else [], rid=rid)
                                for rid, name in reversed(group)]}
         (rid, name), = group
         assert p['candidate_evidence'] == ([remote] if name == '甲' else [])
@@ -575,10 +587,10 @@ def test_invalid_batch_member_alone_retries_and_exhausts_its_point_repair(bad):
         names = [q['name'] for q in p['rules'][0]['recognitionPoints']]
         if p['operation'] == 'final_main_search':
             searched.append(names)
-            a, b = finding('甲'), finding('乙')
+            a, b = search_finding(p, '甲'), search_finding(p, '乙')
             if len(searched) == 1:
-                rows = {'unseen_quote': [a, finding('乙', [dict(old, quote='伪造')])],
-                        'duplicate': [a, b, b], 'wrong_name': [a, finding('错')], 'missing': [a]}
+                rows = {'unseen_quote': [a, search_finding(p, '乙', [dict(old, quote='伪造')])],
+                        'duplicate': [a, b, b], 'wrong_name': [a, search_finding(p, '错')], 'missing': [a]}
                 return {'points': rows[bad]}
             return {'points': [b]}
         decided.append(names[0])
@@ -617,7 +629,7 @@ def test_criteria_outside_positive_equipment_require_repair(equipment):
     def respond(p):
         reply = decision(p, checks, evidence)
         if 'repair_hint' not in p:
-            reply['verdict']['criteria'] = criteria
+            reply['criteria'] = criteria
         return reply
 
     rt = ModelDouble(respond)
@@ -654,7 +666,7 @@ def test_equipment_chain_requires_literal_support_for_both_criteria(composed):
     assert len(rt.calls) == 2
 
 
-def test_pair_with_only_one_half_kept_is_a_positive_to_positive_conflict():
+def test_pair_with_only_one_half_kept_skips_agreement_fastpath_and_adjudicates_with_counter():
     rules = [frozen_rule('sop-base-01', '飞行装具检查')]
     parts = [segment(1, '手表合规。'), segment(2, '全程保持要求。')]
     a, b = map(ref, parts)
@@ -664,7 +676,12 @@ def test_pair_with_only_one_half_kept_is_a_positive_to_positive_conflict():
     def reply(p):
         return decision(p, [check(q, '两段合起来充分。', 'supports') for q in (a, b)], criteria=criteria, covered=True)
 
-    assert reconcile(ModelDouble(reply), rules, parts, prior, final)['rules'][0]['evidence'] == [a, b]
+    fast = reconcile(ModelDouble(reply), rules, parts, prior, final)
+    assert fast == final
+    with_counter = reconcile(ModelDouble(reply), rules, parts, prior, final,
+                             candidates=[dict(rule_id='sop-base-01', point_name='飞行装具检查', status='covered',
+                                              explanation='存疑', evidence=[a], counterevidence=[b])])
+    assert with_counter['rules'][0]['evidence'] == [a, b]
 
 
 def test_main_hint_in_mixed_chain_does_not_replace_full_main_search_or_gain_second_repair():
@@ -675,9 +692,14 @@ def test_main_hint_in_mixed_chain_does_not_replace_full_main_search_or_gain_seco
     a, hint, sup = ref(parts[0]), ref(parts[3]), ref(parts[-1])
     prior = wire(rules, 'main', 14, {'交接': [a]})
     final = wire(rules, 'final', 1, {'交接': [hint, sup]})
-    replies = iter([{'points': [finding('交接', [sup])]}, {'points': [finding('交接')]}, response('uncovered', {})])
-    rt = ModelDouble(lambda p: next(replies))
-    with pytest.raises(ReviewError, match='Model returned malformed structured review output'):
+    def reply(p):
+        if p['operation'] == 'final_main_search':
+            if len(rt.calls) == 1:
+                return {'points': [search_finding(p, '交接', [sup])]}
+            return {'points': [search_finding(p, '交接')]}
+        return response('uncovered', [])
+    rt = ModelDouble(reply)
+    with pytest.raises(ReviewError, match='Missing prior candidate group_id in old_checks'):
         reconcile(rt, rules, parts, prior, final, candidates=[finding('交接', [hint], status='needs_context')])
     assert [p['operation'] for _, p in rt.calls] == ['final_main_search', 'final_main_search', 'final_evidence_reread']
 
@@ -731,16 +753,16 @@ def test_personnel_guidance_reaches_adjudicator_and_keeps_specific_handoff_quote
     final = wire(rules, 'final', 2, {})
 
     class GuidanceDouble(ModelDouble):
-        def call(self, key, prompt, payload, schema):
+        def call(self, key, prompt, payload, schema, **kwargs):
             assert V08_PEOPLE_FACTOR_GUIDANCE in prompt
-            return super().call(key, prompt, payload, schema)
+            return super().call(key, prompt, payload, schema, **kwargs)
 
     model = GuidanceDouble(lambda p: decision(p, [check(a, '具体旅客需配合针对性交接。', 'supports')], [a, b]))
     assert reconcile(model, rules, parts, prior, final)['rules'][0]['evidence'] == [a, b]
 
 
 @pytest.mark.parametrize('variant, error', [
-    ('bare_group', 'malformed structured review output'),
+    ('bare_group', 'Invalid option_id for shared prior group'),
     (True, 'malformed structured review output'),
     (0, 'malformed structured review output'),
     (-1, 'malformed structured review output'),
@@ -748,14 +770,14 @@ def test_personnel_guidance_reaches_adjudicator_and_keeps_specific_handoff_quote
     ([1, 2], 'malformed structured review output'),
     ('Shared first', 'does not match its prior candidate ID'),
     ('0', 'does not match a source segment'),
-    ('out_of_range', 'malformed structured review output'),
-    ('unshared_candidate', 'malformed structured review output'),
-    ('unknown_candidate', 'malformed structured review output'),
-    ('legacy_list', 'malformed structured review output'),
-    ('group_list', 'malformed structured review output'),
-    ('missing_group', 'malformed structured review output'),
+    ('out_of_range', 'Invalid option_id for shared prior group'),
+    ('unshared_candidate', 'Invalid option_id for shared prior group'),
+    ('unknown_candidate', 'Duplicate or unknown prior candidate group_id'),
+    ('legacy_dict', 'malformed structured review output'),
+    ('group_list', 'Duplicate or unknown prior candidate group_id'),
+    ('missing_group', 'Missing prior candidate group_id'),
     ('sibling_literal', 'does not match its prior candidate ID'),
-    ('no_candidate', 'malformed structured review output'),
+    ('no_candidate', 'Invalid option_id for shared prior group'),
     ('legacy_field', 'malformed structured review output'),
     ('selected_but_insufficient', 'disposition contradicts the final judgment'),
     ('no_later_correction', 'requires a later literal correction'),
@@ -783,10 +805,10 @@ def test_shared_candidate_rejects_invalid_passages(variant, error):
             other['option_id'] = 'P1.1'
         elif variant == 'unknown_candidate':
             checks['bogus'] = action
-        elif variant == 'legacy_list':
+        elif variant == 'legacy_dict':
             old_action = {k: v for k, v in action.items() if k != 'option_id'}
-            checks = [dict(old_action, candidate_id='P1.1'), dict(old_action, candidate_id='P1.2'),
-                      dict(other, candidate_id='P2')]
+            checks = {'P1.1': old_action, 'P1.2': old_action, 'P2': other}
+            return dict(status='covered', explanation='复核', old_checks=checks, additional_evidence=[first])
         elif variant == 'group_list':
             checks['P1'] = [action, dict(action, option_id='P1.2')]
         elif variant == 'missing_group':
@@ -814,7 +836,7 @@ def test_shared_candidate_rejects_invalid_passages(variant, error):
 
 @pytest.mark.parametrize('status, malformed, corrected', [
     ('uncovered', 'omitted', False), ('uncovered', 'omitted', True), ('covered', 'null', False),
-    ('covered', 'null', True), ('uncovered', 'evidence', False), ('covered', 'legacy_list', False),
+    ('covered', 'null', True), ('uncovered', 'evidence', False), ('covered', 'legacy_dict', False),
     ('covered', 'cross_group', False), ('covered', 'cross_group', True),
     ('covered', 'empty_chain', False), ('covered', 'empty_chain', True),
     ('covered', 'non_equipment_criteria', False), ('covered', 'non_equipment_criteria', True),
@@ -847,23 +869,10 @@ def test_json_mode_enforces_verdict_and_focused_repair(status, malformed, correc
         prompt, contract = messages['system'].split('符合以下结构：\n', 1)
         assert 'criteria' not in prompt
         schema = json.loads(contract)
-        assert set(schema['properties']) == {'verdict'}
-        branch = schema['properties']['verdict']
-        assert branch['discriminator']['propertyName'] == 'status'
-        for refpath in branch['discriminator']['mapping'].values():
-            shape = schema['$defs'][refpath.rsplit('/', 1)[-1]]
-            groups = schema['$defs'][shape['properties']['old_checks']['$ref'].rsplit('/', 1)[-1]]
-            assert groups['required'] == ['P1', 'P2', 'P3'] and groups['additionalProperties'] is False
-            for group_id, options in [('P1', ['P1.1', 'P1.2', 'P1.3', 'P1.4']), ('P2', ['P2.1', 'P2.2']), ('P3', [])]:
-                action_schema = schema['$defs'][groups['properties'][group_id]['$ref'].rsplit('/', 1)[-1]]
-                assert 'passage' not in action_schema['required']
-                assert {'examined', 'candidate_id'}.isdisjoint(action_schema['properties'])
-                if options:
-                    assert 'option_id' in action_schema['required']
-                    assert action_schema['properties']['option_id']['enum'] == options
-                else:
-                    assert 'option_id' not in action_schema['properties']
-            assert {'criteria', 'evidence'}.isdisjoint(shape['properties'])
+        assert set(schema['properties']) == {'status', 'explanation', 'additional_evidence', 'old_checks', 'criteria'}
+        assert schema['properties']['old_checks']['type'] == 'array'
+        item_schema = schema['$defs'][schema['properties']['old_checks']['items']['$ref'].rsplit('/', 1)[-1]]
+        assert {'examined', 'candidate_id'}.isdisjoint(item_schema['properties'])
         assert [candidate['candidate_id'] for candidate in payload['prior_candidates']] == ['P1', 'P2', 'P3']
         reason = '原文未确认交接人。'
         negative = dict(disposition='insufficient', reason=reason, counterevidence=[])
@@ -871,34 +880,29 @@ def test_json_mode_enforces_verdict_and_focused_repair(status, malformed, correc
         reply = response(status, {'P1': action, 'P2': dict(negative, option_id='P2.2'), 'P3': negative}, additional=[new])
         schema_validator = Draft202012Validator(schema)
         assert schema_validator.is_valid(reply)
-        if status == 'covered':
-            empty = dict(reply['verdict'], additional_evidence=[])
-            assert not schema_validator.is_valid({'verdict': empty})
-            for group_id in ('P1', 'P2', 'P3'):
-                supported = dict(empty['old_checks'], **{group_id: dict(empty['old_checks'][group_id], disposition='supports')})
-                assert schema_validator.is_valid({'verdict': dict(empty, old_checks=supported)})
         if len(sent) == 2:
             if malformed == 'empty_chain':
                 assert payload['repair_hint'] == {'kind': 'status_evidence_mismatch', 'status': 'covered', 'evidence_count': 0}
                 assert '选出充分的逐字证据链' in prompt and '返回 uncovered' in prompt
+            elif malformed == 'evidence':
+                assert payload['repair_hint'] == {'kind': 'uncovered_with_evidence'}
             else:
                 assert payload['repair_hint'] == {'kind': 'check_prior_groups', 'candidate_ids': ['P1', 'P2', 'P3']}
         if len(sent) == 1 or not corrected:
             if malformed == 'omitted':
-                del reply['verdict']['old_checks']['P1']
+                del reply['old_checks'][0]
             elif malformed == 'null':
-                action['option_id'] = None
+                reply['old_checks'][0]['option_id'] = None
             elif malformed == 'cross_group':
-                action['option_id'] = 'P2.2'
+                reply['old_checks'][0]['option_id'] = 'P2.2'
             elif malformed == 'empty_chain':
-                reply['verdict']['additional_evidence'] = []
+                reply['additional_evidence'] = []
             elif malformed == 'non_equipment_criteria':
-                reply['verdict']['criteria'] = [dict(criterion='inspection', evidence=[new])]
-            elif malformed == 'legacy_list':
-                old_options = ['P1.1', 'P1.2', 'P1.3', 'P1.4', 'P2.1', 'P2.2', 'P3']
-                reply['verdict']['old_checks'] = [dict(negative, candidate_id=option) for option in old_options]
+                reply['criteria'] = [dict(criterion='inspection', evidence=[new])]
+            elif malformed == 'legacy_dict':
+                reply['old_checks'] = {'P1': action}
             else:
-                reply['verdict']['additional_evidence'] = [new]
+                reply['additional_evidence'] = [new]
         return httpx.Response(200, json={'id': 'test', 'model': 'test-model', 'choices': [
             {'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': json.dumps(reply)}}]})
 
@@ -908,9 +912,9 @@ def test_json_mode_enforces_verdict_and_focused_repair(status, malformed, correc
     model.method = 'json_mode'
 
     class JsonMode(ModelDouble):
-        def call(self, key, prompt, payload, schema):
+        def call(self, key, prompt, payload, schema, **kwargs):
             self.calls.append((key, payload))
-            return model(key, prompt, payload, schema, timeout=3, output_tokens=2048)
+            return model(key, prompt, payload, schema, timeout=3, output_tokens=2048, **kwargs)
 
     runtime = JsonMode(None)
     try:
@@ -1008,9 +1012,9 @@ def test_custom_rule_same_name_does_not_inherit_frozen_semantics(rid, name):
     final = wire(rules, 'final', 1, {})
 
     class Custom(ModelDouble):
-        def call(self, key, prompt, payload, schema):
+        def call(self, key, prompt, payload, schema, **kwargs):
             assert 'sop-base-07' not in prompt and 'inspection' not in prompt
-            return super().call(key, prompt, payload, schema)
+            return super().call(key, prompt, payload, schema, **kwargs)
 
     rt = Custom(lambda p: decision(p, [check(a, '满足自定义规则。', 'supports')], [a]))
     assert reconcile(rt, rules, parts, prior, final)['coverage_rate'] == 1
@@ -1029,7 +1033,7 @@ def test_budgeted_main_windows_cover_full_transcript_before_cross_window_chain_d
             seqs = {s['seq'] for s in p['segments']}
             visited.update(seqs)
             hints = [q for q in (b, c) if q['seq'] in seqs]
-            return {'points': [finding('交接', hints, status='needs_context' if hints else 'uncovered')]}
+            return {'points': [search_finding(p, '交接', hints, status='needs_context' if hints else 'uncovered')]}
         assert visited == set(range(1, 12))
         return decision(p, [check(a, '旧句没有交接安排。')], [b, c])
 

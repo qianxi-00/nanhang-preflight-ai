@@ -32,7 +32,8 @@ def test_minutes_resolves_a_lost_stage_positive_before_publication(tmp_path, pha
     def model(key, prompt, payload, schema, **limits):
         operation = payload.get('operation')
         if operation == 'scan' and payload['phase'] == 'final':
-            return schema.model_validate({'points': [dict(rule_id='r1', point_name='核对岗位', status='uncovered',
+            code = payload['rules'][0]['recognitionPoints'][0]['point_code']
+            return schema.model_validate({'points': [dict(point_code=code, status='uncovered',
                                                         explanation='未召回相关段落。', evidence=[], counterevidence=[])]})
         if operation == 'final_main_search':
             return replay_model(key, prompt, {**payload, 'operation': 'scan'}, schema, **limits)
@@ -43,13 +44,13 @@ def test_minutes_resolves_a_lost_stage_positive_before_publication(tmp_path, pha
             assert (candidate['phase'], candidate['segment_id'], candidate['seq'], candidate['quote']) == (
                 phase, f'{phase}-1', 1, line,
             )
-            return schema.model_validate({'verdict': {
+            return schema.model_validate({
                 'status': 'covered', 'explanation': '原文明确了核对岗位和负责组。',
-                'old_checks': {candidate['candidate_id']: dict(
-                    disposition='supports', reason='负责组明确。', counterevidence=[],
-                )},
+                'old_checks': [dict(
+                    group_id=candidate['candidate_id'], disposition='supports', reason='负责组明确。', counterevidence=[],
+                )],
                 'additional_evidence': [],
-            }})
+            })
         return replay_model(key, prompt, payload, schema, **limits)
 
     worker = Worker(app.state.service, model)

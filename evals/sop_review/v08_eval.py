@@ -30,7 +30,9 @@ STAGES = ('main.final', 'supplement.final', 'minutes.final')
 def add_model_approval_arguments(parser, *, default_base=None):
     parser.add_argument('--approved-model-base', default=os.environ.get('SOP_EVAL_APPROVED_MODEL_BASE', default_base))
     parser.add_argument('--approved-workflow-id', default=os.environ.get('SOP_EVAL_APPROVED_DIFY_WORKFLOW_ID'))
+    parser.add_argument('--approved-workflow-ids', default=os.environ.get('SOP_EVAL_APPROVED_DIFY_WORKFLOW_IDS'))
     parser.add_argument('--approved-profile-id', default=os.environ.get('SOP_EVAL_APPROVED_DIFY_PROFILE_ID'))
+    parser.add_argument('--approved-profile-ids', default=os.environ.get('SOP_EVAL_APPROVED_DIFY_PROFILE_IDS'))
     parser.add_argument('--model-ca', default=os.environ.get('SOP_EVAL_MODEL_CA'))
 
 
@@ -39,21 +41,39 @@ def digest(value):
 
 
 def approved_model_client(settings, approved, ca_file=None, *, approved_workflow_id=None,
-                          approved_profile_id=None, http_transport=None, asynchronous=False):
+                          approved_workflow_ids=None, approved_profile_id=None, approved_profile_ids=None,
+                          http_transport=None, asynchronous=False):
     frozen = model_binding(settings)
     if settings.model_backend == 'dify_workflow':
         base_value = frozen['base']
-        try:
-            valid_version = str(UUID(settings.dify_workflow_id)) == settings.dify_workflow_id
-        except ValueError:
-            valid_version = False
-        if (not base_value or base_value != (approved or '').rstrip('/') or not valid_version
-                or settings.dify_workflow_id != approved_workflow_id
-                or not settings.dify_profile_id or settings.dify_profile_id.startswith('__')
-                or settings.dify_profile_id != approved_profile_id or settings.v07_model_unix_socket):
+        allowed_workflows = {item for item in (approved_workflow_ids or ()) if item}
+        if approved_workflow_id:
+            allowed_workflows.add(approved_workflow_id)
+        allowed_profiles = {item for item in (approved_profile_ids or ()) if item}
+        if approved_profile_id:
+            allowed_profiles.add(approved_profile_id)
+        configured = settings.configured_workflow_routes()
+        if not configured and settings.dify_workflow_id:
+            configured = {'default': settings.dify_workflow_id}
+        valid_routes = bool(base_value and base_value == (approved or '').rstrip('/') and configured
+                            and not settings.v07_model_unix_socket)
+        if valid_routes:
+            for cap, wf_id in configured.items():
+                try:
+                    is_uuid = str(UUID(wf_id)) == wf_id
+                except ValueError:
+                    is_uuid = False
+                route = settings.capability_route('default' if cap == 'default' else cap)
+                profile = route.profile_id if cap != 'default' else settings.dify_profile_id
+                if (not is_uuid or wf_id not in allowed_workflows
+                        or not profile or profile.startswith('__') or profile not in allowed_profiles):
+                    valid_routes = False
+                    break
+        if not valid_routes:
             raise ValueError('Manifest replay requires the exact approved Dify base, workflow and profile')
         endpoints = {('GET', httpx.URL(base_value + suffix)) for suffix in ('/info', '/parameters')}
-        endpoints.add(('POST', httpx.URL(base_value + f'/workflows/{approved_workflow_id}/run')))
+        for wf_id in allowed_workflows:
+            endpoints.add(('POST', httpx.URL(base_value + f'/workflows/{wf_id}/run')))
         if ca_file is None:
             ca_file = settings.dify_ca_file or None
     else:
@@ -76,7 +96,8 @@ def approved_model_client(settings, approved, ca_file=None, *, approved_workflow
                          and isinstance(body['inputs']['system_prompt'], str)
                          and isinstance(body['inputs']['user_content'], str)
                          and type(body['inputs']['output_tokens']) is int and body['inputs']['output_tokens'] > 0
-                         and body['response_mode'] == 'blocking' and body['user'] == settings.dify_user)
+                         and body['response_mode'] == settings.dify_transport_mode
+                         and body['user'] == settings.dify_user)
             except (ValueError, TypeError):
                 valid = False
         if not valid:

@@ -21,7 +21,7 @@ def test_final_replay_uses_frozen_upstream_but_calls_the_final_review(tmp_path):
     record = run_final(sample, Settings(_env_file=None), model, directory=tmp_path)
 
     assert record['status'] == 'succeeded'
-    assert {'scan', 'reread'} <= set(calls)
+    assert 'scan' in calls
     assert record['model_calls'] == len(calls)
     assert record['reserved_tokens'] > record['estimated_input'] > 0
     assert record['points'][0]['upstream']['status'] == record['points'][0]['final']['status'] == 'covered'
@@ -68,11 +68,12 @@ def test_same_segment_quote_swap_changes_owned_digest_but_not_rule_pool():
 
 
 def test_oracle_rereads_only_the_originals_attached_to_each_point():
-    from preflight_ai.modules.sop_review.v07_review import _Findings
+    from preflight_ai.modules.sop_review.v07_review import _Findings, _assign_codes
 
     fixture = make_case('all', 'any')
     segments = [dict(part, phase='main') for part in fixture['batches']['main'][0]['segments']]
-    payload = dict(operation='reread', phase='final', rules=fixture['rules'], point_context=[
+    coded_rules, _ = _assign_codes(fixture['rules'])
+    payload = dict(operation='reread', phase='final', rules=coded_rules, point_context=[
         dict(rule_id='r', point_name='岗位', segments=[segments[0]]),
         dict(rule_id='r', point_name='清点', segments=[segments[0]]),
     ])

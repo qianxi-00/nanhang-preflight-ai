@@ -2,10 +2,10 @@ from hashlib import sha256
 from json import dumps
 from uuid import uuid4
 
-from sqlalchemy import insert, select
+from sqlalchemy import insert, select, update
 from sqlalchemy.exc import IntegrityError
 
-from preflight_ai.platform.sop_v07_store import batches, meetings, outbox, segments, tasks, utc_time
+from preflight_ai.platform.sop_v07_store import attempts, batches, meetings, outbox, segments, tasks, utc_time
 
 
 MAIN_LIVE = 'main_live_review'
@@ -193,10 +193,13 @@ class SopService:
             if request.is_final:
                 cursor['sealed'] = through
                 for task in active_tasks(conn, meeting_id):
-                    if task['phase'] == phase and task['status'] == 'queued':
+                    if task['phase'] == phase:
                         if phase == 'main':
-                            self.store.save_task(conn, task['id'], status='absorbed', ended_at=now)
-                        else:
+                            self.store.save_task(conn, task['id'], status='absorbed', ended_at=now, lease=None, lease_until=None)
+                            conn.execute(update(attempts).where(
+                                attempts.c.task_id == task['id'], attempts.c.ended_at.is_(None),
+                            ).values(ended_at=now, outcome='ABSORBED'))
+                        elif task['status'] == 'queued':
                             self.store.save_task(conn, task['id'], ready_at=now)
                 kind = MAIN_FINAL if phase == 'main' else SUPPLEMENT
                 task_id = new_task(conn, meeting_id, state, now, kind, phase, through, final=True)['id']
@@ -242,8 +245,11 @@ class SopService:
                     raise Problem(422, 'EMPTY_MAIN_TRANSCRIPT', meeting_id)
                 state['main']['sealed'] = target
                 for task in active_tasks(conn, meeting_id):
-                    if task['kind'] == MAIN_LIVE and task['status'] == 'queued':
-                        self.store.save_task(conn, task['id'], status='absorbed', ended_at=now)
+                    if task['kind'] == MAIN_LIVE:
+                        self.store.save_task(conn, task['id'], status='absorbed', ended_at=now, lease=None, lease_until=None)
+                        conn.execute(update(attempts).where(
+                            attempts.c.task_id == task['id'], attempts.c.ended_at.is_(None),
+                        ).values(ended_at=now, outcome='ABSORBED'))
             else:
                 if not state['main_baseline']:
                     raise Problem(409, 'MAIN_RESULT_NOT_READY', meeting_id)

@@ -92,11 +92,17 @@ def oracle(key, prompt, payload, schema, **limits):
                 parts = point_segments(payload, rule['id'], name)
                 refs = [cite(part['phase'], part) for part in parts if part['text'] in explicit]
                 # Exercise seal/realtime differencing without a real model call.
-                if payload['operation'] == 'scan' and payload['phase'] != 'final' and name == '清点':
+                if (payload['operation'] == 'scan' and payload['phase'] != 'final'
+                        and name == '清点' and rule.get('coverageMode') != 'any'):
                     refs = [ref for ref in refs if not any(part['segment_id'] == ref['segment_id']
                             and part.get('context') == 'increment' for part in payload['segments'])]
-                rows.append(dict(rule_id=rule['id'], point_name=name, status='covered' if refs else 'uncovered',
-                                 explanation='合成判定', evidence=refs, counterevidence=[]))
+                row = dict(status='covered' if refs else 'uncovered',
+                           explanation='合成判定', evidence=refs, counterevidence=[])
+                if 'point_code' in point:
+                    row['point_code'] = point['point_code']
+                else:
+                    row.update(rule_id=rule['id'], point_name=name)
+                rows.append(row)
         return schema.model_validate({'points': rows})
     if 'include_other' in payload:
         return schema.model_validate({'candidates': [

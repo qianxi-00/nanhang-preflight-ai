@@ -1,8 +1,8 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 import json
 import logging
-from contextvars import ContextVar
 import socket
 from threading import Lock
 from time import monotonic
@@ -23,6 +23,10 @@ _MODEL_DNS = ThreadPoolExecutor(max_workers=4, thread_name_prefix='model-dns')
 class _ModelLoop(asyncio.SelectorEventLoop):
     async def getaddrinfo(self, host, port, *, family=0, type=0, proto=0, flags=0):
         return await self.run_in_executor(_MODEL_DNS, socket.getaddrinfo, host, port, family, type, proto, flags)
+
+
+class CallCancelled(Exception):
+    """Raised when an in-flight model call is cooperatively cancelled by preemption."""
 
 
 class ExecutionError(Exception):
@@ -75,9 +79,9 @@ class StructuredModel:
         self.lock = Lock()
         key = settings.model_api_key.get_secret_value()
 
-        socket = settings.v07_model_unix_socket
+        socket_path = settings.v07_model_unix_socket
         self.http_client_factory = http_client_factory or (lambda: httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=socket) if socket else None, trust_env=False))
+            transport=httpx.AsyncHTTPTransport(uds=socket_path) if socket_path else None, trust_env=False))
         self.closed = False
         self.has_key = bool(key)
         self.key = key or 'no-key-configured'
@@ -91,11 +95,15 @@ class StructuredModel:
             prompt += '\n请只返回 JSON 对象，符合以下结构：\n' + encoded(schema.model_json_schema())
         return [('system', prompt), ('human', encoded(payload))]
 
-    def _invoke(self, method, prompt, payload, schema, timeout, output_tokens):
+    def _invoke(self, method, prompt, payload, schema, timeout, output_tokens, *, capability=None, cancel_event=None):
         started = monotonic()
-        metrics = {'status': None, 'input_tokens': None, 'output_tokens': None, 'outcome': 'ok'}
+        metrics = {'status': None, 'input_tokens': None, 'output_tokens': None, 'reasoning_tokens': None, 'outcome': 'ok'}
         try:
-            return self._request(method, prompt, payload, schema, timeout, output_tokens, metrics)
+            return self._request(method, prompt, payload, schema, timeout, output_tokens, metrics,
+                                 capability=capability, cancel_event=cancel_event)
+        except CallCancelled:
+            metrics['outcome'] = 'CANCELLED'
+            raise
         except ExecutionError as exc:
             metrics['outcome'] = exc.code
             raise
@@ -103,28 +111,35 @@ class StructuredModel:
             metrics['outcome'] = 'INTERNAL_ERROR'
             raise
         finally:
-            log.info('model_call task_id=%s status=%s input_tokens=%s output_tokens=%s duration_ms=%.1f outcome=%s',
-                     model_task.get(), metrics['status'], metrics['input_tokens'], metrics['output_tokens'],
-                     (monotonic() - started) * 1000, metrics['outcome'])
+            log.info(
+                'model_call task_id=%s capability=%s status=%s input_tokens=%s output_tokens=%s '
+                'reasoning_tokens=%s duration_ms=%.1f outcome=%s',
+                model_task.get(), capability or '-', metrics['status'], metrics['input_tokens'],
+                metrics['output_tokens'], metrics['reasoning_tokens'], (monotonic() - started) * 1000, metrics['outcome'],
+            )
 
-    def _request(self, method, prompt, payload, schema, timeout, output_tokens, metrics):
-        if not self.settings.model_base_url or not self.settings.model_name:
+    def _request(self, method, prompt, payload, schema, timeout, output_tokens, metrics,
+                 *, capability=None, cancel_event=None):
+        route = self.settings.capability_route(capability) if hasattr(self.settings, 'capability_route') else None
+        model_name = route.model_name if route else self.settings.model_name
+        thinking = route.thinking if route else self.settings.v07_model_thinking
+        if not self.settings.model_base_url or not model_name:
             raise ExecutionError('MODEL_NOT_CONFIGURED')
         if self.closed:
             raise TransportError('MODEL_UNAVAILABLE')
         deadline = monotonic() + timeout
 
         async def request():
-            async def remove_dummy_key(request):
-                request.headers.pop('authorization', None)
+            async def remove_dummy_key(req):
+                req.headers.pop('authorization', None)
 
             async with self.http_client_factory() as client:
                 if not self.has_key:
                     client.event_hooks['request'].append(remove_dummy_key)
                 with httpx.Client(trust_env=False) as sync_client:
-                    extra_body = {'thinking': {'type': self.settings.v07_model_thinking}} if self.settings.v07_model_thinking else None
+                    extra_body = {'thinking': {'type': thinking}} if thinking else None
                     model = ChatOpenAI(
-                        model=self.settings.model_name, base_url=self.settings.model_base_url.rstrip('/'), api_key=self.key,
+                        model=model_name, base_url=self.settings.model_base_url.rstrip('/'), api_key=self.key,
                         temperature=0, max_tokens=output_tokens, timeout=_remaining(deadline), max_retries=0,
                         http_client=sync_client, http_async_client=client, use_responses_api=False, extra_body=extra_body,
                     )
@@ -135,14 +150,42 @@ class StructuredModel:
                         )
 
         async def bounded():
-            return await asyncio.wait_for(request(), timeout=_remaining(deadline))
+            if cancel_event is None:
+                return await asyncio.wait_for(request(), timeout=_remaining(deadline))
+            task = asyncio.create_task(request())
+            try:
+                while not task.done():
+                    if cancel_event.is_set():
+                        task.cancel()
+                        raise CallCancelled
+                    rem = _remaining(deadline)
+                    done, _ = await asyncio.wait({task}, timeout=min(0.15, rem))
+                    if done:
+                        break
+                if not task.done():
+                    task.cancel()
+                    raise TransportError('MODEL_TIMEOUT')
+                return await task
+            except BaseException:
+                if not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except BaseException:
+                        pass
+                raise
 
         try:
             with asyncio.Runner(loop_factory=_ModelLoop) as runner:
                 result = runner.run(bounded())
             metrics['status'] = 200
             usage = result['raw'].usage_metadata or {}
-            metrics.update(input_tokens=usage.get('input_tokens'), output_tokens=usage.get('output_tokens'))
+            out_details = usage.get('output_token_details') or {}
+            metrics.update(
+                input_tokens=usage.get('input_tokens'),
+                output_tokens=usage.get('output_tokens'),
+                reasoning_tokens=out_details.get('reasoning'),
+            )
             _remaining(deadline)
             if result['raw'].response_metadata.get('finish_reason') == 'length':
                 raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True)
@@ -153,7 +196,12 @@ class StructuredModel:
             metrics['status'] = 200
             usage = exc.completion.usage
             if usage is not None:
-                metrics.update(input_tokens=usage.prompt_tokens, output_tokens=usage.completion_tokens)
+                details = getattr(usage, 'completion_tokens_details', None)
+                metrics.update(
+                    input_tokens=usage.prompt_tokens,
+                    output_tokens=usage.completion_tokens,
+                    reasoning_tokens=getattr(details, 'reasoning_tokens', None) if details else None,
+                )
             raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True) from None
         except (TimeoutError, APITimeoutError, httpx.TimeoutException):
             raise TransportError('MODEL_TIMEOUT') from None
@@ -206,10 +254,13 @@ class StructuredModel:
         finally:
             self.lock.release()
 
-    def __call__(self, key, prompt, payload, schema, *, timeout, output_tokens):
+    def __call__(self, key, prompt, payload, schema, *, timeout, output_tokens, capability=None, cancel_event=None):
         deadline = monotonic() + timeout
         method = self.method or self.probe(_remaining(deadline))
-        return self._invoke(method, prompt, payload, schema, _remaining(deadline), output_tokens)
+        if capability is None and cancel_event is None:
+            return self._invoke(method, prompt, payload, schema, _remaining(deadline), output_tokens)
+        return self._invoke(method, prompt, payload, schema, _remaining(deadline), output_tokens,
+                            capability=capability, cancel_event=cancel_event)
 
 
 def fit_input(prompt, payload, schema):

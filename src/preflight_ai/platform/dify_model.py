@@ -9,10 +9,10 @@ from dataclasses import dataclass
 from math import isfinite
 from threading import Lock
 from time import monotonic, perf_counter
+from typing import Protocol
 
+from preflight_ai.platform.sop_v07_model import CallCancelled, ExecutionError, ProbeResult, StructuredModel, TransportError
 import httpx
-
-from preflight_ai.platform.sop_v07_model import ExecutionError, ProbeResult, StructuredModel, TransportError
 
 
 log = logging.getLogger('preflight.dify')
@@ -32,6 +32,25 @@ class WorkflowCompletion:
     workflow_id: str
     workflow_run_id: str
     task_id: str
+
+
+class WorkflowAdapter(Protocol):
+    """Platform-agnostic workflow invocation interface for Dify or compatible orchestrators."""
+
+    def close(self) -> None: ...
+
+    def check_app(self, timeout: float, *, capability: str | None = None) -> None: ...
+
+    def run(
+        self,
+        system_prompt: str,
+        user_content: str,
+        *,
+        timeout: float,
+        output_tokens: int,
+        capability: str | None = None,
+        cancel_event=None,
+    ) -> WorkflowCompletion: ...
 
 
 class _Budget:
@@ -78,16 +97,28 @@ def _text(value):
     return value if isinstance(value, str) else ''
 
 
-def _unconfigured(settings):
-    profile, ca = settings.dify_profile_id, settings.dify_ca_file
+def _route_for(settings, capability=None):
+    if hasattr(settings, 'capability_route'):
+        return settings.capability_route(capability)
+    from preflight_ai.platform.config import CapabilityRoute
+    return CapabilityRoute(
+        capability=capability, backend='dify_workflow', model_name=settings.model_name,
+        thinking=settings.v07_model_thinking, workflow_id=settings.dify_workflow_id,
+        api_key=settings.dify_api_key.get_secret_value(), profile_id=settings.dify_profile_id,
+        transport_mode=getattr(settings, 'dify_transport_mode', 'blocking'),
+    )
+
+
+def _unconfigured(settings, route=None):
+    route = route or _route_for(settings)
+    profile, ca = route.profile_id, settings.dify_ca_file
     checks = (
         ('dify_base_url', _base(settings.dify_base_url) is None),
-        ('dify_api_key', not re.fullmatch(r'[\x21-\x7e]+', settings.dify_api_key.get_secret_value())),
-        ('dify_workflow_id', not _canonical_uuid(settings.dify_workflow_id)),
+        ('dify_api_key', not re.fullmatch(r'[\x21-\x7e]+', route.api_key)),
+        ('dify_workflow_id', not _canonical_uuid(route.workflow_id)),
         ('dify_profile_id', not profile or profile.startswith('__')),
         ('dify_ca_file', bool(ca) and not os.path.isfile(ca)),
         ('v07_model_unix_socket', bool(settings.v07_model_unix_socket)),
-        ('v07_model_thinking', settings.v07_model_thinking is not None),
         ('v07_model_structure', settings.v07_model_structure in ('json_schema', 'function_calling')),
     )
     return next((name for name, failed in checks if failed), None)
@@ -149,17 +180,59 @@ class DifyWorkflowClient:
                 self.http = httpx.Client(verify=verify, trust_env=False, follow_redirects=False)
             return self.http
 
-    def _send(self, method, path, budget, body=None):
+    def _send(self, method, path, budget, body=None, *, route=None):
         budget.remaining()
-        field = _unconfigured(self.settings)
+        route = route or _route_for(self.settings)
+        field = _unconfigured(self.settings, route)
         if field:
             log.warning('dify_not_configured field=%s', field)
             raise ExecutionError('MODEL_NOT_CONFIGURED')
-        headers = {'Authorization': 'Bearer ' + self.settings.dify_api_key.get_secret_value()}
+        headers = {'Authorization': 'Bearer ' + route.api_key}
         try:
             http = self._http(budget)
             return http.request(method, _base(self.settings.dify_base_url) + path, json=body, headers=headers,
                                 timeout=httpx.Timeout(budget.remaining()), follow_redirects=False)
+        except httpx.TimeoutException:
+            raise TransportError('MODEL_TIMEOUT') from None
+        except httpx.TransportError:
+            raise TransportError('MODEL_UNAVAILABLE') from None
+
+    def _send_stream(self, path, budget, body, *, route, cancel_event=None):
+        budget.remaining()
+        field = _unconfigured(self.settings, route)
+        if field:
+            log.warning('dify_not_configured field=%s', field)
+            raise ExecutionError('MODEL_NOT_CONFIGURED')
+        headers = {'Authorization': 'Bearer ' + route.api_key}
+        try:
+            http = self._http(budget)
+            with http.stream('POST', _base(self.settings.dify_base_url) + path, json=body, headers=headers,
+                             timeout=httpx.Timeout(budget.remaining()), follow_redirects=False) as response:
+                status = response.status_code
+                ctype = (response.headers.get('content-type') or '').lower()
+                if not 200 <= status < 300 or 'text/event-stream' not in ctype:
+                    response.read()
+                    return status, self._json(response)
+                finished = None
+                for raw_line in response.iter_lines():
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise CallCancelled
+                    budget.remaining()
+                    line = raw_line.strip()
+                    if not line or not line.startswith('data:'):
+                        continue
+                    payload = _loads(line[5:].strip())
+                    if not isinstance(payload, dict):
+                        continue
+                    event = payload.get('event')
+                    if event == 'error':
+                        raise ExecutionError('MODEL_REQUEST_REJECTED')
+                    if event == 'workflow_finished':
+                        finished = payload
+                        break
+                if finished is None:
+                    raise TransportError('MODEL_UNAVAILABLE')
+                return status, finished
         except httpx.TimeoutException:
             raise TransportError('MODEL_TIMEOUT') from None
         except httpx.TransportError:
@@ -185,33 +258,44 @@ class DifyWorkflowClient:
             raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
         return body
 
-    def check_app(self, timeout):
-        return self._check_app(_Budget(timeout))
+    def check_app(self, timeout, *, capability=None):
+        return self._check_app(_Budget(timeout), route=_route_for(self.settings, capability))
 
-    def _check_app(self, budget):
-        if self._json(self._send('GET', '/info', budget)).get('mode') != 'workflow':
+    def _check_app(self, budget, *, route=None):
+        route = route or _route_for(self.settings)
+        if self._json(self._send('GET', '/info', budget, route=route)).get('mode') != 'workflow':
             log.warning('dify_app_incompatible check=mode')
             raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
-        form = self._json(self._send('GET', '/parameters', budget)).get('user_input_form')
+        form = self._json(self._send('GET', '/parameters', budget, route=route)).get('user_input_form')
         if not _form_fits(form, self.settings.v07_model_context_tokens):
             log.warning('dify_app_incompatible check=user_input_form')
             raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
         budget.remaining()
 
-    def run(self, system_prompt, user_content, *, timeout, output_tokens):
-        return self._run(system_prompt, user_content, _Budget(timeout), output_tokens)
+    def run(self, system_prompt, user_content, *, timeout, output_tokens, capability=None, cancel_event=None):
+        route = _route_for(self.settings, capability)
+        return self._run(system_prompt, user_content, _Budget(timeout), output_tokens,
+                         route=route, cancel_event=cancel_event)
 
-    def _run(self, system_prompt, user_content, budget, output_tokens):
+    def _run(self, system_prompt, user_content, budget, output_tokens, *, route=None, cancel_event=None):
+        route = route or _route_for(self.settings)
         sizes = len(system_prompt.encode('utf-8')), len(user_content.encode('utf-8'))
         started, code, http_status, state, run_id, usage = perf_counter(), 'error', '-', '-', None, None
+        payload = {
+            'inputs': {'system_prompt': system_prompt, 'user_content': user_content, 'output_tokens': int(output_tokens)},
+            'response_mode': route.transport_mode,
+            'user': self.settings.dify_user,
+        }
+        path = f'/workflows/{route.workflow_id}/run'
         try:
-            response = self._send('POST', f'/workflows/{self.settings.dify_workflow_id}/run', budget, {
-                'inputs': {'system_prompt': system_prompt, 'user_content': user_content,
-                           'output_tokens': int(output_tokens)},
-                'response_mode': 'blocking', 'user': self.settings.dify_user,
-            })
-            http_status = response.status_code
-            body = self._json(response)
+            if cancel_event is not None and cancel_event.is_set():
+                raise CallCancelled
+            if route.transport_mode == 'streaming':
+                http_status, body = self._send_stream(path, budget, payload, route=route, cancel_event=cancel_event)
+            else:
+                response = self._send('POST', path, budget, payload, route=route)
+                http_status = response.status_code
+                body = self._json(response)
             run_id, data = body.get('workflow_run_id'), body.get('data')
             if not isinstance(data, dict):
                 raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
@@ -223,9 +307,9 @@ class DifyWorkflowClient:
             if not (isinstance(data.get('workflow_id'), str) and isinstance(data.get('outputs'), dict)):
                 raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
             outputs = data['outputs']
-            if (data['workflow_id'] != self.settings.dify_workflow_id
+            if (data['workflow_id'] != route.workflow_id
                     or outputs.get('contract_version') != CONTRACT_VERSION
-                    or outputs.get('profile_id') != self.settings.dify_profile_id):
+                    or outputs.get('profile_id') != route.profile_id):
                 raise ExecutionError('MODEL_CONFIGURATION_CHANGED', retryable=True)
             usage = outputs.get('usage') if isinstance(outputs.get('usage'), dict) else None
             actual = usage.get('completion_tokens') if usage else None
@@ -242,15 +326,22 @@ class DifyWorkflowClient:
             code = 'ok'
             return WorkflowCompletion(outputs['text'], 'stop', usage, data['workflow_id'],
                                       _text(run_id), _text(body.get('task_id')))
+        except CallCancelled:
+            code = 'CANCELLED'
+            raise
         except ExecutionError as exc:
             code = exc.code
             raise
         finally:
             # Only fixed vocabularies and counts: run status, prompts, outputs and data.error stay out of logs.
             tokens = '/'.join(str(usage[k]) if type(usage.get(k)) is int else '-' for k in _TOKENS) if usage else '-'
-            log.info('dify_run code=%s http=%s run=%s status=%s elapsed=%.2f input_bytes=%d+%d output_cap=%s tokens=%s',
-                     code, http_status, run_id if _canonical_uuid(run_id) else '-', state if state in _STATUSES else '-',
-                     perf_counter() - started, *sizes, output_tokens, tokens)
+            log.info(
+                'dify_run capability=%s mode=%s code=%s http=%s run=%s status=%s elapsed=%.2f '
+                'input_bytes=%d+%d output_cap=%s tokens=%s',
+                route.capability or '-', route.transport_mode, code, http_status,
+                run_id if _canonical_uuid(run_id) else '-', state if state in _STATUSES else '-',
+                perf_counter() - started, *sizes, output_tokens, tokens,
+            )
 
 
 class DifyStructuredModel:
@@ -258,14 +349,15 @@ class DifyStructuredModel:
         self.settings = settings
         self.client = DifyWorkflowClient(settings, http_client=http_client)
         self.method = None
+        self.probed_routes: set[tuple[str, str]] = set()
         self.lock = Lock()
 
     def close(self):
         self.client.close()
 
-    def _invoke(self, prompt, payload, schema, budget, output_tokens):
+    def _invoke(self, prompt, payload, schema, budget, output_tokens, *, route=None, cancel_event=None):
         (_, system), (_, human) = StructuredModel.messages(prompt, payload, schema, 'json_mode')
-        text = self.client._run(system, human, budget, output_tokens).text.strip()
+        text = self.client._run(system, human, budget, output_tokens, route=route, cancel_event=cancel_event).text.strip()
         fenced = _FENCE.fullmatch(text)
         try:
             value = json.loads(fenced.group(1) if fenced else text, strict=False)
@@ -277,29 +369,49 @@ class DifyStructuredModel:
         budget.remaining()
         return result
 
-    def probe(self, timeout):
-        return self._probe(_Budget(timeout))
+    def probe(self, timeout, *, capability=None):
+        return self._probe(_Budget(timeout), route=_route_for(self.settings, capability))
 
-    def _probe(self, budget):
+    def _is_probed(self, route):
+        route_key = (route.workflow_id, route.profile_id)
+        if route_key in self.probed_routes:
+            return True
+        default_route = _route_for(self.settings)
+        return self.method is not None and route_key == (default_route.workflow_id, default_route.profile_id)
+
+    def _probe(self, budget, *, route=None):
+        route = route or _route_for(self.settings)
+        route_key = (route.workflow_id, route.profile_id)
         budget.remaining()
-        if self.method is not None:
-            return self.method
+        if self._is_probed(route):
+            return PROBE_METHOD
         with _take(self.lock, budget):
-            if self.method is None:
-                self.client._check_app(budget)
+            if not self._is_probed(route):
+                self.client._check_app(budget, route=route)
                 self._invoke('结构化能力探测。返回 items，内含一条 status 为 ok、quote 为合成的记录。',
-                             {'sample': '合成'}, ProbeResult, budget, 512)
+                             {'sample': '合成'}, ProbeResult, budget, 512, route=route)
+                self.probed_routes.add(route_key)
                 self.method = PROBE_METHOD
-            return self.method
+            return PROBE_METHOD
 
-    def __call__(self, key, prompt, payload, schema, *, timeout, output_tokens):
+    def __call__(self, key, prompt, payload, schema, *, timeout, output_tokens, capability=None, cancel_event=None):
         budget = _Budget(timeout)
-        if self.method is None:
-            self._probe(budget)
-        return self._invoke(prompt, payload, schema, budget, output_tokens)
+        route = _route_for(self.settings, capability)
+        if not self._is_probed(route):
+            self._probe(budget, route=route)
+        return self._invoke(prompt, payload, schema, budget, output_tokens, route=route, cancel_event=cancel_event)
 
 
 def binding(settings):
     # _base() returns None for a URL that fails the configuration check, so userinfo or a query never gets frozen.
-    return {'backend': 'dify_workflow', 'base': _base(settings.dify_base_url), 'workflow_id': settings.dify_workflow_id,
-            'profile_id': settings.dify_profile_id, 'contract': CONTRACT_VERSION}
+    result = {
+        'backend': 'dify_workflow',
+        'base': _base(settings.dify_base_url),
+        'workflow_id': settings.dify_workflow_id,
+        'profile_id': settings.dify_profile_id,
+        'contract': CONTRACT_VERSION,
+    }
+    routes = settings.configured_workflow_routes() if hasattr(settings, 'configured_workflow_routes') else {}
+    if routes:
+        result['routes'] = routes
+    return result

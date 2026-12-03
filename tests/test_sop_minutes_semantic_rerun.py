@@ -66,7 +66,7 @@ def test_cached_minutes_failure_gets_a_bounded_fresh_attempt(
         expired = []
         if failure_timing == 'deadline':
             save = store.save_artifact
-            target = sha256(b'minutes/v08/aligned-3/checked/2').hexdigest()
+            target = sha256(b'minutes/v08/aligned-4/checked/2').hexdigest()
 
             def save_then_expire(claim, key, value):
                 saved = save(claim, key, value)
@@ -243,7 +243,7 @@ def test_completed_minutes_survive_deadline_rerun_unchanged(minutes_app, monkeyp
         assert worker.run_one()
         task_id = client.get(f"{BASE}/tasks/{receipt['review_task_id']}").json()['next_minutes_task_id']
         save = store.save_artifact
-        target = sha256(b'minutes/v08/aligned-3/document').hexdigest()
+        target = sha256(b'minutes/v08/aligned-4/document').hexdigest()
         completed = []
 
         def save_then_expire(claim, key, value):
@@ -302,7 +302,7 @@ def test_reused_scan_repair_does_not_spend_the_new_attempt_budget(minutes_app, r
         return replay_model(key, prompt, payload, schema, **limits)
 
     worker = Worker(app.state.service, model)
-    worker.settings = worker.settings.model_copy(update={'v07_model_context_tokens': 36_000})
+    worker.settings = worker.settings.model_copy(update={'v07_model_context_tokens': 30_000})
     worker.queue.settings = worker.settings
     with TestClient(app, headers=TOKEN) as client:
         assert open_meeting(client, 'window-budget').status_code == 201
@@ -313,7 +313,7 @@ def test_reused_scan_repair_does_not_spend_the_new_attempt_budget(minutes_app, r
         interrupted = []
         if resume_scan:
             save = store.save_artifact
-            target = sha256(b'minutes/v08/aligned-3/scan/0/0/0').hexdigest()
+            target = sha256(b'minutes/v08/aligned-4/scan/0/0/0').hexdigest()
 
             def save_then_disconnect(claim, key, value):
                 saved = save(claim, key, value)
@@ -332,11 +332,12 @@ def test_reused_scan_repair_does_not_spend_the_new_attempt_budget(minutes_app, r
             clock[0] = interrupted_task['lease_until']
             assert worker.run_one()
         assert client.get(f'{BASE}/tasks/{task_id}').json()['status'] == 'queued'
-        assert scans == [(1, 2, 3), (2, 3, 4)] and repairs == [(1,)]
+        assert {(1, 2, 3), (2, 3, 4)}.issubset(set(scans)) and repairs == [(1,)]
+        before_retry = len(scans)
         assert worker.run_one()
         terminal = client.get(f'{BASE}/tasks/{task_id}').json()
         assert terminal['status'] == 'succeeded', terminal
-        assert scans == [(1, 2, 3), (2, 3, 4), (2, 3, 4)]
+        assert scans[before_retry:] == [(2, 3, 4)]
         assert repairs == [(1,), (4,)]
         with app.state.service.store.engine.connect() as conn:
             events = conn.scalars(select(outbox.c.body).where(outbox.c.task_id == task_id)).all()

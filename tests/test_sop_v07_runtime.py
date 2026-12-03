@@ -120,7 +120,7 @@ def test_schedule_wait_lease_takeover_and_manual_retry(tmp_path):
 
     now = [1000.0]
     settings = Settings(_env_file=None, database_url=f'sqlite:///{tmp_path / "lease.db"}',
-                        service_token='integration-token', v07_lease_seconds=5)
+                        service_token='integration-token', v07_lease_seconds=5, main_review_max_wait_seconds=180)
     store = Store(settings.database_url, clock=lambda: now[0])
     app = create_app(settings, store=store)
     queue = Queue(app.state.service)
@@ -135,7 +135,6 @@ def test_schedule_wait_lease_takeover_and_manual_retry(tmp_path):
         assert live['target'] == 1 and live['kind'] == 'main_live_review'
         assert client.get(f'{BASE}/tasks/{live["id"]}').status_code == 404
         ingest(client, 'clock', [2])
-        final = end(client, 'clock', 2).json()
         assert queue.claim('clock') is None
         now[0] += 6
         assert queue.candidates() == ['clock']
@@ -144,6 +143,7 @@ def test_schedule_wait_lease_takeover_and_manual_retry(tmp_path):
         with pytest.raises(LeaseLost):
             queue.fail(live, 'MODEL_TIMEOUT', True)
         queue.fail(recovered, 'MODEL_TIMEOUT', True)
+        final = end(client, 'clock', 2).json()
         claimed = queue.claim('clock')
         assert claimed['id'] == final['task_id'] and claimed['plan']['previous'] is None
         queue.fail(claimed, 'MODEL_TIMEOUT', True)
@@ -198,7 +198,7 @@ def replay_model(key, prompt, payload, schema, **limits):
                 else:
                     parts = payload['segments']
                 evidence = [citation(seg) for seg in parts if point['name'] in seg['text']]
-                matches.append({'rule_id': rule['id'], 'point_name': point['name'],
+                matches.append({'point_code': point.get('point_code', point['name']),
                                 'status': 'covered' if evidence else 'uncovered', 'explanation': '合成示例判定。',
                                 'evidence': evidence, 'counterevidence': []})
         return schema.model_validate({'points': matches})

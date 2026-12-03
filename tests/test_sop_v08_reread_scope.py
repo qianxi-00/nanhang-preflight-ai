@@ -45,9 +45,9 @@ def test_people_factor_guidance_follows_only_its_point_in_scan_and_reread(v08):
     seen = []
 
     class Capture(ModelDouble):
-        def call(self, key, prompt, payload, schema):
+        def call(self, key, prompt, payload, schema, **kwargs):
             seen.append((prompt, payload))
-            return super().call(key, prompt, payload, schema)
+            return super().call(key, prompt, payload, schema, **kwargs)
 
     parts = [segment(1, '本班一名无人陪伴儿童，落地由二号位与地面办理交接。')]
     rules = [rule('sop-base-07', ['人的因素', '管理因素']), rule('other', ['人的因素'])]
@@ -55,7 +55,7 @@ def test_people_factor_guidance_follows_only_its_point_in_scan_and_reread(v08):
     runtime = Capture(lambda p: answer_each(p, lambda _: judgment([ref(parts[0])])),
                       budget=lambda p: sum(len(r['recognitionPoints']) for r in p['rules']) == 1)
     review(runtime=runtime, rules=rules, segments=parts, phase='final', through_seq=1, phase_seal=v08)
-    assert len(seen) == 6
+    assert len(seen) == 3
     for prompt, payload in seen:
         rule_sent = payload['rules'][0]
         relevant = v08 and (rule_sent['id'], rule_sent['recognitionPoints'][0]['name']) == ('sop-base-07', '人的因素')
@@ -87,7 +87,8 @@ class CheckpointDouble(ModelDouble):
 
 def test_v08_work_and_checkpoint_do_not_reuse_previous_indexed_policy():
     parts = [segment(1, '装备已确认。')]
-    runtime = CheckpointDouble(lambda p: answer_each(p, lambda _: judgment([ref(parts[0])])))
+    runtime = CheckpointDouble(lambda p: answer_each(p, lambda _: judgment(
+        [ref(parts[0])], status='needs_context' if p['operation'] == 'scan' else 'covered')))
     kwargs = dict(runtime=runtime, rules=[rule('r', ['装备'])], segments=parts, through_seq=1, phase='final')
     review(**kwargs)
     legacy_keys = set(runtime.artifacts)

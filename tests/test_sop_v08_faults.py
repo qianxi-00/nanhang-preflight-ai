@@ -15,7 +15,7 @@ from test_sop_v08_isolated_receiver import EXAMPLES
 from test_sop_v08_runtime import BASE, TOKEN, api, ingest, open_meeting, replay_model
 
 
-@pytest.mark.parametrize('phase,threshold,wait', [('main', 20, 180), ('supplement', 5, 30)])
+@pytest.mark.parametrize('phase,threshold,wait', [('main', 50, 300), ('supplement', 5, 30)])
 def test_scheduler_count_and_original_receipt_deadline(tmp_path, phase, threshold, wait):
     app = api(tmp_path)
     service = app.state.service
@@ -27,7 +27,8 @@ def test_scheduler_count_and_original_receipt_deadline(tmp_path, phase, threshol
             if phase == 'supplement':
                 assert ingest(c, name, [1], final=True).is_success
                 assert Worker(service, replay_model).run_one()
-            r = ingest(c, name, range(1, threshold), phase=phase).json()
+            for start in range(1, threshold, 20):
+                r = ingest(c, name, range(start, min(start + 20, threshold)), phase=phase, batch=f'{phase}-{start}').json()
             assert (r['review_task_id'] is None) == (phase == 'main')
         q = Queue(service)
         clock[0] += wait - 1
