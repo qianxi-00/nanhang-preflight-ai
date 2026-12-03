@@ -1,0 +1,1051 @@
+"""FastAPI BFF for the unified Preflight AI Test Console (Meeting Flow + QA)."""
+
+from __future__ import annotations
+
+from collections import deque
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import ssl
+from time import monotonic
+from typing import Any, Literal
+from urllib.parse import quote, urlsplit
+from uuid import uuid4
+
+from fastapi import FastAPI, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+import httpx
+from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
+
+from .db_reader import DatabaseReader
+from .parsers import parse_transcript
+from .presets import get_qa_presets, get_sop_presets
+from .storage import (
+    DEFAULT_MAX_UPLOAD_BYTES,
+    UploadError,
+    UploadStorage,
+    parse_multipart_request,
+    sanitize_display_filename,
+)
+
+log = logging.getLogger('test_console.server')
+
+_WEB_DIR = Path(__file__).resolve().with_name('web')
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_COOKIE_NAME = 'console_session'
+_IDENTIFIER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$')
+_SAFE_PATH_ID_RE = re.compile(r'^[A-Za-z0-9._:@-]{1,256}$')
+_VERSION_RE = re.compile(r'^v[1-9][0-9]{0,8}$')
+_ASSET_MIME: dict[str, str] = {
+    '.html': 'text/html; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.mjs': 'text/javascript; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.ico': 'image/x-icon',
+    '.woff2': 'font/woff2',
+}
+_SAFE_CALLBACK_HEADERS = frozenset(
+    {
+        'content-type',
+        'content-length',
+        'user-agent',
+        'x-request-id',
+        'x-event-id',
+        'x-delivery-id',
+        'x-signature-timestamp',
+        'x-sop-event',
+        'x-qa-event',
+    }
+)
+_AUTH_EXEMPT_PREFIXES = ('/api/auth/',)
+_AUTH_EXEMPT_PATHS = frozenset({'/api/config', '/api/callbacks/sop', '/api/callbacks/qa'})
+
+
+def _parse_bool(raw: str | None, *, default: bool) -> bool:
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in ('1', 'true', 'yes', 'on'):
+        return True
+    if val in ('0', 'false', 'no', 'off'):
+        return False
+    return default
+
+
+def _default_upload_dir() -> str:
+    container_root = Path('/var/lib/test-console')
+    if container_root.exists() and container_root.is_dir():
+        return str(container_root / 'uploads')
+    return str(Path('.runtime') / 'console-uploads')
+
+
+def _resolve_static_sop_path(configured: str) -> Path:
+    if configured.strip():
+        return Path(configured.strip())
+    candidates = (
+        _REPO_ROOT / 'docs' / '静态SOP.json',
+        Path.cwd() / 'docs' / '静态SOP.json',
+        Path('/app/docs/静态SOP.json'),
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
+def normalize_origin(raw: str) -> str:
+    """Validate and normalize an http(s) origin (scheme://host[:port])."""
+    value = (raw or '').strip()
+    if not value:
+        raise ValueError('目标地址不能为空。')
+    parts = urlsplit(value)
+    if parts.scheme not in ('http', 'https') or not parts.hostname:
+        raise ValueError('目标地址必须为合法的 http:// 或 https:// 地址。')
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise ValueError('目标地址不能包含认证信息、查询参数或片段。')
+    if parts.path not in ('', '/'):
+        raise ValueError('目标地址仅填写服务 Origin（如 https://192.168.16.69:18117），不要包含接口路径。')
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError('目标地址端口号无效。') from exc
+    host = f'[{parts.hostname}]' if ':' in parts.hostname else parts.hostname
+    suffix = f':{port}' if port is not None else ''
+    return f'{parts.scheme}://{host}{suffix}'
+
+
+def _session_cookie_value(passcode: str) -> str:
+    return hmac.new(passcode.encode('utf-8'), b'nanhang-test-console-session-v1', hashlib.sha256).hexdigest()
+
+
+@dataclass(frozen=True)
+class ConsoleConfig:
+    api_base_url: str = ''
+    sop_token: str = ''
+    qa_token: str = ''
+    api_ca_file: str = ''
+    api_verify_tls: bool = True
+    database_url: str = ''
+    file_host_origin: str = ''
+    file_token: str = ''
+    upload_dir: str = ''
+    max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
+    hiagent_mock_url: str = ''
+    hiagent_mock_api_key: str = ''
+    access_password: str = ''
+    static_sop_path: str = ''
+    web_dir: str = ''
+
+    @property
+    def effective_qa_token(self) -> str:
+        return self.qa_token or self.sop_token
+
+    @property
+    def effective_upload_dir(self) -> Path:
+        return Path(self.upload_dir or _default_upload_dir())
+
+    @property
+    def effective_web_dir(self) -> Path:
+        return Path(self.web_dir).resolve() if self.web_dir else _WEB_DIR
+
+    @property
+    def effective_static_sop_path(self) -> Path:
+        return _resolve_static_sop_path(self.static_sop_path)
+
+    @classmethod
+    def from_env(cls) -> ConsoleConfig:
+        max_bytes_raw = os.environ.get('CONSOLE_MAX_UPLOAD_BYTES', str(DEFAULT_MAX_UPLOAD_BYTES)).strip()
+        try:
+            max_upload_bytes = max(1, int(max_bytes_raw))
+        except ValueError:
+            max_upload_bytes = DEFAULT_MAX_UPLOAD_BYTES
+        return cls(
+            api_base_url=os.environ.get('CONSOLE_API_BASE_URL', '').strip(),
+            sop_token=os.environ.get('CONSOLE_SOP_TOKEN', '').strip(),
+            qa_token=os.environ.get('CONSOLE_QA_TOKEN', '').strip(),
+            api_ca_file=os.environ.get('CONSOLE_API_CA_FILE', '').strip(),
+            api_verify_tls=_parse_bool(os.environ.get('CONSOLE_API_VERIFY_TLS'), default=True),
+            database_url=os.environ.get('CONSOLE_DATABASE_URL', '').strip(),
+            file_host_origin=os.environ.get('CONSOLE_FILE_HOST_ORIGIN', '').strip(),
+            file_token=os.environ.get('CONSOLE_FILE_TOKEN', '').strip(),
+            upload_dir=os.environ.get('CONSOLE_UPLOAD_DIR', '').strip(),
+            max_upload_bytes=max_upload_bytes,
+            hiagent_mock_url=os.environ.get('CONSOLE_HIAGENT_MOCK_URL', '').strip(),
+            hiagent_mock_api_key=os.environ.get('CONSOLE_HIAGENT_MOCK_API_KEY', '').strip(),
+            access_password=os.environ.get('CONSOLE_ACCESS_PASSWORD', '').strip(),
+            static_sop_path=os.environ.get('CONSOLE_STATIC_SOP_PATH', '').strip(),
+        )
+
+
+@dataclass(frozen=True)
+class TargetContext:
+    base_url: str
+    sop_token: str
+    qa_token: str
+    verify_tls: bool
+    is_default: bool
+
+
+class CallbackStore:
+    """Bounded in-memory recorder for SOP and QA callbacks."""
+
+    def __init__(self, maxlen: int = 200):
+        self._buckets: dict[str, deque[dict[str, Any]]] = {
+            'sop': deque(maxlen=maxlen),
+            'qa': deque(maxlen=maxlen),
+        }
+
+    def record(self, kind: Literal['sop', 'qa'], headers: dict[str, str], payload: Any) -> dict[str, Any]:
+        safe_headers = {
+            k.lower(): v for k, v in headers.items() if k.lower() in _SAFE_CALLBACK_HEADERS
+        }
+        if 'x-signature' in {k.lower() for k in headers}:
+            safe_headers['has_signature'] = 'true'
+        entry = {
+            'id': f'cb-{uuid4().hex[:12]}',
+            'kind': kind,
+            'received_at': datetime.now(timezone.utc).isoformat(),
+            'headers': safe_headers,
+            'payload': payload,
+        }
+        self._buckets[kind].appendleft(entry)
+        return entry
+
+    def list(self, kind: str | None = None) -> list[dict[str, Any]]:
+        if kind in self._buckets:
+            return list(self._buckets[kind])
+        merged = list(self._buckets['sop']) + list(self._buckets['qa'])
+        merged.sort(key=lambda item: item['received_at'], reverse=True)
+        return merged[:200]
+
+
+def _problem(status_code: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse({'code': code, 'message': message}, status_code=status_code)
+
+
+def _decode_response_body(response: httpx.Response) -> Any:
+    if not response.content:
+        return None
+    ctype = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+    if 'json' in ctype:
+        try:
+            return response.json()
+        except ValueError:
+            pass
+    text = response.text
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def _build_verify_param(ca_file: str, verify_tls: bool) -> ssl.SSLContext | bool:
+    if not verify_tls:
+        return False
+    if ca_file:
+        return ssl.create_default_context(cafile=ca_file)
+    return True
+
+
+def create_app(
+    config: ConsoleConfig | None = None,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> FastAPI:
+    cfg = config or ConsoleConfig.from_env()
+    storage = UploadStorage(cfg.effective_upload_dir, max_upload_bytes=cfg.max_upload_bytes)
+    callbacks = CallbackStore(maxlen=200)
+    db_reader: DatabaseReader | None = None
+    db_init_error: str | None = None
+    if cfg.database_url:
+        try:
+            db_reader = DatabaseReader(cfg.database_url)
+        except ValueError as exc:
+            db_init_error = str(exc)
+
+    default_api_url = ''
+    if cfg.api_base_url:
+        try:
+            default_api_url = normalize_origin(cfg.api_base_url)
+        except ValueError:
+            default_api_url = cfg.api_base_url.rstrip('/')
+
+    default_file_origin = ''
+    if cfg.file_host_origin:
+        try:
+            default_file_origin = normalize_origin(cfg.file_host_origin)
+        except ValueError:
+            default_file_origin = cfg.file_host_origin.rstrip('/')
+
+    hiagent_url = ''
+    if cfg.hiagent_mock_url:
+        try:
+            hiagent_url = normalize_origin(cfg.hiagent_mock_url)
+        except ValueError:
+            hiagent_url = cfg.hiagent_mock_url.rstrip('/')
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        client_verified = httpx.AsyncClient(
+            verify=_build_verify_param(cfg.api_ca_file, True),
+            trust_env=False,
+            follow_redirects=False,
+            timeout=httpx.Timeout(60.0, connect=5.0),
+            transport=transport,
+        )
+        client_insecure = httpx.AsyncClient(
+            verify=False,
+            trust_env=False,
+            follow_redirects=False,
+            timeout=httpx.Timeout(60.0, connect=5.0),
+            transport=transport,
+        )
+        app.state.client_verified = client_verified
+        app.state.client_insecure = client_insecure
+        try:
+            yield
+        finally:
+            await client_verified.aclose()
+            await client_insecure.aclose()
+            if db_reader is not None:
+                db_reader.close()
+
+    app = FastAPI(title='航前协作 AI 测试控制台 BFF', lifespan=lifespan)
+    app.state.config = cfg
+    app.state.storage = storage
+    app.state.callbacks = callbacks
+    app.state.db_reader = db_reader
+
+    def _is_authenticated(request: Request) -> bool:
+        if not cfg.access_password:
+            return True
+        header_pass = request.headers.get('x-console-passcode', '')
+        if header_pass and hmac.compare_digest(header_pass, cfg.access_password):
+            return True
+        cookie_val = request.cookies.get(_COOKIE_NAME, '')
+        expected = _session_cookie_value(cfg.access_password)
+        return bool(cookie_val) and hmac.compare_digest(cookie_val, expected)
+
+    @app.middleware('http')
+    async def auth_and_headers(request: Request, call_next):
+        path = request.url.path
+        if cfg.access_password and path.startswith('/api/'):
+            exempt = path in _AUTH_EXEMPT_PATHS or path.startswith(_AUTH_EXEMPT_PREFIXES)
+            if not exempt and not _is_authenticated(request):
+                return _problem(401, 'CONSOLE_AUTH_REQUIRED', '请先输入控制台访问密码。')
+        response = await call_next(request)
+        if path == '/' or path.startswith('/assets/') or path.startswith('/api/'):
+            response.headers.setdefault('Cache-Control', 'no-store')
+        response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+        return response
+
+    def _http_client(verify_tls: bool) -> httpx.AsyncClient:
+        return app.state.client_verified if verify_tls else app.state.client_insecure
+
+    def _resolve_target(request: Request) -> TargetContext:
+        override_url = request.headers.get('x-target-url', '').strip()
+        override_sop = request.headers.get('x-target-sop-token', '').strip()
+        override_qa = request.headers.get('x-target-qa-token', '').strip()
+        override_tls = request.headers.get('x-target-verify-tls')
+
+        if override_url:
+            base_url = normalize_origin(override_url)
+            sop_tok = override_sop
+            qa_tok = override_qa or override_sop
+            verify_tls = _parse_bool(override_tls, default=cfg.api_verify_tls)
+            return TargetContext(
+                base_url=base_url,
+                sop_token=sop_tok,
+                qa_token=qa_tok,
+                verify_tls=verify_tls,
+                is_default=False,
+            )
+
+        if not default_api_url:
+            raise ValueError('未配置默认目标 API 地址（CONSOLE_API_BASE_URL），请在右上角切换自定义目标环境。')
+        base_url = normalize_origin(default_api_url)
+        sop_tok = override_sop or cfg.sop_token
+        qa_tok = override_qa or (override_sop if override_sop else cfg.effective_qa_token)
+        verify_tls = _parse_bool(override_tls, default=cfg.api_verify_tls)
+        return TargetContext(
+            base_url=base_url,
+            sop_token=sop_tok,
+            qa_token=qa_tok,
+            verify_tls=verify_tls,
+            is_default=True,
+        )
+
+    async def _proxy_json(
+        request: Request,
+        method: str,
+        upstream_path: str,
+        *,
+        token_kind: Literal['sop', 'qa'],
+        request_body: Any = None,
+        include_request_body: bool = True,
+        timeout_seconds: float = 60.0,
+    ) -> JSONResponse:
+        try:
+            target = _resolve_target(request)
+        except ValueError as exc:
+            return _problem(400, 'INVALID_TARGET', str(exc))
+
+        token = target.sop_token if token_kind == 'sop' else target.qa_token
+        headers: dict[str, str] = {'Accept': 'application/json'}
+        if token:
+            headers['Authorization'] = f'Bearer {token}'
+        if method != 'GET':
+            headers['Content-Type'] = 'application/json'
+
+        client = _http_client(target.verify_tls)
+        url = target.base_url + upstream_path
+        started = monotonic()
+        try:
+            if method == 'GET':
+                resp = await client.get(url, headers=headers, timeout=httpx.Timeout(timeout_seconds, connect=5.0))
+            else:
+                resp = await client.request(
+                    method,
+                    url,
+                    json=request_body,
+                    headers=headers,
+                    timeout=httpx.Timeout(timeout_seconds, connect=5.0),
+                )
+        except httpx.HTTPError as exc:
+            latency_ms = round((monotonic() - started) * 1000, 1)
+            payload: dict[str, Any] = {
+                'status_code': 502,
+                'latency_ms': latency_ms,
+                'response_body': {
+                    'code': 'UPSTREAM_UNREACHABLE',
+                    'message': f'无法连接目标服务：{type(exc).__name__}',
+                },
+            }
+            if include_request_body:
+                payload['request_body'] = request_body
+            return JSONResponse(payload, status_code=200)
+
+        latency_ms = round((monotonic() - started) * 1000, 1)
+        result: dict[str, Any] = {
+            'status_code': resp.status_code,
+            'latency_ms': latency_ms,
+            'response_body': _decode_response_body(resp),
+        }
+        if include_request_body:
+            result['request_body'] = request_body
+        return JSONResponse(result, status_code=200)
+
+    # ── Static UI & Health ────────────────────────────────────────────────
+
+    @app.get('/healthz')
+    async def healthz() -> dict[str, str]:
+        return {'status': 'ok'}
+
+    @app.get('/')
+    async def index() -> Response:
+        index_file = cfg.effective_web_dir / 'index.html'
+        if not index_file.is_file():
+            return _problem(404, 'UI_NOT_FOUND', '未找到前端入口文件 index.html。')
+        return FileResponse(index_file, media_type='text/html; charset=utf-8', headers={'Cache-Control': 'no-store'})
+
+    @app.get('/assets/{asset_path:path}')
+    async def asset(asset_path: str) -> Response:
+        if not asset_path or '\\' in asset_path or asset_path.startswith('/'):
+            return _problem(404, 'ASSET_NOT_FOUND', '资源不存在。')
+        parts = Path(asset_path).parts
+        if any(part in ('', '.', '..') for part in parts):
+            return _problem(404, 'ASSET_NOT_FOUND', '资源不存在。')
+        web_root = cfg.effective_web_dir
+        candidate = (web_root / asset_path).resolve()
+        try:
+            candidate.relative_to(web_root)
+        except ValueError:
+            return _problem(404, 'ASSET_NOT_FOUND', '资源不存在。')
+        if not candidate.is_file():
+            return _problem(404, 'ASSET_NOT_FOUND', '资源不存在。')
+        mime = _ASSET_MIME.get(candidate.suffix.lower(), 'application/octet-stream')
+        return FileResponse(candidate, media_type=mime, headers={'Cache-Control': 'no-store'})
+
+    # ── Config, Auth, Env Health, HiAgent Logs ───────────────────────────
+
+    @app.get('/api/config')
+    async def api_config(request: Request) -> dict[str, Any]:
+        return {
+            'auth_required': bool(cfg.access_password),
+            'authenticated': _is_authenticated(request),
+            'default_env': {
+                'api_base_url': default_api_url,
+                'has_sop_token': bool(cfg.sop_token),
+                'has_qa_token': bool(cfg.effective_qa_token),
+                'has_db': db_reader is not None,
+                'has_file_host': bool(default_file_origin),
+                'file_host_origin': default_file_origin,
+                'has_hiagent_mock': bool(hiagent_url),
+            },
+        }
+
+    @app.post('/api/auth/login')
+    async def api_auth_login(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except ValueError:
+            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        passcode = body.get('passcode', '') if isinstance(body, dict) else ''
+        if not isinstance(passcode, str):
+            return _problem(400, 'INVALID_REQUEST', 'passcode 须为字符串。')
+        if not cfg.access_password:
+            return JSONResponse({'ok': True, 'auth_required': False, 'authenticated': True})
+        if not hmac.compare_digest(passcode, cfg.access_password):
+            return _problem(401, 'INVALID_PASSCODE', '访问密码不正确。')
+        resp = JSONResponse({'ok': True, 'auth_required': True, 'authenticated': True})
+        resp.set_cookie(
+            key=_COOKIE_NAME,
+            value=_session_cookie_value(cfg.access_password),
+            httponly=True,
+            samesite='lax',
+            path='/',
+        )
+        return resp
+
+    @app.post('/api/auth/logout')
+    async def api_auth_logout() -> JSONResponse:
+        resp = JSONResponse({'ok': True, 'authenticated': not bool(cfg.access_password)})
+        resp.delete_cookie(key=_COOKIE_NAME, path='/')
+        return resp
+
+    @app.post('/api/env/health')
+    async def api_env_health(request: Request) -> dict[str, Any]:
+        api_health: dict[str, Any]
+        is_default_env = not bool(request.headers.get('x-target-url', '').strip())
+        try:
+            target = _resolve_target(request)
+            client = _http_client(target.verify_tls)
+            started = monotonic()
+            try:
+                resp = await client.get(target.base_url + '/healthz', timeout=httpx.Timeout(5.0, connect=3.0))
+                latency_ms = round((monotonic() - started) * 1000, 1)
+                api_health = {
+                    'ok': 200 <= resp.status_code < 300,
+                    'status': resp.status_code,
+                    'latency_ms': latency_ms,
+                    'detail': 'ok' if 200 <= resp.status_code < 300 else f'HTTP {resp.status_code}',
+                }
+            except httpx.HTTPError as exc:
+                api_health = {
+                    'ok': False,
+                    'status': None,
+                    'latency_ms': round((monotonic() - started) * 1000, 1),
+                    'detail': f'连接失败（{type(exc).__name__}）',
+                }
+        except ValueError as exc:
+            api_health = {'ok': False, 'status': None, 'latency_ms': 0.0, 'detail': str(exc)}
+
+        if not is_default_env:
+            db_health = {'ok': False, 'detail': '自定义目标环境不直连本地只读数据库'}
+        elif db_reader is not None:
+            db_health = await run_in_threadpool(db_reader.check_health)
+        elif db_init_error:
+            db_health = {'ok': False, 'detail': f'数据库配置无效（{db_init_error}）'}
+        else:
+            db_health = {'ok': False, 'detail': '未配置 CONSOLE_DATABASE_URL'}
+
+        if not hiagent_url:
+            hiagent_health = {'ok': False, 'latency_ms': None, 'detail': '未配置 CONSOLE_HIAGENT_MOCK_URL'}
+        else:
+            headers = {'Apikey': cfg.hiagent_mock_api_key} if cfg.hiagent_mock_api_key else {}
+            client = _http_client(True)
+            started = monotonic()
+            try:
+                resp = await client.get(
+                    hiagent_url + '/healthz',
+                    headers=headers,
+                    timeout=httpx.Timeout(5.0, connect=3.0),
+                )
+                latency_ms = round((monotonic() - started) * 1000, 1)
+                hiagent_health = {
+                    'ok': 200 <= resp.status_code < 300,
+                    'latency_ms': latency_ms,
+                    'detail': 'ok' if 200 <= resp.status_code < 300 else f'HTTP {resp.status_code}',
+                }
+            except httpx.HTTPError as exc:
+                hiagent_health = {
+                    'ok': False,
+                    'latency_ms': round((monotonic() - started) * 1000, 1),
+                    'detail': f'连接失败（{type(exc).__name__}）',
+                }
+
+        return {'api': api_health, 'db': db_health, 'hiagent_mock': hiagent_health}
+
+    @app.get('/api/hiagent/logs')
+    async def api_hiagent_logs(
+        limit: int = Query(50, ge=1, le=500),
+        capability: str = Query(''),
+        status: str = Query(''),
+    ) -> Response:
+        if not hiagent_url:
+            return _problem(503, 'HIAGENT_MOCK_UNCONFIGURED', '未配置 HiAgent Mock 代理地址（CONSOLE_HIAGENT_MOCK_URL）。')
+        params: dict[str, Any] = {'limit': limit}
+        if capability.strip():
+            params['capability'] = capability.strip()
+        if status.strip():
+            params['status'] = status.strip()
+        headers: dict[str, str] = {'Accept': 'application/json'}
+        if cfg.hiagent_mock_api_key:
+            headers['Apikey'] = cfg.hiagent_mock_api_key
+        client = _http_client(True)
+        try:
+            resp = await client.get(
+                hiagent_url + '/admin/logs',
+                params=params,
+                headers=headers,
+                timeout=httpx.Timeout(10.0, connect=3.0),
+            )
+        except httpx.HTTPError as exc:
+            return _problem(502, 'HIAGENT_MOCK_UNREACHABLE', f'无法读取 HiAgent 代理日志：{type(exc).__name__}')
+        return JSONResponse(_decode_response_body(resp), status_code=resp.status_code)
+
+    # ── SOP & Meeting Minutes ────────────────────────────────────────────
+
+    @app.get('/api/sop/rules/default')
+    async def api_sop_rules_default() -> Response:
+        path = cfg.effective_static_sop_path
+        if not path.is_file():
+            return _problem(404, 'STATIC_SOP_NOT_FOUND', f'未找到静态 SOP 规则文件：{path.name}')
+        try:
+            raw = await run_in_threadpool(path.read_text, 'utf-8')
+            rules = json.loads(raw)
+        except (OSError, ValueError) as exc:
+            return _problem(500, 'STATIC_SOP_INVALID', f'读取静态 SOP 规则失败：{type(exc).__name__}')
+        if not isinstance(rules, list):
+            return _problem(500, 'STATIC_SOP_INVALID', '静态 SOP 规则文件格式须为数组。')
+        return JSONResponse({'rules': rules, 'count': len(rules), 'source': path.name})
+
+    @app.get('/api/sop/presets')
+    async def api_sop_presets() -> dict[str, Any]:
+        return {'presets': get_sop_presets()}
+
+    @app.post('/api/sop/parse-transcript')
+    async def api_sop_parse_transcript(request: Request) -> Response:
+        ctype = request.headers.get('content-type', '').lower()
+        start_seq = 1
+        text_content = ''
+
+        if ctype.startswith('multipart/form-data'):
+            try:
+                async with parse_multipart_request(
+                    request,
+                    staging_dir=storage.root,
+                    max_file_bytes=min(storage.max_upload_bytes, 20_000_000),
+                    file_field_name=None,
+                ) as parsed:
+                    if 'start_seq' in parsed.fields and parsed.fields['start_seq'].strip():
+                        try:
+                            start_seq = int(parsed.fields['start_seq'].strip())
+                        except ValueError:
+                            return _problem(422, 'INVALID_START_SEQ', 'start_seq 须为正整数。')
+                    if parsed.file is not None:
+                        raw_bytes = await run_in_threadpool(parsed.file.temp_path.read_bytes)
+                        try:
+                            text_content = raw_bytes.decode('utf-8-sig')
+                        except UnicodeDecodeError:
+                            text_content = raw_bytes.decode('gb18030', errors='replace')
+                    elif 'text' in parsed.fields:
+                        text_content = parsed.fields['text']
+                    else:
+                        return _problem(422, 'MISSING_TRANSCRIPT', '请上传转写文件或提供 text 字段。')
+            except UploadError as exc:
+                return _problem(exc.status_code, exc.code, exc.message)
+        else:
+            try:
+                body = await request.json()
+            except ValueError:
+                return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+            if not isinstance(body, dict) or not isinstance(body.get('text'), str):
+                return _problem(422, 'MISSING_TRANSCRIPT', 'JSON 请求体须包含字符串字段 text。')
+            text_content = body['text']
+            if 'start_seq' in body and body['start_seq'] is not None:
+                if isinstance(body['start_seq'], bool) or not isinstance(body['start_seq'], int):
+                    return _problem(422, 'INVALID_START_SEQ', 'start_seq 须为正整数。')
+                start_seq = body['start_seq']
+
+        try:
+            result = parse_transcript(text_content, start_seq=start_seq)
+        except ValueError as exc:
+            return _problem(422, 'INVALID_TRANSCRIPT', str(exc))
+        return JSONResponse(result)
+
+    @app.post('/api/sop/meetings/start')
+    async def api_sop_meetings_start(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except ValueError:
+            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        return await _proxy_json(request, 'POST', '/api/v1/sop/meetings/start', token_kind='sop', request_body=body)
+
+    @app.post('/api/sop/transcripts')
+    async def api_sop_transcripts(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except ValueError:
+            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        return await _proxy_json(request, 'POST', '/api/v1/sop/transcripts', token_kind='sop', request_body=body)
+
+    @app.post('/api/sop/meetings/{meeting_id}/minutes/generate')
+    async def api_sop_minutes_generate(meeting_id: str, request: Request) -> Response:
+        if not _SAFE_PATH_ID_RE.fullmatch(meeting_id) or '..' in meeting_id:
+            return _problem(422, 'INVALID_MEETING_ID', 'meeting_id 格式无效。')
+        try:
+            body = await request.json()
+        except ValueError:
+            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        encoded_id = quote(meeting_id, safe='')
+        return await _proxy_json(
+            request,
+            'POST',
+            f'/api/v1/sop/meetings/{encoded_id}/minutes/generate',
+            token_kind='sop',
+            request_body=body,
+        )
+
+    @app.get('/api/sop/tasks/{task_id}')
+    async def api_sop_task_status(task_id: str, request: Request) -> Response:
+        if not _SAFE_PATH_ID_RE.fullmatch(task_id) or '..' in task_id:
+            return _problem(422, 'INVALID_TASK_ID', 'task_id 格式无效。')
+        encoded_id = quote(task_id, safe='')
+        return await _proxy_json(
+            request,
+            'GET',
+            f'/api/v1/sop/tasks/{encoded_id}',
+            token_kind='sop',
+            include_request_body=False,
+        )
+
+    # ── Callbacks Recorder ───────────────────────────────────────────────
+
+    async def _receive_callback(kind: Literal['sop', 'qa'], request: Request) -> Response:
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 2_097_152:
+                return _problem(413, 'CALLBACK_TOO_LARGE', '回调正文超过 2MB 上限。')
+            raw.extend(chunk)
+        try:
+            payload = json.loads(raw.decode('utf-8')) if raw else {}
+        except (UnicodeDecodeError, ValueError):
+            return _problem(400, 'INVALID_JSON', '回调正文须为合法 JSON。')
+        entry = callbacks.record(kind, dict(request.headers), payload)
+        return JSONResponse({'ok': True, 'id': entry['id']}, status_code=200)
+
+    @app.post('/api/callbacks/sop')
+    async def api_callback_sop(request: Request) -> Response:
+        return await _receive_callback('sop', request)
+
+    @app.post('/api/callbacks/qa')
+    async def api_callback_qa(request: Request) -> Response:
+        return await _receive_callback('qa', request)
+
+    @app.get('/api/callbacks')
+    async def api_list_callbacks(kind: str | None = Query(None)) -> dict[str, Any]:
+        normalized = kind.strip().lower() if isinstance(kind, str) and kind.strip() else None
+        items = callbacks.list(normalized)
+        return {'items': items, 'total': len(items)}
+
+    # ── QA Presets, SSE Ask, Suggestions, Sync, Upload & File Hosting ────
+
+    @app.get('/api/qa/presets')
+    async def api_qa_presets() -> dict[str, Any]:
+        return get_qa_presets()
+
+    @app.post('/api/qa/ask')
+    async def api_qa_ask(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except ValueError:
+            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        try:
+            target = _resolve_target(request)
+        except ValueError as exc:
+            return _problem(400, 'INVALID_TARGET', str(exc))
+
+        headers: dict[str, str] = {
+            'Content-Type': 'application/json',
+            'Accept': 'text/event-stream',
+        }
+        if target.qa_token:
+            headers['Authorization'] = f'Bearer {target.qa_token}'
+
+        client = _http_client(target.verify_tls)
+        outgoing = client.build_request(
+            'POST',
+            target.base_url + '/api/v1/qa/ask',
+            json=body,
+            headers=headers,
+            timeout=httpx.Timeout(120.0, connect=5.0, read=120.0),
+        )
+        try:
+            upstream = await client.send(outgoing, stream=True)
+        except httpx.HTTPError as exc:
+            return _problem(502, 'UPSTREAM_UNREACHABLE', f'无法连接问答服务：{type(exc).__name__}')
+
+        mime = upstream.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+        if not upstream.is_success or mime != 'text/event-stream':
+            try:
+                await upstream.aread()
+                decoded = _decode_response_body(upstream)
+            finally:
+                await upstream.aclose()
+            return JSONResponse(decoded if decoded is not None else {'code': 'UPSTREAM_ERROR'}, status_code=upstream.status_code)
+
+        async def _stream_sse():
+            try:
+                async for chunk in upstream.aiter_bytes():
+                    if chunk:
+                        yield chunk
+            except httpx.HTTPError:
+                return
+            finally:
+                await upstream.aclose()
+
+        return StreamingResponse(
+            _stream_sse(),
+            status_code=upstream.status_code,
+            media_type='text/event-stream',
+            headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'},
+            background=BackgroundTask(upstream.aclose),
+        )
+
+    @app.post('/api/qa/suggestions')
+    async def api_qa_suggestions(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except ValueError:
+            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        return await _proxy_json(request, 'POST', '/api/v1/qa/suggestions', token_kind='qa', request_body=body)
+
+    @app.post('/api/qa/sync/faqs')
+    async def api_qa_sync_faqs(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except ValueError:
+            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        return await _proxy_json(request, 'POST', '/api/v1/qa/sync/faqs', token_kind='qa', request_body=body)
+
+    @app.post('/api/qa/sync/documents')
+    async def api_qa_sync_documents(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except ValueError:
+            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        return await _proxy_json(request, 'POST', '/api/v1/qa/sync/documents', token_kind='qa', request_body=body)
+
+    @app.post('/api/qa/upload')
+    async def api_qa_upload(request: Request) -> Response:
+        try:
+            target = _resolve_target(request)
+        except ValueError as exc:
+            return _problem(400, 'INVALID_TARGET', str(exc))
+
+        try:
+            async with parse_multipart_request(
+                request,
+                staging_dir=storage.root,
+                max_file_bytes=storage.max_upload_bytes,
+                file_field_name='file',
+            ) as parsed:
+                if parsed.file is None:
+                    return _problem(422, 'MISSING_FILE', '请上传知识文档文件（字段名 file）。')
+                fields = parsed.fields
+                raw_doc_id = (fields.get('document_id') or '').strip()
+                if raw_doc_id:
+                    if not _IDENTIFIER_RE.fullmatch(raw_doc_id):
+                        return _problem(422, 'INVALID_DOCUMENT_ID', 'document_id 格式无效（须以字母或数字开头，长度 1-128）。')
+                    document_id = raw_doc_id
+                else:
+                    document_id = f'doc-{uuid4().hex[:12]}'
+
+                raw_version = (fields.get('version') or '').strip() or 'v1'
+                if not _VERSION_RE.fullmatch(raw_version):
+                    return _problem(422, 'INVALID_VERSION', 'version 格式无效（须为 v1、v2 等正整数版本号）。')
+
+                raw_op = (fields.get('operation') or '').strip().lower()
+                if raw_op:
+                    if raw_op not in ('create', 'update'):
+                        return _problem(422, 'INVALID_OPERATION', '上传操作仅支持 create 或 update。')
+                    operation = raw_op
+                else:
+                    operation = 'create' if raw_version == 'v1' else 'update'
+
+                auto_enable = _parse_bool(fields.get('auto_enable'), default=(operation == 'create'))
+                category = (fields.get('category') or '').strip() or '业务手册'
+                stored = await run_in_threadpool(storage.store_staged, parsed.file)
+                file_name = sanitize_display_filename(fields.get('display_name'), parsed.file.filename, stored.ext)
+        except UploadError as exc:
+            return _problem(exc.status_code, exc.code, exc.message)
+
+        file_origin = default_file_origin or str(request.base_url).rstrip('/')
+        file_url = f'{file_origin}/files/{stored.key}'
+
+        sync_items: list[dict[str, Any]] = [
+            {
+                'document_id': document_id,
+                'operation': operation,
+                'version': raw_version,
+                'file_name': file_name,
+                'file_url': file_url,
+                'category': category,
+            }
+        ]
+        op_version = raw_version
+        if operation == 'create' and auto_enable:
+            next_num = int(raw_version[1:]) + 1
+            op_version = f'v{next_num}'
+            sync_items.append(
+                {
+                    'document_id': document_id,
+                    'operation': 'enable',
+                    'version': op_version,
+                }
+            )
+
+        sync_request_body = {'items': sync_items}
+        headers: dict[str, str] = {'Content-Type': 'application/json', 'Accept': 'application/json'}
+        if target.qa_token:
+            headers['Authorization'] = f'Bearer {target.qa_token}'
+        client = _http_client(target.verify_tls)
+        started = monotonic()
+        try:
+            resp = await client.post(
+                target.base_url + '/api/v1/qa/sync/documents',
+                json=sync_request_body,
+                headers=headers,
+                timeout=httpx.Timeout(60.0, connect=5.0),
+            )
+            status_code = resp.status_code
+            response_body = _decode_response_body(resp)
+        except httpx.HTTPError as exc:
+            status_code = 502
+            response_body = {
+                'code': 'UPSTREAM_UNREACHABLE',
+                'message': f'文件已暂存，但推送文档同步接口失败：{type(exc).__name__}',
+            }
+        latency_ms = round((monotonic() - started) * 1000, 1)
+        return JSONResponse(
+            {
+                'status_code': status_code,
+                'latency_ms': latency_ms,
+                'document_id': document_id,
+                'version': raw_version,
+                'operation_version': op_version,
+                'file_name': file_name,
+                'file_url': file_url,
+                'file_size': stored.size,
+                'request_body': sync_request_body,
+                'response_body': response_body,
+            },
+            status_code=200,
+        )
+
+    @app.get('/files/{key:path}')
+    async def serve_uploaded_file(key: str, request: Request) -> Response:
+        if cfg.file_token:
+            auth = request.headers.get('authorization', '')
+            expected = f'Bearer {cfg.file_token}'
+            if not hmac.compare_digest(auth, expected):
+                return JSONResponse(
+                    {'code': 'UNAUTHORIZED', 'message': '缺少或无效的文件访问凭证。'},
+                    status_code=401,
+                    headers={'WWW-Authenticate': 'Bearer'},
+                )
+        try:
+            file_path, media_type = storage.resolve_key(key)
+        except UploadError as exc:
+            return _problem(exc.status_code, exc.code, exc.message)
+        return FileResponse(
+            file_path,
+            media_type=media_type,
+            headers={'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff'},
+        )
+
+    # ── Read-Only QA Library Inspection ──────────────────────────────────
+
+    @app.get('/api/qa/library/documents')
+    async def api_qa_library_documents(request: Request) -> dict[str, Any]:
+        if request.headers.get('x-target-url', '').strip():
+            return {'connected': False, 'documents': [], 'detail': '自定义目标环境不支持直连本地只读数据库'}
+        if db_reader is None:
+            return {'connected': False, 'documents': [], 'detail': db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）'}
+        return await run_in_threadpool(db_reader.list_documents)
+
+    @app.get('/api/qa/library/chunks')
+    async def api_qa_library_chunks(
+        request: Request,
+        document_id: str = Query(..., min_length=1, max_length=128),
+        version: str | None = Query(None),
+        page: int = Query(1, ge=1, le=1_000_000),
+        page_size: int = Query(20, ge=1, le=200),
+        q: str = Query(''),
+    ) -> Response:
+        if request.headers.get('x-target-url', '').strip():
+            return JSONResponse(
+                {
+                    'connected': False,
+                    'items': [],
+                    'total': 0,
+                    'filtered_total': 0,
+                    'max_chars': 0,
+                    'over_1000': 0,
+                    'page': page,
+                    'page_size': page_size,
+                    'detail': '自定义目标环境不支持直连本地只读数据库',
+                }
+            )
+        if db_reader is None:
+            return JSONResponse(
+                {
+                    'connected': False,
+                    'items': [],
+                    'total': 0,
+                    'filtered_total': 0,
+                    'max_chars': 0,
+                    'over_1000': 0,
+                    'page': page,
+                    'page_size': page_size,
+                    'detail': db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）',
+                }
+            )
+        try:
+            result = await run_in_threadpool(
+                db_reader.list_chunks,
+                document_id,
+                version,
+                page=page,
+                page_size=page_size,
+                q=q,
+            )
+        except ValueError as exc:
+            return _problem(422, 'INVALID_VERSION', str(exc))
+        if result is None:
+            return _problem(404, 'DOCUMENT_NOT_FOUND', '未找到指定文档或版本切片。')
+        return JSONResponse(result)
+
+    @app.get('/api/qa/library/faqs')
+    async def api_qa_library_faqs(request: Request) -> dict[str, Any]:
+        if request.headers.get('x-target-url', '').strip():
+            return {'connected': False, 'items': [], 'total': 0, 'detail': '自定义目标环境不支持直连本地只读数据库'}
+        if db_reader is None:
+            return {'connected': False, 'items': [], 'total': 0, 'detail': db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）'}
+        return await run_in_threadpool(db_reader.list_faqs)
+
+    return app

@@ -1,0 +1,400 @@
+"""Read-only SQLAlchemy inspection for QA documents, chunks, and FAQs."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+import re
+import sqlite3
+from typing import Any
+
+from sqlalchemy import case, create_engine, func, inspect, select, text
+from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import ArgumentError, SQLAlchemyError
+from sqlalchemy.pool import NullPool
+
+from preflight_ai.platform import qa_sync_ledger as ledger
+from preflight_ai.platform.qa_index_store import chunks, documents, versions
+from preflight_ai.platform.qa_turn_store import faq_current, faq_head, faq_snapshots
+
+_VERSION_RE = re.compile(r'^v([1-9][0-9]{0,8})$')
+_PG_READONLY_OPT = '-cdefault_transaction_read_only=on'
+
+
+def _format_version(num: int | None) -> str | None:
+    return f'v{num}' if isinstance(num, int) and num > 0 else None
+
+
+def _format_ts(ts: float | int | None) -> str | None:
+    if ts is None:
+        return None
+    try:
+        return datetime.fromtimestamp(float(ts), timezone.utc).isoformat()
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def build_readonly_engine(database_url: str) -> Engine:
+    """Create a strictly read-only SQLAlchemy engine for PostgreSQL or file-backed SQLite."""
+    raw = (database_url or '').strip()
+    if not raw:
+        raise ValueError('database URL is empty')
+    if raw.startswith('postgres://'):
+        raw = 'postgresql+psycopg://' + raw[len('postgres://') :]
+    elif raw.startswith('postgresql://'):
+        raw = 'postgresql+psycopg://' + raw[len('postgresql://') :]
+
+    try:
+        url = make_url(raw)
+    except ArgumentError as exc:
+        raise ValueError('invalid database URL') from exc
+
+    backend = url.get_backend_name()
+    if backend == 'sqlite':
+        if not url.database or url.database == ':memory:':
+            raise ValueError('read-only SQLite requires a file path')
+        db_path = Path(url.database).resolve()
+        uri = db_path.as_uri() + '?mode=ro'
+        return create_engine(
+            'sqlite://',
+            creator=lambda: sqlite3.connect(uri, uri=True, check_same_thread=False),
+            poolclass=NullPool,
+            hide_parameters=True,
+        )
+
+    if backend == 'postgresql':
+        query = dict(url.query)
+        existing_options = query.pop('options', '')
+        if isinstance(existing_options, (list, tuple)):
+            existing_options = ' '.join(str(x) for x in existing_options if x)
+        options = f'{_PG_READONLY_OPT} {existing_options}'.strip() if existing_options else _PG_READONLY_OPT
+        clean_url = url.set(drivername='postgresql+psycopg', query=query)
+        return create_engine(
+            clean_url,
+            poolclass=NullPool,
+            hide_parameters=True,
+            connect_args={'options': options, 'connect_timeout': 3},
+            isolation_level='REPEATABLE READ',
+        )
+
+    raise ValueError(f'unsupported database backend: {backend}')
+
+
+class DatabaseReader:
+    """Read-only QA database inspector supporting PostgreSQL and SQLite."""
+
+    def __init__(self, database_url: str):
+        self._engine = build_readonly_engine(database_url)
+        self._is_sqlite = self._engine.dialect.name == 'sqlite'
+
+    def close(self) -> None:
+        self._engine.dispose()
+
+    def check_health(self) -> dict[str, Any]:
+        try:
+            with self._engine.connect() as conn:
+                conn.execute(text('SELECT 1'))
+            return {'ok': True, 'detail': 'ok'}
+        except SQLAlchemyError as exc:
+            return {'ok': False, 'detail': f'数据库连接失败（{type(exc).__name__}）'}
+
+    def list_documents(self) -> dict[str, Any]:
+        try:
+            with self._engine.connect() as conn:
+                inspector = inspect(conn)
+                if not (
+                    inspector.has_table(documents.name)
+                    and inspector.has_table(versions.name)
+                    and inspector.has_table(chunks.name)
+                ):
+                    return {'connected': True, 'documents': [], 'detail': 'QA 知识库表尚未初始化'}
+
+                has_heads = inspector.has_table(ledger.heads.name)
+                chunk_stats = (
+                    select(
+                        chunks.c.document_id.label('doc_id'),
+                        chunks.c.version.label('ver'),
+                        func.count().label('chunk_count'),
+                        func.max(func.length(chunks.c.quote)).label('max_chunk_chars'),
+                        func.sum(case((func.length(chunks.c.quote) > 1000, 1), else_=0)).label('over_1000'),
+                    )
+                    .group_by(chunks.c.document_id, chunks.c.version)
+                    .subquery()
+                )
+
+                join_expr = documents.join(
+                    versions,
+                    (versions.c.document_id == documents.c.document_id)
+                    & (versions.c.version == documents.c.latest_version),
+                ).outerjoin(
+                    chunk_stats,
+                    (chunk_stats.c.doc_id == versions.c.document_id)
+                    & (chunk_stats.c.ver == versions.c.version),
+                )
+
+                cols: list[Any] = [
+                    documents.c.document_id,
+                    documents.c.enabled,
+                    documents.c.active_version,
+                    versions.c.version,
+                    versions.c.body,
+                    versions.c.display_name,
+                    versions.c.category,
+                    versions.c.actual_format,
+                    versions.c.status,
+                    versions.c.error,
+                    versions.c.queued_at,
+                    chunk_stats.c.chunk_count,
+                    chunk_stats.c.max_chunk_chars,
+                    chunk_stats.c.over_1000,
+                ]
+                if has_heads:
+                    join_expr = join_expr.outerjoin(
+                        ledger.heads,
+                        (ledger.heads.c.kind == 'document')
+                        & (ledger.heads.c.resource_id == documents.c.document_id),
+                    )
+                    cols.append(ledger.heads.c.version.label('operation_version'))
+
+                stmt = (
+                    select(*cols)
+                    .select_from(join_expr)
+                    .where(~documents.c.deleted)
+                    .order_by(versions.c.queued_at.desc(), documents.c.document_id.asc())
+                )
+
+                rows = conn.execute(stmt).mappings().all()
+                items: list[dict[str, Any]] = []
+                for row in rows:
+                    body = row['body'] if isinstance(row['body'], dict) else {}
+                    file_name = body.get('file_name') or row['display_name'] or row['document_id']
+                    display_name = row['display_name'] or file_name
+                    op_ver = row.get('operation_version') if has_heads else None
+                    items.append(
+                        {
+                            'document_id': row['document_id'],
+                            'version': _format_version(row['version']),
+                            'active_version': _format_version(row['active_version']),
+                            'operation_version': _format_version(op_ver),
+                            'display_name': display_name,
+                            'file_name': file_name,
+                            'file_url': body.get('file_url'),
+                            'category': row['category'],
+                            'actual_format': row['actual_format'],
+                            'status': row['status'],
+                            'error': row['error'],
+                            'enabled': bool(row['enabled']),
+                            'chunk_count': int(row['chunk_count'] or 0),
+                            'max_chunk_chars': int(row['max_chunk_chars'] or 0),
+                            'over_1000': int(row['over_1000'] or 0),
+                            'updated_at': _format_ts(row['queued_at']),
+                        }
+                    )
+                return {'connected': True, 'documents': items}
+        except SQLAlchemyError as exc:
+            return {'connected': False, 'documents': [], 'detail': f'读取文档库失败（{type(exc).__name__}）'}
+
+    def list_chunks(
+        self,
+        document_id: str,
+        version: str | None = None,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        q: str = '',
+    ) -> dict[str, Any] | None:
+        page = max(1, int(page))
+        page_size = max(1, min(200, int(page_size)))
+        query_text = (q or '').strip().casefold()
+
+        try:
+            with self._engine.connect() as conn:
+                if self._is_sqlite:
+                    conn.exec_driver_sql('BEGIN')
+                inspector = inspect(conn)
+                if not (inspector.has_table(documents.name) and inspector.has_table(chunks.name)):
+                    return None
+
+                if version:
+                    match = _VERSION_RE.fullmatch(version.strip())
+                    if not match:
+                        raise ValueError('version must match v<N>')
+                    ver_num = int(match.group(1))
+                    exists_row = conn.execute(
+                        select(versions.c.version)
+                        .join(documents, documents.c.document_id == versions.c.document_id)
+                        .where(
+                            versions.c.document_id == document_id,
+                            versions.c.version == ver_num,
+                            ~documents.c.deleted,
+                        )
+                    ).first()
+                    if exists_row is None:
+                        return None
+                else:
+                    doc_row = conn.execute(
+                        select(documents.c.latest_version, documents.c.active_version).where(
+                            documents.c.document_id == document_id,
+                            ~documents.c.deleted,
+                        )
+                    ).mappings().first()
+                    if doc_row is None:
+                        return None
+                    ver_num = doc_row['latest_version'] or doc_row['active_version']
+                    if not ver_num:
+                        return None
+
+                version_str = f'v{ver_num}'
+                stats = conn.execute(
+                    select(
+                        func.count().label('total'),
+                        func.max(func.length(chunks.c.quote)).label('max_chars'),
+                        func.sum(case((func.length(chunks.c.quote) > 1000, 1), else_=0)).label('over_1000'),
+                    ).where(chunks.c.document_id == document_id, chunks.c.version == ver_num)
+                ).mappings().one()
+
+                total = int(stats['total'] or 0)
+                max_chars = int(stats['max_chars'] or 0)
+                over_1000 = int(stats['over_1000'] or 0)
+
+                if not query_text:
+                    rows = conn.execute(
+                        select(chunks.c.position, chunks.c.quote, chunks.c.locator)
+                        .where(chunks.c.document_id == document_id, chunks.c.version == ver_num)
+                        .order_by(chunks.c.position.asc())
+                        .offset((page - 1) * page_size)
+                        .limit(page_size)
+                    ).all()
+                    items = [
+                        {
+                            'chunk_id': f'{document_id}/{version_str}/{row.position + 1}',
+                            'position': row.position,
+                            'quote': row.quote,
+                            'char_len': len(row.quote),
+                            'locator': row.locator if isinstance(row.locator, dict) else {},
+                        }
+                        for row in rows
+                    ]
+                    filtered_total = total
+                else:
+                    all_rows = conn.execute(
+                        select(chunks.c.position, chunks.c.quote, chunks.c.locator)
+                        .where(chunks.c.document_id == document_id, chunks.c.version == ver_num)
+                        .order_by(chunks.c.position.asc())
+                    ).all()
+                    matched: list[dict[str, Any]] = []
+                    for row in all_rows:
+                        locator = row.locator if isinstance(row.locator, dict) else {}
+                        chunk_id = f'{document_id}/{version_str}/{row.position + 1}'
+                        haystack = ' '.join(
+                            str(part)
+                            for part in (
+                                chunk_id,
+                                row.quote,
+                                locator.get('section', ''),
+                                locator.get('clause', ''),
+                                locator.get('page', ''),
+                            )
+                            if part is not None
+                        ).casefold()
+                        if query_text in haystack:
+                            matched.append(
+                                {
+                                    'chunk_id': chunk_id,
+                                    'position': row.position,
+                                    'quote': row.quote,
+                                    'char_len': len(row.quote),
+                                    'locator': locator,
+                                }
+                            )
+                    filtered_total = len(matched)
+                    start = (page - 1) * page_size
+                    items = matched[start : start + page_size]
+
+                return {
+                    'connected': True,
+                    'document_id': document_id,
+                    'version': version_str,
+                    'items': items,
+                    'total': total,
+                    'filtered_total': filtered_total,
+                    'max_chars': max_chars,
+                    'over_1000': over_1000,
+                    'page': page,
+                    'page_size': page_size,
+                }
+        except SQLAlchemyError as exc:
+            return {
+                'connected': False,
+                'document_id': document_id,
+                'version': version,
+                'items': [],
+                'total': 0,
+                'filtered_total': 0,
+                'max_chars': 0,
+                'over_1000': 0,
+                'page': page,
+                'page_size': page_size,
+                'detail': f'读取切片失败（{type(exc).__name__}）',
+            }
+
+    def list_faqs(self) -> dict[str, Any]:
+        try:
+            with self._engine.connect() as conn:
+                inspector = inspect(conn)
+                has_current = inspector.has_table(faq_current.name)
+                has_heads = inspector.has_table(ledger.heads.name)
+                items: list[dict[str, Any]] = []
+
+                if has_current:
+                    join_expr = faq_current
+                    cols: list[Any] = [faq_current.c.faq_id, faq_current.c.content, faq_current.c.enabled]
+                    if has_heads:
+                        join_expr = faq_current.outerjoin(
+                            ledger.heads,
+                            (ledger.heads.c.kind == 'faq') & (ledger.heads.c.resource_id == faq_current.c.faq_id),
+                        )
+                        cols.extend([ledger.heads.c.version.label('op_version'), ledger.heads.c.operation.label('op_name')])
+
+                    stmt = select(*cols).select_from(join_expr).order_by(faq_current.c.faq_id.asc())
+                    for row in conn.execute(stmt).mappings().all():
+                        if has_heads and row.get('op_name') == 'delete':
+                            continue
+                        content = row['content'] if isinstance(row['content'], dict) else {}
+                        items.append(
+                            {
+                                'faq_id': row['faq_id'],
+                                'version': content.get('version'),
+                                'operation_version': _format_version(row.get('op_version')) if has_heads else content.get('version'),
+                                'question': content.get('question', ''),
+                                'answer': content.get('answer', ''),
+                                'category': content.get('category'),
+                                'keywords': content.get('keywords') if isinstance(content.get('keywords'), list) else [],
+                                'enabled': bool(row['enabled']),
+                            }
+                        )
+
+                if not items and inspector.has_table(faq_head.name) and inspector.has_table(faq_snapshots.name):
+                    etag = conn.scalar(select(faq_head.c.etag).order_by(faq_head.c.id.desc()).limit(1))
+                    if etag:
+                        snap = conn.scalar(select(faq_snapshots.c.items).where(faq_snapshots.c.etag == etag))
+                        if isinstance(snap, list):
+                            for entry in snap:
+                                if not isinstance(entry, dict):
+                                    continue
+                                items.append(
+                                    {
+                                        'faq_id': entry.get('faq_id', ''),
+                                        'version': entry.get('version'),
+                                        'operation_version': entry.get('version'),
+                                        'question': entry.get('question', ''),
+                                        'answer': entry.get('answer', ''),
+                                        'category': entry.get('category'),
+                                        'keywords': entry.get('keywords') if isinstance(entry.get('keywords'), list) else [],
+                                        'enabled': True,
+                                    }
+                                )
+
+                return {'connected': True, 'items': items, 'total': len(items)}
+        except SQLAlchemyError as exc:
+            return {'connected': False, 'items': [], 'total': 0, 'detail': f'读取 FAQ 失败（{type(exc).__name__}）'}

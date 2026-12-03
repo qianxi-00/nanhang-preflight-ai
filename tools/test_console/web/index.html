@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>航前协作 AI 测试控制台</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Navigation Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-emblem" aria-hidden="true">
+            <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
+              <path d="M14 3L24 9.5V18.5L14 25L4 18.5V9.5L14 3Z" stroke="currentColor" stroke-width="1.8" fill="rgba(22,119,255,0.22)"/>
+              <path d="M8.5 15.8L20.2 10.6L15.6 15.8L18.4 19.6L13.5 16.9L10.3 18.6L11.6 15.5L8.5 15.8Z" fill="#FFFFFF"/>
+            </svg>
+          </span>
+          <div class="brand-text">
+            <span class="brand-title">航前协作 AI 测试控制台</span>
+            <span class="brand-sub">SOP 审查 · 自动纪要 · 智能问答溯源</span>
+          </div>
+        </div>
+      </div>
+
+      <nav class="module-switcher" role="tablist" aria-label="功能模块切换">
+        <button type="button" class="switcher-btn active" data-module="meeting" role="tab" aria-selected="true">
+          <span class="switcher-dot"></span>
+          会议流程（SOP &amp; 纪要）
+        </button>
+        <button type="button" class="switcher-btn" data-module="qa" role="tab" aria-selected="false">
+          <span class="switcher-dot"></span>
+          智能问答（溯源 &amp; 知识库）
+        </button>
+      </nav>
+
+      <div class="topbar-right">
+        <button type="button" id="env-pill-btn" class="topbar-pill" title="切换或测通目标算法环境">
+          <span id="env-status-dot" class="status-dot dot-ok"></span>
+          <span id="env-pill-label">当前同环境</span>
+          <span class="pill-caret">▾</span>
+        </button>
+
+        <button type="button" id="hiagent-logs-btn" class="topbar-pill" title="查看 HiAgent 代理调用日志">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7">
+            <path d="M3 5h14M3 10h10M3 15h7"/>
+            <circle cx="15.5" cy="14" r="2.5"/>
+          </svg>
+          <span>HiAgent 代理日志</span>
+        </button>
+
+        <button type="button" id="logout-btn" class="topbar-pill topbar-pill-ghost hidden" title="退出控制台登录">
+          退出
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <section id="module-meeting" class="module-view active" aria-label="会议流程模块"></section>
+      <section id="module-qa" class="module-view" aria-label="智能问答模块"></section>
+    </main>
+
+    <!-- Environment Configuration Modal -->
+    <div id="env-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="env-modal-title">
+      <div class="modal-card modal-md">
+        <div class="modal-header">
+          <div>
+            <h2 id="env-modal-title">目标环境配置与连通性检测</h2>
+            <p class="modal-desc">默认直连当前同环境服务，也可临时切换到其他联调环境的地址与凭证（仅保存在本机浏览器）。</p>
+          </div>
+          <button type="button" class="icon-btn" data-close-modal="env-modal" aria-label="关闭">✕</button>
+        </div>
+
+        <div class="modal-body">
+          <div class="segmented-control" id="env-mode-segment">
+            <button type="button" class="seg-opt active" data-env-mode="same">当前同环境</button>
+            <button type="button" class="seg-opt" data-env-mode="custom">自定义目标环境</button>
+          </div>
+
+          <div id="env-same-info" class="info-banner mt-12">
+            <div class="info-banner-title">当前使用同环境 BFF 默认配置</div>
+            <div id="env-same-detail" class="info-banner-sub">请求由测试控制台服务端转发至同环境算法 API，无需手动填写 Token。</div>
+          </div>
+
+          <div id="env-custom-fields" class="form-stack mt-12 hidden">
+            <label class="field">
+              <span class="field-label">API Base URL <span class="req">*</span></span>
+              <input type="url" id="env-target-url" class="input" placeholder="例如 https://192.168.16.69:18117 或 http://127.0.0.1:8000" />
+            </label>
+            <div class="grid-2">
+              <label class="field">
+                <span class="field-label">SOP Service Token</span>
+                <input type="password" id="env-sop-token" class="input" autocomplete="off" placeholder="留空则沿用服务端默认" />
+              </label>
+              <label class="field">
+                <span class="field-label">QA Service Token</span>
+                <input type="password" id="env-qa-token" class="input" autocomplete="off" placeholder="留空则沿用服务端默认" />
+              </label>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="env-ignore-tls" />
+              <span>忽略自签名 TLS 证书校验（内网自签 HTTPS 联调时勾选）</span>
+            </label>
+          </div>
+
+          <div class="health-panel mt-16">
+            <div class="health-panel-head">
+              <span class="health-panel-title">服务健康检测</span>
+              <button type="button" id="env-health-btn" class="btn btn-secondary btn-sm">一键测通 /healthz</button>
+            </div>
+            <div id="env-health-result" class="health-badges-grid">
+              <div class="health-card"><span class="health-name">算法 API</span><span class="badge badge-muted">未检测</span></div>
+              <div class="health-card"><span class="health-name">PostgreSQL 只读</span><span class="badge badge-muted">未检测</span></div>
+              <div class="health-card"><span class="health-name">HiAgent Mock</span><span class="badge badge-muted">未检测</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="env-modal">取消</button>
+          <button type="button" id="env-save-btn" class="btn btn-primary">保存配置</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- HiAgent Proxy Logs Slide-Over Drawer -->
+    <div id="hiagent-drawer" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="hiagent-drawer-title">
+      <div class="drawer-panel drawer-xl">
+        <div class="drawer-header">
+          <div>
+            <h2 id="hiagent-drawer-title">HiAgent 代理调用日志</h2>
+            <p class="modal-desc">仅展示脱敏后的模型调用耗时、Token 与思考模式分支（不含业务原文与密钥）。</p>
+          </div>
+          <div class="drawer-head-actions">
+            <label class="checkbox-row compact">
+              <input type="checkbox" id="hiagent-auto-refresh" />
+              <span>5秒自动刷新</span>
+            </label>
+            <button type="button" id="hiagent-refresh-btn" class="btn btn-secondary btn-sm">刷新</button>
+            <button type="button" class="icon-btn" data-close-drawer="hiagent-drawer" aria-label="关闭">✕</button>
+          </div>
+        </div>
+
+        <div class="drawer-body">
+          <div id="hiagent-summary-strip" class="kpi-strip kpi-strip-6"></div>
+
+          <div class="toolbar mt-12">
+            <div class="toolbar-group">
+              <select id="hiagent-filter-capability" class="select select-sm" aria-label="按能力筛选">
+                <option value="">全部能力 (capability)</option>
+                <option value="sop_review">sop_review</option>
+                <option value="sop_final_review">sop_final_review</option>
+                <option value="minutes_compose">minutes_compose</option>
+                <option value="qa">qa</option>
+              </select>
+              <select id="hiagent-filter-status" class="select select-sm" aria-label="按状态筛选">
+                <option value="">全部状态</option>
+                <option value="succeeded">succeeded</option>
+                <option value="stopped">stopped</option>
+                <option value="failed">failed</option>
+              </select>
+              <select id="hiagent-filter-limit" class="select select-sm" aria-label="显示条数">
+                <option value="50" selected>最近 50 条</option>
+                <option value="100">最近 100 条</option>
+                <option value="200">最近 200 条</option>
+              </select>
+            </div>
+            <div id="hiagent-updated-at" class="muted-text text-xs"></div>
+          </div>
+
+          <div id="hiagent-error-box" class="alert alert-danger mt-12 hidden"></div>
+
+          <div class="table-wrap mt-12">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>Run ID</th>
+                  <th>能力</th>
+                  <th>Thinking</th>
+                  <th>状态</th>
+                  <th class="num">耗时</th>
+                  <th class="num">Token</th>
+                  <th>错误码</th>
+                </tr>
+              </thead>
+              <tbody id="hiagent-logs-tbody">
+                <tr><td colspan="8" class="empty-cell">点击刷新加载调用日志</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Passcode Login Overlay -->
+    <div id="auth-overlay" class="auth-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+      <div class="auth-card">
+        <div class="auth-emblem">
+          <svg viewBox="0 0 28 28" width="30" height="30" fill="none">
+            <path d="M14 3L24 9.5V18.5L14 25L4 18.5V9.5L14 3Z" stroke="#FFFFFF" stroke-width="1.8" fill="rgba(22,119,255,0.35)"/>
+            <path d="M8.5 15.8L20.2 10.6L15.6 15.8L18.4 19.6L13.5 16.9L10.3 18.6L11.6 15.5L8.5 15.8Z" fill="#FFFFFF"/>
+          </svg>
+        </div>
+        <h1 id="auth-title">航前协作 AI 测试控制台</h1>
+        <p class="auth-sub">当前环境已开启访问口令保护，请输入控制台口令后继续。</p>
+        <form id="auth-form" class="form-stack mt-16">
+          <label class="field">
+            <span class="field-label">访问口令</span>
+            <input type="password" id="auth-passcode" class="input input-lg" placeholder="请输入访问口令" required autocomplete="current-password" />
+          </label>
+          <div id="auth-error" class="alert alert-danger hidden"></div>
+          <button type="submit" id="auth-submit-btn" class="btn btn-primary btn-lg w-full">进入控制台</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- Global Toast Container -->
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="/assets/app.mjs"></script>
+</body>
+</html>
