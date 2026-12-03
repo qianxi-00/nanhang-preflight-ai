@@ -156,9 +156,10 @@ def test_async_polling_flow_and_telemetry_over_mock_http_server():
         assert all(r['body']['NoDebug'] is True for r in run_reqs)
 
         call_input = json.loads(run_reqs[1]['body']['InputData'])
+        assert set(call_input) == {'system_prompt', 'user_content', 'capability', 'thinking'}
+        assert all(isinstance(v, str) for v in call_input.values())
         assert call_input['capability'] == 'sop_review'
         assert call_input['thinking'] == 'disabled'
-        assert call_input['output_tokens'] == 1024
         assert call_input['user_content'] == '{"n":1}'
         assert call_input['system_prompt'].startswith('判断。')
 
@@ -276,12 +277,8 @@ def test_preset_cancel_event_aborts_before_submit():
         assert srv.requests == []
 
 
-def test_three_capability_key_transport_and_thinking_routing():
+def test_three_capability_key_and_thinking_routing():
     def handle(req):
-        if req['path'] == '/api/proxy/api/v1/sync_run_app_workflow':
-            data = json.loads(req['body']['InputData'])
-            out = PROBE_JSON if '结构化能力探测' in data['system_prompt'] else '{"decision":"retain"}'
-            return 200, {'runId': 'sync-run', 'status': 'success', 'output': out, 'costToken': 5, 'costMs': 3}, {}
         if req['path'] == '/api/proxy/api/v1/run_app_workflow':
             key = req['apikey']
             data = json.loads(req['body']['InputData'])
@@ -299,30 +296,32 @@ def test_three_capability_key_transport_and_thinking_routing():
             hiagent_sop_review_api_key='hi-key-review',
             hiagent_sop_final_review_api_key='hi-key-final',
             hiagent_minutes_compose_api_key='hi-key-minutes',
-            hiagent_sop_review_transport_mode='sync',
-            hiagent_sop_final_review_transport_mode='async',
-            hiagent_minutes_compose_transport_mode='sync',
-            hiagent_sop_review_timeout_seconds=10.0,
+            hiagent_transport_mode='async',
         )
         model = create_structured_model(settings)
         try:
             r1 = model('k1', '审', {}, Choice, timeout=3, output_tokens=256, capability='sop_review')
             r2 = model('k2', '终', {}, Choice, timeout=3, output_tokens=256, capability='sop_final_review')
             r3 = model('k3', '纪', {}, Choice, timeout=3, output_tokens=256, capability='minutes_compose')
-            assert (r1.decision, r2.decision, r3.decision) == ('retain', 'revoke', 'retain')
+            assert (r1.decision, r2.decision, r3.decision) == ('revoke', 'revoke', 'revoke')
         finally:
             model.close()
 
         # Verify keys, paths, and thinking defaults per capability
-        submits = [r for r in srv.requests if r['path'] in ('/api/proxy/api/v1/sync_run_app_workflow', '/api/proxy/api/v1/run_app_workflow')]
+        submits = [r for r in srv.requests if r['path'] == '/api/proxy/api/v1/run_app_workflow']
         # Each distinct route key probes once + runs actual call = 6 submits total
         assert len(submits) == 6
         actual_calls = [r for r in submits if '结构化能力探测' not in json.loads(r['body']['InputData'])['system_prompt']]
-        assert [(r['apikey'], r['path'], json.loads(r['body']['InputData'])['thinking']) for r in actual_calls] == [
-            ('hi-key-review', '/api/proxy/api/v1/sync_run_app_workflow', 'disabled'),
-            ('hi-key-final', '/api/proxy/api/v1/run_app_workflow', 'enabled'),
-            ('hi-key-minutes', '/api/proxy/api/v1/sync_run_app_workflow', 'disabled'),
+        assert [(r['apikey'], json.loads(r['body']['InputData'])['thinking']) for r in actual_calls] == [
+            ('hi-key-review', 'disabled'),
+            ('hi-key-final', 'enabled'),
+            ('hi-key-minutes', 'disabled'),
         ]
+        for req in submits:
+            parsed = json.loads(req['body']['InputData'])
+            assert set(parsed) == {'system_prompt', 'user_content', 'capability', 'thinking'}
+            assert all(isinstance(v, str) for v in parsed.values())
+            assert parsed['thinking'] in ('enabled', 'disabled')
 
         bound = model_binding(settings)
         assert bound == binding(settings)
@@ -333,15 +332,17 @@ def test_three_capability_key_transport_and_thinking_routing():
             assert secret not in serialized
 
 
-def test_hiagent_sop_adjudicate_fallback_and_identity():
+def test_hiagent_sop_final_review_route_and_identity():
     settings = _settings(
         'https://hiagent.example.test',
         model_name='deepseek-v3',
-        hiagent_sop_adjudicate_api_key='hi-legacy-adj-key',
+        hiagent_sop_final_review_api_key='hi-final-key',
     )
     route = settings.capability_route('sop_final_review')
-    assert route.api_key == 'hi-legacy-adj-key'
+    assert route.api_key == 'hi-final-key'
     assert route.thinking == 'enabled'
+    assert route.transport_mode == 'async'
+    assert route.timeout_seconds is None
     assert model_identity(settings) == 'hiagent:deepseek-v3'
     assert 'sop_final_review' in model_binding(settings)['routes']
 
@@ -411,15 +412,24 @@ def test_polling_timeout_raises_model_timeout():
     ('raw_output', 'schema', 'expected'),
     [
         ('{"decision":"retain"}', Choice, Choice(decision='retain')),
+        ('<think>先思考一下\n多行推理</think>\n{"decision":"retain"}', Choice, Choice(decision='retain')),
+        ('<think>推理</think>```json\n{"decision":"revoke"}\n```', Choice, Choice(decision='revoke')),
         ('```json\n{"count":2,"labels":["第一行\\n第二行"]}\n```', Tally, Tally(count=2, labels=['第一行\n第二行'])),
         ('```\n{"decision":"revoke"}\n```', Choice, Choice(decision='revoke')),
         ({'decision': 'retain'}, Choice, Choice(decision='retain')),
+        ({'raw_output': '<think>推理</think>{"decision":"retain"}'}, Choice, Choice(decision='retain')),
+        ('{"raw_output":"{\\"decision\\":\\"revoke\\"}"}', Choice, Choice(decision='revoke')),
+        ('{"output":"{\\"raw_output\\":\\"<think>x</think>{\\\\\\"decision\\\\\\":\\\\\\"retain\\\\\\"}\\"}"}', Choice, Choice(decision='retain')),
         ('{"output":"{\\"decision\\":\\"retain\\"}"}', Choice, Choice(decision='retain')),
         ({'output': '```json\n{"decision":"revoke"}\n```'}, Choice, Choice(decision='revoke')),
         ({'text': '{"count":1,"labels":["a"]}'}, Tally, Tally(count=1, labels=['a'])),
         (json.dumps('{"decision":"retain"}'), Choice, Choice(decision='retain')),
     ],
-    ids=['raw-json', 'fenced-json', 'fenced-plain', 'dict', 'wrapped-json-str', 'wrapped-fenced', 'wrapped-text', 'double-encoded'],
+    ids=[
+        'raw-json', 'qwen3-think', 'qwen3-think-fenced', 'fenced-json', 'fenced-plain', 'dict',
+        'wrapped-raw-output-think', 'wrapped-raw-output-str', 'nested-output-raw-output',
+        'wrapped-json-str', 'wrapped-fenced', 'wrapped-text', 'double-encoded',
+    ],
 )
 def test_json_output_parsing_variants(raw_output, schema, expected):
     outputs = [PROBE_JSON, raw_output]
@@ -505,8 +515,6 @@ def test_hiagent_env_vars_and_factory_guards(monkeypatch):
         'HIAGENT_SOP_REVIEW_API_KEY': 'hi-env-review',
         'HIAGENT_SOP_FINAL_REVIEW_API_KEY': 'hi-env-final',
         'HIAGENT_MINUTES_COMPOSE_API_KEY': 'hi-env-minutes',
-        'HIAGENT_SOP_FINAL_REVIEW_TRANSPORT_MODE': 'async',
-        'HIAGENT_SOP_FINAL_REVIEW_TIMEOUT_SECONDS': '90',
     }
     for k, v in env_values.items():
         monkeypatch.setenv(k, v)
@@ -521,7 +529,7 @@ def test_hiagent_env_vars_and_factory_guards(monkeypatch):
     assert settings.capability_route('sop_review').transport_mode == 'sync'
     final_route = settings.capability_route('sop_final_review')
     assert (final_route.api_key, final_route.transport_mode, final_route.timeout_seconds, final_route.thinking) == (
-        'hi-env-final', 'async', 90.0, 'enabled',
+        'hi-env-final', 'sync', None, 'enabled',
     )
     assert settings.capability_route('minutes_compose').api_key == 'hi-env-minutes'
 

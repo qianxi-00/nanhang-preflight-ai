@@ -79,9 +79,7 @@ class StructuredModel:
         self.lock = Lock()
         key = settings.model_api_key.get_secret_value()
 
-        socket_path = settings.v07_model_unix_socket
-        self.http_client_factory = http_client_factory or (lambda: httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=socket_path) if socket_path else None, trust_env=False))
+        self.http_client_factory = http_client_factory or (lambda: httpx.AsyncClient(trust_env=False))
         self.closed = False
         self.has_key = bool(key)
         self.key = key or 'no-key-configured'

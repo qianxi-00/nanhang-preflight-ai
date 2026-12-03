@@ -313,7 +313,6 @@ INVALID = [
     ('profile-template', {'dify_profile_id': '__SET_PROFILE_ID_BEFORE_PUBLISH__'}),
     ('ca-missing', {'dify_ca_file': 'missing-dify-ca.pem'}),
     ('ca-directory', {'dify_ca_file': '.'}),
-    ('unix-socket', {'v07_model_unix_socket': '/run/model.sock'}),
     ('structure-json-schema', {'v07_model_structure': 'json_schema'}),
     ('structure-function-calling', {'v07_model_structure': 'function_calling'}),
 ]
@@ -640,7 +639,7 @@ def test_per_capability_routing_and_sse_streaming():
         client2.close()
 
 
-def test_dify_sop_final_review_falls_back_to_sop_adjudicate_route():
+def test_dify_sop_final_review_uses_explicit_route():
     sent = []
 
     def handler(request):
@@ -650,13 +649,13 @@ def test_dify_sop_final_review_falls_back_to_sop_adjudicate_route():
                 return httpx.Response(200, json={'mode': 'workflow'})
             return httpx.Response(200, json={'user_input_form': FORM})
         wf = str(request.url).split('/')[-2]
-        prof = 'prof-adj' if wf == OTHER_VERSION else PROFILE
+        prof = 'prof-final' if wf == OTHER_VERSION else PROFILE
         return httpx.Response(200, json=envelope({'workflow_id': wf}, profile_id=prof))
 
     settings = configured(
-        sop_adjudicate_workflow_id=OTHER_VERSION,
-        sop_adjudicate_api_key='adj-legacy-key',
-        sop_adjudicate_profile_id='prof-adj',
+        sop_final_review_workflow_id=OTHER_VERSION,
+        sop_final_review_api_key='final-key',
+        sop_final_review_profile_id='prof-final',
     )
     http = httpx.Client(transport=httpx.MockTransport(handler))
     model = DifyStructuredModel(settings, http_client=http)
@@ -666,5 +665,5 @@ def test_dify_sop_final_review_falls_back_to_sop_adjudicate_route():
     finally:
         model.close()
     posts_only = [item for item in sent if item[0] == 'POST']
-    assert all(url == f'{BASE}/workflows/{OTHER_VERSION}/run' and auth == 'Bearer adj-legacy-key' for _, url, auth in posts_only)
+    assert all(url == f'{BASE}/workflows/{OTHER_VERSION}/run' and auth == 'Bearer final-key' for _, url, auth in posts_only)
     assert binding(settings)['routes']['sop_final_review']['workflow_id'] == OTHER_VERSION

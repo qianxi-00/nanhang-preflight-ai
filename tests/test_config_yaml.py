@@ -1,0 +1,318 @@
+from pathlib import Path
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from preflight_ai.platform.config import Settings
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+REMOVED_FIELDS = (
+    'precheck_seconds',
+    'supplement_pause_seconds',
+    'supplement_window_seconds',
+    'risk_workflow_id',
+    'risk_api_key',
+    'risk_profile_id',
+    'sop_adjudicate_workflow_id',
+    'sop_adjudicate_api_key',
+    'sop_adjudicate_profile_id',
+    'sop_adjudicate_model_name',
+    'sop_adjudicate_thinking',
+    'hiagent_sop_adjudicate_api_key',
+    'v07_model_max_tokens',
+    'v07_model_unix_socket',
+    'hiagent_sop_review_transport_mode',
+    'hiagent_sop_final_review_transport_mode',
+    'hiagent_minutes_compose_transport_mode',
+    'hiagent_qa_transport_mode',
+    'hiagent_sop_review_timeout_seconds',
+    'hiagent_sop_final_review_timeout_seconds',
+    'hiagent_minutes_compose_timeout_seconds',
+    'hiagent_qa_timeout_seconds',
+)
+
+
+@pytest.fixture(autouse=True)
+def isolate_config_env(monkeypatch):
+    monkeypatch.delenv('CONFIG_FILE', raising=False)
+    for name in Settings.model_fields:
+        monkeypatch.delenv(name.upper(), raising=False)
+
+
+def test_config_example_yaml_loads_cleanly():
+    example_path = REPO_ROOT / 'config.example.yaml'
+    assert example_path.is_file()
+    settings = Settings(_env_file=None, config_file=example_path)
+    assert settings.model_backend == 'hiagent_workflow'
+    assert settings.model_timeout_seconds == 180
+    assert settings.v07_model_context_tokens == 96_000
+    assert settings.v07_model_output_tokens == 16_384
+    assert settings.sop_group_max_points == 15
+    assert (settings.main_review_min_segments, settings.main_review_max_wait_seconds, settings.main_review_overlap_segments) == (50, 300, 10)
+    assert (settings.supplement_review_min_segments, settings.supplement_review_max_wait_seconds, settings.supplement_review_overlap_segments) == (5, 30, 2)
+    assert (settings.qa_chunk_max_chars, settings.qa_chunk_overlap_chars, settings.qa_retrieval_top_k) == (1000, 100, 10)
+    assert settings.capability_route('sop_review').thinking == 'disabled'
+    assert settings.capability_route('sop_final_review').thinking == 'enabled'
+    assert settings.capability_route('minutes_compose').thinking == 'disabled'
+    assert settings.capability_route('qa').thinking == 'disabled'
+
+
+def test_yaml_sections_map_all_structured_settings(tmp_path):
+    cfg = tmp_path / 'config.yaml'
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                'project': {
+                    'worker_concurrency': 4,
+                    'sop_protocol': '0.8.0',
+                    'v07_lease_seconds': 90,
+                    'v07_max_recoveries': 3,
+                },
+                'model': {
+                    'backend': 'hiagent_workflow',
+                    'base_url': 'https://llm.example.test/v1',
+                    'model_name': 'qwen3-prod',
+                    'timeout_seconds': 75,
+                    'context_tokens': 80_000,
+                    'output_tokens': 12_288,
+                    'max_calls': 120,
+                    'retries': 3,
+                    'per_meeting_concurrency': 4,
+                    'global_concurrency': 8,
+                    'structure': 'json_mode',
+                    'thinking': 'disabled',
+                    'hiagent': {
+                        'base_url': 'https://hiagent.example.test',
+                        'user_id': 'yaml-user',
+                        'transport_mode': 'sync',
+                        'poll_interval_seconds': 0.75,
+                        'no_debug': False,
+                        'ca_file': '',
+                    },
+                    'dify': {
+                        'base_url': 'https://dify.example.test/v1',
+                        'workflow_id': '49c78d56-1b10-4b6b-994a-bfe3629499a7',
+                        'profile_id': 'yaml-profile',
+                        'user': 'yaml-dify-user',
+                        'transport_mode': 'streaming',
+                        'ca_file': '',
+                    },
+                    'capabilities': {
+                        'sop_review': {'thinking': 'disabled', 'model_name': 'fast-model'},
+                        'sop_final_review': {'thinking': 'enabled', 'model_name': 'reason-model'},
+                        'minutes_compose': {'thinking': 'enabled', 'workflow_id': 'wf-min'},
+                        'qa': {'thinking': 'disabled', 'profile_id': 'prof-qa'},
+                    },
+                },
+                'sop': {
+                    'group_max_points': 12,
+                    'main_min_segments': 40,
+                    'main_max_wait_seconds': 240,
+                    'main_overlap_segments': 8,
+                    'supplement_min_segments': 4,
+                    'supplement_max_wait_seconds': 20,
+                    'supplement_overlap_segments': 1,
+                    'review_deadline_seconds': 150,
+                    'final_deadline_seconds': 260,
+                },
+                'minutes': {
+                    'deadline_seconds': 540,
+                    'final_reruns': 2,
+                    'final_rerun_delay_seconds': 15,
+                },
+                'qa': {
+                    'enabled': True,
+                    'chunk_max_chars': 800,
+                    'chunk_overlap_chars': 80,
+                    'retrieval_top_k': 15,
+                    'file_max_bytes': 50_000_000,
+                    'turn_timeout_seconds': 60,
+                    'turn_concurrency': 2,
+                    'lease_seconds': 120,
+                    'poll_seconds': 0.5,
+                    'docreader': {'address': '127.0.0.1:50051', 'engine': 'local', 'timeout_seconds': 30},
+                    'embedding': {'base_url': 'https://embed.test/v1', 'name': 'bge-m3', 'dimensions': 1024, 'timeout_seconds': 20},
+                    'rerank': {'base_url': 'https://rerank.test/v1', 'name': 'bge-rerank', 'timeout_seconds': 12},
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding='utf-8',
+    )
+
+    s = Settings(_env_file=None, config_file=cfg)
+    assert (s.worker_concurrency, s.sop_protocol, s.v07_lease_seconds, s.v07_max_recoveries) == (4, '0.8.0', 90, 3)
+    assert (s.model_backend, s.model_base_url, s.model_name, s.model_timeout_seconds) == (
+        'hiagent_workflow', 'https://llm.example.test/v1', 'qwen3-prod', 75,
+    )
+    assert (s.v07_model_context_tokens, s.v07_model_output_tokens, s.v07_model_max_calls, s.v07_model_retries) == (
+        80_000, 12_288, 120, 3,
+    )
+    assert (s.v07_model_per_meeting, s.v07_model_global, s.v07_model_structure, s.v07_model_thinking) == (
+        4, 8, 'json_mode', 'disabled',
+    )
+    assert (s.hiagent_base_url, s.hiagent_user_id, s.hiagent_transport_mode, s.hiagent_poll_interval_seconds, s.hiagent_no_debug) == (
+        'https://hiagent.example.test', 'yaml-user', 'sync', 0.75, False,
+    )
+    assert (s.dify_base_url, s.dify_profile_id, s.dify_user, s.dify_transport_mode) == (
+        'https://dify.example.test/v1', 'yaml-profile', 'yaml-dify-user', 'streaming',
+    )
+    assert s.capability_route('sop_review').model_name == 'fast-model'
+    assert s.capability_route('sop_final_review').model_name == 'reason-model'
+    assert s.minutes_thinking == 'enabled' and s.minutes_workflow_id == 'wf-min'
+    assert s.qa_profile_id == 'prof-qa'
+    assert (s.sop_group_max_points, s.main_review_min_segments, s.main_review_max_wait_seconds, s.main_review_overlap_segments) == (
+        12, 40, 240, 8,
+    )
+    assert (s.supplement_review_min_segments, s.supplement_review_max_wait_seconds, s.supplement_review_overlap_segments) == (
+        4, 20, 1,
+    )
+    assert (s.v07_review_deadline_seconds, s.v07_final_deadline_seconds) == (150, 260)
+    assert (s.v07_minutes_deadline_seconds, s.v08_final_reruns, s.v08_final_rerun_delay_seconds) == (540, 2, 15)
+    assert (s.qa_enabled, s.qa_chunk_max_chars, s.qa_chunk_overlap_chars, s.qa_retrieval_top_k) == (True, 800, 80, 15)
+    assert (s.qa_file_max_bytes, s.qa_turn_timeout_seconds, s.qa_turn_concurrency, s.qa_lease_seconds, s.qa_poll_seconds) == (
+        50_000_000, 60, 2, 120, 0.5,
+    )
+    assert (s.qa_docreader_address, s.qa_docreader_engine, s.qa_docreader_timeout_seconds) == ('127.0.0.1:50051', 'local', 30)
+    assert (s.qa_embedding_base_url, s.qa_embedding_name, s.qa_embedding_dimensions, s.qa_embedding_timeout_seconds) == (
+        'https://embed.test/v1', 'bge-m3', 1024, 20,
+    )
+    assert (s.qa_rerank_base_url, s.qa_rerank_name, s.qa_rerank_timeout_seconds) == ('https://rerank.test/v1', 'bge-rerank', 12)
+
+
+def test_precedence_init_gt_env_gt_dotenv_gt_yaml_gt_default(tmp_path, monkeypatch):
+    yaml_path = tmp_path / 'config.yaml'
+    yaml_path.write_text(
+        yaml.safe_dump(
+            {
+                'sop': {'group_max_points': 11},
+                'qa': {'chunk_max_chars': 900, 'retrieval_top_k': 12},
+                'project': {'worker_concurrency': 3},
+            }
+        ),
+        encoding='utf-8',
+    )
+    dotenv_path = tmp_path / '.env'
+    dotenv_path.write_text(
+        '\n'.join([
+            f'CONFIG_FILE={yaml_path}',
+            'SOP_GROUP_MAX_POINTS=18',
+            'QA_CHUNK_MAX_CHARS=700',
+            'QA_RETRIEVAL_TOP_K=14',
+        ]),
+        encoding='utf-8',
+    )
+    monkeypatch.setenv('SOP_GROUP_MAX_POINTS', '22')
+    monkeypatch.setenv('QA_CHUNK_MAX_CHARS', '600')
+
+    s = Settings(_env_file=dotenv_path, sop_group_max_points=30)
+    # Explicit init kwarg > OS env > .env > config.yaml > field default
+    assert s.sop_group_max_points == 30          # init wins over OS env (22), .env (18), yaml (11)
+    assert s.qa_chunk_max_chars == 600           # OS env wins over .env (700), yaml (900)
+    assert s.qa_retrieval_top_k == 14            # .env wins over yaml (12)
+    assert s.worker_concurrency == 3             # yaml wins over default (2)
+    assert s.qa_chunk_overlap_chars == 100       # field default
+
+
+def test_cwd_config_yaml_and_env_file_none_isolation(tmp_path, monkeypatch):
+    (tmp_path / 'config.yaml').write_text('qa:\n  chunk_max_chars: 777\n  retrieval_top_k: 7\n', encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+
+    # Default Settings() loads CWD config.yaml automatically
+    loaded = Settings()
+    assert (loaded.qa_chunk_max_chars, loaded.qa_retrieval_top_k) == (777, 7)
+
+    # Isolated tests with _env_file=None skip CWD config.yaml unless config_file or CONFIG_FILE is set
+    isolated = Settings(_env_file=None)
+    assert (isolated.qa_chunk_max_chars, isolated.qa_retrieval_top_k) == (1000, 10)
+
+    # Explicit CONFIG_FILE env var works even with _env_file=None
+    monkeypatch.setenv('CONFIG_FILE', str(tmp_path / 'config.yaml'))
+    via_env = Settings(_env_file=None)
+    assert (via_env.qa_chunk_max_chars, via_env.qa_retrieval_top_k) == (777, 7)
+
+    # Absent config.yaml is gracefully ignored
+    empty_dir = tmp_path / 'empty'
+    empty_dir.mkdir()
+    monkeypatch.delenv('CONFIG_FILE')
+    monkeypatch.chdir(empty_dir)
+    absent = Settings()
+    assert (absent.qa_chunk_max_chars, absent.qa_retrieval_top_k) == (1000, 10)
+
+
+def test_removed_obsolete_fields_absent_and_ignored(tmp_path):
+    for field in REMOVED_FIELDS:
+        assert field not in Settings.model_fields
+
+    cfg = tmp_path / 'legacy.yaml'
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                'project': {'precheck_seconds': 999, 'supplement_pause_seconds': 5},
+                'model': {'v07_model_max_tokens': 2048, 'v07_model_unix_socket': '/tmp/legacy.sock'},
+            }
+        ),
+        encoding='utf-8',
+    )
+    settings = Settings(
+        _env_file=None,
+        config_file=cfg,
+        precheck_seconds=999,
+        risk_workflow_id='legacy',
+        sop_adjudicate_thinking='disabled',
+        v07_model_max_tokens=2048,
+        v07_model_unix_socket='/tmp/legacy.sock',
+    )
+    for field in REMOVED_FIELDS:
+        assert not hasattr(settings, field)
+
+
+@pytest.mark.parametrize(
+    'overrides',
+    [
+        {'qa_chunk_max_chars': 199},
+        {'qa_chunk_max_chars': 4001},
+        {'qa_chunk_overlap_chars': -1},
+        {'qa_chunk_overlap_chars': 501},
+        {'qa_retrieval_top_k': 0},
+        {'qa_retrieval_top_k': 51},
+    ],
+)
+def test_qa_chunk_and_retrieval_bounds_enforced(overrides):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **overrides)
+
+
+def test_hiagent_dsl_and_unified_workflow_blueprints_valid():
+    prod_dsl = REPO_ROOT / 'docs' / '生产HiAgentDSL' / '航前一页纸2-20261203-171045.yaml'
+    unified_dsl = REPO_ROOT / 'docs' / 'ai-work' / 'plans' / 'workflows' / 'hiagent-unified-workflow.yaml'
+    assert prod_dsl.is_file()
+    assert unified_dsl.is_file()
+
+    prod_doc = yaml.safe_load(prod_dsl.read_text(encoding='utf-8'))
+    assert prod_doc['DLVersion'] == 'v2'
+
+    doc = yaml.safe_load(unified_dsl.read_text(encoding='utf-8'))
+    assert doc['DLVersion'] == 'v2'
+    nodes = {node['Type']: node for node in doc['Nodes']}
+    start_inputs = nodes['Start']['Configs']['Start']['InputSchema']
+    assert [item['Name'] for item in start_inputs] == ['system_prompt', 'user_content', 'capability', 'thinking']
+    assert all(item['Type'] == 0 for item in start_inputs)
+
+    llm_nodes = {node['Name']: node['Configs']['LLM'] for node in doc['Nodes'] if node['Type'] == 'LLM'}
+    assert llm_nodes['大模型_深度思考']['ReasoningMode'] is True
+    assert llm_nodes['大模型_深度思考']['MaxTokens'] == 16384
+    assert llm_nodes['大模型_深度思考']['Temperature'] == 0
+    assert llm_nodes['大模型_深度思考']['OutputFormat'] == 'json'
+    assert llm_nodes['大模型_非思考']['ReasoningMode'] is False
+    assert llm_nodes['大模型_非思考']['MaxTokens'] == 8192
+    assert llm_nodes['大模型_非思考']['Temperature'] == 0
+    assert llm_nodes['大模型_非思考']['OutputFormat'] == 'json'
+
+    end_inputs = nodes['End']['Configs']['End']['InputVariables']
+    assert end_inputs == [
+        {'Name': 'output', 'NodeCode': 'node_var_aggregator', 'Path': 'raw_output', 'RefType': 'node_field'},
+    ]

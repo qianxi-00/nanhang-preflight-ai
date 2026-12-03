@@ -1,31 +1,237 @@
+import os
 from dataclasses import dataclass
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal
 
-from pydantic import Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+import yaml
+from pydantic import Field, SecretStr, field_validator
+from pydantic.fields import FieldInfo
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 
 _CAPABILITY_PREFIX = {
     'sop_review': 'sop_review',
     'sop_final_review': 'sop_final_review',
-    'sop_adjudicate': 'sop_adjudicate',
     'minutes_compose': 'minutes',
     'minutes': 'minutes',
     'qa': 'qa',
     'qa_answer': 'qa',
-    'risk': 'risk',
-    'risk_interpret': 'risk',
 }
 
 _HIAGENT_CAPABILITY_PREFIX = {
     'sop_review': 'sop_review',
     'sop_final_review': 'sop_final_review',
-    'sop_adjudicate': 'sop_adjudicate',
     'minutes_compose': 'minutes_compose',
     'minutes': 'minutes_compose',
     'qa': 'qa',
     'qa_answer': 'qa',
 }
+
+_NULLABLE_YAML_FIELDS = frozenset({
+    'v07_model_thinking',
+    'sop_review_thinking',
+    'sop_final_review_thinking',
+    'minutes_thinking',
+    'qa_thinking',
+    'qa_embedding_dimensions',
+})
+
+_YAML_SECTION_MAP: dict[str, dict[str, str]] = {
+    'project': {
+        'worker_concurrency': 'worker_concurrency',
+        'sop_protocol': 'sop_protocol',
+        'v07_lease_seconds': 'v07_lease_seconds',
+        'v07_max_recoveries': 'v07_max_recoveries',
+        'v07_request_max_bytes': 'v07_request_max_bytes',
+    },
+    'model': {
+        'backend': 'model_backend',
+        'base_url': 'model_base_url',
+        'model_name': 'model_name',
+        'timeout_seconds': 'model_timeout_seconds',
+        'context_tokens': 'v07_model_context_tokens',
+        'output_tokens': 'v07_model_output_tokens',
+        'max_calls': 'v07_model_max_calls',
+        'retries': 'v07_model_retries',
+        'per_meeting_concurrency': 'v07_model_per_meeting',
+        'global_concurrency': 'v07_model_global',
+        'structure': 'v07_model_structure',
+        'thinking': 'v07_model_thinking',
+    },
+    'sop': {
+        'group_max_points': 'sop_group_max_points',
+        'main_min_segments': 'main_review_min_segments',
+        'main_max_wait_seconds': 'main_review_max_wait_seconds',
+        'main_overlap_segments': 'main_review_overlap_segments',
+        'supplement_min_segments': 'supplement_review_min_segments',
+        'supplement_max_wait_seconds': 'supplement_review_max_wait_seconds',
+        'supplement_overlap_segments': 'supplement_review_overlap_segments',
+        'review_deadline_seconds': 'v07_review_deadline_seconds',
+        'final_deadline_seconds': 'v07_final_deadline_seconds',
+    },
+    'minutes': {
+        'deadline_seconds': 'v07_minutes_deadline_seconds',
+        'final_reruns': 'v08_final_reruns',
+        'final_rerun_delay_seconds': 'v08_final_rerun_delay_seconds',
+    },
+    'qa': {
+        'enabled': 'qa_enabled',
+        'chunk_max_chars': 'qa_chunk_max_chars',
+        'chunk_overlap_chars': 'qa_chunk_overlap_chars',
+        'retrieval_top_k': 'qa_retrieval_top_k',
+        'file_max_bytes': 'qa_file_max_bytes',
+        'turn_timeout_seconds': 'qa_turn_timeout_seconds',
+        'turn_concurrency': 'qa_turn_concurrency',
+        'lease_seconds': 'qa_lease_seconds',
+        'poll_seconds': 'qa_poll_seconds',
+        'provider_timeout_seconds': 'qa_provider_timeout_seconds',
+        'request_max_bytes': 'qa_request_max_bytes',
+        'sync_max_bytes': 'qa_sync_max_bytes',
+        'share_sop_ingress_token': 'qa_share_sop_ingress_token',
+    },
+}
+
+_YAML_NESTED_MAP: dict[tuple[str, str], dict[str, str]] = {
+    ('model', 'hiagent'): {
+        'base_url': 'hiagent_base_url',
+        'user_id': 'hiagent_user_id',
+        'transport_mode': 'hiagent_transport_mode',
+        'poll_interval_seconds': 'hiagent_poll_interval_seconds',
+        'no_debug': 'hiagent_no_debug',
+        'ca_file': 'hiagent_ca_file',
+    },
+    ('model', 'dify'): {
+        'base_url': 'dify_base_url',
+        'workflow_id': 'dify_workflow_id',
+        'profile_id': 'dify_profile_id',
+        'user': 'dify_user',
+        'transport_mode': 'dify_transport_mode',
+        'ca_file': 'dify_ca_file',
+    },
+    ('qa', 'docreader'): {
+        'address': 'qa_docreader_address',
+        'engine': 'qa_docreader_engine',
+        'timeout_seconds': 'qa_docreader_timeout_seconds',
+    },
+    ('qa', 'embedding'): {
+        'base_url': 'qa_embedding_base_url',
+        'name': 'qa_embedding_name',
+        'dimensions': 'qa_embedding_dimensions',
+        'timeout_seconds': 'qa_embedding_timeout_seconds',
+    },
+    ('qa', 'rerank'): {
+        'base_url': 'qa_rerank_base_url',
+        'name': 'qa_rerank_name',
+        'timeout_seconds': 'qa_rerank_timeout_seconds',
+    },
+}
+
+_YAML_CAPABILITY_PREFIX: dict[str, str] = {
+    'sop_review': 'sop_review',
+    'sop_final_review': 'sop_final_review',
+    'minutes_compose': 'minutes',
+    'qa': 'qa',
+}
+
+_YAML_CAPABILITY_FIELDS = ('thinking', 'model_name', 'workflow_id', 'profile_id')
+
+
+def _put_yaml_value(out: dict[str, Any], field_name: str, value: Any) -> None:
+    if value is None and field_name not in _NULLABLE_YAML_FIELDS:
+        return
+    out[field_name] = value
+
+
+def _flatten_yaml_config(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError('config.yaml root must be a YAML mapping')
+
+    out: dict[str, Any] = {}
+    for section, mapping in _YAML_SECTION_MAP.items():
+        block = raw.get(section)
+        if not isinstance(block, dict):
+            continue
+        for key, field_name in mapping.items():
+            if key in block:
+                _put_yaml_value(out, field_name, block[key])
+
+    for (section, sub), mapping in _YAML_NESTED_MAP.items():
+        parent = raw.get(section)
+        if not isinstance(parent, dict):
+            continue
+        block = parent.get(sub)
+        if not isinstance(block, dict):
+            continue
+        for key, field_name in mapping.items():
+            if key in block:
+                _put_yaml_value(out, field_name, block[key])
+
+    model_block = raw.get('model')
+    if isinstance(model_block, dict):
+        caps = model_block.get('capabilities')
+        if isinstance(caps, dict):
+            for cap_name, prefix in _YAML_CAPABILITY_PREFIX.items():
+                cap_block = caps.get(cap_name)
+                if not isinstance(cap_block, dict):
+                    continue
+                for key in _YAML_CAPABILITY_FIELDS:
+                    if key in cap_block:
+                        _put_yaml_value(out, f'{prefix}_{key}', cap_block[key])
+
+    return out
+
+
+def _resolve_yaml_path(
+    init_settings: PydanticBaseSettingsSource,
+    dotenv_settings: PydanticBaseSettingsSource,
+) -> Path | None:
+    init_kwargs = getattr(init_settings, 'init_kwargs', {}) or {}
+    if 'config_file' in init_kwargs:
+        explicit = init_kwargs.get('config_file')
+        if explicit is None or str(explicit).strip() == '':
+            return None
+        return Path(explicit)
+
+    env_path = os.environ.get('CONFIG_FILE', '').strip()
+    if env_path:
+        return Path(env_path)
+
+    if getattr(dotenv_settings, 'env_file', None) is None:
+        return None
+
+    dotenv_values = dotenv_settings()
+    dotenv_path = str(dotenv_values.get('config_file') or '').strip()
+    if dotenv_path:
+        return Path(dotenv_path)
+
+    return Path('config.yaml')
+
+
+def _load_yaml_config(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.is_file():
+        return {}
+    raw = yaml.safe_load(path.read_text(encoding='utf-8'))
+    return _flatten_yaml_config(raw)
+
+
+class _YamlConfigSettingsSource(PydanticBaseSettingsSource):
+    def __init__(self, settings_cls: type[BaseSettings], yaml_data: dict[str, Any]):
+        super().__init__(settings_cls)
+        self._data = yaml_data
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        if field_name in self._data:
+            return self._data[field_name], field_name, False
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        return {
+            name: self._data[name]
+            for name in self.settings_cls.model_fields
+            if name in self._data
+        }
 
 
 @dataclass(frozen=True)
@@ -45,6 +251,8 @@ class CapabilityRoute:
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', extra='ignore', protected_namespaces=())
+
+    config_file: str = ''
     database_url: str = 'sqlite:///./preflight.db'
     service_token: SecretStr = SecretStr('')
     model_base_url: str = ''
@@ -52,9 +260,6 @@ class Settings(BaseSettings):
     model_api_key: SecretStr = SecretStr('')
     model_timeout_seconds: int = Field(45, ge=1, le=300)
     worker_concurrency: int = Field(2, ge=1, le=32)
-    precheck_seconds: int = Field(600, ge=1)
-    supplement_pause_seconds: float = Field(2, gt=0)
-    supplement_window_seconds: float = Field(10, gt=0)
 
     sop_protocol: Literal['0.7.0', '0.8.0'] = '0.7.0'
     sop_result_url: str = ''
@@ -75,14 +280,12 @@ class Settings(BaseSettings):
     v07_max_recoveries: int = Field(2, ge=0)
     v08_final_reruns: int = Field(1, ge=0, le=3)
     v08_final_rerun_delay_seconds: float = Field(30, ge=0)
-    v07_model_context_tokens: int = Field(500_000, ge=2048, description='UTF-8 输入字节与协议开销的保守预算，不是实际 token 数。')
-    v07_model_output_tokens: int = Field(64_000, ge=256)
+    v07_model_context_tokens: int = Field(96_000, ge=2048, description='UTF-8 输入字节与协议开销的保守预算，不是实际 token 数。')
+    v07_model_output_tokens: int = Field(16_384, ge=256)
     v07_model_max_calls: int = Field(160, ge=1)
-    v07_model_max_tokens: int | None = Field(None, ge=1024, description='历史混合预算：输入字节估算加输出 token 预留，不代表实际用量。')
     v07_model_retries: int = Field(4, ge=0, le=5)
     v07_model_per_meeting: int = Field(6, ge=1, le=32)
     v07_model_global: int = Field(12, ge=1, le=64)
-    v07_model_unix_socket: str = ''
     v07_model_structure: Literal['auto', 'json_schema', 'function_calling', 'json_mode'] = 'auto'
     v07_model_thinking: Literal['enabled', 'disabled'] | None = None
 
@@ -105,17 +308,8 @@ class Settings(BaseSettings):
     hiagent_ca_file: str = ''
     hiagent_sop_review_api_key: SecretStr = SecretStr('')
     hiagent_sop_final_review_api_key: SecretStr = SecretStr('')
-    hiagent_sop_adjudicate_api_key: SecretStr = SecretStr('')
     hiagent_minutes_compose_api_key: SecretStr = SecretStr('')
     hiagent_qa_api_key: SecretStr = SecretStr('')
-    hiagent_sop_review_transport_mode: Literal['async', 'sync'] | None = None
-    hiagent_sop_final_review_transport_mode: Literal['async', 'sync'] | None = None
-    hiagent_minutes_compose_transport_mode: Literal['async', 'sync'] | None = None
-    hiagent_qa_transport_mode: Literal['async', 'sync'] | None = None
-    hiagent_sop_review_timeout_seconds: float | None = Field(None, gt=0, le=600)
-    hiagent_sop_final_review_timeout_seconds: float | None = Field(None, gt=0, le=600)
-    hiagent_minutes_compose_timeout_seconds: float | None = Field(None, gt=0, le=600)
-    hiagent_qa_timeout_seconds: float | None = Field(None, gt=0)
 
     # Per-capability routing overrides (fall back to default dify_* / model_name when unset).
     sop_review_workflow_id: str = ''
@@ -130,13 +324,6 @@ class Settings(BaseSettings):
     sop_final_review_model_name: str = ''
     sop_final_review_thinking: Literal['enabled', 'disabled'] | None = 'enabled'
 
-    # Backward-compatible aliases for sop_final_review_*.
-    sop_adjudicate_workflow_id: str = ''
-    sop_adjudicate_api_key: SecretStr = SecretStr('')
-    sop_adjudicate_profile_id: str = ''
-    sop_adjudicate_model_name: str = ''
-    sop_adjudicate_thinking: Literal['enabled', 'disabled'] | None = None
-
     minutes_workflow_id: str = ''
     minutes_api_key: SecretStr = SecretStr('')
     minutes_profile_id: str = ''
@@ -148,11 +335,11 @@ class Settings(BaseSettings):
     qa_profile_id: str = ''
     qa_model_name: str = ''
     qa_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
-    risk_workflow_id: str = ''
-    risk_api_key: SecretStr = SecretStr('')
-    risk_profile_id: str = ''
 
     qa_enabled: bool = False
+    qa_chunk_max_chars: int = Field(1000, ge=200, le=4000)
+    qa_chunk_overlap_chars: int = Field(100, ge=0, le=500)
+    qa_retrieval_top_k: int = Field(10, ge=1, le=50)
     qa_database_url: str = ''
     qa_service_token: SecretStr = SecretStr('')
     qa_share_sop_ingress_token: bool = False
@@ -182,6 +369,32 @@ class Settings(BaseSettings):
     qa_rerank_api_key: SecretStr = SecretStr('')
     qa_rerank_timeout_seconds: float = Field(10, gt=0, le=60)
 
+    @field_validator('config_file', mode='before')
+    @classmethod
+    def _coerce_config_file(cls, value: Any) -> str:
+        if value is None:
+            return ''
+        return str(value)
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        yaml_path = _resolve_yaml_path(init_settings, dotenv_settings)
+        yaml_data = _load_yaml_config(yaml_path)
+        return (
+            init_settings,
+            env_settings,
+            dotenv_settings,
+            _YamlConfigSettingsSource(settings_cls, yaml_data),
+            file_secret_settings,
+        )
+
     def _first_str(self, prefixes: tuple[str, ...], suffix: str, default: str) -> str:
         for prefix in prefixes:
             value = getattr(self, f'{prefix}_{suffix}', '')
@@ -198,57 +411,43 @@ class Settings(BaseSettings):
                     return value
         return default.get_secret_value()
 
-    def _first_opt(self, prefixes: tuple[str, ...], suffix: str, default):
-        for prefix in prefixes:
-            value = getattr(self, f'{prefix}_{suffix}', None)
-            if value is not None:
-                return value
-        return default
-
     def capability_route(self, capability: str | None = None) -> CapabilityRoute:
         """Resolve backend, workflow, and thinking settings for a capability."""
-        if capability == 'sop_final_review':
-            prefixes = ('sop_final_review', 'sop_adjudicate')
-            hiagent_prefixes = ('hiagent_sop_final_review', 'hiagent_sop_adjudicate')
-            if 'sop_final_review_thinking' in self.model_fields_set:
-                cap_thinking = self.sop_final_review_thinking
-            elif 'sop_adjudicate_thinking' in self.model_fields_set or self.sop_adjudicate_thinking is not None:
-                cap_thinking = self.sop_adjudicate_thinking
-            else:
-                cap_thinking = self.sop_final_review_thinking
-        elif capability == 'sop_adjudicate':
-            prefixes = ('sop_adjudicate', 'sop_final_review')
-            hiagent_prefixes = ('hiagent_sop_adjudicate', 'hiagent_sop_final_review')
-            if 'sop_adjudicate_thinking' in self.model_fields_set or self.sop_adjudicate_thinking is not None:
-                cap_thinking = self.sop_adjudicate_thinking
-            else:
-                cap_thinking = self.sop_final_review_thinking
-        else:
-            prefix = _CAPABILITY_PREFIX.get(capability or '')
-            prefixes = (prefix,) if prefix else ()
-            hprefix = _HIAGENT_CAPABILITY_PREFIX.get(capability or '')
-            hiagent_prefixes = (f'hiagent_{hprefix}',) if hprefix else ()
-            cap_thinking = getattr(self, f'{prefix}_thinking', None) if prefix else None
+        prefix = _CAPABILITY_PREFIX.get(capability or '')
+        prefixes = (prefix,) if prefix else ()
+        hprefix = _HIAGENT_CAPABILITY_PREFIX.get(capability or '')
+        hiagent_prefixes = (f'hiagent_{hprefix}',) if hprefix else ()
+        cap_thinking = getattr(self, f'{prefix}_thinking', None) if prefix else None
 
         model_name = self._first_str(prefixes, 'model_name', self.model_name)
         thinking = cap_thinking if cap_thinking is not None else self.v07_model_thinking
 
         if self.model_backend == 'hiagent_workflow':
             api_key = self._first_secret(hiagent_prefixes, 'api_key', self.hiagent_api_key)
-            transport_mode = self._first_opt(hiagent_prefixes, 'transport_mode', self.hiagent_transport_mode)
-            timeout_seconds = self._first_opt(hiagent_prefixes, 'timeout_seconds', None)
             return CapabilityRoute(
-                capability=capability, backend=self.model_backend, model_name=model_name, thinking=thinking,
-                workflow_id='', api_key=api_key, profile_id='', transport_mode=transport_mode,
-                timeout_seconds=timeout_seconds,
+                capability=capability,
+                backend=self.model_backend,
+                model_name=model_name,
+                thinking=thinking,
+                workflow_id='',
+                api_key=api_key,
+                profile_id='',
+                transport_mode=self.hiagent_transport_mode,
+                timeout_seconds=None,
             )
 
         workflow_id = self._first_str(prefixes, 'workflow_id', self.dify_workflow_id)
         api_key = self._first_secret(prefixes, 'api_key', self.dify_api_key)
         profile_id = self._first_str(prefixes, 'profile_id', self.dify_profile_id)
         return CapabilityRoute(
-            capability=capability, backend=self.model_backend, model_name=model_name, thinking=thinking,
-            workflow_id=workflow_id, api_key=api_key, profile_id=profile_id, transport_mode=self.dify_transport_mode,
+            capability=capability,
+            backend=self.model_backend,
+            model_name=model_name,
+            thinking=thinking,
+            workflow_id=workflow_id,
+            api_key=api_key,
+            profile_id=profile_id,
+            transport_mode=self.dify_transport_mode,
         )
 
     def configured_workflow_routes(self) -> dict[str, dict[str, str]]:
@@ -256,10 +455,9 @@ class Settings(BaseSettings):
         routes = {}
         for capability, prefixes in (
             ('sop_review', ('sop_review',)),
-            ('sop_final_review', ('sop_final_review', 'sop_adjudicate')),
+            ('sop_final_review', ('sop_final_review',)),
             ('minutes_compose', ('minutes',)),
             ('qa', ('qa',)),
-            ('risk', ('risk',)),
         ):
             workflow_id = self._first_str(prefixes, 'workflow_id', '')
             profile_id = self._first_str(prefixes, 'profile_id', '')

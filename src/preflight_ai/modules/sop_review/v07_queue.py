@@ -61,7 +61,7 @@ class Queue:
             'model': settings.model_name, 'model_binding': model_binding(settings), 'output_version': 'v07-demo-1',
             'limits': {
                 'context': settings.v07_model_context_tokens, 'output': settings.v07_model_output_tokens,
-                'calls': settings.v07_model_max_calls, 'tokens': settings.v07_model_max_tokens,
+                'calls': settings.v07_model_max_calls, 'tokens': None,
                 'retries': settings.v07_model_retries, 'timeout': settings.model_timeout_seconds,
             },
         }

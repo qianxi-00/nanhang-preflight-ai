@@ -784,3 +784,44 @@ def test_parse_error_propagates_specific_chinese_reason_to_callback(index, exc_m
     assert notice['status'] == 'failed'
     assert notice['error'] == {'code': 'PARSE_FAILED', 'message': expected_message}
     qa.store.close()
+
+
+def test_configurable_retrieval_top_k_controls_result_count_with_and_without_reranker(index):
+    provider = Provider()
+    published = make_knowledge(index, provider)
+    published.submit('guide', 'v1', provider.publish('\n'.join(f'checklist item {i}' for i in range(32))))
+    assert published.once()
+    scope = published.snapshot()
+
+    for top_k in (3, 7, 15):
+        qa = make_knowledge(index, provider, initialize=False, retrieval_top_k=top_k)
+        try:
+            hits = qa.search(scope, 'checklist')
+            assert len(hits) == top_k
+            assert [hit['quote'] for hit in hits] == [f'checklist item {i}' for i in range(top_k)]
+        finally:
+            qa.store.close()
+
+    # With reranker enabled: both smaller top_k and top_k > _RERANK_CANDIDATES return exact top_k.
+    for top_k, expected_pool in ((4, 24), (26, 26)):
+        seen_pools = []
+
+        def rerank(query, documents):
+            seen_pools.append(len(documents))
+            return [float(i) for i in range(len(documents))]
+
+        qa = make_knowledge(index, provider, initialize=False, rerank=rerank, retrieval_top_k=top_k)
+        try:
+            hits = qa.search(scope, 'checklist')
+            assert seen_pools == [expected_pool]
+            assert len(hits) == top_k
+            assert [hit['quote'] for hit in hits] == [
+                f'checklist item {i}' for i in range(expected_pool - 1, expected_pool - 1 - top_k, -1)
+            ]
+        finally:
+            qa.store.close()
+
+    for bad in (0, -5, True, 2.5, '10'):
+        with pytest.raises(ValueError, match='retrieval_top_k'):
+            Knowledge(published.store, provider=provider, parser=parse, retrieval_top_k=bad)
+    published.store.close()

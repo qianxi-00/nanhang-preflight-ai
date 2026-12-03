@@ -13,6 +13,8 @@ services:
   sender:
     image: ${SOP_PRIMARY_IMAGE:?use the tested deployment image}
     restart: unless-stopped
+    environment:
+      CONFIG_FILE: ${CONFIG_FILE:-/run/config/config.yaml}
     env_file:
       - path: ${SOP_V07_RUNTIME_DIR:?}/database.env
         format: raw
@@ -20,4 +22,5 @@ services:
         format: raw
     volumes:
       - '${SOP_V07_RUNTIME_DIR}/tls/ca.crt:/run/ca.crt:ro'
+      - '${SOP_V07_RUNTIME_DIR}/config:/run/config:ro'
     command: [python, -m, preflight_ai.app.v08_sender]

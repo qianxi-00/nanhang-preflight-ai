@@ -29,8 +29,9 @@ _API_PREFIX = '/api/proxy/api/v1'
 _PENDING_STATUSES = ('to_start', 'processing')
 _TERMINAL_STATUSES = ('success', 'failed', 'stopped', 'interrupted', 'timeout')
 _ALL_STATUSES = (*_PENDING_STATUSES, *_TERMINAL_STATUSES)
+_THINK_BLOCK = re.compile(r'<think>.*?</think>', re.S)
 _FENCE = re.compile(r'```(?:json)?\s*(.*?)\s*```', re.S)
-_WRAPPER_KEYS = ('output', 'text', 'result', 'data')
+_WRAPPER_KEYS = ('raw_output', 'output', 'text', 'result', 'data')
 _SAFE_ID = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
 
 _TRANSIENT_ERROR_CODES = (
@@ -147,7 +148,6 @@ def _unconfigured(settings, route=None) -> str | None:
         ('hiagent_api_key', not re.fullmatch(r'[\x21-\x7e]+', route.api_key)),
         ('hiagent_user_id', not isinstance(user_id, str) or not user_id.strip()),
         ('hiagent_ca_file', bool(ca) and not os.path.isfile(ca)),
-        ('v07_model_unix_socket', bool(getattr(settings, 'v07_model_unix_socket', ''))),
         ('v07_model_structure', getattr(settings, 'v07_model_structure', 'auto') in ('json_schema', 'function_calling')),
     )
     return next((name for name, failed in checks if failed), None)
@@ -207,9 +207,9 @@ def _raise_for_hiagent_error(error_code: str, *, http_status: int | None = None,
 
 
 def _strip_fence(text: str) -> str:
-    stripped = text.strip()
-    match = _FENCE.fullmatch(stripped)
-    return match.group(1).strip() if match else stripped
+    cleaned = _THINK_BLOCK.sub('', text).strip()
+    match = _FENCE.fullmatch(cleaned)
+    return match.group(1).strip() if match else cleaned
 
 
 def _parse_json_dict(value):
@@ -241,14 +241,21 @@ def _validate_output(output, schema):
         return schema.model_validate(candidate)
     except (ValidationError, TypeError, ValueError):
         pass
-    for key in _WRAPPER_KEYS:
-        if key in candidate:
-            unwrapped = _parse_json_dict(candidate[key])
-            if unwrapped is not None:
-                try:
-                    return schema.model_validate(unwrapped)
-                except (ValidationError, TypeError, ValueError):
-                    pass
+    frontier = [candidate]
+    for _ in range(2):
+        next_frontier = []
+        for current in frontier:
+            for key in _WRAPPER_KEYS:
+                if key in current:
+                    unwrapped = _parse_json_dict(current[key])
+                    if unwrapped is not None:
+                        try:
+                            return schema.model_validate(unwrapped)
+                        except (ValidationError, TypeError, ValueError):
+                            next_frontier.append(unwrapped)
+        if not next_frontier:
+            break
+        frontier = next_frontier
     raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
 
 
@@ -429,13 +436,13 @@ class HiAgentWorkflowClient:
         cost_token: int | None = None
         cost_ms: int | None = None
 
+        thinking = route.thinking if route.thinking in ('enabled', 'disabled') else 'disabled'
         input_data = json.dumps(
             {
                 'system_prompt': system_prompt,
                 'user_content': user_content,
-                'output_tokens': int(output_tokens),
                 'capability': route.capability or '',
-                'thinking': route.thinking or '',
+                'thinking': thinking,
             },
             ensure_ascii=False,
         )
@@ -622,19 +629,11 @@ def binding(settings) -> dict:
         ('sop_review', 'hiagent_sop_review'),
         ('sop_final_review', 'hiagent_sop_final_review'),
         ('minutes_compose', 'hiagent_minutes_compose'),
+        ('qa', 'hiagent_qa'),
     ):
         has_key = bool(getattr(settings, f'{prefix}_api_key').get_secret_value())
-        if capability == 'sop_final_review' and not has_key:
-            has_key = bool(settings.hiagent_sop_adjudicate_api_key.get_secret_value())
-        mode = getattr(settings, f'{prefix}_transport_mode', None)
-        cap_timeout = getattr(settings, f'{prefix}_timeout_seconds', None)
-        if has_key or mode is not None or cap_timeout is not None:
-            entry: dict = {'configured': True}
-            if mode is not None:
-                entry['transport_mode'] = mode
-            if cap_timeout is not None:
-                entry['timeout_seconds'] = cap_timeout
-            routes[capability] = entry
+        if has_key:
+            routes[capability] = {'configured': True}
     if routes:
         result['routes'] = routes
     return result

@@ -275,3 +275,42 @@ QA 合成资料实模 HTTP 检查（一次性回环 PostgreSQL、随机 schema�
 1. **HiAgent 真实内网 QA 联调未测**：待平台侧确认参数与内网凭证后实测。
 2. **可选外置向量/重排服务**：当前实测为纯关键词 BM25（`embed=None, rerank=None`），后续接入内网 Embedding/Rerank 时可直接复用既有 `QA_EMBEDDING_*`/`QA_RERANK_*` 与 `--backfill-embeddings` 路径。
 3. **分支状态**：改动仅提交于候选分支 `agent/abc-dev-integration-20261202`，**未合入 `dev` / `test` / `prod`，未推送、未部署**。
+
+## Gate-1：YAML 配置治理、QA 硬上限切片与统一 HiAgent 模拟网关三模块联调（2026-12-03）
+
+在候选分支 `agent/abc-dev-integration-20261202` 上完成配置分层收敛、QA 1000 字硬上限切片与可配置召回数、HiAgent 客户端对生产 DSL 的加固及本地 HiAgent 2.6 模拟代理网关，保持 SOP 与 QA OpenAPI 契约**零破坏性变更**：
+
+- **配置治理与依赖**：
+  - `pyproject.toml` / `uv.lock` 新增 `pyyaml`（`uv lock --check --offline` 通过）。
+  - `src/preflight_ai/platform/config.py` 通过 `settings_customise_sources` 接入 YAML 配置加载（`CONFIG_FILE` 或默认工作目录 `config.yaml`，缺失及 `_env_file=None` 隔离测试时自动忽略），严格遵循 **显式参数 > OS 环境变量 > `.env` > `config.yaml` > 默认值**；模型默认窗口调整为 `v07_model_context_tokens=96_000`、`v07_model_output_tokens=16_384`，新增 `qa_chunk_max_chars=1000`（`200..4000`）、`qa_chunk_overlap_chars=100`（`0..500`）、`qa_retrieval_top_k=10`（`1..50`）；清理 22 项废弃配置字段及全仓引用。
+  - 新增 `config.example.yaml`（非敏感参数，其中 `model.timeout_seconds: 180` 覆盖 `thinking=enabled` 终审长推理）并收敛 `.env.example`（仅保留密钥与部署连接地址）。
+- **HiAgent 生产 DSL 对齐与本地模拟网关**：
+  - `src/preflight_ai/platform/hiagent_model.py` 在 JSON 解析前剥离 Qwen3 `<think>...</think>` 块，支持 `raw_output`/`output`/`text`/`result`/`data` 嵌套解包，并将 `InputData` 收敛为 4 个纯字符串字段（`system_prompt`、`user_content`、`capability`、`thinking`）。
+  - 同步生产导出基准 `docs/生产HiAgentDSL/航前一页纸2-20261203-171045.yaml` 并产出统一双分支工作流蓝图 `docs/ai-work/plans/workflows/hiagent-unified-workflow.yaml`（`DLVersion: v2`，`Start -> IF(thinking=="enabled") -> 大模型_深度思考(16384)/大模型_非思考(8192) -> 变量聚合 -> End(output=raw_output)`）。
+  - 新增 `tools/hiagent_mock_proxy.py`、`compose.hiagent-mock.yaml` 及 `compose.{v07,qa,primary,v08}.yaml` 的可选 `CONFIG_FILE` 只读挂载，完整模拟 HiAgent 2.6 `/run_app_workflow`、`/query_run_app_process`、`/sync_run_app_workflow`、`/stop_run_app_workflow` 与 `IF` 思考分支。
+- **QA 严格硬上限切片与可配置 Top-K**：
+  - `src/preflight_ai/platform/qa_docreader.py` 支持 `chunk_max_chars` / `chunk_overlap_chars`（默认 `1000 / 100`），所有 PDF/DOCX/TXT/MD 切片 100% 满足 `len(quote) <= chunk_max_chars`，超长段按句边界滑窗切分、超长 Markdown 表格按行拆分并自动重复表头。
+  - `src/preflight_ai/modules/qa/knowledge.py` 与 `src/preflight_ai/app/qa_worker.py` 接入可配置 `retrieval_top_k` 与分片参数。
+
+### Gate-1 验证命令与结果
+
+- **契约与锁文件审计**：
+  - `git diff -- docs/modules/sop_review/openapi.json src/preflight_ai/contracts/sop_v07.py docs/modules/qa/openapi.json src/preflight_ai/app/qa_api.py` -> 为空（零契约变更）。
+  - `uv lock --check --offline` -> 通过；密钥扫描 0 处真实密钥；`config.example.yaml` 与两份 HiAgent DSL YAML 校验通过。
+- **全量 PostgreSQL 回归**（`SOP_V07_TEST_POSTGRES` + `QA_TEST_INDEX_DATABASE_URL` 指向本地 `nanhang-qa-pgvector`）：
+  - `uv run --no-env-file --locked pytest -q -p no:cacheprovider -rs --basetemp ".runtime/swarm-gate1-pg" --tb=short` -> **1127 passed, 4 skipped, 0 failed**（173.52s）。
+  - `config.example.yaml` 调整 `model.timeout_seconds: 180` 后复跑 `tests/test_config_yaml.py` 通过。
+- **三模块 Fake-HiAgent 全链路实测**（严格走 `MODEL_BACKEND=hiagent_workflow`、`HIAGENT_TRANSPORT_MODE=async`、单 `HIAGENT_API_KEY` + `tools/hiagent_mock_proxy.py` 转发上游 `deepseek-flash`，`model_timeout_seconds=180`；报告仅存本地 `runtime/gate1-hiagent-sop-minutes.json` 与 `runtime/gate1-hiagent-qa.json`，不入 Git）：
+  - **代理分支统计**：共 **44/44** 次调用成功（0 报错），其中 `thinking=disabled` 30 次（`sop_review` 15、`minutes_compose` 11、`qa` 4）、`thinking=enabled` 14 次（`sop_final_review` 14）。
+  - **模块 1 & 2（SOP 审查 + 会议纪要）**：总耗时 `126.22 s`，40 次调用 / 0 报错（`costToken=241,806`，`costMs=359,000`）；终审覆盖 `9/13`（遗漏 4 条）；OpenAPI `MinutesResult` 与 `MinutesDocument` 均有效；主会 20 块（`paragraph: 16`, `qa: 3`, `case: 1`）+ 补录 2 块（`paragraph: 2`），0 次 `原文摘录：` 兜底。
+  - **模块 3（QA 双真实业务手册，`chunk_max_chars=1000`, `chunk_overlap_chars=100`, `retrieval_top_k=10`, `embed=None, rerank=None`）**：
+    - `《客舱乘务员手册》07版06次修订.docx`：解析 `1125.7 ms`，`775` 片，**`max=998 <= 1000`**（0 片超限），`section` 100.0%、`clause` 81.8%，241 个 Markdown 表格切片，回调 `completed`。
+    - `【1116】客舱机组操作手册（3章）--安全管理部分.pdf`：解析 `22.4 ms`，`25` 片，**`max=620 <= 1000`**（0 片超限），`page`/`section`/`clause` 覆盖均为 100.0%，回调 `completed`。
+    - 合成 1 页扫描件 PDF：回调 `failed`、`PARSE_FAILED`，准确透传中文拒识提示。
+    - 3 问经 `Turns` + `hiagent_workflow`（4 次调用 / 0 报错，`costToken=14,948`，`costMs=6,287`）：Q1 `supported`（`2.93 s`, 10 源）、Q2 `supported`（`2.11 s`, 7 源含 `page=[1,3]`）、Q3 `partially_supported`（`2.08 s`, 2 轮 20 命中，准确将未覆盖项写入 `uncovered`），全部通过 OpenAPI `Done` 校验。
+
+### 剩余发布阶段（未执行）
+
+- **Stage 4（`dev` + 本地 Docker 验收）**：合入 `dev` 后基于正式镜像 + `compose.hiagent-mock.yaml` 完成本地容器化全链路验证。
+- **Stage 5（`test` + 69 内网测试服 Gate-2）**：`dev -> test` 合并并在 69 服务器完成内网联调与 Gate-2 验收（含真实 HiAgent 内网参数确认）。
+- **Stage 6（`prod` + Tag + `main` 发布）**：`test -> prod` 合并、在 `prod` 打发布 tag，并同步合入 `main` 更新仓库首页与文档。

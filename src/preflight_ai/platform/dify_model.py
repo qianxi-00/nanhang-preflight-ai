@@ -101,31 +101,13 @@ def _route_for(settings, capability=None):
     if hasattr(settings, 'capability_route'):
         return settings.capability_route(capability)
     from preflight_ai.platform.config import CapabilityRoute
-    if capability in ('sop_final_review', 'sop_adjudicate'):
-        workflow_id = (
-            getattr(settings, 'sop_final_review_workflow_id', '')
-            or getattr(settings, 'sop_adjudicate_workflow_id', '')
-            or settings.dify_workflow_id
-        )
+    if capability == 'sop_final_review':
+        workflow_id = getattr(settings, 'sop_final_review_workflow_id', '') or settings.dify_workflow_id
         secret = getattr(settings, 'sop_final_review_api_key', None)
-        api_key = secret.get_secret_value() if secret else ''
-        if not api_key:
-            adj_secret = getattr(settings, 'sop_adjudicate_api_key', None)
-            api_key = adj_secret.get_secret_value() if adj_secret else ''
-        api_key = api_key or settings.dify_api_key.get_secret_value()
-        profile_id = (
-            getattr(settings, 'sop_final_review_profile_id', '')
-            or getattr(settings, 'sop_adjudicate_profile_id', '')
-            or settings.dify_profile_id
-        )
-        model_name = (
-            getattr(settings, 'sop_final_review_model_name', '')
-            or getattr(settings, 'sop_adjudicate_model_name', '')
-            or settings.model_name
-        )
+        api_key = (secret.get_secret_value() if secret else '') or settings.dify_api_key.get_secret_value()
+        profile_id = getattr(settings, 'sop_final_review_profile_id', '') or settings.dify_profile_id
+        model_name = getattr(settings, 'sop_final_review_model_name', '') or settings.model_name
         thinking = getattr(settings, 'sop_final_review_thinking', None)
-        if thinking is None:
-            thinking = getattr(settings, 'sop_adjudicate_thinking', None)
         if thinking is None:
             thinking = settings.v07_model_thinking
         return CapabilityRoute(
@@ -150,7 +132,6 @@ def _unconfigured(settings, route=None):
         ('dify_workflow_id', not _canonical_uuid(route.workflow_id)),
         ('dify_profile_id', not profile or profile.startswith('__')),
         ('dify_ca_file', bool(ca) and not os.path.isfile(ca)),
-        ('v07_model_unix_socket', bool(settings.v07_model_unix_socket)),
         ('v07_model_structure', settings.v07_model_structure in ('json_schema', 'function_calling')),
     )
     return next((name for name, failed in checks if failed), None)

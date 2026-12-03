@@ -22,15 +22,21 @@ services:
   migrate:
     <<: *app
     restart: 'no'
+    environment:
+      CONFIG_FILE: ${CONFIG_FILE:-/run/config/config.yaml}
     env_file:
       - path: ${SOP_V07_RUNTIME_DIR:-./.runtime}/database.env
         format: raw
+    volumes:
+      - '${SOP_V07_RUNTIME_DIR:-./.runtime}/config:/run/config:ro'
     command: [python, -m, preflight_ai.app.v07_worker, --init-db]
     depends_on:
       postgres:
         condition: service_healthy
   api:
     <<: *app
+    environment:
+      CONFIG_FILE: ${CONFIG_FILE:-/run/config/config.yaml}
     env_file:
       - path: ${SOP_V07_RUNTIME_DIR:-./.runtime}/database.env
         format: raw
@@ -41,6 +47,7 @@ services:
       - '${SOP_V07_BIND:-127.0.0.1}:${SOP_V07_PORT:-18117}:8443'
     volumes:
       - '${SOP_V07_RUNTIME_DIR:-./.runtime}/tls:/run/tls:ro'
+      - '${SOP_V07_RUNTIME_DIR:-./.runtime}/config:/run/config:ro'
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -51,6 +58,8 @@ services:
       retries: 8
   worker:
     <<: *app
+    environment:
+      CONFIG_FILE: ${CONFIG_FILE:-/run/config/config.yaml}
     env_file:
       - path: ${SOP_V07_RUNTIME_DIR:-./.runtime}/database.env
         format: raw
@@ -59,6 +68,7 @@ services:
     command: [python, -m, preflight_ai.app.v07_worker]
     volumes:
       - '${SOP_V07_RUNTIME_DIR:-./.runtime}/model-route:/run/model-route:ro'
+      - '${SOP_V07_RUNTIME_DIR:-./.runtime}/config:/run/config:ro'
     depends_on:
       migrate:
         condition: service_completed_successfully

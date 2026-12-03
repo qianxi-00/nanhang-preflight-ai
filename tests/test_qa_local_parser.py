@@ -103,7 +103,7 @@ def test_local_pdf_extracts_page_section_clause_filters_headers_and_fixes_cjk_wr
     assert len(chunks) == 3
     for chunk in chunks:
         _record(chunk, 'pdf')
-        assert len(chunk['quote']) <= 1200
+        assert len(chunk['quote']) <= 1000
         assert 'CSN-FOM-01' not in chunk['quote']
         assert '客舱机组操作手册（试行）' not in chunk['quote']
 
@@ -154,7 +154,7 @@ def test_local_docx_preserves_tables_repairs_wraps_ignores_media_and_extracts_cl
     combined = '\n'.join(c['quote'] for c in chunks)
     for chunk in chunks:
         _record(chunk, 'docx')
-        assert len(chunk['quote']) <= 1200
+        assert len(chunk['quote']) <= 1000
 
     assert '大纲进行训练，经客舱乘务检查员检查合格后方可执行航班任务。' in combined
     assert '严禁擅自涂改证照内容。' in combined
@@ -177,13 +177,96 @@ def test_local_docx_splits_oversized_clause_with_sentence_boundary_and_overlap()
     chunks = reader('long_clause.docx', _make_docx(body))
 
     assert len(chunks) >= 3
-    for chunk in chunks:
+    for idx, chunk in enumerate(chunks):
         _record(chunk, 'docx')
-        assert len(chunk['quote']) <= 1200
+        quote = chunk['quote']
+        assert len(quote) <= 1000
+        assert quote.endswith('。')
+        if idx > 0:
+            assert quote.startswith('客舱乘务员')
         assert chunk['locator']['section'] == '3 运行规则 / 3.4 应急处置'
         assert chunk['locator']['clause'] == '3.4.1'
-    # Verify non-empty overlap between consecutive pieces.
-    assert chunks[0]['quote'][-30:] in chunks[1]['quote']
+    # Verify whole-sentence overlap between consecutive pieces.
+    assert sentence in chunks[0]['quote'] and chunks[1]['quote'].startswith(sentence)
+
+
+@pytest.mark.parametrize(('cap', 'overlap'), [(300, 60), (1000, 100)])
+def test_strict_chunk_max_chars_on_long_paragraphs_without_mid_sentence_cuts(cap, overlap):
+    sentences = [
+        f'要点{i:02d}要求乘务员在滑梯预位前确认安全带与舱门状态并向乘务长复诵' + ('。！？；;!'[i % 6])
+        for i in range(1, 45)
+    ]
+    paragraph = '4.2.1 ' + ''.join(sentences)
+    body = (
+        '<w:p><w:r><w:t>4 客舱安全管理</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>4.2 舱门检查</w:t></w:r></w:p>'
+        f'<w:p><w:r><w:t>{paragraph}</w:t></w:r></w:p>'
+    )
+    reader = DocReader(chunk_max_chars=cap, chunk_overlap_chars=overlap)
+    chunks = reader('strict_para.docx', _make_docx(body))
+    assert len(chunks) >= 2
+    for idx, chunk in enumerate(chunks):
+        _record(chunk, 'docx')
+        quote = chunk['quote']
+        assert len(quote) <= cap
+        assert quote[-1] in '。！？；;!'
+        if idx > 0:
+            assert quote.startswith('要点')
+
+    # Single unbroken sentence with no punctuation still obeys the hard cap via character fallback.
+    unbroken_body = f'<w:p><w:r><w:t>{"安" * (cap * 2 + 55)}</w:t></w:r></w:p>'
+    hard_chunks = reader('unbroken.docx', _make_docx(unbroken_body))
+    assert len(hard_chunks) >= 3
+    assert all(len(c['quote']) <= cap for c in hard_chunks)
+
+
+@pytest.mark.parametrize(('cap', 'overlap'), [(300, 50), (1000, 100)])
+def test_oversized_markdown_table_splits_by_rows_and_repeats_header_on_every_chunk(cap, overlap):
+    rows_xml = [
+        '<w:tr>'
+        '<w:tc><w:p><w:r><w:t>风险类别</w:t></w:r></w:p></w:tc>'
+        '<w:tc><w:p><w:r><w:t>触发条件</w:t></w:r></w:p></w:tc>'
+        '<w:tc><w:p><w:r><w:t>处置要求</w:t></w:r></w:p></w:tc>'
+        '</w:tr>'
+    ]
+    for i in range(1, 26):
+        rows_xml.append(
+            '<w:tr>'
+            f'<w:tc><w:p><w:r><w:t>风险{i:02d}</w:t></w:r></w:p></w:tc>'
+            f'<w:tc><w:p><w:r><w:t>第{i:02d}类客舱异常告警触发</w:t></w:r></w:p></w:tc>'
+            f'<w:tc><w:p><w:r><w:t>立即报告机长并执行编号{i:02d}的应急处置核对单。</w:t></w:r></w:p></w:tc>'
+            '</w:tr>'
+        )
+    # Include an oversized single row that itself exceeds `cap` to verify row-level splitting preserves headers.
+    long_row_detail = '；'.join(f'步骤{j}核对舱门并广播安抚旅客' for j in range(1, 25)) + '。'
+    rows_xml.append(
+        '<w:tr>'
+        '<w:tc><w:p><w:r><w:t>综合应急</w:t></w:r></w:p></w:tc>'
+        '<w:tc><w:p><w:r><w:t>复合险情</w:t></w:r></w:p></w:tc>'
+        f'<w:tc><w:p><w:r><w:t>{long_row_detail}</w:t></w:r></w:p></w:tc>'
+        '</w:tr>'
+    )
+    body = (
+        '<w:p><w:r><w:t>5 应急处置速查</w:t></w:r></w:p>'
+        f'<w:tbl>{"".join(rows_xml)}</w:tbl>'
+    )
+    reader = DocReader(chunk_max_chars=cap, chunk_overlap_chars=overlap)
+    chunks = reader('big_table.docx', _make_docx(body))
+
+    table_chunks = [c for c in chunks if '| --- | --- | --- |' in c['quote']]
+    assert len(table_chunks) >= 3
+    for chunk in chunks:
+        _record(chunk, 'docx')
+        assert len(chunk['quote']) <= cap
+    for chunk in table_chunks:
+        lines = chunk['quote'].splitlines()
+        header_idx = next(i for i, ln in enumerate(lines) if ln == '| 风险类别 | 触发条件 | 处置要求 |')
+        assert lines[header_idx + 1] == '| --- | --- | --- |'
+        assert len(lines) > header_idx + 2
+    combined = '\n'.join(c['quote'] for c in chunks)
+    for i in range(1, 26):
+        assert f'编号{i:02d}' in combined
+    assert '步骤24核对舱门并广播安抚旅客。' in combined
 
 
 def test_legacy_doc_fails_locally_with_clear_chinese_error_but_delegates_when_remote():
@@ -208,6 +291,9 @@ def test_legacy_doc_fails_locally_with_clear_chinese_error_but_delegates_when_re
 def test_config_qa_limits_and_capability_routes_across_all_three_backends(isolate_qa_env):
     defaults = Settings(_env_file=None)
     assert defaults.qa_file_max_bytes == 100_000_000
+    assert defaults.qa_chunk_max_chars == 1000
+    assert defaults.qa_chunk_overlap_chars == 100
+    assert defaults.qa_retrieval_top_k == 10
     assert Settings(_env_file=None, qa_file_max_bytes=200_000_000).qa_file_max_bytes == 200_000_000
     with pytest.raises(ValueError):
         Settings(_env_file=None, qa_file_max_bytes=200_000_001)
@@ -264,11 +350,11 @@ def test_config_qa_limits_and_capability_routes_across_all_three_backends(isolat
     hi_override = Settings(
         _env_file=None, model_backend='hiagent_workflow',
         hiagent_api_key='hi-default', hiagent_transport_mode='async',
-        hiagent_qa_api_key='hi-qa-key', hiagent_qa_transport_mode='sync', hiagent_qa_timeout_seconds=35.0,
+        hiagent_qa_api_key='hi-qa-key',
     )
     r_hi2 = hi_override.capability_route('qa')
     assert (r_hi2.api_key, r_hi2.transport_mode, r_hi2.timeout_seconds, r_hi2.thinking) == (
-        'hi-qa-key', 'sync', 35.0, 'disabled',
+        'hi-qa-key', 'async', None, 'disabled',
     )
 
 
@@ -284,6 +370,9 @@ def test_qa_worker_starts_without_docreader_address_and_supports_hiagent(tmp_pat
             'qa_file_origin': 'http://files.example.test:8080',
             'qa_docreader_address': '',
             'qa_docreader_engine': '',
+            'qa_chunk_max_chars': 650,
+            'qa_chunk_overlap_chars': 80,
+            'qa_retrieval_top_k': 6,
         }
         return Settings(**(values | overrides))
 
@@ -293,17 +382,28 @@ def test_qa_worker_starts_without_docreader_address_and_supports_hiagent(tmp_pat
     monkeypatch.setattr(sys, 'argv', ['qa_worker', '--init-db'])
     qa_worker.main()
 
+    # api_services also wires settings.qa_retrieval_top_k into Knowledge.
+    api_turns, api_knowledge = qa_worker.api_services(init_settings)
+    try:
+        assert api_knowledge.retrieval_top_k == 6
+    finally:
+        api_turns.store.close()
+        api_knowledge.store.close()
+
     monkeypatch.setattr(sys, 'argv', ['qa_worker'])
     monkeypatch.setattr(qa_worker.signal, 'signal', lambda *args: None)
 
     # 1. OpenAI starts with empty QA_DOCREADER_ADDRESS & QA_DOCREADER_ENGINE (local parser mode).
-    seen_readers = []
+    seen = []
     monkeypatch.setattr(qa_worker, 'create_structured_model', lambda s: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr(qa_worker, 'serve', lambda stop, *, turns, knowledge, poll_seconds, turn_threads: seen_readers.append(knowledge.parser))
+    monkeypatch.setattr(qa_worker, 'serve', lambda stop, *, turns, knowledge, poll_seconds, turn_threads: seen.append(knowledge))
     qa_worker.main()
-    assert len(seen_readers) == 1
-    assert isinstance(seen_readers[0], DocReader)
-    assert seen_readers[0].read is None
+    assert len(seen) == 1
+    assert isinstance(seen[0].parser, DocReader)
+    assert seen[0].parser.read is None
+    assert seen[0].parser.chunk_max_chars == 650
+    assert seen[0].parser.chunk_overlap_chars == 80
+    assert seen[0].retrieval_top_k == 6
 
     # 2. HiAgent backend starts with hiagent_base_url + hiagent_qa_api_key (no model_name, no docreader address).
     hi_settings = base_settings(
@@ -313,7 +413,7 @@ def test_qa_worker_starts_without_docreader_address_and_supports_hiagent(tmp_pat
     )
     monkeypatch.setattr(qa_worker, 'Settings', lambda: hi_settings)
     qa_worker.main()
-    assert len(seen_readers) == 2
+    assert len(seen) == 2
 
     # 3. HiAgent backend without base_url or key exits cleanly with code 2.
     bad_hi = base_settings(model_backend='hiagent_workflow', hiagent_base_url='https://hiagent.example.test')

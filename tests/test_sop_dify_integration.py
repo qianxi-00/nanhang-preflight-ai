@@ -409,7 +409,6 @@ def test_dify_credentials_rotation_and_equivalent_base_keep_the_frozen_binding(t
 
 @pytest.mark.parametrize(('limits', 'code', 'calls'), [
     ({'v07_model_max_calls': 1}, 'TASK_BUDGET_EXHAUSTED', 1),
-    ({'v07_model_max_tokens': 1024}, 'TASK_BUDGET_EXHAUSTED', 0),
 ])
 def test_dify_worker_keeps_existing_call_token_and_input_budgets(tmp_path, limits, code, calls):
     app = configured_api(tmp_path, **limits)

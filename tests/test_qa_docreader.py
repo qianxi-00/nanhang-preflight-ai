@@ -39,16 +39,51 @@ def test_long_chunks_overlap_at_sentence_boundaries_and_preserve_lines():
     chunks = parser('manual.txt', text.encode())
 
     assert len(chunks) == 4
-    assert all(len(chunk['quote']) <= 1200 for chunk in chunks)
+    assert all(len(chunk['quote']) <= 1000 for chunk in chunks)
     assert [chunk['quote'] for chunk in chunks] == [
         '甲' * 850 + '。',
-        '甲' * 119 + '。' + '乙' * 850,
-        '乙' * 119 + '\n' + '丙' * 850 + '。',
-        '丙' * 119 + '。' + '丁' * 850,
+        '甲' * 99 + '。' + '乙' * 850,
+        '乙' * 99 + '\n' + '丙' * 850 + '。',
+        '丙' * 99 + '。' + '丁' * 850,
     ]
     assert [(chunk['locator']['start_line'], chunk['locator']['end_line']) for chunk in chunks] == [
         (1, 1), (1, 1), (1, 2), (2, 2),
     ]
+
+
+def test_text_chunks_enforce_custom_chunk_max_chars_and_sentence_overlap():
+    sentences = [f'第{i:02d}条规定客舱乘务员在执行航前检查时必须逐项核对设备状态。' for i in range(1, 21)]
+    text = ''.join(sentences)
+
+    parser = DocReader('', chunk_max_chars=300, chunk_overlap_chars=60)
+    chunks = parser('manual.txt', text.encode())
+    assert len(chunks) >= 3
+    for chunk in chunks:
+        quote = chunk['quote']
+        assert len(quote) <= 300
+        assert quote.startswith('第')
+        assert quote.endswith('。')
+    assert chunks[0]['quote'].endswith(chunks[1]['quote'].split('。')[0] + '。')
+
+    # Markdown enforces the same cap per section.
+    md = '# 第一节 安全规定\n' + text
+    md_chunks = parser('manual.md', md.encode())
+    assert len(md_chunks) >= 3
+    assert all(len(chunk['quote']) <= 300 for chunk in md_chunks)
+    assert all(chunk['locator']['section'] == '第一节 安全规定' for chunk in md_chunks)
+
+    # Single unbroken sentence with no punctuation falls back to character hard-split.
+    unbroken = '航' * 750
+    hard_chunks = parser('unbroken.txt', unbroken.encode())
+    assert len(hard_chunks) >= 3
+    assert all(len(chunk['quote']) <= 300 for chunk in hard_chunks)
+
+    with pytest.raises(ValueError):
+        DocReader('', chunk_max_chars=0)
+    with pytest.raises(ValueError):
+        DocReader('', chunk_max_chars=200, chunk_overlap_chars=200)
+    with pytest.raises(ValueError):
+        DocReader('', chunk_max_chars=200, chunk_overlap_chars=-1)
 
 
 def test_docreader_grpc_keeps_real_page_offsets_and_rejects_missing_locator():

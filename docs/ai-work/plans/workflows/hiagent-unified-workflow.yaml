@@ -1,0 +1,293 @@
+# 南航航前协作 AI 平台 — 统一 HiAgent 推理工作流蓝图（基于生产导出 DLVersion: v2）
+# 参考基准：docs/生产HiAgentDSL/航前一页纸2-20261203-171045.yaml
+#
+# 节点编排与连线说明（在生产 HiAgent 画布导入或手工搭建时逐项核对）：
+#   1. Start (Code: node_start, Type: Start)
+#      - 固定 4 个纯字符串入参（Type: 0），与 preflight_ai.platform.hiagent_model.HiAgentWorkflowClient 的 InputData 严格对齐：
+#          * system_prompt (Required: true,  Type: 0) — 系统提示词 + JSON Schema 约束
+#          * user_content  (Required: true,  Type: 0) — JSON 编码的业务载荷
+#          * capability    (Required: false, Type: 0) — 能力标识（sop_review / sop_final_review / minutes_compose / qa）
+#          * thinking      (Required: false, Type: 0) — 思考开关（"enabled" | "disabled"，默认 "disabled"）
+#   2. IF 选择器 (Code: node_if_thinking, Type: Condition)
+#      - 依赖 Start；判定条件：Start.thinking == "enabled"
+#      - True 分支（深度思考） -> 连线至 大模型_深度思考 (node_llm_thinking)
+#      - Else 分支（非思考默认） -> 连线至 大模型_非思考 (node_llm_fast)
+#   3. 大模型_深度思考 (Code: node_llm_thinking, Type: LLM)
+#      - 绑定生产推理模型（下表 ModelID/ModelName 请在导入后替换为目标租户实际模型 ID）
+#      - 关键参数：ReasoningMode: true, Temperature: 0, OutputFormat: json, MaxTokens: 16384, TimeoutSeconds: 180
+#      - 提示词：SystemPrompt={{system_prompt}}, Prompt={{user_content}}
+#      - 输出字段：raw_output (Type: 0), reasoning_content (Type: 0)
+#   4. 大模型_非思考 (Code: node_llm_fast, Type: LLM)
+#      - 关键参数：ReasoningMode: false, Temperature: 0, OutputFormat: json, MaxTokens: 8192, TimeoutSeconds: 120
+#      - 提示词：SystemPrompt={{system_prompt}}, Prompt={{user_content}}
+#      - 输出字段：raw_output (Type: 0), reasoning_content (Type: 0)
+#   5. 变量聚合 (Code: node_var_aggregator, Type: VariableAggregator)
+#      - 汇聚 大模型_深度思考.raw_output 与 大模型_非思考.raw_output -> 输出统一变量 raw_output (Type: 0)
+#   6. End (Code: node_end, Type: End)
+#      - OutputType: Variable
+#      - InputVariables: output <- 变量聚合.raw_output（注意：严禁像示例 DSL 那样错误绑定到 reasoning_content！）
+#      - 客户端会自动解包 {"output": "..."} / {"raw_output": "..."} 并剥离 Qwen3 <think>...</think> 块。
+
+DLVersion: v2
+Depends:
+  AppMap: {}
+  DataSourceMap: {}
+  DatabaseMap: {}
+  KnowledgeMap: {}
+  ModelMap:
+    d1d5s2idh3tris10begg:
+      Desc: 统一推理模型（导入生产 HiAgent 后请按实际租户模型 ID 重新绑定）
+      ID: d1d5s2idh3tris10begg
+      LogoPath: ""
+      Name: Qwen3-30B-A3B
+  PluginMap: {}
+  QADataSetMap: {}
+  SkillMap: {}
+  TermDatasetMap: {}
+  ToolMap: {}
+  WorkflowMap: {}
+Desc: 航前协作统一结构化推理工作流（支持 SOP 实时/终审、会议纪要、知识库问答，按 thinking 字段分流思考/非思考模式）
+DisplayName: 航前协作统一结构化推理
+FlowType: Workflow
+ID: preflight_unified_workflow_v2
+LogoPath: ""
+MetaType: Workflow
+Nodes:
+# 1) Start 节点：4 个纯字符串入参（Type: 0）
+- Code: node_start
+  Configs:
+    Start:
+      InputSchema:
+      - Desc: 系统提示词及 JSON 结构约束
+        Name: system_prompt
+        Required: true
+        Type: 0
+      - Desc: JSON 编码的用户输入载荷
+        Name: user_content
+        Required: true
+        Type: 0
+      - Desc: 调用能力标识（sop_review / sop_final_review / minutes_compose / qa）
+        Name: capability
+        Required: false
+        Type: 0
+      - Desc: 是否开启深度思考（enabled / disabled，默认 disabled）
+        Name: thinking
+        Required: false
+        Type: 0
+      OutputSchema:
+      - Desc: 系统提示词及 JSON 结构约束
+        Name: system_prompt
+        Required: true
+        Type: 0
+      - Desc: JSON 编码的用户输入载荷
+        Name: user_content
+        Required: true
+        Type: 0
+      - Desc: 调用能力标识
+        Name: capability
+        Required: false
+        Type: 0
+      - Desc: 是否开启深度思考
+        Name: thinking
+        Required: false
+        Type: 0
+  ErrorConfig:
+    ErrorConfigType: None
+  ID: node_start_id
+  Layout:
+    X: 100.0
+    "Y": 0.0
+  Name: Start
+  Type: Start
+
+# 2) IF 选择器：thinking == "enabled" -> 大模型_深度思考；否则 -> 大模型_非思考
+- Code: node_if_thinking
+  Configs:
+    Condition:
+      Branches:
+      - BranchID: branch_thinking_enabled
+        Conditions:
+        - Left:
+            NodeCode: node_start
+            Path: thinking
+            RefType: node_field
+          Operator: eq
+          Right:
+            RefType: constant
+            Value: enabled
+        Logic: and
+        NextNodeCodes:
+        - node_llm_thinking
+      - BranchID: branch_thinking_else
+        IsElse: true
+        NextNodeCodes:
+        - node_llm_fast
+  Depends:
+  - NodeCode: node_start
+  ErrorConfig:
+    ErrorConfigType: None
+  ID: node_if_thinking_id
+  Layout:
+    X: 420.0
+    "Y": 0.0
+  Name: IF选择器_思考分支
+  Type: Condition
+
+# 3) 大模型_深度思考：用于 sop_final_review 等高复杂判定任务
+- Code: node_llm_thinking
+  Configs:
+    LLM:
+      ApiProtocolType: chat
+      CurrentTimeEnabled: false
+      EnableChatHistories: false
+      ImageUnderstand: null
+      InputVariables:
+      - Name: system_prompt
+        NodeCode: node_start
+        Path: system_prompt
+        RefType: node_field
+      - Name: user_content
+        NodeCode: node_start
+        Path: user_content
+        RefType: node_field
+      MaxTokens: 16384
+      ModelFeatureList:
+      - reasoning
+      ModelID: d1d5s2idh3tris10begg
+      ModelInteractiveMode: direct
+      ModelName: Qwen3-30B-A3B
+      OutputFormat: json
+      OutputSchema:
+      - Name: raw_output
+        Type: 0
+      - Name: reasoning_content
+        Type: 0
+      Prompt: '{{user_content}}'
+      PromptConfig: null
+      ReasoningEffortType: null
+      ReasoningMode: true
+      ReasoningSwitch: null
+      ReasoningSwitchType: null
+      Retries: 0
+      SystemPrompt: '{{system_prompt}}'
+      SystemPromptConfig: null
+      Temperature: 0
+      TimeoutSeconds: 180
+      TopP: 1
+  Depends:
+  - NodeCode: node_if_thinking
+  ErrorConfig:
+    ErrorConfigType: None
+  ID: node_llm_thinking_id
+  Layout:
+    X: 780.0
+    "Y": -160.0
+  Name: 大模型_深度思考
+  Type: LLM
+
+# 4) 大模型_非思考：用于 sop_review / minutes_compose / qa 等低延迟任务
+- Code: node_llm_fast
+  Configs:
+    LLM:
+      ApiProtocolType: chat
+      CurrentTimeEnabled: false
+      EnableChatHistories: false
+      ImageUnderstand: null
+      InputVariables:
+      - Name: system_prompt
+        NodeCode: node_start
+        Path: system_prompt
+        RefType: node_field
+      - Name: user_content
+        NodeCode: node_start
+        Path: user_content
+        RefType: node_field
+      MaxTokens: 8192
+      ModelFeatureList:
+      - reasoning
+      ModelID: d1d5s2idh3tris10begg
+      ModelInteractiveMode: direct
+      ModelName: Qwen3-30B-A3B
+      OutputFormat: json
+      OutputSchema:
+      - Name: raw_output
+        Type: 0
+      - Name: reasoning_content
+        Type: 0
+      Prompt: '{{user_content}}'
+      PromptConfig: null
+      ReasoningEffortType: null
+      ReasoningMode: false
+      ReasoningSwitch: null
+      ReasoningSwitchType: null
+      Retries: 0
+      SystemPrompt: '{{system_prompt}}'
+      SystemPromptConfig: null
+      Temperature: 0
+      TimeoutSeconds: 120
+      TopP: 1
+  Depends:
+  - NodeCode: node_if_thinking
+  ErrorConfig:
+    ErrorConfigType: None
+  ID: node_llm_fast_id
+  Layout:
+    X: 780.0
+    "Y": 160.0
+  Name: 大模型_非思考
+  Type: LLM
+
+# 5) 变量聚合：合并两个 LLM 分支的 raw_output（取当前执行分支的非空值）
+- Code: node_var_aggregator
+  Configs:
+    VariableAggregator:
+      Groups:
+      - GroupName: raw_output
+        OutputType: 0
+        Variables:
+        - NodeCode: node_llm_thinking
+          Path: raw_output
+          RefType: node_field
+        - NodeCode: node_llm_fast
+          Path: raw_output
+          RefType: node_field
+      OutputSchema:
+      - Name: raw_output
+        Type: 0
+  Depends:
+  - NodeCode: node_llm_thinking
+  - NodeCode: node_llm_fast
+  ErrorConfig:
+    ErrorConfigType: None
+  ID: node_var_aggregator_id
+  Layout:
+    X: 1140.0
+    "Y": 0.0
+  Name: 变量聚合
+  Type: VariableAggregator
+
+# 6) End 节点：必须绑定 变量聚合.raw_output 到 output（严禁绑定 reasoning_content）
+- Code: node_end
+  Configs:
+    End:
+      InputVariables:
+      - Name: output
+        NodeCode: node_var_aggregator
+        Path: raw_output
+        RefType: node_field
+      OutputType: Variable
+  Depends:
+  - NodeCode: node_var_aggregator
+  ErrorConfig:
+    ErrorConfigType: None
+  ID: node_end_id
+  Layout:
+    X: 1460.0
+    "Y": 0.0
+  Name: End
+  Type: End
+
+UniqueName: preflight_unified_workflow_v2
+UpdatedAt: 0
+VersionCode: '-'
+VersionName: '-'

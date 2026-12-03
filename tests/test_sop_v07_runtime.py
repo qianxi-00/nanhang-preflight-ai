@@ -160,8 +160,6 @@ def test_model_request_limits_and_optional_task_budget(tmp_path, optional_cap):
 
     settings = Settings(_env_file=None, database_url=f'sqlite:///{tmp_path / "budget.db"}',
                         service_token='integration-token', v07_model_max_calls=22)
-    if optional_cap is not None:
-        settings.v07_model_max_tokens = optional_cap
     app = create_app(settings)
     queue = Queue(app.state.service)
     with TestClient(app, headers=TOKEN) as client:
@@ -170,11 +168,11 @@ def test_model_request_limits_and_optional_task_budget(tmp_path, optional_cap):
         assert end(client, 'budget', 1).status_code == 202
     claim = queue.claim('budget')
     limits = claim['plan']['limits']
-    assert (limits['context'], limits['output'], limits['tokens']) == (500_000, 64_000, optional_cap)
+    assert (limits['context'], limits['output'], limits['tokens']) == (96_000, 16_384, None)
     accepted = 15 if optional_cap is not None else 22
     for _ in range(accepted):
-        assert queue.store.reserve_call(claim, 80_000, limits['calls'], limits['tokens']) is None
-    assert queue.store.reserve_call(claim, 80_000, limits['calls'], limits['tokens']) == 'TASK_BUDGET_EXHAUSTED'
+        assert queue.store.reserve_call(claim, 80_000, limits['calls'], optional_cap) is None
+    assert queue.store.reserve_call(claim, 80_000, limits['calls'], optional_cap) == 'TASK_BUDGET_EXHAUSTED'
 
 
 def source(seq, text, phase='main'):

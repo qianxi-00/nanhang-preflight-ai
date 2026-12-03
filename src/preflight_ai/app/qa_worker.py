@@ -47,7 +47,8 @@ def _recent_check(check, seconds):
 
 def api_services(settings):
     turn_store, index_store = _stores(settings)
-    knowledge = Knowledge(index_store, provider=None, parser=None)
+    knowledge = Knowledge(index_store, provider=None, parser=None,
+                          retrieval_top_k=settings.qa_retrieval_top_k)
     # Suggestions run on every debounced keystroke, and the full catalog check costs a dozen queries.
     schema = partial(check_runtime_schema, turn_store.engine, require_initialized=True)
     turns = Turns(turn_store, knowledge=knowledge, model=None,
@@ -211,10 +212,13 @@ def main():
         provider = QaProvider(settings)
         model = create_structured_model(settings)
         reader = DocReader(settings.qa_docreader_address, engine=settings.qa_docreader_engine,
-                           timeout=settings.qa_docreader_timeout_seconds)
+                           timeout=settings.qa_docreader_timeout_seconds,
+                           chunk_max_chars=settings.qa_chunk_max_chars,
+                           chunk_overlap_chars=settings.qa_chunk_overlap_chars)
         try:
             knowledge = Knowledge(index_store, provider=provider, parser=reader, embed=embed, rerank=reranker,
-                                  lease_seconds=settings.qa_lease_seconds, embedding_id=embedding_id)
+                                  lease_seconds=settings.qa_lease_seconds, embedding_id=embedding_id,
+                                  retrieval_top_k=settings.qa_retrieval_top_k)
             turns = Turns(turn_store, knowledge=knowledge, model=_model_adapter(model, settings),
                           lease_seconds=settings.qa_lease_seconds, turn_timeout_seconds=settings.qa_turn_timeout_seconds)
             stop = Event()

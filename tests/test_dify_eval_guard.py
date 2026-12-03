@@ -22,7 +22,7 @@ PROFILE = 'synthetic-profile-v1'
 def configured(**overrides):
     return Settings(**(dict(_env_file=None, model_backend='dify_workflow', model_base_url='',
                            dify_base_url=BASE, dify_api_key='synthetic-app-key', dify_workflow_id=VERSION,
-                           dify_profile_id=PROFILE, dify_ca_file='', v07_model_unix_socket='') | overrides))
+                           dify_profile_id=PROFILE, dify_ca_file='') | overrides))
 
 
 def client(settings=None, **overrides):
@@ -137,7 +137,7 @@ def test_dify_guard_does_not_follow_redirects():
 
 def test_openai_approval_still_restricts_the_original_deepseek_endpoint():
     base = 'https://api.deepseek.com/v1'
-    settings = Settings(_env_file=None, model_backend='openai', model_base_url=base, v07_model_unix_socket='')
+    settings = Settings(_env_file=None, model_backend='openai', model_base_url=base)
     sent = []
 
     def respond(request):

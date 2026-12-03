@@ -310,9 +310,11 @@ class Knowledge:
         return self.store.snapshot_query
 
     def __init__(self, store, *, provider, parser, embed=None, rerank=None, lease_seconds=120,
-                 embedding_id='default'):
+                 embedding_id='default', retrieval_top_k=_MAX_RESULTS):
         if not isfinite(lease_seconds) or lease_seconds <= 0:
             raise ValueError('lease_seconds must be positive and finite')
+        if not _positive_int(retrieval_top_k):
+            raise ValueError('retrieval_top_k must be a positive integer')
         if embed is not None and (not isinstance(embedding_id, str) or not embedding_id.strip()):
             raise ValueError('embedding_id must identify the configured embedding model')
         self.store = store
@@ -322,6 +324,7 @@ class Knowledge:
         self.rerank = rerank
         self.embedding_id = embedding_id
         self.lease_seconds = lease_seconds
+        self.retrieval_top_k = retrieval_top_k
 
     def _vectors(self, texts, keep=None):
         """Unit vectors for one version or query, all or nothing across embedding batches."""
@@ -476,7 +479,9 @@ class Knowledge:
         titles = {(row[0], row[1]): row[2] for row in scope if len(row) == 3}
         scope = [row[:2] for row in scope]
         # A reranker gets a wider candidate pool. Without one, each route keeps the final result size.
-        depth = _MAX_RESULTS if self.rerank is None else _RERANK_CANDIDATES
+        top_k = self.retrieval_top_k
+        rerank_pool = max(_RERANK_CANDIDATES, top_k)
+        depth = top_k if self.rerank is None else rerank_pool
         lists = [self.store.lexical(scope, words, depth, query_text=query, clause_refs=clause_refs)]
         if self.embed is not None and self.store.has_vectors(scope, self.embedding_id):
             try:
@@ -492,9 +497,9 @@ class Knowledge:
                 lists.append([row for _, row in hits])
         found = {_chunk_key(row): row for results in lists for row in results}
         # Prefixes of each route equal the unreranked lists, so a reranker failure changes nothing.
-        keys = _fused(lists, _MAX_RESULTS)
+        keys = _fused(lists, top_k)
         if self.rerank is not None:
-            pool = _fused(lists, _RERANK_CANDIDATES)
+            pool = _fused(lists, rerank_pool)
             if len(pool) > 1:
                 try:
                     keys = self._reranked(query, pool, found)
@@ -508,7 +513,7 @@ class Knowledge:
                                            for score in scores):
             raise ValueError('invalid rerank scores')
         order = sorted(range(len(pool)), key=lambda i: (-scores[i], i))
-        return [pool[i] for i in order[:_MAX_RESULTS]]
+        return [pool[i] for i in order[:self.retrieval_top_k]]
 
     def backfill_embeddings(self):
         """Add vectors to searchable versions indexed without the configured embedding model."""

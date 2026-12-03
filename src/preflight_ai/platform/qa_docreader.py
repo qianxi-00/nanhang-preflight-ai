@@ -57,16 +57,19 @@ def _wire_types():
 ReadRequest, ReadResponse = _wire_types()
 _HEADING = re.compile(r'^ {0,3}#{1,6}\s+(\S.*)')
 _FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})([^\r\n]*)')
-_BOUNDARY = re.compile(r'\n|[。！？!?]|\.(?=\s|$)')
-_MAX_CHARS = 1200
-_OVERLAP = 120
+_BOUNDARY = re.compile(r'\n|(?:[。！？!?；;][”’"」』》）)\]]*)|\.(?=\s|$)')
+_SENTENCE_SPLIT_RE = re.compile(r'(?:[。！？!?；;][”’"」』》）)\]]*|\.(?=\s|$)|\n)+')
+_MD_TABLE_SEP = re.compile(r'^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$')
+_DEFAULT_CHUNK_MAX_CHARS = 1000
+_DEFAULT_CHUNK_OVERLAP_CHARS = 100
+_MAX_CHARS = _DEFAULT_CHUNK_MAX_CHARS
+_OVERLAP = _DEFAULT_CHUNK_OVERLAP_CHARS
 
 # Local structured parser & semantic chunker parameters.
 _SEMANTIC_MIN = 500
 _SEMANTIC_TARGET = 780
-_SEMANTIC_MAX = 1200
-_SEMANTIC_OVERLAP = 90
-_SEMANTIC_BOUNDARY = re.compile(r'[。！？；\n]|[!?](?=\s|$)|\.(?=\s|$)')
+_SEMANTIC_MAX = _DEFAULT_CHUNK_MAX_CHARS
+_SEMANTIC_OVERLAP = _DEFAULT_CHUNK_OVERLAP_CHARS
 _MIN_PDF_TEXT_CHARS = 20
 
 _SCANNED_PDF_ERROR = '该 PDF 为扫描件或无可提取纯文本正文，请上传可复制文本版 PDF 或 DOCX 文档。'
@@ -196,22 +199,38 @@ def _detect_clause(line: str) -> str | None:
     return None
 
 
-def _pieces(text):
+def _pieces(text, *, max_chars=_DEFAULT_CHUNK_MAX_CHARS, overlap=_DEFAULT_CHUNK_OVERLAP_CHARS):
+    eff_overlap = max(0, min(overlap, max_chars - 1))
     start = 0
-    while start < len(text):
-        end = min(len(text), start + _MAX_CHARS)
-        if end < len(text):
-            boundaries = list(_BOUNDARY.finditer(text, start + _MAX_CHARS // 2, end))
-            if boundaries:
-                end = boundaries[-1].end()
+    prev_end = 0
+    length = len(text)
+    while start < length:
+        end = min(length, start + max_chars)
+        if end < length:
+            boundaries = [m for m in _BOUNDARY.finditer(text, start, end) if m.end() > prev_end]
+            if not boundaries and start < prev_end:
+                if prev_end + max_chars >= length or _BOUNDARY.search(text, prev_end, prev_end + max_chars):
+                    start = prev_end
+                    end = min(length, start + max_chars)
+                    if end < length:
+                        boundaries = [m for m in _BOUNDARY.finditer(text, start, end) if m.end() > prev_end]
+            if end < length and boundaries:
+                preferred = [m for m in boundaries if m.end() >= start + max_chars // 2]
+                end = preferred[-1].end() if preferred else boundaries[-1].end()
         if text[start:end].strip():
             yield start, end
-        if end == len(text):
+        prev_end = max(prev_end, end)
+        if end >= length:
             break
-        start = end - _OVERLAP
+        if eff_overlap == 0 or end - start <= eff_overlap:
+            start = end
+        else:
+            raw_start = max(start + 1, end - eff_overlap)
+            snap = [m.end() for m in _BOUNDARY.finditer(text, raw_start, end) if m.end() < end]
+            start = snap[0] if snap else raw_start
 
 
-def _text_chunks(data, fmt):
+def _text_chunks(data, fmt, *, max_chars=_DEFAULT_CHUNK_MAX_CHARS, overlap=_DEFAULT_CHUNK_OVERLAP_CHARS):
     text = data.decode('utf-8-sig')
     if '\0' in text:
         raise ParseError('原件包含无效文本。')
@@ -236,7 +255,7 @@ def _text_chunks(data, fmt):
     chunks = []
     for (line, section), (end_line, _) in zip(sections, sections[1:] + [(len(lines), None)]):
         block = ''.join(lines[line:end_line]).rstrip('\r\n')
-        for low, high in _pieces(block):
+        for low, high in _pieces(block, max_chars=max_chars, overlap=overlap):
             quote = block[low:high].rstrip('\r\n')
             if not quote.strip():
                 continue
@@ -248,80 +267,176 @@ def _text_chunks(data, fmt):
     return chunks
 
 
-def _semantic_split(text: str, *, target: int = _SEMANTIC_TARGET, hard_max: int = _SEMANTIC_MAX,
-                    overlap: int = _SEMANTIC_OVERLAP) -> list[str]:
-    """Split an overly long text block smoothly on sentence boundaries with overlap."""
-    text = text.strip()
-    if not text:
-        return []
-    if len(text) <= hard_max:
-        return [text]
-    parts = []
+def _hard_split(text: str, max_chars: int, overlap: int) -> list[str]:
+    """Last-resort character-boundary split when a single unbroken sentence exceeds max_chars."""
+    eff_overlap = max(0, min(overlap, max_chars - 1))
+    step = max(1, max_chars - eff_overlap)
+    pieces: list[str] = []
     start = 0
     length = len(text)
     while start < length:
-        limit = min(length, start + target)
-        if limit == length:
-            piece = text[start:length].strip()
-            if piece:
-                parts.append(piece)
-            break
-        # Prefer a sentence boundary between 50% of target and hard_max (biased around target).
-        search_end = min(length, start + hard_max)
-        boundaries = list(_SEMANTIC_BOUNDARY.finditer(text, start + target // 2, min(length, start + target + 120)))
-        if not boundaries and search_end > start + target:
-            boundaries = list(_SEMANTIC_BOUNDARY.finditer(text, start + target, search_end))
-        end = boundaries[-1].end() if boundaries else limit
-        if end <= start:
-            end = min(length, start + hard_max)
+        end = min(length, start + max_chars)
         piece = text[start:end].strip()
         if piece:
-            parts.append(piece)
+            pieces.append(piece)
         if end >= length:
             break
-        next_start = max(start + 1, end - overlap)
-        # Avoid starting mid-line if a newline sits near the overlap window.
-        nl = text.find('\n', next_start, end)
-        if nl != -1 and end - nl >= overlap // 2:
-            next_start = nl + 1
-        start = next_start
+        start += step
+    return pieces
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Segment text into contiguous sentence-boundary units without dropping characters."""
+    units: list[str] = []
+    pos = 0
+    for match in _SENTENCE_SPLIT_RE.finditer(text):
+        end = match.end()
+        if end > pos:
+            units.append(text[pos:end])
+            pos = end
+    if pos < len(text):
+        units.append(text[pos:])
+    return units
+
+
+def _semantic_split(text: str, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
+                    overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS,
+                    target: int | None = None,
+                    hard_max: int | None = None) -> list[str]:
+    """Split an overly long block on sentence boundaries with overlap; character-split only as last resort."""
+    cap = hard_max if hard_max is not None else max_chars
+    text = text.strip()
+    if not text:
+        return []
+    if len(text) <= cap:
+        return [text]
+
+    eff_overlap = max(0, min(overlap, cap - 1))
+    eff_target = min(cap, max(int(cap * 0.8), eff_overlap + 1)) if target is None else min(cap, max(1, target))
+    units = _split_sentences(text)
+
+    parts: list[str] = []
+    buf: list[str] = []
+    buf_has_new = False
+    idx = 0
+
+    while idx < len(units):
+        unit = units[idx]
+        unit_clean = unit.strip()
+        if not unit_clean:
+            if buf:
+                buf.append(unit)
+            idx += 1
+            continue
+
+        if len(unit_clean) > cap:
+            if buf and buf_has_new:
+                piece = ''.join(buf).strip()
+                if piece:
+                    parts.append(piece)
+            buf = []
+            buf_has_new = False
+            parts.extend(_hard_split(unit_clean, cap, eff_overlap))
+            idx += 1
+            continue
+
+        candidate = ''.join(buf + [unit]).strip()
+        if not buf_has_new and len(candidate) <= cap:
+            buf.append(unit)
+            buf_has_new = True
+            idx += 1
+            continue
+        if buf_has_new and len(candidate) <= eff_target:
+            buf.append(unit)
+            idx += 1
+            continue
+
+        piece = ''.join(buf).strip()
+        if piece:
+            parts.append(piece)
+
+        ov: list[str] = []
+        ov_len = 0
+        if eff_overlap > 0:
+            for prev_unit in reversed(buf):
+                cand_ov = [prev_unit] + ov
+                cand_ov_len = len(''.join(cand_ov).strip())
+                if cand_ov_len > eff_overlap:
+                    break
+                if len(''.join(cand_ov + [unit]).strip()) > cap:
+                    break
+                ov = cand_ov
+                ov_len = cand_ov_len
+            if not ov and len(buf) > 1:
+                last_unit = buf[-1]
+                last_len = len(last_unit.strip())
+                if last_len <= min(eff_overlap * 2, cap // 2) and len(''.join([last_unit, unit]).strip()) <= cap:
+                    ov = [last_unit]
+                    ov_len = last_len
+        buf = ov
+        buf_has_new = False
+
+    if buf and buf_has_new:
+        piece = ''.join(buf).strip()
+        if piece:
+            parts.append(piece)
     return parts
 
 
-def _split_markdown_table(table_text: str, *, target: int = _SEMANTIC_TARGET,
-                          hard_max: int = _SEMANTIC_MAX) -> list[str]:
+def _split_markdown_table(table_text: str, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
+                          overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS,
+                          target: int | None = None,
+                          hard_max: int | None = None) -> list[str]:
+    cap = hard_max if hard_max is not None else max_chars
     lines = [line for line in table_text.splitlines() if line.strip()]
-    if len(lines) <= 2 or len(table_text) <= hard_max:
-        return [table_text] if table_text.strip() else []
-    header = lines[:2] if len(lines) >= 2 and lines[1].startswith('| ---') else []
+    if not lines:
+        return []
+    normalized = '\n'.join(lines)
+    if len(normalized) <= cap:
+        return [normalized]
+
+    header = lines[:2] if len(lines) >= 2 and _MD_TABLE_SEP.match(lines[1]) else []
     body = lines[len(header):]
+    if not body:
+        return _semantic_split(normalized, max_chars=cap, overlap=overlap, target=target)
+
     header_text = '\n'.join(header)
-    chunks = []
+    eff_target = min(cap, max(1, int(cap * 0.78))) if target is None else min(cap, max(1, target))
+    min_flush_len = min(eff_target // 2, max(1, int(cap * 0.25)))
+    if header_text and len(header_text) + 1 >= cap - 20:
+        return _semantic_split(normalized, max_chars=cap, overlap=overlap, target=eff_target)
+
+    chunks: list[str] = []
     buf = list(header)
     buf_len = len(header_text)
     for row in body:
-        # If a single row + header exceeds hard_max, flush buffer and split the row text cleanly.
-        needed = (1 if buf else 0) + len(row)
-        if header_text and len(header_text) + 1 + len(row) > hard_max:
+        if header_text and len(header_text) + 1 + len(row) > cap:
             if len(buf) > len(header):
                 chunks.append('\n'.join(buf))
                 buf = list(header)
                 buf_len = len(header_text)
             row_prefix = header_text + '\n'
-            row_budget = max(300, hard_max - len(row_prefix))
-            for sub in _semantic_split(row, target=min(target, row_budget), hard_max=row_budget):
-                chunks.append(row_prefix + sub if len(row_prefix) + len(sub) <= hard_max else sub)
+            row_budget = cap - len(row_prefix)
+            row_overlap = min(overlap, max(0, row_budget // 4))
+            for sub in _semantic_split(row, max_chars=row_budget, overlap=row_overlap, target=row_budget):
+                chunks.append(row_prefix + sub)
             continue
-        if len(buf) > len(header) and buf_len + needed > target and buf_len >= _SEMANTIC_MIN // 2:
-            chunks.append('\n'.join(buf))
-            buf = list(header)
-            buf_len = len(header_text)
-        elif len(buf) > len(header) and buf_len + needed > hard_max:
-            chunks.append('\n'.join(buf))
-            buf = list(header)
-            buf_len = len(header_text)
+        if not header_text and len(row) > cap:
+            if buf:
+                chunks.append('\n'.join(buf))
+                buf = []
+                buf_len = 0
+            chunks.extend(_semantic_split(row, max_chars=cap, overlap=overlap, target=eff_target))
+            continue
+
+        needed = (1 if buf else 0) + len(row)
+        if len(buf) > len(header):
+            if buf_len + needed > cap or (buf_len + needed > eff_target and buf_len >= min_flush_len):
+                chunks.append('\n'.join(buf))
+                buf = list(header)
+                buf_len = len(header_text)
         buf.append(row)
-        buf_len += (1 if buf_len else 0) + len(row)
+        buf_len = len('\n'.join(buf))
     if len(buf) > len(header) or (not header and buf):
         chunks.append('\n'.join(buf))
     return chunks
@@ -349,8 +464,14 @@ def _format_clause_range(clauses: list[str]) -> str | None:
     return f'{unique[0]}-{unique[-1]}'
 
 
-def _chunk_blocks(blocks: list[dict], fmt: str) -> list[dict]:
-    """Assemble parsed structural blocks into 500-800 char semantic chunks (hard cap <= 1200)."""
+def _chunk_blocks(blocks: list[dict], fmt: str, *,
+                  max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
+                  overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS) -> list[dict]:
+    """Assemble parsed structural blocks into semantic chunks strictly bounded by max_chars."""
+    target = min(max_chars, max(1, int(max_chars * 0.78)))
+    min_len = min(target, max(1, int(max_chars * 0.50)))
+    subsection_break_len = min(min_len, max(1, int(max_chars * 0.42)))
+
     chunks: list[dict] = []
     buf_texts: list[str] = []
     buf_len = 0
@@ -361,21 +482,31 @@ def _chunk_blocks(blocks: list[dict], fmt: str) -> list[dict]:
     buf_heading_clauses: list[str] = []
     buf_has_body = False
 
+    def append_chunk(quote: str, *, page: int | None, section: str | None, clause: str | None):
+        quote = quote.strip()
+        if not quote:
+            return
+        pieces = [quote] if len(quote) <= max_chars else _semantic_split(
+            quote, max_chars=max_chars, overlap=overlap, target=target,
+        )
+        for piece in pieces:
+            loc: dict = {'format': fmt}
+            if fmt == 'pdf' and page is not None:
+                loc['page'] = page
+            if section:
+                loc['section'] = section
+            if clause:
+                loc['clause'] = clause
+            chunks.append({'quote': piece, 'locator': loc})
+
     def flush():
         nonlocal buf_texts, buf_len, buf_page, buf_section, buf_major_section, buf_body_clauses, buf_heading_clauses, buf_has_body
         if not buf_texts:
             return
         quote = '\n'.join(buf_texts).strip()
         if quote:
-            loc: dict = {'format': fmt}
-            if fmt == 'pdf' and buf_page is not None:
-                loc['page'] = buf_page
-            if buf_section:
-                loc['section'] = buf_section
             clause_str = _format_clause_range(buf_body_clauses or buf_heading_clauses)
-            if clause_str:
-                loc['clause'] = clause_str
-            chunks.append({'quote': quote, 'locator': loc})
+            append_chunk(quote, page=buf_page, section=buf_section, clause=clause_str)
         buf_texts = []
         buf_len = 0
         buf_page = None
@@ -386,19 +517,13 @@ def _chunk_blocks(blocks: list[dict], fmt: str) -> list[dict]:
         buf_has_body = False
 
     def emit_oversized(text: str, *, page: int | None, section: str | None, clause: str | None, is_table: bool):
-        pieces = _split_markdown_table(text) if is_table else _semantic_split(text)
+        pieces = (
+            _split_markdown_table(text, max_chars=max_chars, overlap=overlap, target=target)
+            if is_table
+            else _semantic_split(text, max_chars=max_chars, overlap=overlap, target=target)
+        )
         for piece in pieces:
-            piece = piece.strip()
-            if not piece:
-                continue
-            loc: dict = {'format': fmt}
-            if fmt == 'pdf' and page is not None:
-                loc['page'] = page
-            if section:
-                loc['section'] = section
-            if clause:
-                loc['clause'] = clause
-            chunks.append({'quote': piece, 'locator': loc})
+            append_chunk(piece, page=page, section=section, clause=clause)
 
     for block in blocks:
         text = block['text'].strip()
@@ -421,57 +546,52 @@ def _chunk_blocks(blocks: list[dict], fmt: str) -> list[dict]:
             flush()
 
         # Break on subsection (Level 3+) change only once the current chunk is already substantial.
-        if buf_texts and section != buf_section and buf_has_body and buf_len >= 420:
+        if buf_texts and section != buf_section and buf_has_body and buf_len >= subsection_break_len:
             flush()
 
         # Start a fresh chunk at a new heading once buffer already carries substantial body text.
-        if buf_texts and is_heading and buf_has_body and buf_len >= 420:
+        if buf_texts and is_heading and buf_has_body and buf_len >= subsection_break_len:
             flush()
 
-        # If this single block exceeds the hard cap, flush existing buffer and split this block cleanly.
-        if len(text) > _SEMANTIC_MAX:
+        projected = buf_len + (1 if buf_texts else 0) + len(text)
+
+        # If this single block (or heading + block) exceeds the hard cap, handle it cleanly without ever exceeding max_chars.
+        if len(text) > max_chars or (buf_texts and not buf_has_body and projected > max_chars):
             if buf_texts and buf_has_body:
                 flush()
             elif buf_texts and not buf_has_body:
-                # Attach leading heading to the first piece if it fits, else emit cleanly.
                 heading_prefix = '\n'.join(buf_texts)
-                buf_texts, buf_len, buf_body_clauses, buf_heading_clauses = [], 0, [], []
-                if not is_table and len(heading_prefix) + 1 + len(text) > _SEMANTIC_MAX:
-                    pieces = _semantic_split(heading_prefix + '\n' + text)
-                    for piece in pieces:
-                        loc = {'format': fmt}
-                        if fmt == 'pdf' and page is not None:
-                            loc['page'] = page
-                        if section:
-                            loc['section'] = section
-                        if clause:
-                            loc['clause'] = clause
-                        chunks.append({'quote': piece, 'locator': loc})
+                heading_clause = _format_clause_range(buf_heading_clauses)
+                if not is_table:
+                    buf_texts, buf_len, buf_page, buf_section, buf_major_section = [], 0, None, None, None
+                    buf_body_clauses, buf_heading_clauses, buf_has_body = [], [], False
+                    emit_oversized(heading_prefix + '\n' + text, page=page, section=section,
+                                   clause=clause or heading_clause, is_table=False)
                     continue
-                elif is_table:
-                    pieces = _split_markdown_table(text)
-                    for idx, piece in enumerate(pieces):
-                        combined = (heading_prefix + '\n' + piece) if idx == 0 and len(heading_prefix) + 1 + len(piece) <= _SEMANTIC_MAX else piece
-                        loc = {'format': fmt}
-                        if fmt == 'pdf' and page is not None:
-                            loc['page'] = page
-                        if section:
-                            loc['section'] = section
-                        if clause:
-                            loc['clause'] = clause
-                        chunks.append({'quote': combined, 'locator': loc})
+                pieces = _split_markdown_table(text, max_chars=max_chars, overlap=overlap, target=target)
+                if pieces and len(heading_prefix) + 1 + len(pieces[0]) <= max_chars:
+                    buf_texts, buf_len, buf_page, buf_section, buf_major_section = [], 0, None, None, None
+                    buf_body_clauses, buf_heading_clauses, buf_has_body = [], [], False
+                    append_chunk(heading_prefix + '\n' + pieces[0], page=page, section=section,
+                                 clause=clause or heading_clause)
+                    for piece in pieces[1:]:
+                        append_chunk(piece, page=page, section=section, clause=clause or heading_clause)
                     continue
+                flush()
+                for piece in pieces:
+                    append_chunk(piece, page=page, section=section, clause=clause)
+                continue
             emit_oversized(text, page=page, section=section, clause=clause, is_table=is_table)
             continue
 
-        projected = buf_len + (1 if buf_texts else 0) + len(text)
-        if buf_texts and buf_has_body:
-            if projected > _SEMANTIC_MAX:
+        if buf_texts:
+            if projected > max_chars:
                 flush()
-            elif buf_len >= _SEMANTIC_MIN and (is_clause_start or is_table or projected > _SEMANTIC_TARGET):
-                flush()
-            elif projected > _SEMANTIC_TARGET and not is_heading:
-                flush()
+            elif buf_has_body:
+                if buf_len >= min_len and (is_clause_start or is_table or projected > target):
+                    flush()
+                elif projected > target and not is_heading:
+                    flush()
 
         if not buf_texts:
             buf_page = page
@@ -499,7 +619,8 @@ def _chunk_blocks(blocks: list[dict], fmt: str) -> list[dict]:
     return chunks
 
 
-def _parse_pdf_local(data: bytes) -> list[dict]:
+def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
+                     overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS) -> list[dict]:
     try:
         doc = pymupdf.open(stream=data, filetype='pdf')
     except Exception:
@@ -643,7 +764,7 @@ def _parse_pdf_local(data: bytes) -> list[dict]:
     if remaining_non_ws < _MIN_PDF_TEXT_CHARS or not structural_blocks:
         raise ParseError(_SCANNED_PDF_ERROR)
 
-    chunks = _chunk_blocks(structural_blocks, 'pdf')
+    chunks = _chunk_blocks(structural_blocks, 'pdf', max_chars=max_chars, overlap=overlap)
     if not chunks:
         raise ParseError(_SCANNED_PDF_ERROR)
     return chunks
@@ -757,7 +878,8 @@ def _iter_docx_body_children(container: ET.Element):
                 yield from _iter_docx_body_children(content)
 
 
-def _parse_docx_local(data: bytes) -> list[dict]:
+def _parse_docx_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
+                      overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS) -> list[dict]:
     try:
         with ZipFile(BytesIO(data)) as zf:
             xml_bytes = zf.read('word/document.xml')
@@ -852,16 +974,24 @@ def _parse_docx_local(data: bytes) -> list[dict]:
             'is_table': False,
         })
 
-    chunks = _chunk_blocks(structural_blocks, 'docx')
+    chunks = _chunk_blocks(structural_blocks, 'docx', max_chars=max_chars, overlap=overlap)
     if not chunks:
         raise ParseError('未能从 DOCX 文件读取可用正文。')
     return chunks
 
 
 class DocReader:
-    def __init__(self, address='', *, engine='', timeout=45):
+    def __init__(self, address='', *, engine='', timeout=45,
+                 chunk_max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
+                 chunk_overlap_chars: int = _DEFAULT_CHUNK_OVERLAP_CHARS):
+        if type(chunk_max_chars) is not int or chunk_max_chars <= 0:
+            raise ValueError('chunk_max_chars must be a positive integer')
+        if type(chunk_overlap_chars) is not int or chunk_overlap_chars < 0 or chunk_overlap_chars >= chunk_max_chars:
+            raise ValueError('chunk_overlap_chars must be a non-negative integer smaller than chunk_max_chars')
         self.engine = engine
         self.timeout = timeout
+        self.chunk_max_chars = chunk_max_chars
+        self.chunk_overlap_chars = chunk_overlap_chars
         # The service address is deployment-owned and stays on the private service network.
         self.channel = grpc.insecure_channel(address, options=[
             ('grpc.max_send_message_length', 101_000_000), ('grpc.max_receive_message_length', 32_000_000),
@@ -877,7 +1007,7 @@ class DocReader:
     def __call__(self, name, data):
         fmt = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
         if fmt in ('txt', 'md'):
-            return _text_chunks(data, fmt)
+            return _text_chunks(data, fmt, max_chars=self.chunk_max_chars, overlap=self.chunk_overlap_chars)
         signatures = {'pdf': b'%PDF-', 'docx': b'PK\x03\x04', 'doc': b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1'}
         if fmt not in signatures:
             raise ParseError('原件格式不正确或文档解析服务不可用。')
@@ -894,8 +1024,8 @@ class DocReader:
         if not data.startswith(signatures[fmt]):
             raise ParseError('原件格式不正确。')
         if fmt == 'pdf':
-            return _parse_pdf_local(data)
-        return _parse_docx_local(data)
+            return _parse_pdf_local(data, max_chars=self.chunk_max_chars, overlap=self.chunk_overlap_chars)
+        return _parse_docx_local(data, max_chars=self.chunk_max_chars, overlap=self.chunk_overlap_chars)
 
     def _read_remote(self, name, data, fmt):
         request = ReadRequest(file_content=data, file_name=name, file_type=fmt)
@@ -910,7 +1040,8 @@ class DocReader:
         if response.error or not text.strip():
             raise ParseError('未能从文件读取可用正文。')
         if fmt != 'pdf':
-            return [{'quote': text[start:end], 'locator': {'format': fmt}} for start, end in _pieces(text)]
+            return [{'quote': text[start:end], 'locator': {'format': fmt}}
+                    for start, end in _pieces(text, max_chars=self.chunk_max_chars, overlap=self.chunk_overlap_chars)]
         chunks = []
         previous_end = 0
         for source in response.source_blocks:
@@ -925,7 +1056,7 @@ class DocReader:
             previous_end = source.end
             part = text[source.start:source.end]
             chunks.extend({'quote': part[start:end], 'locator': {'format': 'pdf', 'page': page}}
-                          for start, end in _pieces(part))
+                          for start, end in _pieces(part, max_chars=self.chunk_max_chars, overlap=self.chunk_overlap_chars))
         if not chunks:
             raise ParseError('文档解析服务未提供有效的物理页码。')
         return chunks

@@ -57,8 +57,7 @@ def approved_model_client(settings, approved, ca_file=None, *, approved_workflow
             bindings.append((settings.dify_workflow_id, settings.dify_profile_id))
         for info in settings.configured_workflow_routes().values():
             bindings.append((info['workflow_id'], info['profile_id']))
-        valid_routes = bool(base_value and base_value == (approved or '').rstrip('/') and bindings
-                            and not settings.v07_model_unix_socket)
+        valid_routes = bool(base_value and base_value == (approved or '').rstrip('/') and bindings)
         if valid_routes:
             for wf_id, profile in bindings:
                 try:
@@ -80,8 +79,7 @@ def approved_model_client(settings, approved, ca_file=None, *, approved_workflow
         base_value = settings.model_base_url.rstrip('/')
         base = urlsplit(base_value)
         if (base_value != (approved or '').rstrip('/') or base.scheme != 'https' or not base.hostname
-                or base.username is not None or base.password is not None or '?' in base_value or '#' in base_value
-                or settings.v07_model_unix_socket):
+                or base.username is not None or base.password is not None or '?' in base_value or '#' in base_value):
             raise ValueError('Manifest replay requires the exact approved HTTPS model base URL')
         endpoints = {('POST', httpx.URL(base_value + '/chat/completions'))}
 

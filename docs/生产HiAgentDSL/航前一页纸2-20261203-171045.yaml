@@ -1,0 +1,114 @@
+DLVersion: v2
+Depends:
+  AppMap: {}
+  DataSourceMap: {}
+  DatabaseMap: {}
+  KnowledgeMap: {}
+  ModelMap:
+    d1d5s2idh3tris10begg:
+      Desc: 思考模式
+      ID: d1d5s2idh3tris10begg
+      LogoPath: ""
+      Name: Qwen3-30B-A3B
+  PluginMap: {}
+  QADataSetMap: {}
+  SkillMap: {}
+  TermDatasetMap: {}
+  ToolMap: {}
+  WorkflowMap: {}
+Desc: SOP风险评估
+DisplayName: 航前一页纸2
+FlowType: Workflow
+ID: dc8j3s0v6lo5ksln21vg
+LogoPath: upload/full/c8/4d/671da4ca3e45f30368596a82a2a7213b6fa49869a972179deb5e37c7d8fe
+MetaType: Workflow
+Nodes:
+- Code: dc6h65ov6lo669ggnitg
+  Configs:
+    Start:
+      InputSchema:
+      - Desc: content
+        Name: content
+        Required: true
+        Type: 0
+      OutputSchema:
+      - Desc: content
+        Name: content
+        Required: true
+        Type: 0
+  ErrorConfig:
+    ErrorConfigType: None
+  ID: dc8j3s0v6lo5ksln220g
+  Layout:
+    X: 185.1477327459
+    "Y": -2.3314508622
+  Name: Start
+  Type: Start
+- Code: dc6h65ov6lo669ggniu0
+  Configs:
+    End:
+      InputVariables:
+      - Name: output
+        NodeCode: dc6h7a8v6lo669ggnk7g
+        Path: reasoning_content
+        RefType: node_field
+      OutputType: Variable
+  Depends:
+  - NodeCode: dc6h7a8v6lo669ggnk7g
+  ErrorConfig:
+    ErrorConfigType: None
+  ID: dc8j3s0v6lo5ksln2210
+  Layout:
+    X: 998.9414758492
+    "Y": -4.2252686714
+  Name: End
+  Type: End
+- Code: dc6h7a8v6lo669ggnk7g
+  Configs:
+    LLM:
+      ApiProtocolType: chat
+      CurrentTimeEnabled: false
+      EnableChatHistories: false
+      ImageUnderstand: null
+      InputVariables:
+      - Name: input
+        NodeCode: dc6h65ov6lo669ggnitg
+        Path: content
+        RefType: node_field
+      MaxTokens: 4096
+      ModelFeatureList:
+      - reasoning
+      ModelID: d1d5s2idh3tris10begg
+      ModelInteractiveMode: direct
+      ModelName: Qwen3-30B-A3B
+      OutputFormat: json
+      OutputSchema:
+      - Name: raw_output
+        Type: 0
+      - Name: reasoning_content
+        Type: 0
+      Prompt: '{{input}}'
+      PromptConfig: null
+      ReasoningEffortType: null
+      ReasoningMode: true
+      ReasoningSwitch: null
+      ReasoningSwitchType: null
+      Retries: 0
+      SystemPromptConfig: null
+      Temperature: 0.7
+      TimeoutSeconds: 120
+      TopP: 0.8
+  Depends:
+  - NodeCode: dc6h65ov6lo669ggnitg
+  ErrorConfig:
+    ErrorConfigType: None
+  ID: dc8j3s0v6lo5ksln221g
+  Layout:
+    X: 592.694275543
+    "Y": -18.0084798861
+  Name: 大模型01
+  Type: LLM
+UniqueName: dc8j3s0v6lo5ksln21vg
+UpdatedAt: 0
+VersionCode: '-'
+VersionName: '-'
