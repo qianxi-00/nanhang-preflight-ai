@@ -1,415 +1,245 @@
 import pytest
 
 from preflight_ai.modules.meeting_minutes.v07 import MinutesError, generate
-from test_sop_v07_minutes import Replay, candidate, coverage, data, paragraph, ref, rule, source, source_ref, topic, turn
+from test_sop_v07_api_contract import SCHEMAS, schema_accepts
+from test_sop_v07_minutes import (
+    Replay,
+    case_block,
+    coverage,
+    data,
+    paragraph,
+    qa,
+    ref,
+    route_item,
+    rule,
+    source,
+    source_ref,
+    topic,
+    turn,
+)
 
 
-def test_corrected_source_does_not_move_supplement_fact_into_main_minutes():
+def test_rule_not_in_main_omitted_never_enters_supplement_sections_or_receives_supplement_segments():
     rules = [rule('service', '服务投诉交接')]
     main = source('main', 1, '客舱内今次检查的是备用电池。')
     actual = source('supplement', 1, '本班餐食投诉由二号位跟进。')
     work = data(rules, [main, actual], used=True,
                 claims={('service', '确认'): [actual]}, origins={'service': 'supplement'})
+    # Rule was NOT omitted in main_baseline, so it is never eligible for supplement_sections.
     work['main_baseline'] = coverage(rules, 1, scope='main', claims={('service', '确认'): [main]},
                                      origins={'service': 'main'})
 
     def respond(key, payload):
-        if '/scan/' in key:
-            return {'candidates': [candidate('service', 'statement', main), candidate('service', 'statement', actual)]}
-        return {'blocks': [paragraph(main, actual['text']), paragraph(actual)]}
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('service', main_seqs=[1], supplement_seqs=[1])]}
+        assert payload['supplement_required'] is False
+        assert payload['final_review']['covered_by'] == 'supplement'
+        # Stage 2 does not even receive supplement segments when supplement_required is False!
+        assert [seg['phase'] for seg in payload['segments']] == ['main']
+        return {'blocks': [paragraph(main, '主会围绕备用电池检查情况进行了说明。')]}
 
-    replay = Replay(respond)
-    historical = generate(runtime=replay, **work)
-    assert topic(historical['sections'], 'service')['blocks'][0]['text'] == actual['text']
-    document = generate(runtime=replay, align_final_evidence=True, **work)
-    assert document['supplement_sections'] == []  # the rule was outside the original omissions
+    document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
+    assert schema_accepts(document, SCHEMAS['MinutesDocument'])
+    assert document['supplement_sections'] == []
     block, = topic(document['sections'], 'service')['blocks']
-    assert actual['text'] not in block['text'] and main['text'] in block['text']
+    assert '餐食投诉' not in block['text']
     assert block['evidence'] == [ref(main)]
-    new_calls = [payload for _, payload in replay.calls if 'final_review' in payload]
-    assert new_calls and all(p['final_review']['covered_by'] == 'supplement' for p in new_calls)
 
 
-def test_uncovered_rule_can_still_present_what_was_actually_discussed():
-    main = source('main', 1, '到站后请联系地服。')
+def test_main_omitted_rule_corrected_as_main_covered_goes_only_to_blue_sections():
+    rules = [rule('door', '舱门风险防控')]
+    main = source('main', 1, '开门前先联系并完成确认，双人在位后再操作。')
+    supp = source('supplement', 1, '补录再次强调开门前双人确认。')
+    work = data(rules, [main, supp], used=True,
+                claims={('door', '确认'): [main]}, origins={'door': 'main'})
+    # main_baseline omitted 'door', but independent final review corrected it as covered_by='main'!
+    assert work['main_baseline']['omitted_rule_ids'] == ['door']
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('door', main_seqs=[1], supplement_seqs=[1])]}
+        assert payload['supplement_required'] is False
+        assert [seg['phase'] for seg in payload['segments']] == ['main']
+        return {'blocks': [paragraph(main, '会上重申舱门双人制，要求开门前先联系确认、双人在位后再操作。')]}
+
+    document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
+    assert schema_accepts(document, SCHEMAS['MinutesDocument'])
+    assert document['supplement_sections'] == []
+    block, = topic(document['sections'], 'door')['blocks']
+    assert block['evidence'] == [ref(main)]
+
+
+def test_main_omitted_rule_covered_by_supplement_goes_to_green_supplement_sections():
+    rules = [rule('service', '服务投诉交接')]
+    supp = source('supplement', 1, '本班餐食投诉由二号位跟进处理。')
+    work = data(rules, [supp], used=True,
+                claims={('service', '确认'): [supp]}, origins={'service': 'supplement'})
+    assert work['main_baseline']['omitted_rule_ids'] == ['service']
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            # Even if Stage 1 returns empty routes, coverage_anchors automatically route the supplement anchor!
+            return {'routes': []}
+        assert payload['supplement_required'] is True
+        assert [(seg['phase'], seg['seq']) for seg in payload['segments']] == [('supplement', 1)]
+        return {'blocks': [paragraph(supp, '补录明确本班餐食投诉由二号位跟进处理。')]}
+
+    document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
+    assert schema_accepts(document, SCHEMAS['MinutesDocument'])
+    assert document['sections'] == []
+    block, = topic(document['supplement_sections'], 'service')['blocks']
+    assert block['text'] == '补录明确本班餐食投诉由二号位跟进处理。'
+    assert block['evidence'] == [ref(supp)]
+
+
+def test_uncovered_rule_receives_final_review_status_and_records_actual_main_discussion():
+    main = source('main', 1, '到站后请联系地服协助轮椅旅客。')
     work = data([rule('people', '特殊旅客交接')], [main])
 
     def respond(key, payload):
-        if '/scan/' in key:
-            return {'candidates': [candidate('people', 'statement', main)]}
-        return {'blocks': [paragraph(main, '机组要求到站后联系地服。')]}
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('people', main_seqs=[1])]}
+        assert payload['final_review'] == {'status': 'uncovered', 'covered_by': None, 'missing_points': ['确认']}
+        assert payload['supplement_required'] is False
+        return {'blocks': [paragraph(main, '会上提醒到站后联系地服协助轮椅旅客。')]}
 
     document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
     block, = topic(document['sections'], 'people')['blocks']
-    assert block['text'] == '机组要求到站后联系地服。' and block['evidence'] == [ref(main)]
+    assert block['text'] == '会上提醒到站后联系地服协助轮椅旅客。' and block['evidence'] == [ref(main)]
 
 
-def test_special_passenger_handoff_keeps_actual_instruction_without_inventing_a_named_risk():
-    main = source('main', 1, '本班有轮椅旅客，到站由二号位与地服交接。')
-    work = data([rule('people', '人的因素')], [main],
-                claims={('people', '确认'): [main]}, origins={'people': 'main'})
-
-    def respond(key, payload):
-        if '/scan/' in key:
-            return {'candidates': []}
-        if '/repair/' in key:
-            return {'blocks': [paragraph(main)]}
-        return {'blocks': [paragraph(main, '机组识别了轮椅旅客坠落风险并已完成交接。')]}
-
-    document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
-    block, = topic(document['sections'], 'people')['blocks']
-    assert block['text'] == main['text'] and block['evidence'] == [ref(main)]
-
-
-@pytest.mark.parametrize('phase', ['main', 'supplement'])
-def test_citing_the_other_sentence_in_same_segment_does_not_render_the_final_fact(phase):
-    unrelated = '机载箱体已经归位。'
-    actual = '本班餐食投诉由二号位跟进。'
-    s = source(phase, 1, unrelated + actual)
-    work = data([rule('service', '服务投诉交接')], [s], used=phase == 'supplement',
-                claims={('service', '确认'): [s]}, origins={'service': phase})
-    work['final_coverage']['rules'][0]['evidence'] = [ref(s, actual)]
+@pytest.mark.parametrize('recovers_on_retry', [True, False])
+def test_missing_required_anchor_triggers_single_retry_and_never_falls_back_to_literal_excerpt(recovers_on_retry):
+    main = source('main', 1, '起飞前请查验移动终端电量。')
+    work = data([rule('check', '移动终端查验')], [main],
+                claims={('check', '确认'): [main]}, origins={'check': 'main'})
 
     def respond(key, payload):
-        if '/scan/' in key:
-            return {'candidates': []}
-        if '/repair/' in key:
-            return {'blocks': [paragraph(s, actual)]}
-        return {'blocks': [paragraph(s, unrelated)]}
-
-    document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
-    section = document['sections' if phase == 'main' else 'supplement_sections']
-    block, = topic(section, 'service')['blocks']
-    assert block['text'] == actual and block['evidence'] == [ref(s, actual)]
-
-
-def test_case_question_does_not_stand_in_for_the_final_fact():
-    story = source('main', 1, '上次有旅客提出餐食投诉。')
-    action = source('main', 2, '本班餐食投诉由二号位跟进。')
-    work = data([rule('service', '服务投诉交接')], [story, action],
-                claims={('service', '确认'): [action]}, origins={'service': 'main'})
-
-    def respond(key, payload):
-        if '/scan/' in key:
-            return {'candidates': [candidate('service', 'case', story)]}
-        if '/repair/' in key:
-            return {'blocks': [paragraph(action)]}
-        return {'blocks': [dict(phase='main', kind='case', title='以往投诉', text=story['text'],
-                                evidence=[source_ref(story)], turns=[turn('question', action)])]}
-
-    document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
-    blocks = topic(document['sections'], 'service')['blocks']
-    assert any(b.get('text') == action['text'] and b['evidence'] == [ref(action)] for b in blocks)
-
-
-@pytest.mark.parametrize('model_renders_full_segment', [True, False])
-def test_green_excerpt_selects_only_the_final_quote_on_draft_and_fallback(model_renders_full_segment):
-    actual = '餐食投诉由二号位跟进。'
-    s = source('supplement', 1, '箱体归位。' + actual)
-    work = data([rule('service', '服务投诉交接')], [s], used=True,
-                claims={('service', '确认'): [s]}, origins={'service': 'supplement'})
-    work['final_coverage']['rules'][0]['evidence'] = [ref(s, actual)]
-
-    def respond(key, payload):
-        if '/scan/' in key:
-            return {'candidates': [candidate('service', 'statement', s)]}
-        return {'blocks': [paragraph(s)] if model_renders_full_segment else []}
-
-    document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
-    block, = topic(document['supplement_sections'], 'service')['blocks']
-    assert actual in block['text'] and '箱体' not in block['text']
-    assert block['evidence'] == [ref(s, actual)]
-
-
-@pytest.mark.parametrize('relationship', ['disjoint', 'overlap', 'ambiguous'])
-def test_independent_anchor_and_scanned_question_can_share_a_main_segment(relationship):
-    question = '谁来跟进投诉？'
-    fact = '由二号位跟进。'
-    text = question + fact
-    if relationship == 'overlap':
-        fact = question[-3:] + fact
-    elif relationship == 'ambiguous':
-        text += fact
-    main = source('main', 1, text)
-    work = data([rule('service', '服务投诉交接')], [main],
-                claims={('service', '确认'): [main]}, origins={'service': 'main'})
-    work['final_coverage']['rules'][0]['evidence'] = [ref(main, fact)]
-
-    def respond(key, payload):
-        if '/scan/' in key:
-            return {'candidates': [{**candidate('service', 'question', main), 'evidence': [ref(main, question)]}]}
+        if payload['operation'] == 'minutes_route':
+            return {'routes': []}
+        if payload['operation'] == 'minutes_draft_retry':
+            assert any('seq=1' in err for err in payload['validation_errors'])
+            return {'blocks': [paragraph(main, '会上要求起飞前查验移动终端电量。')]} if recovers_on_retry else {'blocks': []}
         return {'blocks': []}
 
     replay = Replay(respond)
-    if relationship == 'disjoint':
+    if recovers_on_retry:
         document = generate(runtime=replay, align_final_evidence=True, **work)
-        blocks = topic(document['sections'], 'service')['blocks']
-        assert [(block['text'], block['evidence']) for block in blocks] == [
-            ('提问原文：' + question, [ref(main, question)]), ('原文摘录：' + fact, [ref(main, fact)])]
+        block, = topic(document['sections'], 'check')['blocks']
+        assert block['text'] == '会上要求起飞前查验移动终端电量。'
+        assert '原文摘录：' not in block['text'] and '主会发言摘录' not in block['text']
+        assert block['evidence'] == [ref(main)]
     else:
-        with pytest.raises(MinutesError, match='after bounded repair') as exc:
+        with pytest.raises(MinutesError) as exc:
             generate(runtime=replay, align_final_evidence=True, **work)
-        assert exc.value.code == 'INVALID_EVIDENCE'
-    assert [key.split('/')[-2] for key, _ in replay.calls if '/repair/' in key] == ['1', '2']
-    if relationship == 'disjoint':
-        with pytest.raises(MinutesError, match='after bounded repair'):
-            generate(runtime=Replay(respond), **work)
+        assert exc.value.code == 'INVALID_EVIDENCE' and exc.value.retryable is True
+    assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == 1
 
 
-def test_independent_anchor_keeps_a_complete_question_in_literal_context_without_inventing_an_answer():
-    question = '谁来跟进投诉？'
-    instruction = '到站后安排交接。'
-    excerpt = question + instruction
-    main = source('main', 1, '其他事项先暂停。' + excerpt)
-    work = data([rule('service', '服务投诉交接')], [main],
-                claims={('service', '确认'): [main]}, origins={'service': 'main'})
-    work['final_coverage']['rules'][0]['evidence'] = [ref(main, excerpt)]
+def test_supplement_block_rejected_when_supplement_required_is_false():
+    main = source('main', 1, '已核对舱门分工。')
+    supp = source('supplement', 1, '重复说明舱门分工。')
+    work = data([rule('door', '舱门分工')], [main, supp], used=True,
+                claims={('door', '确认'): [main]}, origins={'door': 'main'})
 
     def respond(key, payload):
-        if '/scan/' in key:
-            return {'candidates': [{**candidate('service', 'question', main), 'evidence': [ref(main, question)]}]}
-        return {'blocks': []}
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('door', main_seqs=[1], supplement_seqs=[1])]}
+        return {'blocks': [
+            paragraph(main, '会上核对舱门分工。'),
+            paragraph(supp, '补录重复说明。'),
+        ]}
 
-    runtime = Replay(respond)
-    document = generate(runtime=runtime, align_final_evidence=True, **work)
-    blocks = topic(document['sections'], 'service')['blocks']
-    assert [(block['text'], block['evidence']) for block in blocks] == [
-        ('提问原文：' + question, [ref(main, question)]), ('原文摘录：' + excerpt, [ref(main, excerpt)])]
-    assert [key.split('/')[-2] for key, _ in runtime.calls if '/repair/' in key] == ['1', '2']
-
-
-def test_independent_supplement_anchor_is_retained_if_minutes_scan_and_repairs_miss_it():
-    fact = '由二号位跟进投诉。'
-    supplement = source('supplement', 1, '箱体归位。' + fact)
-    work = data([rule('service', '服务投诉交接')], [supplement], used=True,
-                claims={('service', '确认'): [supplement]}, origins={'service': 'supplement'})
-    work['final_coverage']['rules'][0]['evidence'] = [ref(supplement, fact)]
-
-    def respond(key, payload):
-        return {'candidates': []} if '/scan/' in key else {'blocks': []}
-
-    document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
-    assert document['sections'] == []
-    block, = topic(document['supplement_sections'], 'service')['blocks']
-    assert block['text'] == '原文摘录：' + fact and block['evidence'] == [ref(supplement, fact)]
-    with pytest.raises(MinutesError, match='after bounded repair'):
-        generate(runtime=Replay(respond), **work)
-
-    def invalid_scan(key, payload):
-        if '/scan/' in key:
-            return {'candidates': [{**candidate('service', 'answer', supplement),
-                                    'evidence': [ref(supplement, '凭空引文')]}]}
-        return {'blocks': []}
-
-    with pytest.raises(MinutesError, match='after bounded repair') as exc:
-        generate(runtime=Replay(invalid_scan), align_final_evidence=True, **work)
-    assert exc.value.code == 'INVALID_EVIDENCE'
+    replay = Replay(respond)
+    with pytest.raises(MinutesError) as exc:
+        generate(runtime=replay, align_final_evidence=True, **work)
+    assert exc.value.code == 'INVALID_EVIDENCE' and exc.value.retryable is True
+    assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == 1
 
 
-def test_literal_scan_mismatches_are_reread_once_with_their_original_candidate_addresses():
-    question = source('main', 1, '备用终端的位置是哪里？')
-    context = source('main', 2, '这里说的是备用终端。')
-    answer = source('main', 3, '在二号柜。')
-    other = source('main', 4, '散会后请关灯。')
-    work = data([rule('check', '备用终端')], [question, context, answer, other])
-    fixed_question = {**candidate('check', 'question', question), 'evidence': [ref(question), ref(context)]}
-    fixed_other = candidate(None, 'statement', other)
-    bad_quote = '转写里没有的引文'
-    valid_answer = candidate('check', 'answer', answer)
+def test_all_mode_partial_main_plus_supplement_anchors_must_both_be_covered():
+    rules = [rule('equip', '装备交接', 'all', ('清单', '交接'))]
+    s_main = source('main', 1, '已完成清单核对。')
+    s_supp = source('supplement', 1, '补充确认装备已完成交接。')
+    work = data(
+        rules, [s_main, s_supp], used=True,
+        claims={('equip', '清单'): [s_main], ('equip', '交接'): [s_supp]},
+        origins={'equip': 'supplement'},
+    )
 
     def respond(key, payload):
-        if '/scan/' in key:
-            return {'candidates': [
-                {**fixed_question, 'evidence': [ref(question, bad_quote), ref(context)]},
-                {**fixed_other, 'evidence': [ref(other, bad_quote)]}, valid_answer,
+        if payload['operation'] == 'minutes_route':
+            return {'routes': []}
+        if payload['operation'] == 'minutes_draft_retry':
+            return {'blocks': [
+                paragraph(s_main, '主会已完成清单核对。'),
+                paragraph(s_supp, '补录确认装备已完成交接。'),
             ]}
-        if '/scan-repair/' in key:
-            return {'candidates': [fixed_other, fixed_question]}
-        if '/draft/' in key:
-            if payload['rule'] is None:
-                return {'blocks': [paragraph(other)]}
-            first_turn = turn('question', question)
-            first_turn['evidence'].append(source_ref(context))
-            turns = [first_turn, turn('answer', answer)]
-            return {'blocks': [dict(phase='main', kind='qa', title='备用终端', source_mode='dialogue', turns=turns,
-                                    evidence=[source_ref(question), source_ref(context), source_ref(answer)])]}
-        return {'blocks': []}
-
-    runtime = Replay(respond)
-    document = generate(runtime=runtime, align_final_evidence=True, **work)
-    normal, = [payload for key, payload in runtime.calls if '/scan/' in key]
-    repair, = [payload for key, payload in runtime.calls if '/scan-repair/' in key]
-    assert repair['segments'] == [part for part in normal['segments'] if part['seq'] in (1, 2, 4)]
-    assert repair['problems'] == [
-        {'rule_id': 'check', 'kind': 'question', 'locations': [source_ref(question), source_ref(context)]},
-        {'rule_id': None, 'kind': 'statement', 'locations': [source_ref(other)]},
-    ]
-    assert not any('/repair/' in key for key, _ in runtime.calls)
-    block, = topic(document['sections'], 'check')['blocks']
-    assert block['turns'][0]['evidence'] == [ref(question), ref(context)]
-    assert block['turns'][1]['evidence'] == [ref(answer)]
-    block, = topic(document['sections'], None)['blocks']
-    assert block['evidence'] == [ref(other)]
-
-
-@pytest.mark.parametrize('change', [
-    'rule', 'kind', 'address', 'incomplete', 'quote', 'ambiguous', 'schema', 'context_limit', 'v07',
-])
-def test_invalid_scan_repair_keeps_question_issue_for_bounded_draft_repair(change):
-    question = source('main', 1, '备用终端的位置是哪里？')
-    context = source('main', 2, '这里说的是备用终端。')
-    other = source('main', 3, '明天再检查。')
-    work = data([rule('check', '备用终端')], [question, context, other])
-    initial = {**candidate('check', 'question', question), 'evidence': [ref(question, '凭空引文'), ref(context)]}
-    retry = {**initial, 'evidence': [ref(question), ref(context)]}
-    if change == 'rule':
-        retry['rule_id'] = None
-    elif change == 'kind':
-        retry['kind'] = 'statement'
-    elif change == 'address':
-        retry['evidence'] = [ref(other), ref(context)]
-    elif change == 'incomplete':
-        retry['evidence'].pop()
-    elif change == 'quote':
-        retry['evidence'][1] = ref(context, '再次凭空引文')
-    fixes = [retry, {**retry, 'evidence': [ref(question, '备用终端'), ref(context)]}] if change == 'ambiguous' else [retry]
-
-    def respond(key, payload):
-        if '/scan/' in key:
-            return {'candidates': [initial]}
-        if '/scan-repair/' in key:
-            return {'invalid': fixes} if change == 'schema' else {'candidates': fixes}
-        return {'blocks': [paragraph(question)]}
-
-    class ContextLimitedReplay(Replay):
-        def fits(self, prompt, payload, schema):
-            return not ('include_other' in payload and 'problems' in payload) and super().fits(prompt, payload, schema)
-
-    runtime = (ContextLimitedReplay if change == 'context_limit' else Replay)(respond)
-    with pytest.raises(MinutesError, match='after bounded repair') as exc:
-        generate(runtime=runtime, align_final_evidence=change != 'v07', **work)
-    assert exc.value.code == 'INVALID_EVIDENCE'
-    scan_repairs = [key for key, _ in runtime.calls if '/scan-repair/' in key]
-    assert len(scan_repairs) == (0 if change in ('context_limit', 'v07') else 1)
-    draft_repairs = [payload for key, payload in runtime.calls if '/repair/' in key]
-    assert len(draft_repairs) == (1 if scan_repairs else 2)
-    assert any(problem['kind'] == 'question' and problem['seq'] == 1
-               for payload in draft_repairs for problem in payload['problems'])
-
-
-def test_scan_reread_spends_one_task_round_and_three_locations_across_window_resume():
-    segments = [source('main', seq, f'合成发言 {seq}。') for seq in range(1, 9)]
-    work = data([rule('check', '备用终端')], segments)
-    interrupted = False
-
-    def respond(key, payload):
-        nonlocal interrupted
-        if '/scan/' in key:
-            indices = [part['seq'] for part in payload['segments']]
-            if 7 in indices and not interrupted:
-                interrupted = True
-                raise RuntimeError('offline resume test')
-            return {'candidates': [
-                {**candidate('check', 'statement', segments[seq - 1]),
-                 'evidence': [ref(segments[seq - 1], '凭空引文')]}
-                for seq in indices if seq == 7 or indices[0] == 1
-            ]}
-        if '/scan-repair/' in key:
-            return {'candidates': [candidate('check', 'statement', segments[seq - 1]) for seq in (1, 2, 3, 4)]}
-        return {'blocks': []}
-
-    runtime = Replay(respond, window_parts=4)
-    with pytest.raises(RuntimeError, match='offline resume test'):
-        generate(runtime=runtime, align_final_evidence=True, **work)
-    with pytest.raises(MinutesError, match='after bounded repair') as exc:
-        generate(runtime=runtime, align_final_evidence=True, **work)
-    assert exc.value.code == 'INVALID_EVIDENCE'
-    assert sum('/scan/0/0' in key for key, _ in runtime.calls) == 1
-    scan_repair, = [payload for key, payload in runtime.calls if '/scan-repair/' in key]
-    assert [part['seq'] for part in scan_repair['segments']] == [1, 2, 3]
-    draft_repair, = [(key, payload) for key, payload in runtime.calls if '/repair/' in key]
-    assert '/repair/2/' in draft_repair[0]
-    assert {problem['seq'] for problem in draft_repair[1]['problems']} == {4, 7}
-
-
-def test_scan_candidate_with_four_distinct_locations_is_not_partially_reread():
-    segments = [source('main', seq, f'合成发言 {seq}。') for seq in range(1, 5)]
-    work = data([rule('check', '备用终端')], segments)
-    initial = {**candidate('check', 'statement', segments[0]),
-               'evidence': [ref(segments[0], '凭空引文'), *(ref(segment) for segment in segments[1:])]}
-    runtime = Replay(lambda key, payload: {'candidates': [initial]} if '/scan/' in key else {'blocks': []})
-    with pytest.raises(MinutesError, match='after bounded repair') as exc:
-        generate(runtime=runtime, align_final_evidence=True, **work)
-    assert exc.value.code == 'INVALID_EVIDENCE'
-    assert not any('/scan-repair/' in key for key, _ in runtime.calls)
-    drafts = [payload for key, payload in runtime.calls if '/repair/' in key]
-    assert len(drafts) == 2
-    assert {problem['seq'] for payload in drafts for problem in payload['problems']} == {1, 2, 3, 4}
-
-
-def test_invalid_scan_address_fails_without_reread():
-    segment = source('main', 1, '请核对备用终端。')
-    missing = source('main', 2, '找不到这个段址。')
-    work = data([rule('check', '备用终端')], [segment])
-    runtime = Replay(lambda key, payload: {'candidates': [candidate('check', 'question', missing)]})
-    with pytest.raises(MinutesError, match='no valid location to repair') as exc:
-        generate(runtime=runtime, align_final_evidence=True, **work)
-    assert exc.value.code == 'INVALID_EVIDENCE'
-    key, = [key for key, _ in runtime.calls]
-    assert '/scan/' in key
-
-
-def test_withdrawn_old_confirmation_does_not_turn_a_main_request_into_a_completed_check():
-    main = source('main', 1, '起飞前请查验电量。')
-    rules = [rule('check', '移动终端查验')]
-    work = data(rules, [main])
-    work['main_baseline'] = coverage(rules, 1, scope='main', claims={('check', '确认'): [main]},
-                                     origins={'check': 'main'})
-
-    def respond(key, payload):
-        if '/scan/' in key:
-            return {'candidates': [candidate('check', 'statement', main)]}
-        return {'blocks': [paragraph(main, '所有移动终端的电量均已查验完毕。')]}
+        # First attempt forgets the main anchor!
+        return {'blocks': [paragraph(s_supp, '补录确认装备已完成交接。')]}
 
     replay = Replay(respond)
     document = generate(runtime=replay, align_final_evidence=True, **work)
-    block, = topic(document['sections'], 'check')['blocks']
-    assert block['text'] == '原文摘录：' + main['text'] and block['evidence'] == [ref(main)]
-    assert [key.split('/')[-2] for key, _ in replay.calls if '/repair/' in key] == ['1', '2']
+    assert schema_accepts(document, SCHEMAS['MinutesDocument'])
+    assert topic(document['sections'], 'equip')['blocks'][0]['evidence'] == [ref(s_main)]
+    assert topic(document['supplement_sections'], 'equip')['blocks'][0]['evidence'] == [ref(s_supp)]
+    assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == 1
 
 
-def test_withdrawn_verbatim_old_claim_is_attributed_even_if_scan_misses_the_correction():
-    rules = [rule('check', '终端查验')]
-    old = source('main', 1, '查验已完成。')
-    correction = source('main', 2, '更正，实际尚未查验。')
-    work = data(rules, [old, correction])
-    work['main_baseline'] = coverage(rules, 2, scope='main', claims={('check', '确认'): [old]},
-                                     origins={'check': 'main'})
+def test_openapi_schema_compliance_across_all_block_kinds():
+    rules = [
+        rule('review', '抽查提问岗位职责', stage='安全必讲'),
+        rule('lithium', '锂电池风险管控', stage='安全必讲'),
+        rule('handover', '补讲项', stage='服务必讲'),
+    ]
+    segs = [
+        source('main', 1, '请大家复习今天的安全职责。'),
+        source('main', 2, '组员复述舱门操作分工和应急撤离区域。'),
+        source('main', 3, '全航程牢记分工落实安全职责。'),
+        source('main', 4, '充电宝和电子烟发现使用要及时劝阻。'),
+        source('main', 5, '某航班电子设备巡航时冒烟，乘务组迅速控制。'),
+        source('main', 6, '遇火情成立三人灭火小组并做好报告。'),
+        source('main', 7, '散会后请关闭协作室电源。'),
+        source('supplement', 1, '补录强调夜航轻声操作。'),
+    ]
+    work = data(
+        rules, segs, used=True,
+        claims={
+            ('review', '确认'): [segs[1]],
+            ('lithium', '确认'): [segs[3]],
+            ('handover', '确认'): [segs[7]],
+        },
+        origins={'review': 'main', 'lithium': 'main', 'handover': 'supplement'},
+    )
 
     def respond(key, payload):
-        if '/scan/' in key:
-            return {'candidates': [candidate('check', 'statement', old)]}
-        return {'blocks': [paragraph(old)]}
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [
+                route_item('review', main_seqs=[1, 2, 3]),
+                route_item('lithium', main_seqs=[4, 5, 6]),
+                route_item('handover', supplement_seqs=[1]),
+                route_item(None, main_seqs=[7]),
+            ]}
+        ident = payload['rule']['id'] if payload['rule'] else None
+        if ident == 'review':
+            return {'blocks': [qa('岗位职责复习', [
+                turn('question', segs[0], '共同复习当天的安全职责。'),
+                turn('answer', segs[1], '组员分别复述舱门操作分工及应急撤离区域。'),
+                turn('question', segs[2], '要求全航程牢记责任区域并按分工落实。'),
+            ], mode='dialogue', include_top_evidence=False)]}
+        if ident == 'lithium':
+            return {'blocks': [
+                paragraph(segs[3], '会上围绕充电宝、电子烟开展风险提醒，要求及时劝阻。'),
+                case_block('电子设备冒烟案例', turns=[
+                    turn('question', segs[4], '某航班巡航阶段旅客电子设备冒烟，乘务组迅速控制。'),
+                    turn('answer', segs[5], '发生火情立即成立三人灭火小组并及时报告。'),
+                ]),
+            ]}
+        if ident == 'handover':
+            return {'blocks': [paragraph(segs[7], '补录要求夜航期间轻声操作设备。')]}
+        return {'blocks': [paragraph(segs[6], '散会后及时关闭协作室电源。')]}
 
     document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
-    block, = topic(document['sections'], 'check')['blocks']
-    assert block['text'] == '主会发言摘录（非终审结论）：' + old['text']
-    assert block['evidence'] == [ref(old)]
-
-
-def test_fallback_does_not_strip_negation_from_disputed_main_speech():
-    clipped = '已完成查验。'
-    main = source('main', 1, '尚无人确认' + clipped)
-    rules = [rule('check', '终端查验')]
-    work = data(rules, [main])
-    work['main_baseline'] = coverage(rules, 1, scope='main', claims={('check', '确认'): [main]},
-                                     origins={'check': 'main'})
-
-    def respond(key, payload):
-        if '/scan/' in key:
-            return {'candidates': [{**candidate('check', 'statement', main), 'evidence': [ref(main, clipped)]}]}
-        return {'blocks': [paragraph(main, clipped)]}
-
-    document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
-    block, = topic(document['sections'], 'check')['blocks']
-    assert block['text'] == '原文摘录：' + main['text'] and block['evidence'] == [ref(main)]
+    assert schema_accepts(document, SCHEMAS['MinutesDocument'])
+    assert '原文摘录：' not in str(document)
+    assert '主会发言摘录' not in str(document)

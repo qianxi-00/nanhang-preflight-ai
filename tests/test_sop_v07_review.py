@@ -71,6 +71,7 @@ class ModelDouble:
         self.answer = answer
         self.budget = budget
         self.calls = []
+        self.capabilities = []
         self.artifacts = {}
 
     def fits(self, prompt, payload, schema):
@@ -79,6 +80,7 @@ class ModelDouble:
     def call(self, key, prompt, payload, schema, **kwargs):
         assert self.fits(prompt, payload, schema)
         self.calls.append((key, payload))
+        self.capabilities.append(kwargs.get('capability'))
         return schema.model_validate(self.answer(payload))
 
     def memo(self, key, compute):
@@ -90,10 +92,13 @@ class ModelDouble:
         return builder.compile().invoke(initial)
 
 
-def rule(rule_id, points, *, mode='any', stage='协作确认'):
-    return {'id': rule_id, 'name': f'规则 {rule_id}', 'sopStage': stage,
-            'riskLevel': '中', 'coverageMode': mode, 'recognitionPrompt': '判定实际确认。',
-            'recognitionPoints': [{'name': name, 'description': f'确认{name}。'} for name in points]}
+def rule(rule_id, points, *, mode='any', stage='协作确认', category=None):
+    out = {'id': rule_id, 'name': f'规则 {rule_id}', 'sopStage': stage,
+           'riskLevel': '中', 'coverageMode': mode, 'recognitionPrompt': '判定实际确认。',
+           'recognitionPoints': [{'name': name, 'description': f'确认{name}。'} for name in points]}
+    if category is not None:
+        out['itemCategory'] = category
+    return out
 
 
 def ref(part, quote=None):
@@ -418,7 +423,7 @@ def test_conflicting_window_evidence_is_reread_before_returning_uncovered():
     assert result['rules'][0]['point_results'][0]['evidence_segment_ids'] == []
 
 
-def test_only_grounded_incremental_correction_revokes_and_rescans_affected_point():
+def test_live_review_is_strictly_monotonic_and_defers_contradictions_to_final():
     from preflight_ai.modules.sop_review.v07_review import review
 
     rules = [rule('r', ['装备', '资料'], mode='all')]
@@ -427,41 +432,30 @@ def test_only_grounded_incremental_correction_revokes_and_rescans_affected_point
     previous = review(runtime=ModelDouble(literal_match), rules=rules, segments=old,
                       phase='main', through_seq=2, phase_final=False)
 
-    def answer(payload):
-        assert [point['name'] for item in payload['rules'] for point in item['recognitionPoints']] == ['装备']
-        if payload['operation'] == 'correction':
-            assert {part['seq'] for part in payload['segments']} >= {1, 3}
-            return dict(status='revoke', explanation='后文明确更正装备状态。',
-                        supersedes=[ref(old[0], '装备')], counterevidence=[ref(newer)])
-        # 再次找到已被更正的旧原话也不能恢复覆盖。
-        return answer_each(payload, lambda _: judgment([ref(old[0], '装备')]))
+    # Live/phase reviews are strictly monotonic: already covered points are never revoked mid-meeting.
+    live_runtime = ModelDouble(literal_match)
+    live_result = review(runtime=live_runtime, rules=rules, segments=[*old, newer], phase='main', through_seq=3,
+                         reviewed_seq=2, previous=previous, phase_final=False)
+    assert live_runtime.calls == []
+    assert live_result['rules'][0]['status'] == 'covered'
+    assert live_result['rules'][0]['missing_points'] == []
 
-    runtime = ModelDouble(answer)
-    result = review(runtime=runtime, rules=rules, segments=[*old, newer], phase='main', through_seq=3,
-                    reviewed_seq=2, previous=previous)
+    # Contradiction/correction adjudication happens in the independent full final review.
+    def final_answer(payload):
+        if payload['operation'] == 'reread':
+            return answer_each(payload, lambda name: judgment(
+                counterevidence=[ref(newer)], explanation='后文明确更正装备状态。',
+            ) if name == '装备' else judgment([ref(old[1], '资料')]))
+        return answer_each(payload, lambda name: judgment(
+            [ref(old[0], '装备')], counterevidence=[ref(newer)],
+        ) if name == '装备' else judgment([ref(old[1], '资料')]))
 
-    assert [payload['operation'] for _, payload in runtime.calls] == ['correction', 'scan']
-    assert result['rules'][0]['missing_points'] == ['装备']
-    assert '后文明确更正装备状态' in result['rules'][0]['explanation']
-    assert result['rules'][0]['evidence'] == [ref(old[1], '资料')]
-
-
-def test_correction_cannot_revoke_using_only_historical_counterevidence():
-    from preflight_ai.modules.sop_review.v07_review import ReviewError, review
-
-    rules = [rule('r', ['装备'])]
-    earlier = [segment(1, '装备状态曾有疑问。'), segment(2, '装备确认。')]
-    previous = review(runtime=ModelDouble(lambda payload: answer_each(
-        payload, lambda _: judgment([ref(earlier[1])]))), rules=rules, segments=earlier,
-        phase='main', through_seq=2, phase_final=False)
-    newer = segment(3, '更正：装备先前并未确认。')
-    runtime = ModelDouble(lambda payload: dict(status='revoke', explanation='更正。',
-                         supersedes=[ref(earlier[1])], counterevidence=[ref(earlier[0])]))
-    with pytest.raises(ReviewError) as failure:
-        review(runtime=runtime, rules=rules, segments=[*earlier, newer], phase='main', through_seq=3,
-               reviewed_seq=2, previous=previous)
-    assert failure.value.code in ('INVALID_EVIDENCE', 'MODEL_INVALID_OUTPUT')
-    assert runtime.artifacts == {}
+    final_runtime = ModelDouble(final_answer)
+    final_result = review(runtime=final_runtime, rules=rules, segments=[*old, newer], phase='final', through_seq=3)
+    assert [payload['operation'] for _, payload in final_runtime.calls] == ['scan', 'reread']
+    assert final_result['rules'][0]['missing_points'] == ['装备']
+    assert '后文明确更正装备状态' in final_result['rules'][0]['explanation']
+    assert final_result['rules'][0]['evidence'] == [ref(old[1], '资料')]
 
 
 def test_replay_reuses_only_validated_work_and_does_not_call_the_model_again():
@@ -691,7 +685,7 @@ def test_repair_budget_blocks_a_third_request_for_the_same_point():
 
     current = segment(1, '装备已确认')
     rules = [rule('r', ['装备'])]
-    prompt, payload = _scan_request('main', rules, [current], None, None, v08=False)
+    prompt, payload = _scan_request('main', rules, [current], None, v08=False)
     index = {('main', 'main-1', 1): current}
     runtime = ModelDouble(literal_match)
     quota = {'attempted': set(), 'repair': set()}
@@ -735,3 +729,127 @@ def test_dynamic_budget_packing_combines_multiple_stages_into_fewer_batches():
     runtime = ModelDouble(literal_match)
     review(runtime=runtime, rules=rules, segments=segments, phase='final', through_seq=1)
     assert len([p for _, p in runtime.calls if p['operation'] == 'scan']) == 1
+
+
+def test_dynamic_item_category_grouping_packs_small_keeps_fitting_and_splits_oversized():
+    from preflight_ai.modules.sop_review.v07_review import _pack_groups, review
+
+    # Categories: A(3+3=6), B(4, fallback sopStage), C(5) -> A+B=10 fits, C(5) packs with A+B=15;
+    # D(8) stays intact in next group; E(12+6=18 > 15) splits into [12] and [6].
+    rules = [
+        rule('a1', ['a1', 'a2', 'a3'], category='类A'),
+        rule('b1', ['b1', 'b2', 'b3', 'b4'], stage='阶段B', category=''),
+        rule('a2', ['a4', 'a5', 'a6'], category='类A'),
+        rule('c1', ['c1', 'c2', 'c3', 'c4', 'c5'], category='类C'),
+        rule('d1', [f'd{i}' for i in range(1, 9)], category='类D'),
+        rule('e1', [f'e{i}' for i in range(1, 13)], category='类E'),
+        rule('e2', [f'e{i}' for i in range(13, 19)], category='类E'),
+    ]
+    groups = _pack_groups(rules, max_points=15)
+    assert [[r['id'] for r in group] for group in groups] == [
+        ['a1', 'a2', 'b1', 'c1'],  # 6 + 4 + 5 = 15
+        ['d1'],                    # 8 (intact, next unit is 12)
+        ['e1'],                    # 12 (split from oversized 类E)
+        ['e2'],                    # 6
+    ]
+    assert all(sum(len(r['recognitionPoints']) for r in g) <= 15 for g in groups)
+
+    # Single rule larger than group_max_points also splits cleanly by points.
+    oversized = [rule('big', [f'p{i}' for i in range(1, 6)], category='大类')]
+    split = _pack_groups(oversized, max_points=2)
+    assert [[p['name'] for p in g[0]['recognitionPoints']] for g in split] == [
+        ['p1', 'p2'], ['p3', 'p4'], ['p5'],
+    ]
+
+    # End-to-end review skips covered any-rule and only includes uncovered points of all-rule.
+    rt = ModelDouble(literal_match)
+    res = review(runtime=rt, rules=oversized, segments=[segment(1, 'p1 p2 p3 p4 p5')],
+                 phase='main', through_seq=1, group_max_points=2)
+    assert res['coverage_rate'] == 1.0
+    assert len([p for _, p in rt.calls if p['operation'] == 'scan']) == 3
+
+
+@pytest.mark.parametrize('phase,phase_final,overlap', [
+    ('main', False, 2),
+    ('main', True, 2),
+    ('supplement', False, 1),
+])
+def test_cumulative_first_then_sliding_window_fallback(phase, phase_final, overlap):
+    from preflight_ai.modules.sop_review.v07_review import review
+
+    rules = [rule('r', ['目标'])]
+    main_base = None
+    if phase == 'supplement':
+        main_base = review(runtime=ModelDouble(literal_match), rules=rules,
+                           segments=[segment(1, '主会无关')], phase='main', through_seq=1, phase_seal=True)
+    prev_segs = [segment(i, f'第{i}句', phase=phase) for i in range(1, 6)]
+    previous = review(runtime=ModelDouble(literal_match), rules=rules, segments=prev_segs,
+                      phase=phase, through_seq=5, main_baseline=main_base, phase_final=False, phase_seal=True)
+    all_segs = prev_segs + [segment(6, '第6句', phase=phase), segment(7, '确认目标。', phase=phase)]
+
+    # 1. Cumulative fits -> sends full 1..7.
+    rt_full = ModelDouble(literal_match)
+    res_full = review(runtime=rt_full, rules=rules, segments=all_segs, phase=phase, through_seq=7,
+                      reviewed_seq=5, previous=previous, main_baseline=main_base,
+                      phase_final=phase_final, phase_seal=True, overlap_segments=overlap)
+    assert res_full['rules'][0]['status'] == 'covered'
+    assert [s['seq'] for s in rt_full.calls[0][1]['segments']] == [1, 2, 3, 4, 5, 6, 7]
+
+    # 2. Cumulative exceeds budget (limit = overlap + 2) -> falls back to [last overlap before 5] + [6, 7].
+    rt_slide = ModelDouble(literal_match, budget=lambda p: len(p['segments']) <= overlap + 2)
+    res_slide = review(runtime=rt_slide, rules=rules, segments=all_segs, phase=phase, through_seq=7,
+                       reviewed_seq=5, previous=previous, main_baseline=main_base,
+                       phase_final=phase_final, phase_seal=True, overlap_segments=overlap)
+    assert res_slide['rules'][0]['status'] == 'covered'
+    expected_seqs = list(range(5 - overlap + 1, 8))
+    assert [s['seq'] for s in rt_slide.calls[0][1]['segments']] == expected_seqs
+
+    # 3. Even sliding window exceeds budget -> splits further via transcript_windows over ONLY the sliding window.
+    if overlap >= 2:
+        rt_split = ModelDouble(literal_match, budget=lambda p: len(p['segments']) <= 3)
+        res_split = review(runtime=rt_split, rules=rules, segments=all_segs, phase=phase, through_seq=7,
+                           reviewed_seq=5, previous=previous, main_baseline=main_base,
+                           phase_final=phase_final, phase_seal=True, overlap_segments=overlap)
+        assert res_split['rules'][0]['status'] == 'covered'
+        scanned = [[s['seq'] for s in p['segments']] for _, p in rt_split.calls if p['operation'] == 'scan']
+        assert scanned == [[4, 5, 6], [5, 6, 7]]
+
+
+def test_supplement_final_zero_call_fast_path_and_partial_main_context():
+    from preflight_ai.modules.sop_review.v07_review import review
+
+    rules = [rule('r', ['甲', '乙'], mode='all')]
+    main_base = review(runtime=ModelDouble(literal_match), rules=rules,
+                       segments=[segment(1, '主会已确认甲。')], phase='main', through_seq=1, phase_seal=True)
+    assert main_base['omitted_rule_ids'] == ['r']
+
+    # Live supplement covers remaining point '乙' -> receives main_context for '甲'.
+    rt_live = ModelDouble(literal_match)
+    live = review(runtime=rt_live, rules=rules, segments=[segment(1, '补录确认乙。', phase='supplement')],
+                  phase='supplement', through_seq=1, main_baseline=main_base, phase_final=False, phase_seal=True)
+    assert rt_live.calls[0][1]['main_context']['r'][0]['point_name'] == '甲'
+    assert live['omitted_rule_ids'] == [] and 'coverage_rate' not in live
+
+    # supplement_final with trailing segment and 0 remaining candidates -> 0-LLM-call fast path!
+    rt_fast = ModelDouble(literal_match)
+    sealed = review(runtime=rt_fast, rules=rules,
+                    segments=[segment(1, '补录确认乙。', phase='supplement'),
+                              segment(2, '补录结束。', phase='supplement')],
+                    phase='supplement', through_seq=2, reviewed_seq=1, previous=live,
+                    main_baseline=main_base, phase_final=True, phase_seal=True)
+    assert rt_fast.calls == []
+    assert sealed['phase_final'] is True and sealed['through_seq'] == 2 and sealed['coverage_rate'] == 1.0
+
+
+def test_final_review_uses_sop_final_review_capability_and_live_uses_sop_review():
+    from preflight_ai.modules.sop_review.v07_review import review
+
+    rules = [rule('r', ['装备'])]
+    segs = [segment(1, '装备已确认。')]
+    rt_main = ModelDouble(literal_match)
+    review(runtime=rt_main, rules=rules, segments=segs, phase='main', through_seq=1, phase_seal=True)
+    assert rt_main.capabilities == ['sop_review']
+
+    rt_final = ModelDouble(literal_match)
+    review(runtime=rt_final, rules=rules, segments=segs, phase='final', through_seq=1, phase_seal=True)
+    assert rt_final.capabilities == ['sop_final_review']

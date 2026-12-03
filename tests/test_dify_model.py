@@ -638,3 +638,33 @@ def test_per_capability_routing_and_sse_streaming():
             client2.run('s', '{}', timeout=3, output_tokens=512, capability='minutes_compose', cancel_event=ev)
     finally:
         client2.close()
+
+
+def test_dify_sop_final_review_falls_back_to_sop_adjudicate_route():
+    sent = []
+
+    def handler(request):
+        sent.append((request.method, str(request.url), request.headers.get('authorization')))
+        if request.method == 'GET':
+            if request.url.path.endswith('/info'):
+                return httpx.Response(200, json={'mode': 'workflow'})
+            return httpx.Response(200, json={'user_input_form': FORM})
+        wf = str(request.url).split('/')[-2]
+        prof = 'prof-adj' if wf == OTHER_VERSION else PROFILE
+        return httpx.Response(200, json=envelope({'workflow_id': wf}, profile_id=prof))
+
+    settings = configured(
+        sop_adjudicate_workflow_id=OTHER_VERSION,
+        sop_adjudicate_api_key='adj-legacy-key',
+        sop_adjudicate_profile_id='prof-adj',
+    )
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    model = DifyStructuredModel(settings, http_client=http)
+    try:
+        res = model('k-final', '判断', {}, ProbeResult, timeout=3, output_tokens=512, capability='sop_final_review')
+        assert res.items[0].status == 'ok'
+    finally:
+        model.close()
+    posts_only = [item for item in sent if item[0] == 'POST']
+    assert all(url == f'{BASE}/workflows/{OTHER_VERSION}/run' and auth == 'Bearer adj-legacy-key' for _, url, auth in posts_only)
+    assert binding(settings)['routes']['sop_final_review']['workflow_id'] == OTHER_VERSION

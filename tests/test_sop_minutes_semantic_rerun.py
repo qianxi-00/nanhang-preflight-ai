@@ -11,7 +11,7 @@ from preflight_ai.app.v07_worker import Worker
 from preflight_ai.modules.meeting_minutes.v07 import MinutesError, generate
 from preflight_ai.platform.sop_v07_runtime import TaskRuntime
 from preflight_ai.platform.sop_v07_store import LeaseLost, attempts, outbox
-from test_sop_v07_minutes import Replay, candidate, data, paragraph, ref, rule
+from test_sop_v07_minutes import Replay, data, paragraph, route_item, rule
 from test_sop_v07_postgres import postgres_store
 from test_sop_v07_runtime import RULE
 from test_sop_v08_runtime import BASE, TOKEN, api, ingest, open_meeting, replay_model, source
@@ -44,13 +44,13 @@ def test_cached_minutes_failure_gets_a_bounded_fresh_attempt(
 
     def model(key, prompt, payload, schema, **limits):
         calls.append(deepcopy(payload))
-        if 'include_other' in payload:
-            item = candidate('r1', 'question', question)
+        if payload.get('operation') == 'minutes_route':
+            return schema.model_validate({'routes': [route_item('r1', main_seqs=[1])]})
+        if payload.get('operation') in ('minutes_draft', 'minutes_draft_retry'):
+            block = paragraph(question)
             if not corrected[0]:
-                item['evidence'] = [ref(question, '凭空引文')]
-            return schema.model_validate({'candidates': [item]})
-        if 'coverage_evidence' in payload:
-            return schema.model_validate({'blocks': [paragraph(question)]})
+                block['evidence'][0]['seq'] = 999
+            return schema.model_validate({'blocks': [block]})
         return replay_model(key, prompt, payload, schema, **limits)
 
     worker = Worker(app.state.service, model)
@@ -66,7 +66,7 @@ def test_cached_minutes_failure_gets_a_bounded_fresh_attempt(
         expired = []
         if failure_timing == 'deadline':
             save = store.save_artifact
-            target = sha256(b'minutes/v08/aligned-4/checked/2').hexdigest()
+            target = sha256(b'minutes/v09/aligned/routed').hexdigest()
 
             def save_then_expire(claim, key, value):
                 saved = save(claim, key, value)
@@ -141,29 +141,33 @@ def test_cached_minutes_failure_gets_a_bounded_fresh_attempt(
         assert not restarted.run_one()
 
 
-@pytest.mark.parametrize('repair_independent', [False, True])
-def test_semantic_rerun_reuses_independently_valid_minutes_topics(minutes_app, repair_independent):
+@pytest.mark.parametrize('retry_independent', [False, True])
+def test_semantic_rerun_reuses_independently_valid_minutes_topics(minutes_app, retry_independent):
     app = minutes_app
     corrected = [False]
     drafts = []
-    scans = []
+    routes = []
     question = {**source(1, '备用终端的位置是哪里？'), 'phase': 'main'}
     statement = {**source(2, '已完成资料清点。'), 'phase': 'main'}
 
     def model(key, prompt, payload, schema, **limits):
-        if 'include_other' in payload:
-            scans.append(True)
-            item = candidate('r1', 'question', question)
-            if not corrected[0]:
-                item['evidence'] = [ref(question, '凭空引文')]
-            return schema.model_validate({'candidates': [item, candidate('r2', 'statement', statement)]})
-        if 'coverage_evidence' in payload:
+        if payload.get('operation') == 'minutes_route':
+            routes.append(True)
+            return schema.model_validate({'routes': [
+                route_item('r1', main_seqs=[1]),
+                route_item('r2', main_seqs=[2]),
+            ]})
+        if payload.get('operation') in ('minutes_draft', 'minutes_draft_retry'):
             ident = payload['rule']['id'] if payload['rule'] else None
             drafts.append(ident)
-            if ident == 'r2' and repair_independent and 'problems' not in payload:
-                block = paragraph(statement)
-                block['evidence'][0]['seq'] = 999
-                return schema.model_validate({'blocks': [block]})
+            if ident == 'r1' and not corrected[0]:
+                bad = paragraph(question)
+                bad['evidence'][0]['seq'] = 999
+                return schema.model_validate({'blocks': [bad]})
+            if ident == 'r2' and retry_independent and payload['operation'] == 'minutes_draft':
+                bad = paragraph(statement)
+                bad['evidence'][0]['seq'] = 999
+                return schema.model_validate({'blocks': [bad]})
             return schema.model_validate({'blocks': [paragraph(statement if ident == 'r2' else question)]})
         return replay_model(key, prompt, payload, schema, **limits)
 
@@ -179,47 +183,45 @@ def test_semantic_rerun_reuses_independently_valid_minutes_topics(minutes_app, r
         assert worker.run_one()
         assert client.get(f'{BASE}/tasks/{task_id}').json()['status'] == 'queued'
         independent_calls = drafts.count('r2')
-        assert independent_calls == (2 if repair_independent else 1)
-        before = len(scans)
+        assert independent_calls == (2 if retry_independent else 1)
+        routes_before = len(routes)
         corrected[0] = True
         assert Worker(app.state.service, model).run_one()
         terminal = client.get(f'{BASE}/tasks/{task_id}').json()
         assert terminal['status'] == 'succeeded', terminal
-        assert len(scans) > before and drafts.count('r2') == independent_calls
+        # Both Stage 1 route AND already-verified topic r2 are reused with 0 extra LLM calls!
+        assert len(routes) == routes_before and drafts.count('r2') == independent_calls
         topics = [topic for section in terminal['result']['minutes']['sections'] for topic in section['topics']]
         assert any(topic['rule_id'] == 'r2' and topic['blocks'][0]['text'] == statement['text'] for topic in topics)
 
 
-def test_semantic_rerun_reuses_valid_scan_windows_and_rechecks_invalid_windows():
+def test_semantic_rerun_reuses_valid_route_windows_and_rechecks_invalid_windows():
     segments = [{**source(index, f'合成发言{index}。'), 'phase': 'main'} for index in range(1, 6)]
     by_seq = {item['seq']: item for item in segments}
     corrected = [False]
-    scanned = []
+    routed = []
 
     def respond(key, payload):
-        if 'include_other' in payload:
-            if '/scan/' in key:
-                scanned.append(tuple(item['seq'] for item in payload['segments']))
-            items = [candidate('r1', 'question' if item['seq'] == 4 else 'statement', item)
-                     for item in payload['segments']]
-            if not corrected[0]:
-                for item in items:
-                    if item['kind'] == 'question':
-                        item['evidence'][0]['quote'] = '凭空引文'
-            return {'candidates': items}
-        return {'blocks': [paragraph(by_seq[cite['seq']]) for item in payload['candidates']
-                           for cite in item['evidence']]}
+        if payload['operation'] == 'minutes_route':
+            seqs = tuple(item['seq'] for item in payload['segments'])
+            if not key.endswith('/retry'):
+                routed.append(seqs)
+            if 4 in seqs and not corrected[0]:
+                return {'routes': [route_item('r1', main_seqs=[999])]}
+            return {'routes': [route_item('r1', main_seqs=list(seqs))]}
+        return {'blocks': [paragraph(by_seq[seq]) for seq in payload['routed_seqs']['main']]}
 
     runtime = Replay(respond, window_parts=3)
     inputs = data([rule('r1', '合成议题')], segments)
     with pytest.raises(MinutesError) as error:
         generate(runtime=runtime, align_final_evidence=True, **inputs)
     assert error.value.code == 'INVALID_EVIDENCE'
-    before = len(scanned)
+    before = len(routed)
     corrected[0] = True
     result = generate(runtime=runtime, align_final_evidence=True, retry_generation=1, **inputs)
-    assert result['sections'] and len(scanned) > before
-    assert scanned.count((1, 2, 3)) == 1
+    assert result['sections'] and len(routed) > before
+    # Window (1, 2, 3) succeeded on attempt 0 and was reused from verified cache on retry_generation=1!
+    assert routed.count((1, 2, 3)) == 1
 
 
 def test_completed_minutes_survive_deadline_rerun_unchanged(minutes_app, monkeypatch):
@@ -233,6 +235,8 @@ def test_completed_minutes_survive_deadline_rerun_unchanged(minutes_app, monkeyp
 
     def model(key, prompt, payload, schema, **limits):
         calls.append(key)
+        if payload.get('operation') == 'minutes_route':
+            return schema.model_validate({'routes': []})
         return replay_model(key, prompt, payload, schema, **limits)
 
     worker = Worker(app.state.service, model)
@@ -243,7 +247,7 @@ def test_completed_minutes_survive_deadline_rerun_unchanged(minutes_app, monkeyp
         assert worker.run_one()
         task_id = client.get(f"{BASE}/tasks/{receipt['review_task_id']}").json()['next_minutes_task_id']
         save = store.save_artifact
-        target = sha256(b'minutes/v08/aligned-4/document').hexdigest()
+        target = sha256(b'minutes/v09/aligned/document').hexdigest()
         completed = []
 
         def save_then_expire(claim, key, value):
@@ -272,8 +276,7 @@ def test_completed_minutes_survive_deadline_rerun_unchanged(minutes_app, monkeyp
         assert len(events) == 1 and events[0]['task'] == terminal
 
 
-@pytest.mark.parametrize('resume_scan', [False, True])
-def test_reused_scan_repair_does_not_spend_the_new_attempt_budget(minutes_app, resume_scan, monkeypatch):
+def test_windowed_route_recovery_after_storage_disconnect_reuses_saved_window(minutes_app, monkeypatch):
     app = minutes_app
     store = app.state.service.store
     clock = [1000.0]
@@ -282,66 +285,47 @@ def test_reused_scan_repair_does_not_spend_the_new_attempt_budget(minutes_app, r
                      for index in range(1, 5)}
     transcript = [{key: value for key, value in item.items() if key != 'phase'} |
                   {'text': item['text'] + '合成资料。' * 500} for item in short_sources.values()]
-    scans, repairs = [], []
+    routed = []
 
     def model(key, prompt, payload, schema, **limits):
-        if 'include_other' in payload:
+        if payload.get('operation') == 'minutes_route':
             positions = tuple(item['seq'] for item in payload['segments'])
-            repairing = 'problems' in payload
-            (repairs if repairing else scans).append(positions)
-            items = []
-            for index in (1, 4):
-                if index in positions:
-                    item = candidate('r1', 'question', short_sources[index])
-                    if not repairing:
-                        item['evidence'][0]['quote'] = '凭空引文'
-                    items.append(item)
-            return schema.model_validate({'candidates': items})
-        if 'coverage_evidence' in payload:
-            return schema.model_validate({'blocks': []})
+            routed.append(positions)
+            return schema.model_validate({'routes': [route_item('r1', main_seqs=list(positions))]})
+        if payload.get('operation') in ('minutes_draft', 'minutes_draft_retry'):
+            return schema.model_validate({'blocks': [paragraph(short_sources[1])]})
         return replay_model(key, prompt, payload, schema, **limits)
 
     worker = Worker(app.state.service, model)
     worker.settings = worker.settings.model_copy(update={'v07_model_context_tokens': 30_000})
     worker.queue.settings = worker.settings
     with TestClient(app, headers=TOKEN) as client:
-        assert open_meeting(client, 'window-budget').status_code == 201
-        ingest(client, 'window-budget', [], final=True, segments=transcript)
+        assert open_meeting(client, 'window-recovery').status_code == 201
+        ingest(client, 'window-recovery', [], final=True, segments=transcript)
         assert worker.run_one()
-        task_id = client.post(f'{BASE}/meetings/window-budget/minutes/generate',
+        task_id = client.post(f'{BASE}/meetings/window-recovery/minutes/generate',
                               json={'supplement_used': False}).json()['task_id']
         interrupted = []
-        if resume_scan:
-            save = store.save_artifact
-            target = sha256(b'minutes/v08/aligned-4/scan/0/0/0').hexdigest()
+        save = store.save_artifact
+        target = sha256(b'minutes/v09/aligned/verified/route/0/0').hexdigest()
 
-            def save_then_disconnect(claim, key, value):
-                saved = save(claim, key, value)
-                if claim['id'] == task_id and key == target and not interrupted:
-                    interrupted.append(True)
-                    raise SQLAlchemyError('synthetic storage disconnect')
-                return saved
+        def save_then_disconnect(claim, key, value):
+            saved = save(claim, key, value)
+            if claim['id'] == task_id and key == target and not interrupted:
+                interrupted.append(True)
+                raise SQLAlchemyError('synthetic storage disconnect')
+            return saved
 
-            monkeypatch.setattr(store, 'save_artifact', save_then_disconnect)
+        monkeypatch.setattr(store, 'save_artifact', save_then_disconnect)
         assert worker.run_one()
-        if resume_scan:
-            assert interrupted
-            with store.engine.connect() as conn:
-                interrupted_task = store.task(conn, task_id)
-            assert interrupted_task['status'] == 'running'
-            clock[0] = interrupted_task['lease_until']
-            assert worker.run_one()
-        assert client.get(f'{BASE}/tasks/{task_id}').json()['status'] == 'queued'
-        assert {(1, 2, 3), (2, 3, 4)}.issubset(set(scans)) and repairs == [(1,)]
-        before_retry = len(scans)
+        assert interrupted
+        with store.engine.connect() as conn:
+            interrupted_task = store.task(conn, task_id)
+        assert interrupted_task['status'] == 'running'
+        clock[0] = interrupted_task['lease_until']
         assert worker.run_one()
         terminal = client.get(f'{BASE}/tasks/{task_id}').json()
         assert terminal['status'] == 'succeeded', terminal
-        assert scans[before_retry:] == [(2, 3, 4)]
-        assert repairs == [(1,), (4,)]
-        with app.state.service.store.engine.connect() as conn:
-            events = conn.scalars(select(outbox.c.body).where(outbox.c.task_id == task_id)).all()
-            outcomes = conn.scalars(select(attempts.c.outcome).where(attempts.c.task_id == task_id)
-                                    .order_by(attempts.c.started_at)).all()
-        assert len(events) == 1 and events[0]['task'] == terminal
-        assert outcomes == [*(['LEASE_EXPIRED'] if resume_scan else []), 'INVALID_EVIDENCE', 'succeeded']
+        # Window 0 was persisted before disconnect and reused after lease recovery!
+        assert routed.count((1, 2, 3)) == 1
+        assert (2, 3, 4) in routed

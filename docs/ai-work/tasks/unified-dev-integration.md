@@ -195,3 +195,42 @@ QA 合成资料实模 HTTP 检查（一次性回环 PostgreSQL、随机 schema�
 | OpenAI | `13e0d11`，1200 秒，reruns=2 | 第 1 次 1,508.6 秒时 `RemoteProtocolError` 中止，无任务结论；第 2 次按用户要求停止 |
 
 拆分后单批 4 条规则仍要约 130–180 秒、20,000–30,000 reasoning token，说明 reasoning 主要随扫描段落和提示词复杂度增长。`v08_final_reruns` 上限为 3，不能继续加。详细状态、证据目录和下一步建议见[回放可靠性与容量修复交接](../handoffs/replay-reliability-20261203.md)。
+
+## SOP/纪要架构重构与 HiAgent 适配（2026-12-03）
+
+在候选分支 `agent/abc-dev-integration-20261202` 上完成面向 V0.7 原型与 HiAgent 生产平台的统一改造，保持 `docs/modules/sop_review/openapi.json` 与 `src/preflight_ai/contracts/sop_v07.py` **零破坏性变更**：
+
+- **文档同步**：同步最新原型 `docs/原型/ipad端.html`、`docs/原型/后台.html` 与 `docs/智能体接口文档/智能体接口文档 - HiAgent Document.html`，清理旧版原型文件（`H5前端.html`、`ipad端V3(1).html`、`后台V4(1).html`、`后台V6(1).html`）。
+- **平台配置与 HiAgent 适配器**：
+  - `src/preflight_ai/platform/config.py` 新增 `sop_group_max_points=15`、`main_review_overlap_segments=10`、`supplement_review_overlap_segments=2`，三能力路由与默认思考开关（`sop_review=disabled`、`sop_final_review=enabled` 且向后兼容 `sop_adjudicate_*`、`minutes_compose=disabled`），以及 `model_backend='hiagent_workflow'` 与各能力独立 `hiagent_*` 密钥/传输模式/超时配置。
+  - 新增 `src/preflight_ai/platform/hiagent_model.py`（支持 `async` 轮询 + 取消时调用 `stop_run_app_workflow` 抛出可重试 `TASK_CANCELLED`、`sync` 同步调用、原始/围栏/字典/包装 JSON 提取、HiAgent 错误码映射、`costToken`/`costMs` 观测回调、`probe()`/`fits()`），并接入 `sop_v07_model.py`（`create_structured_model`、`model_binding`、`model_identity`）及 `dify_model.py`（支持 `sop_final_review` 回退 `sop_adjudicate`）。
+- **SOP 审查与通用终审瘦身**：
+  - `v07_review.py` 改为按 `itemCategory` 动态分组并按 `sop_group_max_points` 合并/拆分，已覆盖规则/要点提前跳过；`main_live`/`supplement_live`/`main_final`/`supplement_final` 采用“累计转写优先、超预算再回退重叠滑窗”策略，实时阶段严格单调（移除实时反证/撤销），补录终检全覆盖时走 0 次模型调用快速通道。
+  - `v08_final_evidence.py` 删除硬编码规则逻辑，替换为通用轻量分歧复核（`capability='sop_final_review'`，一致时 0 调用，仅对分歧点执行最多 1 次复核）。
+- **两阶段 Map-Reduce 协作纪要**：
+  - `modules/meeting_minutes/` 重构为 `route -> draft -> assemble`（`capability='minutes_compose'`）：阶段 1 仅输出议题段号地址集合（零原文抄写），阶段 2 按议题并发起草并对齐 iPad 端原型第三人称纪要风格，支持三轮 `Q -> A -> Q` 问答与 `case` 契约；移除 `align_block(literal=True)` 与 `原文摘录：` 兜底，保留严格的可见段号与阶段隔离校验。
+
+### 验证命令与结果
+
+- **平台与 HiAgent 单元测试**（含本地 Loopback Mock HTTP 服务端测试）：
+  - `uv run --no-env-file --locked pytest -q -p no:cacheprovider -rs --basetemp ".runtime/swarm-platform" tests/test_hiagent_model.py tests/test_sop_v07_model.py tests/test_dify_model.py tests/test_dify_eval_guard.py` -> **233 passed**。
+- **全量 PostgreSQL 回归**（配置 `SOP_V07_TEST_POSTGRES` 与 `QA_TEST_INDEX_DATABASE_URL` 指向本地 `nanhang-qa-pgvector`）：
+  - `uv run --no-env-file --locked pytest -q -p no:cacheprovider -rs --basetemp ".runtime/swarm-verify-pg" --tb=short` -> **1080 passed, 4 skipped, 0 failed**（168.98s；4 项 skip 为外部 DocReader / CLI-SQLite 可选用例）。
+- **快速非实时真实样本双后端基准**（156 条主会 + 24 条补录转写、13 条规则 / 43 要点；输出仅存本地 `runtime/swarm-fast-minutes-openai.json` 与 `runtime/swarm-fast-minutes-dify.json`，不入 Git）：
+
+| 指标 | OpenAI (`deepseek-flash`) | Dify Local (3-workflow) |
+| --- | ---: | ---: |
+| 端到端总耗时 | 46.33 s | 50.41 s |
+| 模型调用 / 报错 | 42 / 0 | 43 / 0 |
+| 总 Tokens（in / out / total） | 190,466 / 19,840 / 210,306 | 192,029 / 20,019 / 212,048 |
+| `minutes_generate` 耗时 | 15.14 s | 22.65 s |
+| 终审覆盖（已覆盖 / 遗漏） | 7 / 6 | 7 / 6 |
+| OpenAPI `MinutesResult` / `MinutesDocument` | 通过 / 通过 | 通过 / 通过 |
+| 纪要块数（主会 / 补录） | 14 / 5 | 14 / 5 |
+| `原文摘录：` 兜底 / 跨阶段越界 | 0 / 0 | 0 / 0 |
+
+### 未验证项与下一步
+
+1. **HiAgent 真实内网联通未测**：仅通过本地 Mock HTTP 服务端验证，真实内网调测待确认 3 个平台字段细节（入参变量名约定、出参包装格式、内网基地址/凭证）。
+2. **完整 1 倍速实时回放暂缓**：待用户评审本次快速双后端基准产出的纪要质量后再决定是否执行。
+3. **分支状态**：改动仅提交于候选分支 `agent/abc-dev-integration-20261202`，**未合入 `dev` / `test` / `prod`，未推送、未部署**。

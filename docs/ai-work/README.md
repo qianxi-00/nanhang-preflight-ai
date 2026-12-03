@@ -1,6 +1,6 @@
 # 工作索引
 
-当前集成（候选 `e589aea`，验收未通过，本地 `dev` 未更新）：[ABC 三线统一 dev 实施与验收方案](plans/2026-12-02-unified-dev-integration.md) · [执行记录](tasks/unified-dev-integration.md)。两后端真实主会回放均 `passed=false`：修复后纪要任务仍先超时、重跑在纪要扫描处触发 `MODEL_OUTPUT_LIMIT`；按门槛保留候选与诊断。
+当前集成（分支 `agent/abc-dev-integration-20261202`，本地 `dev` 未更新）：[ABC 三线统一 dev 实施与验收方案](plans/2026-12-02-unified-dev-integration.md) · [执行记录](tasks/unified-dev-integration.md)。2026-12-03 已完成 SOP/纪要架构重构（动态 `itemCategory` 分组、累计优先+滑窗回退、单调实时审查、通用轻量终审、两阶段 Map-Reduce 纪要）、V0.7 原型与 HiAgent 文档同步及 HiAgent 异步/同步适配器，OpenAPI 零变更；本地 PG 全量 **1080 passed / 4 skipped / 0 failed**，快速真实样本双后端基准通过（OpenAI 46.33s / Dify 50.41s，0 报错、0 `原文摘录：` 兜底）。待办：HiAgent 内网实测（待确认 3 项字段）、待用户评审纪要质量后决定是否跑 1 倍速回放，暂未合入 `dev`/`test`/`prod` 或推送部署。
 
 回放可靠性修复（已提交 `e589aea`、`13e0d11`，两后端复跑仍未通过，测试已按用户要求停止）：[真实主会回放可靠性与性能修复方案](plans/2026-12-02-replay-reliability-repair.md) · [进度与续接交接](handoffs/replay-reliability-20261203.md)。有界修复预算、单要点不拆分、请求级 Schema、独立步骤并行、扫描规则拆批与按生产并发回放；不改提示词、金标、评分器或时限。
 

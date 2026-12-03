@@ -35,21 +35,18 @@ def test_minutes_resolves_a_lost_stage_positive_before_publication(tmp_path, pha
             code = payload['rules'][0]['recognitionPoints'][0]['point_code']
             return schema.model_validate({'points': [dict(point_code=code, status='uncovered',
                                                         explanation='未召回相关段落。', evidence=[], counterevidence=[])]})
-        if operation == 'final_main_search':
-            return replay_model(key, prompt, {**payload, 'operation': 'scan'}, schema, **limits)
-        if operation == 'final_evidence_reread':
+        if operation == 'final_conflict_recheck':
             if budget_exhausted:
                 raise ExecutionError('TASK_BUDGET_EXHAUSTED')
-            candidate, = payload['prior_candidates']
-            assert (candidate['phase'], candidate['segment_id'], candidate['seq'], candidate['quote']) == (
+            assert limits.get('capability') == 'sop_final_review'
+            assert payload['conflict_kind'] == 'revoked'
+            baseline_ev, = payload['baseline_judgment']['evidence']
+            assert (baseline_ev['phase'], baseline_ev['segment_id'], baseline_ev['seq'], baseline_ev['quote']) == (
                 phase, f'{phase}-1', 1, line,
             )
             return schema.model_validate({
                 'status': 'covered', 'explanation': '原文明确了核对岗位和负责组。',
-                'old_checks': [dict(
-                    group_id=candidate['candidate_id'], disposition='supports', reason='负责组明确。', counterevidence=[],
-                )],
-                'additional_evidence': [],
+                'evidence': [baseline_ev], 'counterevidence': [],
             })
         return replay_model(key, prompt, payload, schema, **limits)
 

@@ -104,13 +104,35 @@ def oracle(key, prompt, payload, schema, **limits):
                     row.update(rule_id=rule['id'], point_name=name)
                 rows.append(row)
         return schema.model_validate({'points': rows})
+    if payload.get('operation') == 'final_conflict_recheck':
+        point = payload['rules'][0]['recognitionPoints'][0]
+        name = point['name']
+        explicit = {'岗位': ('岗位已确认。',), '清点': ('清点已完成。', '第二项也已完成。')}[name]
+        refs = [cite(part['phase'], part) for part in payload['segments'] if part['text'] in explicit]
+        return schema.model_validate({
+            'status': 'covered' if refs else 'uncovered', 'explanation': '合成复核',
+            'evidence': refs, 'counterevidence': [],
+        })
+    if payload.get('operation') == 'minutes_route':
+        return schema.model_validate({'routes': [
+            {'rule_id': 'r', 'main_seqs': [part['seq']], 'supplement_seqs': [], 'notes': '岗位确认'}
+            for part in payload['segments'] if payload['rules'] and part['text'] == '岗位已确认。'
+        ]})
     if 'include_other' in payload:
         return schema.model_validate({'candidates': [
             dict(rule_id='r', kind='statement', evidence=[cite('main', part)])
             for part in payload['segments'] if payload['rules'] and part['text'] == '岗位已确认。'
         ]})
     if 'coverage_evidence' in payload:
-        refs = payload['coverage_evidence'] + [ref for item in payload['candidates'] for ref in item['evidence']]
+        routed = payload.get('routed_seqs') or {}
+        routed_refs = [
+            cite(part['phase'], part)
+            for part in payload.get('segments', [])
+            if part['seq'] in routed.get(part['phase'], ())
+        ]
+        refs = payload['coverage_evidence'] + routed_refs + [
+            ref for item in payload.get('candidates', []) for ref in item['evidence']
+        ]
         unique = {(ref['phase'], ref['segment_id'], ref['seq']): ref for ref in refs}
         return schema.model_validate({'blocks': [
             dict(phase=ref['phase'], kind='paragraph', text=ref['quote'],

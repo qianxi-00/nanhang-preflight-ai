@@ -44,7 +44,7 @@ class SyntheticModel:
             sleep(min(delay, limits['timeout']))
             if limited:
                 raise TransportError('MODEL_UNAVAILABLE', status=429, retry_after=0.05)
-            if payload.get('operation') in ('scan', 'reread', 'final_main_search'):
+            if payload.get('operation') in ('scan', 'reread'):
                 points = []
                 for rule in payload['rules']:
                     for point in rule['recognitionPoints']:
@@ -63,20 +63,16 @@ class SyntheticModel:
                             row.update(rule_id=rule['id'], point_name=point['name'])
                         points.append(row)
                 return schema.model_validate({'points': points})
-            if payload.get('operation') == 'final_evidence_reread':
-                additional = list(payload.get('candidate_evidence', []))
-                checks = []
-                for cand in payload.get('prior_candidates', []):
-                    item = {'group_id': cand['candidate_id'], 'disposition': 'insufficient',
-                            'reason': '合成复核', 'counterevidence': []}
-                    if 'quote_options' in cand:
-                        item['option_id'] = cand['quote_options'][0]['candidate_id']
-                    checks.append(item)
-                data = {'status': 'covered' if additional else 'uncovered', 'explanation': '合成复核。',
-                        'additional_evidence': additional, 'old_checks': checks}
-                if 'criteria' in getattr(schema, 'model_fields', {}):
-                    data['criteria'] = []
-                return schema.model_validate(data)
+            if payload.get('operation') == 'final_conflict_recheck':
+                point = payload['rules'][0]['recognitionPoints'][0]
+                evidence = [{**{name: part[name] for name in ('phase', 'seq', 'segment_id')},
+                             'quote': part['text']} for part in payload['segments'] if point['name'] in part['text']]
+                return schema.model_validate({
+                    'status': 'covered' if evidence else 'uncovered', 'explanation': '合成复核。',
+                    'evidence': evidence, 'counterevidence': [],
+                })
+            if payload.get('operation') == 'minutes_route':
+                return schema.model_validate({'routes': []})
             if 'include_other' in payload:
                 return schema.model_validate({'candidates': []})
             if 'coverage_evidence' in payload:

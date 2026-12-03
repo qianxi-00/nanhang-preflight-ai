@@ -51,7 +51,7 @@ def configured_api(tmp_path, **overrides):
 
 def synthetic_answer(payload):
     operation = payload.get('operation')
-    if operation in ('scan', 'reread', 'final_main_search'):
+    if operation in ('scan', 'reread'):
         evidence = [
             {key: segment[key] for key in ('phase', 'seq', 'segment_id')} | {'quote': segment['text']}
             for segment in payload['segments'] if '核对岗位' in segment['text']
@@ -60,15 +60,17 @@ def synthetic_answer(payload):
         return {'points': [dict(point_code=code,
                                 status='covered' if evidence else 'uncovered', explanation='合成离线判定。',
                                 evidence=evidence, counterevidence=[])]}
-    if operation == 'final_evidence_reread':
+    if operation == 'final_conflict_recheck':
+        evidence = [
+            {key: segment[key] for key in ('phase', 'seq', 'segment_id')} | {'quote': segment['text']}
+            for segment in payload['segments'] if '核对岗位' in segment['text']
+        ]
         return {
-            'status': 'covered', 'explanation': '合成原文明示核对岗位。',
-            'old_checks': [{
-                'group_id': candidate['candidate_id'],
-                'disposition': 'supports', 'reason': '有对应原文。', 'counterevidence': [],
-            } for candidate in payload['prior_candidates']],
-            'additional_evidence': [],
+            'status': 'covered' if evidence else 'uncovered', 'explanation': '合成原文明示核对岗位。',
+            'evidence': evidence, 'counterevidence': [],
         }
+    if operation == 'minutes_route':
+        return {'routes': []}
     if 'include_other' in payload:
         return {'candidates': []}
     if 'coverage_evidence' in payload:
@@ -313,8 +315,8 @@ def test_dify_worker_runs_sop_final_adjudication_and_minutes_with_the_existing_c
         payloads = [json.loads(body['inputs']['user_content']) for body in bodies]
         assert sum(payload == {'sample': '合成'} for payload in payloads) == 1
         assert any(payload.get('operation') == 'scan' and payload['phase'] == phase for payload in payloads)
-        assert any(payload.get('operation') == 'final_evidence_reread' for payload in payloads)
-        assert any('include_other' in payload for payload in payloads)
+        assert any(payload.get('operation') == 'final_conflict_recheck' for payload in payloads)
+        assert any(payload.get('operation') == 'minutes_route' or 'include_other' in payload for payload in payloads)
         assert any('coverage_evidence' in payload for payload in payloads)
         assert [body['inputs']['output_tokens'] for body in bodies] == [512] + [1024] * (len(bodies) - 1)
         with service.store.engine.connect() as conn:

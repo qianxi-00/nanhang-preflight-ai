@@ -51,7 +51,8 @@ def reconciliation(prior, final):
 
 
 def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_seq=0, previous=None,
-                    main_baseline=None, supplement_baseline=None, phase_final=True, phase_seal=False):
+                    main_baseline=None, supplement_baseline=None, phase_final=True, phase_seal=False,
+                    group_max_points=15, overlap_segments=None):
     """Resolve the sealed V0.8 evidence before either the audit or the minutes consume it."""
     adjudicate = phase == 'final' and phase_seal
     prior = supplement_baseline if supplement_baseline is not None else main_baseline
@@ -61,11 +62,14 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
     coverage = review(runtime=runtime, rules=rules, segments=segments, phase=phase, through_seq=through_seq,
                       reviewed_seq=reviewed_seq, previous=previous, main_baseline=main_baseline,
                       phase_final=phase_final, phase_seal=phase_seal,
+                      group_max_points=group_max_points, overlap_segments=overlap_segments,
                       **({'final_candidates': evidence} if adjudicate else {}))
     if not adjudicate:
         return coverage
-    return reconcile_final(runtime=runtime, rules=rules, segments=segments, prior=prior, final=coverage,
-                           candidates=evidence['scans'], findings=evidence['findings'])
+    reconciled, summary = reconcile_final(runtime=runtime, rules=rules, segments=segments, prior=prior, final=coverage,
+                                          candidates=evidence['scans'], findings=evidence['findings'])
+    runtime.memo('final_conflict_recheck_summary', lambda: summary)
+    return reconciled
 
 
 class Worker:
@@ -112,10 +116,17 @@ class Worker:
             raise ExecutionError('MODEL_CONFIGURATION_CHANGED', retryable=True)
         runtime = TaskRuntime(self.store, claim, self.slots, self.model, cancel_event=cancel_event)
         rules, sources, main, previous, supplement = self.store.execution_inputs(claim)
+        phase = claim['phase']
+        overlap_segments = (
+            self.settings.main_review_overlap_segments if phase == 'main'
+            else self.settings.supplement_review_overlap_segments if phase == 'supplement'
+            else None
+        )
         coverage = review_coverage(
-            runtime=runtime, rules=rules, segments=sources, phase=claim['phase'], through_seq=claim['target'],
+            runtime=runtime, rules=rules, segments=sources, phase=phase, through_seq=claim['target'],
             reviewed_seq=plan['reviewed_seq'], previous=previous, main_baseline=main, supplement_baseline=supplement,
             phase_final=bool(claim['phase_final']), phase_seal=plan.get('protocol') == '0.8.0',
+            group_max_points=self.settings.sop_group_max_points, overlap_segments=overlap_segments,
         )
         if claim['kind'] != MINUTES:
             return coverage

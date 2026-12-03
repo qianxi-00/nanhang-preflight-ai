@@ -41,7 +41,7 @@ def test_batch_reread_sends_the_literal_excerpts_under_each_point(phase):
 
 
 @pytest.mark.parametrize('v08', [False, True])
-def test_people_factor_guidance_follows_only_its_point_in_scan_and_reread(v08):
+def test_scan_and_reread_do_not_inject_hardcoded_rule_guidance(v08):
     seen = []
 
     class Capture(ModelDouble):
@@ -56,13 +56,10 @@ def test_people_factor_guidance_follows_only_its_point_in_scan_and_reread(v08):
                       budget=lambda p: sum(len(r['recognitionPoints']) for r in p['rules']) == 1)
     review(runtime=runtime, rules=rules, segments=parts, phase='final', through_seq=1, phase_seal=v08)
     assert len(seen) == 3
-    for prompt, payload in seen:
-        rule_sent = payload['rules'][0]
-        relevant = v08 and (rule_sent['id'], rule_sent['recognitionPoints'][0]['name']) == ('sop-base-07', '人的因素')
-        if relevant:
-            assert all(fragment in prompt for fragment in ['具体', '特殊旅客', '针对性', '交接', '风险名称', '仅提及', '不足'])
-        else:
-            assert '特殊旅客' not in prompt
+    for prompt, _ in seen:
+        assert 'sop-base-07' not in prompt
+        assert '特殊旅客' not in prompt
+        assert '针对性交接' not in prompt
 
 
 def test_same_named_point_with_revised_definition_keeps_its_own_criteria():
@@ -70,7 +67,7 @@ def test_same_named_point_with_revised_definition_keeps_its_own_criteria():
 
     revised = rule('sop-base-07', ['人的因素'])
     revised['recognitionPoints'][0]['description'] = '记录机组人员的当值资格。'
-    prompt, _ = _scan_request('main', [revised], [], None, {}, v08=True)
+    prompt, _ = _scan_request('main', [revised], [], {}, v08=True)
     assert '针对性交接' not in prompt
 
 

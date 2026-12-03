@@ -6,6 +6,16 @@ def _require(condition: bool, detail: str) -> None:
         raise MinutesError('INVALID_COVERAGE', detail)
 
 
+def supplement_rule_ids(main_baseline: dict, final_coverage: dict) -> set[str]:
+    """Return rule IDs that were omitted in main_baseline and covered by supplement in final_coverage."""
+    originally_omitted = set(main_baseline['omitted_rule_ids'])
+    return {
+        row['rule_id']
+        for row in final_coverage['rules']
+        if row['status'] == 'covered' and row['rule_id'] in originally_omitted and row['covered_by'] == 'supplement'
+    }
+
+
 def review_anchors(rules: list[dict], sources: dict, through: dict, *,
                    main_baseline: dict, final_coverage: dict, supplement_used: bool) -> dict[str, list[dict]]:
     """Check the independent review without deriving new rule judgments from the minutes."""
@@ -19,13 +29,13 @@ def review_anchors(rules: list[dict], sources: dict, through: dict, *,
     except (TypeError, KeyError, ValueError, AttributeError):
         raise MinutesError('INVALID_COVERAGE', 'Coverage shape or source does not match the locked input') from None
 
-    originally_omitted = set(main_baseline['omitted_rule_ids'])
+    supplement_allowed = supplement_rule_ids(main_baseline, final_coverage)
     required = {}
     for row in final_coverage['rules']:
         if row['status'] != 'covered':
             continue
         ident = row['rule_id']
-        show_supplement = ident in originally_omitted and row['covered_by'] == 'supplement'
+        show_supplement = ident in supplement_allowed
         required[ident] = [ref for ref in support[ident] if ref['phase'] == 'main' or show_supplement]
     return required
 

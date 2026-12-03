@@ -364,3 +364,25 @@ def test_cooperative_cancel_event_aborts_inflight_call():
         assert monotonic() - started < 1.5
     finally:
         model.close()
+
+
+def test_capability_thinking_defaults_and_sop_final_review_alias():
+    from preflight_ai.platform.sop_v07_model import model_identity
+
+    defaults = Settings(_env_file=None, model_name='deepseek-chat')
+    assert defaults.sop_group_max_points == 15
+    assert (defaults.main_review_min_segments, defaults.main_review_max_wait_seconds, defaults.main_review_overlap_segments) == (50, 300, 10)
+    assert (defaults.supplement_review_min_segments, defaults.supplement_review_max_wait_seconds, defaults.supplement_review_overlap_segments) == (5, 30, 2)
+    assert defaults.capability_route('sop_review').thinking == 'disabled'
+    assert defaults.capability_route('sop_final_review').thinking == 'enabled'
+    assert defaults.capability_route('sop_adjudicate').thinking == 'enabled'
+    assert defaults.capability_route('minutes_compose').thinking == 'disabled'
+    assert model_identity(defaults) == 'deepseek-chat'
+
+    legacy = Settings(_env_file=None, sop_adjudicate_thinking='disabled')
+    assert legacy.capability_route('sop_final_review').thinking == 'disabled'
+    assert legacy.capability_route('sop_adjudicate').thinking == 'disabled'
+
+    explicit = Settings(_env_file=None, sop_final_review_thinking='disabled', sop_adjudicate_thinking='enabled')
+    assert explicit.capability_route('sop_final_review').thinking == 'disabled'
+    assert explicit.capability_route('sop_adjudicate').thinking == 'enabled'

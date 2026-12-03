@@ -101,6 +101,38 @@ def _route_for(settings, capability=None):
     if hasattr(settings, 'capability_route'):
         return settings.capability_route(capability)
     from preflight_ai.platform.config import CapabilityRoute
+    if capability in ('sop_final_review', 'sop_adjudicate'):
+        workflow_id = (
+            getattr(settings, 'sop_final_review_workflow_id', '')
+            or getattr(settings, 'sop_adjudicate_workflow_id', '')
+            or settings.dify_workflow_id
+        )
+        secret = getattr(settings, 'sop_final_review_api_key', None)
+        api_key = secret.get_secret_value() if secret else ''
+        if not api_key:
+            adj_secret = getattr(settings, 'sop_adjudicate_api_key', None)
+            api_key = adj_secret.get_secret_value() if adj_secret else ''
+        api_key = api_key or settings.dify_api_key.get_secret_value()
+        profile_id = (
+            getattr(settings, 'sop_final_review_profile_id', '')
+            or getattr(settings, 'sop_adjudicate_profile_id', '')
+            or settings.dify_profile_id
+        )
+        model_name = (
+            getattr(settings, 'sop_final_review_model_name', '')
+            or getattr(settings, 'sop_adjudicate_model_name', '')
+            or settings.model_name
+        )
+        thinking = getattr(settings, 'sop_final_review_thinking', None)
+        if thinking is None:
+            thinking = getattr(settings, 'sop_adjudicate_thinking', None)
+        if thinking is None:
+            thinking = settings.v07_model_thinking
+        return CapabilityRoute(
+            capability=capability, backend='dify_workflow', model_name=model_name,
+            thinking=thinking, workflow_id=workflow_id, api_key=api_key, profile_id=profile_id,
+            transport_mode=getattr(settings, 'dify_transport_mode', 'blocking'),
+        )
     return CapabilityRoute(
         capability=capability, backend='dify_workflow', model_name=settings.model_name,
         thinking=settings.v07_model_thinking, workflow_id=settings.dify_workflow_id,

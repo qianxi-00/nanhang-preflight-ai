@@ -202,6 +202,15 @@ def replay_model(key, prompt, payload, schema, **limits):
                                 'status': 'covered' if evidence else 'uncovered', 'explanation': '合成示例判定。',
                                 'evidence': evidence, 'counterevidence': []})
         return schema.model_validate({'points': matches})
+    if payload.get('operation') == 'final_conflict_recheck':
+        point = payload['rules'][0]['recognitionPoints'][0]
+        evidence = [citation(seg) for seg in payload['segments'] if point['name'] in seg['text']]
+        return schema.model_validate({
+            'status': 'covered' if evidence else 'uncovered', 'explanation': '合成冲突复核判定。',
+            'evidence': evidence, 'counterevidence': [],
+        })
+    if payload.get('operation') == 'minutes_route':
+        return schema.model_validate({'routes': []})
     if 'include_other' in payload:
         return schema.model_validate({'candidates': []})
     if 'coverage_evidence' in payload:

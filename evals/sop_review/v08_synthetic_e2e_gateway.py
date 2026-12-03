@@ -63,9 +63,9 @@ class Gateway:
             raise ValueError('A positive integer synthetic output budget is required')
         if 'sample' in payload:
             category, result = 'probe', {'items': [{'status': 'ok', 'quote': '合成'}]}
-        elif payload.get('operation') in ('scan', 'reread', 'final_main_search'):
+        elif payload.get('operation') in ('scan', 'reread'):
             op = payload['operation']
-            category = op if op == 'final_main_search' else ('coverage.' + op + '.' + payload['phase'])
+            category = 'coverage.' + op + '.' + payload['phase']
             rows = []
             for rule in payload['rules']:
                 for point in rule['recognitionPoints']:
@@ -83,20 +83,16 @@ class Gateway:
                         row.update(rule_id=rule['id'], point_name=point['name'])
                     rows.append(row)
             result = {'points': rows}
-        elif payload.get('operation') == 'final_evidence_reread':
-            category = 'coverage.final_evidence_reread'
-            additional = list(payload.get('candidate_evidence', []))
-            checks = []
-            for cand in payload.get('prior_candidates', []):
-                item = {'group_id': cand['candidate_id'], 'disposition': 'insufficient',
-                        'reason': '合成复核', 'counterevidence': []}
-                if 'quote_options' in cand:
-                    item['option_id'] = cand['quote_options'][0]['candidate_id']
-                checks.append(item)
-            result = {'status': 'covered' if additional else 'uncovered', 'explanation': '合成复核。',
-                      'additional_evidence': additional, 'old_checks': checks}
-            if (payload.get('point') or {}).get('name') == '飞行装具检查':
-                result['criteria'] = []
+        elif payload.get('operation') == 'final_conflict_recheck':
+            category = 'coverage.final_conflict_recheck'
+            point = payload['rules'][0]['recognitionPoints'][0]
+            refs = [{**address(part), 'quote': part['text']} for part in payload['segments']
+                    if point['name'] in part['text']]
+            result = {'status': 'covered' if refs else 'uncovered', 'explanation': '合成复核。',
+                      'evidence': refs, 'counterevidence': []}
+        elif payload.get('operation') == 'minutes_route':
+            category = 'minutes.route'
+            result = {'routes': []}
         elif 'include_other' in payload:
             category = 'minutes.scan.repair' if 'problems' in payload else 'minutes.scan'
             with self.lock:
@@ -107,8 +103,18 @@ class Gateway:
                 evidence=[{**address(part), 'quote': '合成注入的不可定位引文' if invalid else part['text']}],
             ) for part in payload['segments'] if ident is not None or payload['include_other']]}
         elif 'coverage_evidence' in payload:
-            category = 'minutes.draft.repair' if 'problems' in payload else 'minutes.draft'
-            refs = payload['coverage_evidence'] + [ref for item in payload['candidates'] for ref in item['evidence']]
+            category = 'minutes.draft.repair' if 'problems' in payload or payload.get('operation') == 'minutes_draft_retry' else 'minutes.draft'
+            with self.lock:
+                invalid = self.mode == 'invalid_minutes'
+            routed = payload.get('routed_seqs') or {}
+            routed_refs = [
+                {**address(part), 'quote': part['text']}
+                for part in payload.get('segments', [])
+                if part['seq'] in routed.get(part['phase'], ())
+            ]
+            refs = payload['coverage_evidence'] + routed_refs + [
+                ref for item in payload.get('candidates', []) for ref in item['evidence']
+            ]
             seen, blocks = set(), []
             for ref in refs:
                 identity = (ref['phase'], ref['segment_id'], ref['seq'])
@@ -116,7 +122,8 @@ class Gateway:
                     continue
                 seen.add(identity)
                 part = next(part for part in payload['segments'] if address(part) == address(ref))
-                blocks.append(dict(phase=ref['phase'], kind='paragraph', text=part['text'], evidence=[address(ref)]))
+                ev = [{**address(ref), 'segment_id': 'invalid-segment-id'}] if invalid else [address(ref)]
+                blocks.append(dict(phase=ref['phase'], kind='paragraph', text=part['text'], evidence=ev))
             result = {'blocks': blocks}
         else:
             raise ValueError('Unexpected synthetic operation')

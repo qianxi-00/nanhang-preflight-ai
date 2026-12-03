@@ -7,6 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _CAPABILITY_PREFIX = {
     'sop_review': 'sop_review',
+    'sop_final_review': 'sop_final_review',
     'sop_adjudicate': 'sop_adjudicate',
     'minutes_compose': 'minutes',
     'minutes': 'minutes',
@@ -16,19 +17,28 @@ _CAPABILITY_PREFIX = {
     'risk_interpret': 'risk',
 }
 
+_HIAGENT_CAPABILITY_PREFIX = {
+    'sop_review': 'sop_review',
+    'sop_final_review': 'sop_final_review',
+    'sop_adjudicate': 'sop_adjudicate',
+    'minutes_compose': 'minutes_compose',
+    'minutes': 'minutes_compose',
+}
+
 
 @dataclass(frozen=True)
 class CapabilityRoute:
     """Resolved model and workflow routing parameters for a single capability."""
 
     capability: str | None
-    backend: Literal['openai', 'dify_workflow']
+    backend: Literal['openai', 'dify_workflow', 'hiagent_workflow']
     model_name: str
     thinking: Literal['enabled', 'disabled'] | None
     workflow_id: str
     api_key: str
     profile_id: str
-    transport_mode: Literal['blocking', 'streaming']
+    transport_mode: Literal['blocking', 'streaming', 'async', 'sync']
+    timeout_seconds: float | None = None
 
 
 class Settings(BaseSettings):
@@ -48,10 +58,13 @@ class Settings(BaseSettings):
     sop_result_url: str = ''
     sop_result_token: SecretStr = SecretStr('')
     sop_result_ca_file: str = ''
+    sop_group_max_points: int = Field(15, ge=1)
     main_review_min_segments: int = Field(50, ge=1)
     main_review_max_wait_seconds: float = Field(300, gt=0)
+    main_review_overlap_segments: int = Field(10, ge=0)
     supplement_review_min_segments: int = Field(5, ge=1)
     supplement_review_max_wait_seconds: float = Field(30, gt=0)
+    supplement_review_overlap_segments: int = Field(2, ge=0)
     v07_request_max_bytes: int = Field(1_048_576, ge=1024)
     v07_lease_seconds: float = Field(75, gt=0)
     v07_review_deadline_seconds: int = Field(180, ge=1)
@@ -71,7 +84,7 @@ class Settings(BaseSettings):
     v07_model_structure: Literal['auto', 'json_schema', 'function_calling', 'json_mode'] = 'auto'
     v07_model_thinking: Literal['enabled', 'disabled'] | None = None
 
-    model_backend: Literal['openai', 'dify_workflow'] = 'openai'
+    model_backend: Literal['openai', 'dify_workflow', 'hiagent_workflow'] = 'openai'
     dify_base_url: str = ''
     dify_api_key: SecretStr = SecretStr('')
     dify_workflow_id: str = ''
@@ -80,6 +93,25 @@ class Settings(BaseSettings):
     dify_user: str = 'preflight-ai-test'
     dify_transport_mode: Literal['blocking', 'streaming'] = 'blocking'
 
+    # HiAgent workflow backend configuration.
+    hiagent_base_url: str = ''
+    hiagent_api_key: SecretStr = SecretStr('')
+    hiagent_user_id: str = 'nanhang-preflight-ai'
+    hiagent_transport_mode: Literal['async', 'sync'] = 'async'
+    hiagent_poll_interval_seconds: float = Field(0.5, gt=0, le=30)
+    hiagent_no_debug: bool = True
+    hiagent_ca_file: str = ''
+    hiagent_sop_review_api_key: SecretStr = SecretStr('')
+    hiagent_sop_final_review_api_key: SecretStr = SecretStr('')
+    hiagent_sop_adjudicate_api_key: SecretStr = SecretStr('')
+    hiagent_minutes_compose_api_key: SecretStr = SecretStr('')
+    hiagent_sop_review_transport_mode: Literal['async', 'sync'] | None = None
+    hiagent_sop_final_review_transport_mode: Literal['async', 'sync'] | None = None
+    hiagent_minutes_compose_transport_mode: Literal['async', 'sync'] | None = None
+    hiagent_sop_review_timeout_seconds: float | None = Field(None, gt=0, le=600)
+    hiagent_sop_final_review_timeout_seconds: float | None = Field(None, gt=0, le=600)
+    hiagent_minutes_compose_timeout_seconds: float | None = Field(None, gt=0, le=600)
+
     # Per-capability routing overrides (fall back to default dify_* / model_name when unset).
     sop_review_workflow_id: str = ''
     sop_review_api_key: SecretStr = SecretStr('')
@@ -87,11 +119,18 @@ class Settings(BaseSettings):
     sop_review_model_name: str = ''
     sop_review_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
 
+    sop_final_review_workflow_id: str = ''
+    sop_final_review_api_key: SecretStr = SecretStr('')
+    sop_final_review_profile_id: str = ''
+    sop_final_review_model_name: str = ''
+    sop_final_review_thinking: Literal['enabled', 'disabled'] | None = 'enabled'
+
+    # Backward-compatible aliases for sop_final_review_*.
     sop_adjudicate_workflow_id: str = ''
     sop_adjudicate_api_key: SecretStr = SecretStr('')
     sop_adjudicate_profile_id: str = ''
     sop_adjudicate_model_name: str = ''
-    sop_adjudicate_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
+    sop_adjudicate_thinking: Literal['enabled', 'disabled'] | None = None
 
     minutes_workflow_id: str = ''
     minutes_api_key: SecretStr = SecretStr('')
@@ -136,16 +175,70 @@ class Settings(BaseSettings):
     qa_rerank_api_key: SecretStr = SecretStr('')
     qa_rerank_timeout_seconds: float = Field(10, gt=0, le=60)
 
+    def _first_str(self, prefixes: tuple[str, ...], suffix: str, default: str) -> str:
+        for prefix in prefixes:
+            value = getattr(self, f'{prefix}_{suffix}', '')
+            if value:
+                return value
+        return default
+
+    def _first_secret(self, prefixes: tuple[str, ...], suffix: str, default: SecretStr) -> str:
+        for prefix in prefixes:
+            secret = getattr(self, f'{prefix}_{suffix}', None)
+            if secret is not None:
+                value = secret.get_secret_value()
+                if value:
+                    return value
+        return default.get_secret_value()
+
+    def _first_opt(self, prefixes: tuple[str, ...], suffix: str, default):
+        for prefix in prefixes:
+            value = getattr(self, f'{prefix}_{suffix}', None)
+            if value is not None:
+                return value
+        return default
+
     def capability_route(self, capability: str | None = None) -> CapabilityRoute:
         """Resolve backend, workflow, and thinking settings for a capability."""
-        prefix = _CAPABILITY_PREFIX.get(capability or '')
-        workflow_id = (getattr(self, f'{prefix}_workflow_id', '') if prefix else '') or self.dify_workflow_id
-        secret = getattr(self, f'{prefix}_api_key', None) if prefix else None
-        api_key = (secret.get_secret_value() if secret else '') or self.dify_api_key.get_secret_value()
-        profile_id = (getattr(self, f'{prefix}_profile_id', '') if prefix else '') or self.dify_profile_id
-        model_name = (getattr(self, f'{prefix}_model_name', '') if prefix else '') or self.model_name
-        cap_thinking = getattr(self, f'{prefix}_thinking', None) if prefix else None
+        if capability == 'sop_final_review':
+            prefixes = ('sop_final_review', 'sop_adjudicate')
+            hiagent_prefixes = ('hiagent_sop_final_review', 'hiagent_sop_adjudicate')
+            if 'sop_final_review_thinking' in self.model_fields_set:
+                cap_thinking = self.sop_final_review_thinking
+            elif 'sop_adjudicate_thinking' in self.model_fields_set or self.sop_adjudicate_thinking is not None:
+                cap_thinking = self.sop_adjudicate_thinking
+            else:
+                cap_thinking = self.sop_final_review_thinking
+        elif capability == 'sop_adjudicate':
+            prefixes = ('sop_adjudicate', 'sop_final_review')
+            hiagent_prefixes = ('hiagent_sop_adjudicate', 'hiagent_sop_final_review')
+            if 'sop_adjudicate_thinking' in self.model_fields_set or self.sop_adjudicate_thinking is not None:
+                cap_thinking = self.sop_adjudicate_thinking
+            else:
+                cap_thinking = self.sop_final_review_thinking
+        else:
+            prefix = _CAPABILITY_PREFIX.get(capability or '')
+            prefixes = (prefix,) if prefix else ()
+            hprefix = _HIAGENT_CAPABILITY_PREFIX.get(capability or '')
+            hiagent_prefixes = (f'hiagent_{hprefix}',) if hprefix else ()
+            cap_thinking = getattr(self, f'{prefix}_thinking', None) if prefix else None
+
+        model_name = self._first_str(prefixes, 'model_name', self.model_name)
         thinking = cap_thinking if cap_thinking is not None else self.v07_model_thinking
+
+        if self.model_backend == 'hiagent_workflow':
+            api_key = self._first_secret(hiagent_prefixes, 'api_key', self.hiagent_api_key)
+            transport_mode = self._first_opt(hiagent_prefixes, 'transport_mode', self.hiagent_transport_mode)
+            timeout_seconds = self._first_opt(hiagent_prefixes, 'timeout_seconds', None)
+            return CapabilityRoute(
+                capability=capability, backend=self.model_backend, model_name=model_name, thinking=thinking,
+                workflow_id='', api_key=api_key, profile_id='', transport_mode=transport_mode,
+                timeout_seconds=timeout_seconds,
+            )
+
+        workflow_id = self._first_str(prefixes, 'workflow_id', self.dify_workflow_id)
+        api_key = self._first_secret(prefixes, 'api_key', self.dify_api_key)
+        profile_id = self._first_str(prefixes, 'profile_id', self.dify_profile_id)
         return CapabilityRoute(
             capability=capability, backend=self.model_backend, model_name=model_name, thinking=thinking,
             workflow_id=workflow_id, api_key=api_key, profile_id=profile_id, transport_mode=self.dify_transport_mode,
@@ -154,15 +247,15 @@ class Settings(BaseSettings):
     def configured_workflow_routes(self) -> dict[str, dict[str, str]]:
         """Return non-sensitive per-capability workflow bindings that explicitly override defaults."""
         routes = {}
-        for capability, prefix in (
-            ('sop_review', 'sop_review'),
-            ('sop_adjudicate', 'sop_adjudicate'),
-            ('minutes_compose', 'minutes'),
-            ('qa', 'qa'),
-            ('risk', 'risk'),
+        for capability, prefixes in (
+            ('sop_review', ('sop_review',)),
+            ('sop_final_review', ('sop_final_review', 'sop_adjudicate')),
+            ('minutes_compose', ('minutes',)),
+            ('qa', ('qa',)),
+            ('risk', ('risk',)),
         ):
-            workflow_id = getattr(self, f'{prefix}_workflow_id', '')
-            profile_id = getattr(self, f'{prefix}_profile_id', '')
+            workflow_id = self._first_str(prefixes, 'workflow_id', '')
+            profile_id = self._first_str(prefixes, 'profile_id', '')
             if workflow_id or profile_id:
                 routes[capability] = {
                     'workflow_id': workflow_id or self.dify_workflow_id,
