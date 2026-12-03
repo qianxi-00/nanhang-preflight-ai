@@ -55,9 +55,11 @@ def response(status, checks, *, additional=(), criteria=(), why='已按本点条
                 items.append({'group_id': group_id, **action})
     else:
         items = list(checks)
-    return dict(status=status, explanation=why, old_checks=items,
-                additional_evidence=list(additional) if status == 'covered' else [],
-                criteria=list(criteria) if criteria else [])
+    out = dict(status=status, explanation=why, old_checks=items,
+               additional_evidence=list(additional) if status == 'covered' else [])
+    if criteria:
+        out['criteria'] = list(criteria)
+    return out
 
 
 def decision(payload, checks, evidence=(), *, criteria=(), why='已按本点条件核对原文。', covered=None):
@@ -266,7 +268,7 @@ def test_additional_evidence_accepts_redundant_verified_support(extra_quote, exp
     ('null', 'Model returned malformed structured review output'),
     ('uncovered_with_support', 'Uncovered judgment cannot mark prior group as supports'),
     ('uncovered_with_evidence', 'Uncovered judgment cannot retain additional evidence'),
-    ('uncovered_with_criteria', 'Uncovered judgment cannot retain additional evidence'),
+    ('uncovered_with_criteria', 'Model returned malformed structured review output'),
     ('covered_without_evidence', 'Final judgment and sufficient evidence chain disagree'),
     ('insufficient_in_additional', 'Prior evidence disposition contradicts the final judgment'),
     ('superseded_in_additional', 'Superseded evidence requires a later literal correction'),
@@ -869,7 +871,7 @@ def test_json_mode_enforces_verdict_and_focused_repair(status, malformed, correc
         prompt, contract = messages['system'].split('符合以下结构：\n', 1)
         assert 'criteria' not in prompt
         schema = json.loads(contract)
-        assert set(schema['properties']) == {'status', 'explanation', 'additional_evidence', 'old_checks', 'criteria'}
+        assert set(schema['properties']) == {'status', 'explanation', 'additional_evidence', 'old_checks'}
         assert schema['properties']['old_checks']['type'] == 'array'
         item_schema = schema['$defs'][schema['properties']['old_checks']['items']['$ref'].rsplit('/', 1)[-1]]
         assert {'examined', 'candidate_id'}.isdisjoint(item_schema['properties'])

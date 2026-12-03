@@ -91,7 +91,7 @@ class Settings(BaseSettings):
     sop_adjudicate_api_key: SecretStr = SecretStr('')
     sop_adjudicate_profile_id: str = ''
     sop_adjudicate_model_name: str = ''
-    sop_adjudicate_thinking: Literal['enabled', 'disabled'] | None = 'enabled'
+    sop_adjudicate_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
 
     minutes_workflow_id: str = ''
     minutes_api_key: SecretStr = SecretStr('')

@@ -1,5 +1,5 @@
 app:
-  description: 航前 SOP 终审分歧裁决专用工作流：保留思考模式 (thinking=enabled) 处理复杂 L1 证据冲突。
+  description: 航前 SOP 终审分歧裁决专用工作流：默认关闭思考模式 (thinking=disabled) 以保证 L1 证据核对与纪要前置环节低延迟完成。
   icon: 🛫
   icon_background: '#E4FBCC'
   icon_type: emoji
@@ -41,7 +41,7 @@ workflow:
     selector:
     - env
     - thinking_mode
-    value: enabled
+    value: disabled
     value_type: string
   - description: Gateway contract version
     id: 5be02c06-a064-578d-b64b-ce175a0cce40
@@ -57,7 +57,7 @@ workflow:
     selector:
     - env
     - gateway_profile_id
-    value: dify-sop-adjudicate-deepseek-flash-think-v1
+    value: dify-sop-adjudicate-deepseek-flash-nothink-v1
     value_type: string
   features:
     file_upload:

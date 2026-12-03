@@ -47,6 +47,9 @@ class _Decision(_ModelOutput):
     explanation: str = Field(min_length=1)
     additional_evidence: list[_Quote] = Field(default_factory=list)
     old_checks: list[_OldCheckItem]
+
+
+class _EquipmentDecision(_Decision):
     criteria: list[_Criterion] = Field(default_factory=list)
 
 
@@ -120,7 +123,8 @@ def _validate(result, rule, old, candidates, parts, index):
     if not _valid_text(result.explanation):
         raise _invalid_output('Final adjudication returned no explanation')
     covered = result.status == 'covered'
-    if not covered and (result.additional_evidence or result.criteria):
+    result_criteria = getattr(result, 'criteria', [])
+    if not covered and (result.additional_evidence or result_criteria):
         raise _DecisionConflict('Uncovered judgment cannot retain additional evidence', 'uncovered_with_evidence')
     evidence = _visible_refs(result.additional_evidence, parts, index) if covered else []
     by_group = {}
@@ -185,17 +189,17 @@ def _validate(result, rule, old, candidates, parts, index):
                                     'prior_disposition_mismatch', candidate_id=group_id,
                                     disposition=action.disposition, in_selected_evidence=in_selected_evidence)
     criteria = []
-    if result.criteria and _identity(rule) != _EQUIPMENT:
+    if result_criteria and _identity(rule) != _EQUIPMENT:
         raise _invalid_output('Criteria are only valid for equipment coverage')
     if covered and _identity(rule) == _EQUIPMENT:
         required = {'inspection', 'throughout'}
-        if {c.criterion for c in result.criteria} != required or len(result.criteria) != len(required):
+        if {c.criterion for c in result_criteria} != required or len(result_criteria) != len(required):
             raise _invalid_output('Equipment coverage requires exactly one inspection and one throughout criterion')
-        for criterion in result.criteria:
+        for criterion in result_criteria:
             refs = _visible_refs(criterion.evidence, parts, index)
             if not refs or any(q not in evidence for q in refs):
                 raise _invalid_output('Criterion must cite the corresponding literal evidence in the published chain')
-        criteria = [criterion.model_dump() for criterion in result.criteria]
+        criteria = [criterion.model_dump() for criterion in result_criteria]
     return dict(rule_id=rule_id, point_name=point_name, status=result.status, explanation=result.explanation,
                 evidence=evidence, old_checks=checked_actions, criteria=criteria)
 
@@ -350,10 +354,12 @@ reason 指出具体满足或欠缺什么或哪句被更正，仅说“找不到�
             break
     if _identity(rule) == V08_PEOPLE_POINT:
         prompt += V08_PEOPLE_FACTOR_GUIDANCE
+    schema = _Decision
     if _identity(rule) == _EQUIPMENT:
+        schema = _EquipmentDecision
         prompt += ('\n装具 covered 时，criteria 给出 inspection（完成检查）和 throughout（全程保持）各一项，'
                    '各自引用完整证据链中的原话。uncovered 时 criteria 填 []。')
-    checked = _checked_call(runtime, key, prompt, payload, _Decision,
+    checked = _checked_call(runtime, key, prompt, payload, schema,
                             lambda r: _validate(r, rule, old, candidates, parts, index),
                             retry=not (search and search['repair_used']))
     return dict(checked, conflict_source=source)
