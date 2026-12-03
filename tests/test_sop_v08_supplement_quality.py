@@ -111,7 +111,8 @@ def test_scan_windows_budget_and_project_context_to_each_rule_group():
         calls = [payload for _, payload in runtime.calls if [item['id'] for item in payload['rules']] == [rule_id]]
         assert len(calls) > 1
         assert all(payload['main_context'] == {rule_id: main_context(point)} for payload in calls)
-        windows = [[part['seq'] for part in payload['segments']] for payload in calls]
+        windows = sorted(([part['seq'] for part in payload['segments']] for payload in calls),
+                         key=lambda window: window[0])
         assert set(seq for window in windows for seq in window) == set(range(1, 8))
         assert all(left[-2:] == right[:2] for left, right in zip(windows, windows[1:]))
 

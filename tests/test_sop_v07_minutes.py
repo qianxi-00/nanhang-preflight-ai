@@ -210,9 +210,11 @@ def test_cross_window_draft_rereads_distant_turns_and_retains_unanswered_questio
 
     replay = Replay(respond, window_parts=4)
     result = generate(runtime=replay, **work)
-    windows = [[s['seq'] for s in value['segments']] for key, value in replay.calls if '/scan/' in key]
-    assert len(windows) > 1 and set().union(*map(set, windows)) == set(range(1, 12))
-    assert all(left[-2:] == right[:2] for left, right in zip(windows, windows[1:]))
+    windows = sorted(([s['seq'] for s in value['segments']] for key, value in replay.calls if '/scan/' in key),
+                     key=lambda window: window[0])
+    unique = [window for index, window in enumerate(windows) if index == 0 or window != windows[index - 1]]
+    assert len(unique) > 1 and set().union(*map(set, unique)) == set(range(1, 12))
+    assert all(left[-2:] == right[:2] for left, right in zip(unique, unique[1:]))
     blocks = topic(result['sections'], 'duty')['blocks']
     assert [block['title'] for block in blocks] == ['谁负责核对', '汇报时间', '安排', '标签混用', '旧箱案例']
     assert [line['evidence'][0]['seq'] for line in blocks[0]['turns']] == [1, 6, 9]
@@ -591,3 +593,26 @@ def test_minutes_model_returns_source_addresses_not_quotes_and_runtime_attaches_
     with pytest.raises(ValueError) as error:
         public_block(Block.model_validate({**draft, 'turns': [turn('question', s)]}), shown)
     assert error.value.code == 'MODEL_INVALID_OUTPUT'
+
+
+def test_minutes_scan_splits_rule_batches_to_bound_each_request():
+    from preflight_ai.modules.meeting_minutes.v07 import generate
+
+    rules = [rule(f'r{index}', f'规则{index}') for index in range(6)]
+    segment = source('main', 1, '全部确认。')
+    work = data(rules, [segment])
+    seen = []
+
+    def respond(key, payload):
+        if '/scan/' in key:
+            seen.append([current['id'] for current in payload['rules']])
+            return {'candidates': [candidate(current['id'], 'statement', segment) for current in payload['rules']]}
+        return {'blocks': []}
+
+    generate(runtime=Replay(respond), **work)
+
+    assert len(seen) >= 2
+    assert all(len(identifiers) <= 4 for identifiers in seen)
+    assert sorted(identifier for identifiers in seen for identifier in identifiers) == [
+        f'r{index}' for index in range(6)
+    ]

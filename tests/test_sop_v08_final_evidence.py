@@ -589,7 +589,7 @@ def test_invalid_batch_member_alone_retries_and_exhausts_its_point_repair(bad):
     with pytest.raises(ReviewError):
         reconcile(rt, rules, parts, prior, final)
     assert searched == [['甲', '乙'], ['乙']]
-    assert decided == ['甲', '甲', '乙']
+    assert decided.count('甲') == 2 and decided.count('乙') == 1
 
 
 @pytest.mark.parametrize('reason', ['找不到指定片段。', 'cannot locate'])

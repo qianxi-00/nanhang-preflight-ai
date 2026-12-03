@@ -313,7 +313,7 @@ def test_reused_scan_repair_does_not_spend_the_new_attempt_budget(minutes_app, r
         interrupted = []
         if resume_scan:
             save = store.save_artifact
-            target = sha256(b'minutes/v08/aligned-3/scan/0/0').hexdigest()
+            target = sha256(b'minutes/v08/aligned-3/scan/0/0/0').hexdigest()
 
             def save_then_disconnect(claim, key, value):
                 saved = save(claim, key, value)

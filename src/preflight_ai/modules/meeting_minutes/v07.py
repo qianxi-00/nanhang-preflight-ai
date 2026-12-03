@@ -22,6 +22,7 @@ _PREFIX = 'minutes/v07'
 _OTHER = '其他会议事项'
 _ROUNDS = 2
 _LOCATIONS = 3
+_SCAN_RULE_CHUNK = 4
 _CLAUSE_BREAK = re.compile(r'[，,。！？!?；;\r\n]+')
 _SCAN_REPAIR_PROMPT = SPAN_SCAN_PROMPT + '''
 本次仅定向回读 problems，跳过常规窗口遍历。每项保留原 rule_id、kind 和全部 locations，优先用分句范围取证。
@@ -550,13 +551,16 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                 items = []
                 for group, (batch, include_other, windows) in enumerate(plans):
                     _verify_scan_ranges(windows, sources)
+                    chunks = [batch[offset:offset + _SCAN_RULE_CHUNK]
+                              for offset in range(0, len(batch), _SCAN_RULE_CHUNK)] or [[]]
                     for index, window in enumerate(windows):
-                        items.append((group, index, batch, include_other, window))
+                        for chunk, rules_chunk in enumerate(chunks):
+                            items.append((group, index, chunk, rules_chunk, include_other and chunk == 0, window))
 
                 def run(item, repair_key=None):
-                    group, index, batch, include_other, window = item
-                    window_key = f'{prefix}/scan/{group}/{index}'
-                    verified_key = f'{base_prefix}/verified/scan/{group}/{index}'
+                    group, index, chunk, batch, include_other, window = item
+                    window_key = f'{prefix}/scan/{group}/{index}/{chunk}'
+                    verified_key = f'{base_prefix}/verified/scan/{group}/{index}/{chunk}'
                     return runtime.memo(window_key, lambda: runtime.memo(
                         verified_key, lambda: {**_scan_window(
                             runtime, window_key, batch, include_other, window, sources,
@@ -565,8 +569,8 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                         cache_if=lambda result: not result['issues']))
 
                 def repair_key_for(item):
-                    group, index, *_ = item
-                    return f'{prefix}/scan-repair/{group}/{index}'
+                    group, index, chunk, *_ = item
+                    return f'{prefix}/scan-repair/{group}/{index}/{chunk}'
 
                 if not align_final_evidence:
                     results = ordered_parallel(items, run)
