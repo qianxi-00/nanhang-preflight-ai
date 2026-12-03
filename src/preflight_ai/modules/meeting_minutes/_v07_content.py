@@ -145,8 +145,7 @@ class Presented:
         unique = {}
         for citation in citations:
             ref = citation.model_dump()
-            if not ref.get('segment_id'):
-                ref['segment_id'] = self.by_pos.get((ref['phase'], ref['seq']), '')
+            ref['segment_id'] = self.by_pos.get((ref['phase'], ref['seq'])) or ref.get('segment_id') or ''
             key = address(ref)
             source = self.sources.get(key)
             parts = self.parts.get(key, [])

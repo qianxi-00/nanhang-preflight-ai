@@ -144,18 +144,24 @@ def _reread_scan(runtime, key: str, window: list[dict], rules: list[dict], inclu
 def _scan_window(runtime, work_key: str, rules: list[dict], include_other: bool, window: list[dict], sources: dict,
                  *, collect_repairs: bool = False):
     payload = _scan_payload(rules, include_other, window)
-    if not runtime.fits(SCAN_PROMPT, payload, ScanOutput):
+    prompt = SCAN_PROMPT
+    if not include_other:
+        prompt += '\n本次 include_other=false：严禁返回 rule_id=null；只保留明确属于所给 rules[*].id 的候选。'
+    if not runtime.fits(prompt, payload, ScanOutput):
         raise _context_limit()
     allowed = {rule['id'] for rule in rules}
     if include_other:
         allowed.add(None)
-    output = _call_minutes(runtime, work_key, SCAN_PROMPT, payload, ScanOutput)
+    output = _call_minutes(runtime, work_key, prompt, payload, ScanOutput)
     presented = Presented(window, sources)
     identities = Counter(_scan_identity(candidate, presented.by_pos) for candidate in output.candidates) if collect_repairs else {}
     candidates, rejected, targets = [], [], {}
     target_positions = set()
     dropped = 0
     for candidate in output.candidates:
+        if candidate.rule_id is None and not include_other:
+            dropped += 1
+            continue
         if candidate.rule_id not in allowed:
             raise MinutesError('MODEL_INVALID_OUTPUT', 'Minutes candidate is outside its planned rule group',
                                retryable=True)
@@ -168,7 +174,7 @@ def _scan_window(runtime, work_key: str, rules: list[dict], include_other: bool,
                 continue
             refs = []
             for ref in candidate.evidence:
-                sid = ref.segment_id or presented.by_pos.get((ref.phase, ref.seq), '')
+                sid = presented.by_pos.get((ref.phase, ref.seq)) or ref.segment_id or ''
                 refs.append({'phase': ref.phase, 'segment_id': sid, 'seq': ref.seq})
             if not refs or any(address(ref) not in presented.parts for ref in refs):
                 raise MinutesError('INVALID_EVIDENCE', 'A scan candidate has no valid location to repair',
