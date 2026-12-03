@@ -309,8 +309,29 @@ QA 合成资料实模 HTTP 检查（一次性回环 PostgreSQL、随机 schema�
     - 合成 1 页扫描件 PDF：回调 `failed`、`PARSE_FAILED`，准确透传中文拒识提示。
     - 3 问经 `Turns` + `hiagent_workflow`（4 次调用 / 0 报错，`costToken=14,948`，`costMs=6,287`）：Q1 `supported`（`2.93 s`, 10 源）、Q2 `supported`（`2.11 s`, 7 源含 `page=[1,3]`）、Q3 `partially_supported`（`2.08 s`, 2 轮 20 命中，准确将未覆盖项写入 `uncovered`），全部通过 OpenAPI `Done` 校验。
 
-### 剩余发布阶段（未执行）
+### Stage 4（`dev` 合入与本地 Docker 联调，2026-12-03 已完成）
 
-- **Stage 4（`dev` + 本地 Docker 验收）**：合入 `dev` 后基于正式镜像 + `compose.hiagent-mock.yaml` 完成本地容器化全链路验证。
-- **Stage 5（`test` + 69 内网测试服 Gate-2）**：`dev -> test` 合并并在 69 服务器完成内网联调与 Gate-2 验收（含真实 HiAgent 内网参数确认）。
-- **Stage 6（`prod` + Tag + `main` 发布）**：`test -> prod` 合并、在 `prod` 打发布 tag，并同步合入 `main` 更新仓库首页与文档。
+- **分支与镜像**：将 `agent/abc-dev-integration-20261202` 快进合入 `dev`（`ca3b0c0`）并仅推送至 `origin/dev`；本地构建 `nanhang-sop-v07:local`（`sha256:7af4e660a457...`）。
+- **本地容器栈验证**（运行配置位于忽略目录 `.runtime/local-dev/`，`nanhang-dify-local-*` 保持不变）：
+  - 启动 `compose.v07.yaml + compose.pgvector.yaml + compose.qa.yaml + compose.primary.yaml + compose.ingress.yaml + compose.hiagent-mock.yaml`（`migrate` / `qa-migrate` 均 `Exited (0)`，其余服务全部 `Up / healthy`，`127.0.0.1:18117` 同端口 HTTP/HTTPS `/healthz` 返回 `200`）。
+  - `api` / `worker` / `qa-worker` 容器内 `Settings()` 均校验通过：`model_backend='hiagent_workflow'`、`hiagent_base_url='http://hiagent-mock:18095'`、`hiagent_transport_mode='async'`、`model_timeout_seconds=180`、`qa_chunk_max_chars=1000`、`qa_chunk_overlap_chars=100`、`qa_retrieval_top_k=10`。
+  - `worker` 启动即经 `hiagent-mock:18095` 异步转发上游 `deepseek-flash` 完成结构化探测（`method=hiagent_workflow_json`）。
+
+### Stage 5（`test` 合入、`192.168.16.69:18117` 升级与 Gate-2 三模块实测，2026-12-03 已通过）
+
+- **分支、备份与升级**：
+  - `dev -> test` 快进合入（`ca3b0c0`）并仅推送至 `origin/test`；在 `192.168.16.69` 备份 `/data/caoke/.nanhang-sop-v07`（14 MB）与 PostgreSQL（`pg_dump -Fc`，3.6 MB）至 `/data/caoke/backups/pre-hiagent-20261203-184829/`。
+  - 拉取 `origin/test`（`ca3b0c0`）并以 `--network host` 构建 `nanhang-sop-primary:ca3b0c0`（`sha256:2cdd86ebdd2f...`）；写入 `/data/caoke/.nanhang-sop-v07/config/config.yaml`、`hiagent-mock.env`、单 Key `model.env` 及发布层 `releases/ca3b0c02f3ba35d63132782eaaf1d43e8c702b5d/`（清理废弃 `QA_DOCREADER_*` 与旧模型环境变量覆盖，保留原有鉴权/回调/数据库凭证、TLS 证书与 `18117` 监听），更新 `deploy.sh` 纳入 `compose.hiagent-mock.yaml`。
+  - 停用并禁用自启旧 WeKnora 容器 `nanhang-qa-reader-091-1f9ca2c`（`status=exited`、`restart=no`）；升级后全栈容器 `Up / healthy`，HTTP/HTTPS `192.168.16.69:18117/healthz` 均返回 `200`，`api`/`worker`/`qa-worker` `Settings()` 校验一致。
+- **Gate-2 实网三模块 Fake-HiAgent 端到端验收**（直连 `https://192.168.16.69:18117`，全量调用经服务端 `hiagent-mock:18095` 转发 `deepseek-flash`；脱敏报告存本地 `runtime/gate2-server69-report.json`，不入 Git）：
+  - **模块 1 & 2（SOP 审查 + 会议纪要，`gate2-e2e-15abdaa0a5`）**：完整走通 `main_live`×2（11.83 s / 4.29 s）-> `main.final`（**3.11 s**，`processing_ms=2952`，远低于 60 s）-> `supplement.live`×2（3.61 s / 3.25 s）-> `supplement.final`（3.04 s）-> `minutes.final`（97.03 s，`processing_ms=96956`）；5 条签名回调全部由 `sender` 实发确认并与 `GET /api/v1/sop/tasks/{id}` 一致；终审覆盖 `9/13`；OpenAPI `MinutesResult`、`MinutesDocument`、`TaskResultEvent` 全部校验通过；**0 次 `原文摘录：` 兜底**，主会 16 块（`paragraph: 13`, `qa: 2`, `case: 1`）+ 补录 5 块（`paragraph: 5`）。
+  - **模块 3（QA 入库 + 3 业务实问 + 扫描件拒识）**：
+    - 3 份文件 12.86 s 全部完成回调：`《客舱乘务员手册》07版06次修订.docx` `completed`（PG 实查 `775` 片、`max=998 <= 1000`、`over_1000=0`）、`【1116】客舱机组操作手册（3章）--安全管理部分.pdf` `completed`（PG 实查 `25` 片、`max=620 <= 1000`、`over_1000=0`）、空白扫描件 PDF `failed`（`PARSE_FAILED` + 完整中文提示）。
+    - 3 问实时 SSE 全部通过 OpenAPI `Done` 校验：Q1 `supported`（`9.43 s`，11 条 docx 源）、Q2 `supported`（`3.73 s`，7 条 pdf 源含物理页 `pages=[1, 3]`）、Q3 `partially_supported`（`3.41 s`，1 条 pdf 源，准确将手册外驻外餐补标准写入 `uncovered`）。
+  - **`hiagent-mock` 代理日志审计**：共 **40/40 次成功（0 报错）**，`thinking=disabled` 29 次、`thinking=enabled` 11 次（双分支均实测覆盖），按能力分布 `sop_review: 13`、`sop_final_review: 11`、`minutes_compose: 11`、`qa: 5`（`costToken=249,290`，`costMs=324,747`）。
+  - **环境清理与恢复**：测试文档经 QA API 删除，临时目录 `/tmp/gate2-e2e` 已清理，`api`/`qa-worker`/`sender` 已按正式 `deploy.sh` 恢复指向业务联调地址 `http://192.168.16.102:8088`，`18117` HTTP/HTTPS `/healthz` 保持 `200`。
+
+### Stage 6（`prod` + Tag + `main` 发布收口，2026-12-03）
+
+- 本提交补充 Stage 4 / Stage 5（Gate-2）收口记录后，按单向流 `dev -> test -> prod -> main` 同步四分支，并在 `prod` 打注记发布标签 `release-20261203`，仅推送至内网 `origin`。
+- 剩余外部待确认项：真实生产 HiAgent 内网基地址与单工作流凭证切换（当前 69 测试服继续由 `hiagent-mock` 承接直至内网 HiAgent 工作流就绪）。
