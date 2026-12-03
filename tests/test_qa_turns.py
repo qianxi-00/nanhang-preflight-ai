@@ -415,3 +415,58 @@ def test_document_miss_and_dependency_failures_preserve_their_contract(service, 
     else:
         assert terminal['status'] == 'failed'
         assert terminal['error']['code'] == expected
+
+
+@pytest.mark.parametrize(('cited_quote', 'expected_status', 'expected_quote'), [
+    (
+        '1. 客舱乘务员执勤时须随身携带有效的体检合格证和训练合格证',
+        'supported',
+        '1、客舱乘务员执勤时，须随身携带有效的《体检合格证》和《训练合格证》。',
+    ),
+    (
+        '客舱乘务员执勤时……须随身携带有效的体检合格证和训练合格证，不得遗漏',
+        'supported',
+        '1、客舱乘务员执勤时，须随身携带有效的《体检合格证》和《训练合格证》。',
+    ),
+    (
+        '乘务员必须在航班起飞前三小时完成体能跑步测试。',
+        'failed',
+        None,
+    ),
+])
+def test_citation_grounding_tolerates_minor_punctuation_but_rejects_unrelated_quotes(
+    service, cited_quote, expected_status, expected_quote,
+):
+    _, store, turns = service
+    turns.refresh_faq(snapshot())
+    manual_chunk = {
+        'chunk_id': 'manual/v1/1',
+        'document_id': 'manual',
+        'version': 'v1',
+        'file_name': '客舱乘务员手册.docx',
+        'preview_url': 'https://files.example.com/qa/manual.docx',
+        'quote': (
+            '1、客舱乘务员执勤时，须随身携带有效的《体检合格证》和《训练合格证》。\n'
+            '2、证件遗失或过期时，应及时向乘务部报告并按规定补办。'
+        ),
+        'locator': {'format': 'docx', 'section': '执勤资质', 'clause': '2.1.1.3'},
+    }
+
+    def model(operation, payload, schema):
+        assert operation == 'answer'
+        return schema(paragraphs=[{
+            'text': '客舱乘务员执勤时应随身携带有效证件。',
+            'citations': [{'chunk_id': 'manual/v1/1', 'quote': cited_quote}],
+        }], uncovered=[])
+
+    turns = Turns(store, knowledge=Knowledge(['v1'], [manual_chunk]), model=model)
+    turns.submit(ask(question='执勤需要携带哪些证件？'))
+    assert turns.once()
+    terminal = turns.events(SESSION, 'ask-01')[-1][1]
+    assert terminal['status'] == expected_status
+    if expected_status == 'supported':
+        assert terminal['sources'][0]['quote'] == expected_quote
+        assert terminal['sources'][0]['quote'] in manual_chunk['quote']
+    else:
+        assert terminal['error']['code'] == 'SOURCE_VALIDATION_FAILED'
+        assert terminal['sources'] == []

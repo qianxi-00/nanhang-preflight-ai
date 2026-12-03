@@ -1,4 +1,5 @@
 import argparse
+import inspect
 import json
 import logging
 import signal
@@ -55,7 +56,17 @@ def api_services(settings):
     return turns, knowledge
 
 
+def _supports_capability(model) -> bool:
+    try:
+        params = inspect.signature(model).parameters
+    except (TypeError, ValueError):
+        return False
+    return 'capability' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def _model_adapter(model, settings):
+    pass_capability = _supports_capability(model)
+
     def invoke(operation, payload, schema):
         prompt = PROMPTS[operation]
         if fit_input(prompt, payload, schema) > settings.v07_model_context_tokens:
@@ -65,8 +76,10 @@ def _model_adapter(model, settings):
         if left is not None and left <= 0:
             raise ExecutionError('MODEL_TIMEOUT')
         timeout = settings.model_timeout_seconds if left is None else min(settings.model_timeout_seconds, left)
-        return model('qa:' + operation, prompt, payload, schema,
-                     timeout=timeout, output_tokens=settings.v07_model_output_tokens)
+        kwargs = {'timeout': timeout, 'output_tokens': settings.v07_model_output_tokens}
+        if pass_capability:
+            kwargs['capability'] = 'qa'
+        return model('qa:' + operation, prompt, payload, schema, **kwargs)
 
     return invoke
 
@@ -181,15 +194,17 @@ def main():
             if result['failed']:
                 raise SystemExit(1)
             return
-        if not settings.qa_docreader_address or not settings.qa_docreader_engine:
-            parser.error('QA_DOCREADER_ADDRESS and QA_DOCREADER_ENGINE are required.')
-        if (not settings.model_name or not settings.qa_provider_token.get_secret_value()
+        route = settings.capability_route('qa')
+        if (not settings.qa_provider_token.get_secret_value()
+                or (settings.model_backend != 'hiagent_workflow' and not route.model_name)
                 or (settings.model_backend == 'openai' and not settings.model_base_url)):
             parser.error('The model and the QA provider credential must be configured.')
         if settings.model_backend == 'dify_workflow' and not all((
-                settings.dify_base_url, settings.dify_api_key.get_secret_value(),
-                settings.dify_workflow_id, settings.dify_profile_id)):
+                settings.dify_base_url, route.api_key, route.workflow_id, route.profile_id)):
             parser.error('DIFY_BASE_URL, DIFY_API_KEY, DIFY_WORKFLOW_ID and DIFY_PROFILE_ID must be configured.')
+        if settings.model_backend == 'hiagent_workflow' and not all((
+                settings.hiagent_base_url, route.api_key)):
+            parser.error('HIAGENT_BASE_URL and HIAGENT_API_KEY (or HIAGENT_QA_API_KEY) must be configured.')
         http_origin(settings.qa_provider_base_url)
         http_origin(settings.qa_file_origin)
         reranker = _reranker(settings)

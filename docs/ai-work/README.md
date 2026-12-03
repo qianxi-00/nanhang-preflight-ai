@@ -1,6 +1,6 @@
 # 工作索引
 
-当前集成（分支 `agent/abc-dev-integration-20261202`，本地 `dev` 未更新）：[ABC 三线统一 dev 实施与验收方案](plans/2026-12-02-unified-dev-integration.md) · [执行记录](tasks/unified-dev-integration.md)。2026-12-03 已完成 SOP/纪要架构重构（动态 `itemCategory` 分组、累计优先+滑窗回退、单调实时审查、通用轻量终审、两阶段 Map-Reduce 纪要）、V0.7 原型与 HiAgent 文档同步及 HiAgent 异步/同步适配器，OpenAPI 零变更；本地 PG 全量 **1080 passed / 4 skipped / 0 failed**，快速真实样本双后端基准通过（OpenAI 46.33s / Dify 50.41s，0 报错、0 `原文摘录：` 兜底）。待办：HiAgent 内网实测（待确认 3 项字段）、待用户评审纪要质量后决定是否跑 1 倍速回放，暂未合入 `dev`/`test`/`prod` 或推送部署。
+当前集成（分支 `agent/abc-dev-integration-20261202`，本地 `dev` 未更新）：[ABC 三线统一 dev 实施与验收方案](plans/2026-12-02-unified-dev-integration.md) · [执行记录](tasks/unified-dev-integration.md)。2026-12-03 已完成两项改造，SOP 与 QA OpenAPI 均**零变更**：（1）SOP/纪要架构重构（动态 `itemCategory` 分组、累计优先+滑窗回退、单调实时审查、通用轻量终审、两阶段 Map-Reduce 纪要）、V0.7 原型与 HiAgent 文档同步及 HiAgent 异步/同步适配器，快速真实样本双后端基准通过（OpenAI 46.33s / Dify 50.41s，0 报错、0 `原文摘录：` 兜底）；（2）QA 本地无 OCR 解析（`pymupdf`+`jieba`、结构化 500–800 字切片与扫描件/`.doc` 中文拒识）、纯关键词 BM25 检索与引文对齐、三后端非流式 `capability='qa'`（默认 `qa_thinking='disabled'`）接入，本地 PG 全量 **1098 passed / 4 skipped / 0 failed**，双真实业务手册（33.3MB DOCX 755 片 + 16 页 PDF 25 片）入库与 DeepSeek 3 问端到端（1.97s–3.45s）全部通过 OpenAPI 校验。待办：HiAgent 内网实测（待确认 3 项字段）、待用户评审纪要质量后决定是否跑 1 倍速回放，暂未合入 `dev`/`test`/`prod` 或推送部署。
 
 回放可靠性修复（已提交 `e589aea`、`13e0d11`，两后端复跑仍未通过，测试已按用户要求停止）：[真实主会回放可靠性与性能修复方案](plans/2026-12-02-replay-reliability-repair.md) · [进度与续接交接](handoffs/replay-reliability-20261203.md)。有界修复预算、单要点不拆分、请求级 Schema、独立步骤并行、扫描规则拆批与按生产并发回放；不改提示词、金标、评分器或时限。
 

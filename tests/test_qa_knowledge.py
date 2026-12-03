@@ -12,8 +12,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.schema import CreateSchema, DropSchema
 
-from preflight_ai.modules.qa.knowledge import Knowledge, KnowledgeError
-from preflight_ai.platform.qa_docreader import ReaderUnavailable
+from preflight_ai.modules.qa.knowledge import Knowledge, KnowledgeError, _MAX_RESULTS
+from preflight_ai.platform.qa_docreader import ParseError, ReaderUnavailable
 from preflight_ai.platform.qa_index_store import IndexStore, documents, versions
 from preflight_ai.platform.qa_provider import ProviderUnavailable
 
@@ -341,7 +341,7 @@ def test_reranker_orders_a_wider_pool_and_failures_keep_the_fused_ranks(index):
     assert published.once()
     scope = published.snapshot()
     baseline = published.search(scope, 'checklist')
-    assert [hit['quote'] for hit in baseline] == [f'checklist item {i}' for i in range(8)]
+    assert [hit['quote'] for hit in baseline] == [f'checklist item {i}' for i in range(_MAX_RESULTS)]
     calls = []
 
     def rerank(query, documents):
@@ -352,7 +352,7 @@ def test_reranker_orders_a_wider_pool_and_failures_keep_the_fused_ranks(index):
     hits = qa.search(scope, 'checklist')
     (query, documents), = calls
     assert query == 'checklist' and documents == [f'checklist item {i}' for i in range(24)]
-    assert [hit['quote'] for hit in hits] == [f'checklist item {i}' for i in range(23, 15, -1)]
+    assert [hit['quote'] for hit in hits] == [f'checklist item {i}' for i in range(23, 23 - _MAX_RESULTS, -1)]
     assert qa.search(scope, 'unrelated') == [] and len(calls) == 1
     for broken in (lambda query, documents: 1 / 0, lambda query, documents: [1.0],
                    lambda query, documents: [float('nan')] * len(documents)):
@@ -418,13 +418,13 @@ def test_hybrid_search_merges_and_bounds_hits_without_cross_model_scoring(index)
     assert qa.once()
     scope = qa.snapshot()
     hits = qa.search(scope, 'mask')
-    assert len(hits) == len({hit['chunk_id'] for hit in hits}) == 8
+    assert len(hits) == len({hit['chunk_id'] for hit in hits}) == _MAX_RESULTS
     assert hits[0]['quote'] == 'mask label'
     assert 'oxygen equipment' in [hit['quote'] for hit in hits]
 
     other = make_knowledge(index, provider, initialize=False, embed=vectors, embedding_id='model-b')
     hits = other.search(scope, 'mask')
-    assert len(hits) == 8
+    assert len(hits) == _MAX_RESULTS
     assert all(hit['quote'] == 'mask label' for hit in hits)
     qa.store.close()
     other.store.close()
@@ -502,7 +502,7 @@ def test_long_jobs_renew_their_lease_between_steps(index, advance_clock):
     assert qa.once() is False
     with qa.store.engine.connect() as conn:
         assert conn.execute(select(versions.c.status, versions.c.embedding_id)).one() == ('completed', 'synthetic')
-    assert len(qa.search(qa.snapshot(), 'checklist line 69')) == 8
+    assert len(qa.search(qa.snapshot(), 'checklist line 69')) == _MAX_RESULTS
     qa.store.close()
 
 
@@ -706,3 +706,81 @@ def test_postgres_heartbeat_has_a_bounded_row_lock_wait(index, kind):
         if turn_store is not None:
             turn_store.close()
         qa.store.close()
+
+
+def test_bm25_idf_ranks_rare_aviation_term_above_ubiquitous_term(index):
+    provider = Provider()
+    qa = make_knowledge(index, provider)  # embed=None, rerank=None pure-keyword mode
+    lines = [f'客舱乘务员在客舱运行规定第{i}项中应按常规流程执行。' for i in range(25)]
+    lines.append('客舱乘务员在发现充电宝锂电池冒烟时，应立即使用海伦灭火瓶并佩戴防烟面罩。')
+    qa.submit('manual', 'v1', provider.publish('\n'.join(lines)))
+    assert qa.once()
+    scope = qa.snapshot()
+    hits = qa.search(scope, '客舱乘务员防烟面罩怎么使用？')
+    assert hits
+    assert '防烟面罩' in hits[0]['quote']
+    assert '海伦灭火瓶' in hits[0]['quote']
+    qa.store.close()
+
+
+def test_bm25_clause_and_section_boosts_prioritize_exact_locator_hits(index):
+    provider = Provider()
+
+    def parse_sections(name, data):
+        return [
+            {
+                'quote': '乘务员应按要求检查客舱一般事项，具体要求参见第2.1.1.3条与安全管理相关说明。',
+                'locator': {'page': 1, 'section': '总则', 'clause': '1.1'},
+            },
+            {
+                'quote': '客舱乘务员执勤期间须随身携带有效的体检合格证和训练合格证。',
+                'locator': {'page': 12, 'section': '执勤资质与证件', 'clause': '2.1.1.3'},
+            },
+            {
+                'quote': '执行紧急任务时须保持客舱秩序并配合机长决策。',
+                'locator': {'page': 30, 'section': '应急撤离与安全管理', 'clause': '3.4.1'},
+            },
+            {
+                'quote': '日常运行中涉及应急撤离流程与客舱安全检查要点。',
+                'locator': {'page': 5, 'section': '日常勤务', 'clause': '1.8'},
+            },
+        ]
+
+    qa = make_knowledge(index, provider, parser=parse_sections)
+    qa.submit('manual', 'v1', provider.publish('%PDF-1.4\nmanual body\n%%EOF', name='manual.pdf'))
+    assert qa.once()
+    scope = qa.snapshot()
+
+    clause_hits = qa.search(scope, '2.1.1.3条款规定了什么？')
+    assert clause_hits[0]['locator']['clause'] == '2.1.1.3'
+    assert clause_hits[0]['locator']['page'] == 12
+
+    section_hits = qa.search(scope, '应急撤离与安全管理')
+    assert section_hits[0]['locator']['section'] == '应急撤离与安全管理'
+    assert section_hits[0]['locator']['clause'] == '3.4.1'
+    qa.store.close()
+
+
+@pytest.mark.parametrize(('exc_message', 'expected_message'), [
+    ('该 PDF 未检测到可提取文本层，疑似扫描件或纯图片 PDF，请先 OCR 后重新上传。',
+     '该 PDF 未检测到可提取文本层，疑似扫描件或纯图片 PDF，请先 OCR 后重新上传。'),
+    ('暂不支持旧版 .doc 格式，请转换为 .docx 或可选中文本的 .pdf 后上传。',
+     '暂不支持旧版 .doc 格式，请转换为 .docx 或可选中文本的 .pdf 后上传。'),
+    ('', '未能从文件读取可用正文。'),
+    ('internal parser ValueError', '未能从文件读取可用正文。'),
+])
+def test_parse_error_propagates_specific_chinese_reason_to_callback(index, exc_message, expected_message):
+    provider = Provider()
+
+    def failing_parser(name, data):
+        raise ParseError(exc_message)
+
+    qa = make_knowledge(index, provider, parser=failing_parser)
+    body = provider.publish('%PDF-1.4\nscan\n%%EOF', name='scan.pdf')
+    qa.submit('scan', 'v1', body)
+    assert qa.once()
+    assert qa.notify_once()
+    notice = provider.notifications[-1]
+    assert notice['status'] == 'failed'
+    assert notice['error'] == {'code': 'PARSE_FAILED', 'message': expected_message}
+    qa.store.close()

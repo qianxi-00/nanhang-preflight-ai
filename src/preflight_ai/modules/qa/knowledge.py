@@ -5,14 +5,16 @@ from io import BytesIO
 import logging
 from math import hypot, isfinite
 import re
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from unicodedata import normalize
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
+import jieba
 from sqlalchemy.exc import SQLAlchemyError
 
+from preflight_ai.platform.qa_docreader import ParseError
 from preflight_ai.platform.qa_provider import TemporaryError
 
 
@@ -21,7 +23,40 @@ _FORMATS = {'pdf', 'txt', 'md', 'docx', 'doc'}
 _DOCUMENT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}')
 _VERSION = re.compile(r'v[1-9][0-9]{0,8}')
 _DIGEST = re.compile(r'[a-f0-9]{64}')
-_TERMS = re.compile(r'[\u3400-\u9fff]+|[a-z0-9]+(?:\.[a-z0-9]+)*')
+_TERMS = re.compile(r'[\u3400-\u9fff]+|[a-z0-9]+(?:[.-][a-z0-9]+)*')
+_CLAUSE_REF = re.compile(r'(?<![a-z0-9.])\d+(?:\.\d+)+(?![a-z0-9]|\.[0-9])')
+_CJK_RE = re.compile(r'[\u3400-\u9fff]')
+_AVIATION_TERMS = (
+    '客舱乘务员', '乘务长', '客舱机组', '客舱安全', '安全员', '航空安全员', '空勤人员',
+    '体检合格证', '体检证', '训练合格证', '训练证', '空勤登机证', '登机证', '合格证',
+    '锂电池', '备用锂电池', '锂离子电池', '锂金属电池', '充电宝', '额定能量', '额定瓦特小时',
+    '应急撤离', '灭火瓶', '手提式灭火瓶', '海伦灭火瓶', '水灭火瓶', '防烟面罩', '防烟呼吸器',
+    '舱门预位', '滑梯预位', '解除预位', '滑梯解除预位', '交叉检查', '客舱门', '驾驶舱门', '驾驶舱',
+    '释压', '客舱释压', '座舱释压', '快速释压', '缓慢释压', '颠簸', '中度颠簸', '严重颠簸', '重度颠簸',
+    '安全管理', '安全管理体系', '危险源', '风险评估', '风险控制', '安全隐患', '安全信息',
+    '强制报告', '自愿报告', '不安全事件', '差错管理', '安全绩效', '安全文化', '法定自查', '应急响应',
+    '危险品', '危险品运输', '应急设备', '应急出口', '应急滑梯', '应急照明', '应急定位发射机',
+    '氧气面罩', '便携式氧气瓶', '救生衣', '救生船', '急救箱', '应急医疗箱', '除颤仪', '卫生防疫包',
+    '防冲击姿势', '水上迫降', '陆地迫降', '便携式电子设备', '烟雾报警', '洗手间', '失火', '冒烟',
+    '特殊旅客', '轮椅旅客', '无陪儿童', '无人陪伴儿童', '担架旅客', '孕妇旅客', '婴儿摇篮', '导盲犬',
+    '机长', '飞行机组', '航前协作', '航前准备', '航前协同', '航后讲评', '安全演示', '安全检查', '清舱',
+    '执勤期', '值勤期', '飞行时间', '休息期', '排班', '备份', '复训', '差异训练', '转机型训练',
+    '最低设备清单', '最低数量配备', '运行规范', '手册修订', '有效版本', '飞行关键阶段',
+    '非法干扰', '扰乱行为', '机上安保', '安全带', '清点人数', '突发事件', '民航局', '局方',
+)
+_STOPWORDS = frozenset({
+    '的', '了', '和', '与', '及', '或', '在', '是', '有', '为', '于', '以', '对', '把', '被',
+    '从', '由', '将', '向', '到', '之', '中', '上', '下', '内', '等', '这', '那', '其', '该',
+    '吗', '呢', '吧', '啊', '呀', '哦', '嘛', '么', '什么', '怎么', '怎样', '如何', '哪里',
+    '哪儿', '哪些', '哪个', '谁', '为什么', '为何', '是否', '能否', '请问', '一下', '一些',
+    '一个', '一种', '可以吗', '行吗', '能吗', '怎么处理', '怎么办', '是什么', '在哪里',
+    '我们', '你们', '他们', '自己', '这里', '那里', '这个', '那个', '这些', '那些',
+    '如果', '要是', '的话', '时候', '一般', '通常', '关于', '有关', '相关', '进行', '能',
+    'a', 'an', 'the', 'is', 'are', 'was', 'were', 'be', 'to', 'of', 'in', 'on', 'at',
+    'for', 'with', 'by', 'from', 'as', 'and', 'or', 'if', 'it', 'this', 'that',
+})
+_TOKENIZER_LOCK = Lock()
+_TOKENIZER = None
 _ERROR_MESSAGES = {
     'FILE_FETCH_FAILED': '未能读取或校验文件原件。',
     'PARSE_FAILED': '未能从文件读取可用正文。',
@@ -29,7 +64,7 @@ _ERROR_MESSAGES = {
 }
 _MAX_CHUNKS = 4096
 _MAX_QUOTE = 4000
-_MAX_RESULTS = 8
+_MAX_RESULTS = 10
 _RERANK_CANDIDATES = 24
 _EMBED_BATCH = 32
 # Waits before the second, third and fourth attempt after a download or parser outage.
@@ -121,14 +156,83 @@ def _validate_submission(body):
         raise KnowledgeError(415, 'UNSUPPORTED_FILE_TYPE', '当前不支持此文件格式。')
 
 
+def _tokenizer():
+    global _TOKENIZER
+    if _TOKENIZER is None:
+        with _TOKENIZER_LOCK:
+            if _TOKENIZER is None:
+                jieba.setLogLevel(logging.WARNING)
+                tok = jieba.Tokenizer()
+                for word in _AVIATION_TERMS:
+                    tok.add_word(word, freq=20000)
+                _TOKENIZER = tok
+    return _TOKENIZER
+
+
+def _clause_refs(text):
+    normalized = normalize('NFKC', text).casefold()
+    return tuple(dict.fromkeys(_CLAUSE_REF.findall(normalized)))
+
+
 def _terms(text, *, query=False):
-    for term in _TERMS.findall(normalize('NFKC', text).casefold()):
-        if not '\u3400' <= term[0] <= '\u9fff':
-            yield term
-        else:
-            if not query or len(term) == 1:
-                yield from term
-            yield from (term[i:i + 2] for i in range(len(term) - 1))
+    normalized = normalize('NFKC', text).casefold()
+    tokenizer = _tokenizer()
+    emitted = []
+    fallback = []
+    for span in _TERMS.findall(normalized):
+        if not '\u3400' <= span[0] <= '\u9fff':
+            fallback.append(span)
+            if span not in _STOPWORDS:
+                emitted.append(span)
+            if '-' in span:
+                for part in span.split('-'):
+                    if part:
+                        fallback.append(part)
+                        if part not in _STOPWORDS:
+                            emitted.append(part)
+            continue
+        if not query:
+            for word in tokenizer.cut_for_search(span):
+                fallback.append(word)
+                if word not in _STOPWORDS:
+                    emitted.append(word)
+            for i in range(len(span) - 1):
+                gram = span[i:i + 2]
+                if gram not in _STOPWORDS:
+                    emitted.append(gram)
+            continue
+        singles = []
+        for word, start, end in tokenizer.tokenize(span, mode='search'):
+            fallback.append(word)
+            if word in _STOPWORDS:
+                continue
+            if len(word) >= 2:
+                emitted.append(word)
+            else:
+                singles.append((word, start, end))
+        paired = set()
+        for idx in range(len(singles) - 1):
+            w1, _, e1 = singles[idx]
+            w2, s2, _ = singles[idx + 1]
+            if e1 == s2:
+                gram = w1 + w2
+                if gram not in _STOPWORDS:
+                    emitted.append(gram)
+                paired.add(idx)
+                paired.add(idx + 1)
+        for idx, (word, _, _) in enumerate(singles):
+            if idx not in paired:
+                emitted.append(word)
+    yield from (emitted if emitted else fallback)
+
+
+def _parse_error_message(exc):
+    if not isinstance(exc, ParseError) or isinstance(exc, TemporaryError):
+        return None
+    message = ' '.join(str(exc).split())
+    if not message or len(message) > 500 or not _CJK_RE.search(message):
+        return None
+    return message
 
 
 def _positive_int(value):
@@ -250,14 +354,16 @@ class Knowledge:
     def disable(self, document_id, version):
         self.store.disable(document_id, _version(document_id, version))
 
-    def _fail(self, claim, code, fmt=None):
-        self.store.finish(claim, error={'code': code, 'message': _ERROR_MESSAGES[code]}, actual_format=fmt)
+    def _fail(self, claim, code, fmt=None, message=None):
+        text = message if message else _ERROR_MESSAGES[code]
+        self.store.finish(claim, error={'code': code, 'message': text}, actual_format=fmt)
         return True
 
     def _failed(self, claim, code, exc, fmt=None):
         attempts = (claim['error'] or {}).get('attempts', 0) + 1
         if not isinstance(exc, TemporaryError) or attempts > len(_RETRY_DELAYS):
-            return self._fail(claim, code, fmt)
+            message = _parse_error_message(exc) if code == 'PARSE_FAILED' else None
+            return self._fail(claim, code, fmt, message=message)
         # An outage of the file service or parser is not a property of the file. Keep the version processing.
         delay = _RETRY_DELAYS[attempts - 1]
         error = {'code': code, 'message': _ERROR_MESSAGES[code], 'attempts': attempts}
@@ -365,12 +471,13 @@ class Knowledge:
             return []
         query = query[:2000]
         words = list(dict.fromkeys(_terms(query, query=True)))[:48]
+        clause_refs = _clause_refs(query)
         # 0.7 scopes contained just the content key; their titles come from the immutable original.
         titles = {(row[0], row[1]): row[2] for row in scope if len(row) == 3}
         scope = [row[:2] for row in scope]
         # A reranker gets a wider candidate pool. Without one, each route keeps the final result size.
         depth = _MAX_RESULTS if self.rerank is None else _RERANK_CANDIDATES
-        lists = [self.store.lexical(scope, words, depth)]
+        lists = [self.store.lexical(scope, words, depth, query_text=query, clause_refs=clause_refs)]
         if self.embed is not None and self.store.has_vectors(scope, self.embedding_id):
             try:
                 vector, = self._vectors([query])

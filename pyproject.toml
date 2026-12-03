@@ -16,6 +16,8 @@ dependencies = [
     "protobuf>=5,<8",
     "jsonschema>=4.23,<5",
     "rfc3339-validator>=0.1.4,<0.2",
+    "pymupdf>=2.2",
+    "jieba>=0.42.1",
 ]
 
 [dependency-groups]

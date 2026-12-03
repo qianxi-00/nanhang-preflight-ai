@@ -23,6 +23,8 @@ _HIAGENT_CAPABILITY_PREFIX = {
     'sop_adjudicate': 'sop_adjudicate',
     'minutes_compose': 'minutes_compose',
     'minutes': 'minutes_compose',
+    'qa': 'qa',
+    'qa_answer': 'qa',
 }
 
 
@@ -105,12 +107,15 @@ class Settings(BaseSettings):
     hiagent_sop_final_review_api_key: SecretStr = SecretStr('')
     hiagent_sop_adjudicate_api_key: SecretStr = SecretStr('')
     hiagent_minutes_compose_api_key: SecretStr = SecretStr('')
+    hiagent_qa_api_key: SecretStr = SecretStr('')
     hiagent_sop_review_transport_mode: Literal['async', 'sync'] | None = None
     hiagent_sop_final_review_transport_mode: Literal['async', 'sync'] | None = None
     hiagent_minutes_compose_transport_mode: Literal['async', 'sync'] | None = None
+    hiagent_qa_transport_mode: Literal['async', 'sync'] | None = None
     hiagent_sop_review_timeout_seconds: float | None = Field(None, gt=0, le=600)
     hiagent_sop_final_review_timeout_seconds: float | None = Field(None, gt=0, le=600)
     hiagent_minutes_compose_timeout_seconds: float | None = Field(None, gt=0, le=600)
+    hiagent_qa_timeout_seconds: float | None = Field(None, gt=0)
 
     # Per-capability routing overrides (fall back to default dify_* / model_name when unset).
     sop_review_workflow_id: str = ''
@@ -141,6 +146,8 @@ class Settings(BaseSettings):
     qa_workflow_id: str = ''
     qa_api_key: SecretStr = SecretStr('')
     qa_profile_id: str = ''
+    qa_model_name: str = ''
+    qa_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
     risk_workflow_id: str = ''
     risk_api_key: SecretStr = SecretStr('')
     risk_profile_id: str = ''
@@ -154,7 +161,7 @@ class Settings(BaseSettings):
     qa_provider_ca_file: str = ''
     qa_file_origin: str = ''
     qa_file_token: SecretStr = SecretStr('')
-    qa_file_max_bytes: int = Field(20_000_000, ge=1, le=100_000_000)
+    qa_file_max_bytes: int = Field(100_000_000, ge=1, le=200_000_000)
     qa_provider_timeout_seconds: float = Field(15, gt=0, le=60)
     qa_poll_seconds: float = Field(0.25, gt=0, le=5)
     qa_lease_seconds: float = Field(180, gt=0)

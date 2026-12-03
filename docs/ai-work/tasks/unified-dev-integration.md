@@ -234,3 +234,44 @@ QA 合成资料实模 HTTP 检查（一次性回环 PostgreSQL、随机 schema�
 1. **HiAgent 真实内网联通未测**：仅通过本地 Mock HTTP 服务端验证，真实内网调测待确认 3 个平台字段细节（入参变量名约定、出参包装格式、内网基地址/凭证）。
 2. **完整 1 倍速实时回放暂缓**：待用户评审本次快速双后端基准产出的纪要质量后再决定是否执行。
 3. **分支状态**：改动仅提交于候选分支 `agent/abc-dev-integration-20261202`，**未合入 `dev` / `test` / `prod`，未推送、未部署**。
+
+## QA 本地无 OCR 解析、纯关键词 BM25 检索与三后端接入（2026-12-03）
+
+在候选分支 `agent/abc-dev-integration-20261202` 上完成 QA 模块本地无 OCR 解析与纯关键词 BM25 检索升级，保持 `docs/modules/qa/openapi.json`、`src/preflight_ai/app/qa_api.py` 与数据库 Schema **零破坏性变更**：
+
+- **依赖与本地无 OCR 解析**：
+  - `pyproject.toml` / `uv.lock` 新增 `pymupdf` 与 `jieba`（`uv lock --check --offline` 通过）。
+  - `src/preflight_ai/platform/qa_docreader.py` 支持无外部 WeKnora gRPC 时的本地解析（保留配置 `QA_DOCREADER_ADDRESS` 时的远端兼容路径）：
+    - PDF（`pymupdf`）：按物理页提取纯文本（忽略图片）、过滤多页重复页眉页脚与孤立页码、修复中文句中硬换行、识别纯图/扫描件 PDF 并抛出明确中文 `ParseError`。
+    - DOCX（标准库 `zipfile` + `ElementTree`）：跳过 `word/media/*` 嵌入式图片，顺序遍历段落与表格，多列表格转 Markdown 管道表，修复 PDF 转 Word 导致的句中硬断行与断段，提取章节层级（`section`）与条款号（`clause`）。
+    - 老式 `.doc` 无外部解析服务时抛出明确中文 `ParseError`；TXT/MD 保持行号与标题逻辑。
+    - 结构化语义切片：按章节/条款边界聚合为目标 500–800 字（硬上限 <= 1200 字，超长条款按句末标点带 90 字重叠切分），保留 `embedding=NULL` 与既有向量回填路径兼容。
+- **纯关键词 BM25 检索、解析错误透传与引文校验**：
+  - `src/preflight_ai/modules/qa/knowledge.py`：引入线程安全 `jieba.Tokenizer`（含客舱民航词典与停用词过滤，保留 2-gram 回退），将检索上限提升至 10 条，并把扫描件/`.doc` 等明确中文 `ParseError` 原因透传到回调 `error.message`（保持 `PARSE_FAILED` 契约码）。
+  - `src/preflight_ai/platform/qa_index_store.py`：SQLite 与 PostgreSQL 统一升级为限定范围内的 BM25 排序（`k1=1.5, b=0.75`）叠加条款号、章节标题与短语/邻近加权。
+  - `src/preflight_ai/modules/qa/turns.py`：增强查询改写/二轮检索与航空同义词提示词，在 `_public_chunk` 中加入标点/全半角容错与高重叠原文片段对齐，同时严格拦截无效 `chunk_id`、定位器或无关引文。
+- **配置与三后端 Worker 路由**：
+  - `src/preflight_ai/platform/config.py`：`qa_file_max_bytes` 默认提升至 `100_000_000`（上限 `200_000_000`），新增 `qa_model_name`、`qa_thinking='disabled'`、`hiagent_qa_api_key`、`hiagent_qa_transport_mode`、`hiagent_qa_timeout_seconds`，并在 `capability_route('qa')` 中打通 `openai`、`dify_workflow`、`hiagent_workflow` 三后端路由及默认回退。
+  - `src/preflight_ai/app/qa_worker.py`：移除启动强制要求 `QA_DOCREADER_ADDRESS`/`QA_DOCREADER_ENGINE`（默认启用本地解析），支持 `hiagent_workflow` 启动校验，并在 `_model_adapter` 中按签名兼容传递 `capability='qa'`。
+
+### 验证命令与结果
+
+- **锁文件与契约/密钥检查**：
+  - `uv lock --check --offline` -> 通过（87 个依赖包）。
+  - `git diff -- docs/modules/qa/openapi.json src/preflight_ai/app/qa_api.py` -> 为空（OpenAPI 零变更）；密钥扫描 -> 0 处真实密钥。
+- **全量 PostgreSQL 回归**（`SOP_V07_TEST_POSTGRES` + `QA_TEST_INDEX_DATABASE_URL` 指向本地 `nanhang-qa-pgvector`）：
+  - `uv run --no-env-file --locked pytest -q -p no:cacheprovider -rs --basetemp ".runtime/swarm-qa-verify-pg" --tb=short` -> **1098 passed, 4 skipped, 0 failed**（166.51s；含新增 `tests/test_qa_local_parser.py` 及扩展的 `test_qa_knowledge.py`/`test_qa_turns.py`）。
+- **双真实业务手册本地入库 + 扫描件拒识 + DeepSeek 非流式 3 问端到端基准**（`deepseek-flash`、`qa_thinking='disabled'`、`embed=None, rerank=None`；结果仅存本地 `runtime/qa-real-manuals-report.json`，不入 Git）：
+  - `《客舱乘务员手册》07版06次修订.docx`（33.3 MB）：解析 `1220.1 ms`，`755` 片（均长 `492.0`，最长 `1182`），`section` 覆盖 `100.0%`、`clause` 覆盖 `81.7%`，保留 `222` 个 Markdown 表格，回调 `completed`。
+  - `【1116】客舱机组操作手册（3章）--安全管理部分.pdf`（16 页，350.9 KB）：解析 `20.0 ms`，`25` 片（均长 `357.8`，最长 `620`），`page`/`section`/`clause` 覆盖均为 `100.0%`，0 页眉页脚泄漏，回调 `completed`。
+  - 合成 1 页纯图扫描件 PDF：回调 `failed`、`PARSE_FAILED`，透传中文提示 `该 PDF 为扫描件或无可提取纯文本正文，请上传可复制文本版 PDF 或 DOCX 文档。`。
+  - 3 问实测（所有 SSE `done` 载荷通过 `docs/modules/qa/openapi.json#/components/schemas/Done` 校验）：
+    1. DOCX 多条款（证件用具与箱包托运）：`supported`，`3.45 s`，命中 10 片并准确引用 `2.3.1` 与 `3.1.5.3-3.1.6.1`。
+    2. PDF 第 3 章（舱门风险防控策略/措施与手册冲突优先级）：`supported`，`1.97 s`，命中 10 片并准确引用 `page=3`（`3.2.3.1-3.2.3.2`）与 `page=1`（`3.1`）。
+    3. 部分覆盖护栏（6 类核心风险 + 手册外国际航线驻外餐补美元标准）：`partially_supported`，`2.70 s`（自动触发二轮检索共 20 片），准确回答 6 类核心风险并将未覆盖餐补标准写入 `uncovered`，无幻觉。
+
+### 未验证项与下一步
+
+1. **HiAgent 真实内网 QA 联调未测**：待平台侧确认参数与内网凭证后实测。
+2. **可选外置向量/重排服务**：当前实测为纯关键词 BM25（`embed=None, rerank=None`），后续接入内网 Embedding/Rerank 时可直接复用既有 `QA_EMBEDDING_*`/`QA_RERANK_*` 与 `--backfill-embeddings` 路径。
+3. **分支状态**：改动仅提交于候选分支 `agent/abc-dev-integration-20261202`，**未合入 `dev` / `test` / `prod`，未推送、未部署**。

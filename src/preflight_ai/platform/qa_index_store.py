@@ -1,6 +1,9 @@
 from contextlib import contextmanager, nullcontext
+from math import log
+import re
 from threading import Lock
 from time import time
+from unicodedata import normalize
 from uuid import uuid4
 
 from sqlalchemy import (
@@ -82,6 +85,93 @@ def active_scope_query(*, include_workbench=False):
         documents.c.active_version == versions.c.version, documents.c.enabled, ~documents.c.deleted,
         true() if include_workbench else _formal_source(),
     ).order_by(versions.c.document_id)
+
+
+_BM25_K1 = 1.5
+_BM25_B = 0.75
+_CLAUSE_REF = re.compile(r'(?<![a-z0-9.])\d+(?:\.\d+)+(?![a-z0-9]|\.[0-9])')
+
+
+def _is_cjk(word):
+    return bool(word) and '\u3400' <= word[0] <= '\u9fff'
+
+
+def _alnum_pattern(word):
+    if '.' in word:
+        return re.compile(r'(?<![a-z0-9.])' + re.escape(word) + r'(?![a-z0-9]|\.[0-9])')
+    return re.compile(r'(?<![a-z0-9])' + re.escape(word) + r'(?![a-z0-9])')
+
+
+def _bm25_rank(rows, doc_count, total_chars, active_terms, *, query_text=None, clause_refs=()):
+    avg_chars = max(total_chars / max(doc_count, 1), 1.0)
+    term_specs = []
+    idf_by_word = {}
+    for word, df in active_terms:
+        idf = log((doc_count - df + 0.5) / (df + 0.5) + 1.0)
+        idf_by_word[word] = idf
+        is_cjk = _is_cjk(word)
+        weight = (0.5 if len(word) == 1 else 1.0 + 0.1 * min(len(word) - 2, 4)) if is_cjk else 1.0
+        pattern = None if is_cjk else _alnum_pattern(word)
+        term_specs.append((word, is_cjk, pattern, idf, weight))
+
+    norm_query = normalize('NFKC', query_text).casefold() if query_text else ''
+    if not clause_refs:
+        if norm_query:
+            clause_refs = tuple(dict.fromkeys(_CLAUSE_REF.findall(norm_query)))
+        else:
+            clause_refs = tuple(word for word, _ in active_terms if _CLAUSE_REF.fullmatch(word))
+
+    phrase_pairs = []
+    active_words = [word for word, _ in active_terms]
+    for i in range(len(active_words) - 1):
+        w1, w2 = active_words[i], active_words[i + 1]
+        if len(w1) < 2 or len(w2) < 2 or w1 in w2 or w2 in w1:
+            continue
+        if not norm_query or f'{w1}{w2}' in norm_query or f'{w1} {w2}' in norm_query:
+            phrase_pairs.append((w1, w2, 1.5 * min(idf_by_word[w1], idf_by_word[w2])))
+
+    scored = []
+    for row in rows:
+        quote = row['quote']
+        norm_quote = normalize('NFKC', quote).casefold()
+        terms_str = row['terms']
+        dl_norm = _BM25_K1 * (1.0 - _BM25_B + _BM25_B * (max(len(quote), 1) / avg_chars))
+        locator = row['locator'] or {}
+        norm_section = normalize('NFKC', str(locator.get('section') or '')).casefold()
+        norm_clause = normalize('NFKC', str(locator.get('clause') or '')).strip().casefold()
+
+        score = 0.0
+        for word, is_cjk, pattern, idf, weight in term_specs:
+            if f' {word} ' not in terms_str:
+                continue
+            tf = norm_quote.count(word) if is_cjk else len(pattern.findall(norm_quote))
+            in_quote = tf > 0
+            if not in_quote:
+                tf = 1
+            score += weight * idf * (tf * (_BM25_K1 + 1.0)) / (tf + dl_norm)
+            if in_quote and ((is_cjk and len(word) >= 3) or (not is_cjk and len(word) >= 4)):
+                score += 0.5 * idf * min(len(word) / 4.0, 2.0)
+            if norm_section and (not is_cjk or len(word) >= 2):
+                in_section = (word in norm_section) if is_cjk else bool(pattern.search(norm_section))
+                if in_section:
+                    score += 1.5 * idf
+
+        for w1, w2, boost in phrase_pairs:
+            if f'{w1}{w2}' in norm_quote or f'{w1} {w2}' in norm_quote:
+                score += boost
+
+        if clause_refs and norm_clause:
+            clause_nums = set(_CLAUSE_REF.findall(norm_clause))
+            for ref in clause_refs:
+                if ref == norm_clause or ref in clause_nums:
+                    score += 12.0
+                elif any(num.startswith(ref + '.') for num in clause_nums):
+                    score += 3.0
+
+        scored.append((score, row))
+
+    scored.sort(key=lambda item: (-item[0], item[1]['document_id'], item[1]['version'], item[1]['position']))
+    return [row for _, row in scored]
 
 
 def _key(table, document_id, version):
@@ -339,23 +429,62 @@ class IndexStore:
     def snapshot_query(self):
         return active_scope_query(include_workbench=self.include_workbench)
 
-    def _scoped_chunks(self, scope):
-        return select(chunks.c.document_id, chunks.c.version, chunks.c.position, chunks.c.quote,
-                      chunks.c.locator, versions.c.body).join(versions).where(
-            tuple_(chunks.c.document_id, chunks.c.version).in_(scope), versions.c.status == 'completed',
+    def _scoped_filter(self, scope):
+        return (
+            tuple_(chunks.c.document_id, chunks.c.version).in_(scope),
+            versions.c.status == 'completed',
             true() if self.include_workbench else _formal_source(),
         )
 
-    def lexical(self, scope, words, limit):
-        if not words:
+    def _scoped_chunks(self, scope):
+        return select(chunks.c.document_id, chunks.c.version, chunks.c.position, chunks.c.quote,
+                      chunks.c.locator, versions.c.body).join(versions).where(*self._scoped_filter(scope))
+
+    def lexical(self, scope, words, limit, *, query_text=None, clause_refs=()):
+        if not scope or not words or limit <= 0:
             return []
         matches = [chunks.c.terms.contains(f' {word} ', autoescape=True) for word in words]
-        score = sum(case((match, 1), else_=0) for match in matches)
-        query = self._scoped_chunks(scope).where(or_(*matches)).order_by(
-            score.desc(), chunks.c.document_id, chunks.c.version, chunks.c.position,
-        ).limit(limit)
+        stats_columns = [
+            func.count().label('doc_count'),
+            func.coalesce(func.sum(func.length(chunks.c.quote)), 0).label('total_chars'),
+            *(func.coalesce(func.sum(case((match, 1), else_=0)), 0).label(f'df_{idx}')
+              for idx, match in enumerate(matches)),
+        ]
+        stats_query = select(*stats_columns).select_from(chunks.join(versions)).where(*self._scoped_filter(scope))
         with self._connection_lock, self.engine.connect() as conn:
-            return conn.execute(query).mappings().all()
+            stats = conn.execute(stats_query).mappings().one()
+            doc_count = int(stats['doc_count'] or 0)
+            if doc_count <= 0:
+                return []
+            total_chars = int(stats['total_chars'] or 0)
+            active_terms = []
+            active_clauses = []
+            score_exprs = []
+            for idx, (word, match) in enumerate(zip(words, matches)):
+                df = int(stats[f'df_{idx}'] or 0)
+                if df > 0:
+                    active_terms.append((word, df))
+                    active_clauses.append(match)
+                    idf = log((doc_count - df + 0.5) / (df + 0.5) + 1.0)
+                    score_exprs.append(case((match, idf), else_=0.0))
+            if not active_terms:
+                return []
+            sql_score = score_exprs[0]
+            for expr in score_exprs[1:]:
+                sql_score = sql_score + expr
+            candidate_limit = max(limit * 50, 500)
+            candidates_query = (
+                self._scoped_chunks(scope)
+                .add_columns(chunks.c.terms)
+                .where(or_(*active_clauses))
+                .order_by(sql_score.desc(), chunks.c.document_id, chunks.c.version, chunks.c.position)
+                .limit(candidate_limit)
+            )
+            rows = conn.execute(candidates_query).mappings().all()
+        ranked = _bm25_rank(
+            rows, doc_count, total_chars, active_terms, query_text=query_text, clause_refs=clause_refs,
+        )
+        return ranked[:limit]
 
     def has_vectors(self, scope, embedding_id):
         query = select(versions.c.version).where(
