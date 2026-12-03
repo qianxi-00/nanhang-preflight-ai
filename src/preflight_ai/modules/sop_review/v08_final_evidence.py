@@ -69,7 +69,7 @@ def _conflict_kind(old_point: dict, final_point: dict, scan_rows: list[dict]) ->
         if has_counter:
             return 'counterevidence'
         return None
-    return 'counterevidence' if has_counter else None
+    return None
 
 
 def _recheck_context(runtime, segments: list[dict], anchors: list[dict], build_payload) -> list[dict]:

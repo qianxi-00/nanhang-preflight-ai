@@ -100,6 +100,8 @@ class Worker:
                     log.warning('lease_renew_failed task_id=%s', claim['id'])
                 except Exception as exc:
                     log.error('lease_renew_error task_id=%s error=%s', claim['id'], stack(exc))
+                    if cancel_event is not None:
+                        cancel_event.set()
                     return
 
         thread = Thread(target=renew, daemon=True)

@@ -181,16 +181,6 @@ def test_configuration_drift_rejects_work_without_advancing_the_meeting(tmp_path
         else:
             worker.execute(claim)
         task = client.get(f"{BASE}/tasks/{receipt['review_task_id']}").json()
-        reruns = int(boundary != 'complete')
-        if reruns:
-            assert task['status'] == 'queued'
-            with service.store.engine.connect() as conn:
-                pending = service.store.task(conn, claim['id'])
-            assert {key: value for key, value in pending['plan'].items() if key != 'reruns'} == frozen
-            assert len(pending['plan']['reruns']) == 1
-            clock[0] += service.settings.v08_final_rerun_delay_seconds + 1
-            assert worker.run_one()
-            task = client.get(f"{BASE}/tasks/{receipt['review_task_id']}").json()
         assert (task['status'], task.get('error_code'), task.get('retryable')) == (
             'failed', 'MODEL_CONFIGURATION_CHANGED', True,
         ), task
@@ -198,7 +188,7 @@ def test_configuration_drift_rejects_work_without_advancing_the_meeting(tmp_path
         with service.store.engine.connect() as conn:
             stored = service.store.task(conn, claim['id'])
             assert {key: value for key, value in stored['plan'].items() if key != 'reruns'} == frozen
-            assert len(stored['plan'].get('reruns', [])) == reruns and stored['result'] is None
+            assert 'reruns' not in stored['plan'] and stored['result'] is None
             if boundary != 'complete':
                 assert stored['calls'] == 0 and stored['tokens'] == 0
                 assert not conn.scalars(select(artifacts.c.body).where(artifacts.c.task_id == claim['id'])).all()
@@ -241,14 +231,10 @@ def test_legacy_plan_only_continues_with_openai_even_after_recovery(tmp_path, ba
             assert task['result']['omitted_rule_ids'] == ['r1']
         else:
             if boundary == 'execute':
-                assert task['status'] == 'queued'
-                clock[0] += service.settings.v08_final_rerun_delay_seconds + 1
-                assert worker.run_one()
-                task = client.get(f"{BASE}/tasks/{receipt['review_task_id']}").json()
                 with service.store.engine.connect() as conn:
                     plan = service.store.task(conn, claim['id'])['plan']
                 assert 'model_binding' not in plan
-                assert {key: value for key, value in plan.items() if key != 'reruns'} == legacy
+                assert plan == legacy
             assert (task['status'], task.get('error_code'), task.get('retryable')) == (
                 'failed', 'MODEL_CONFIGURATION_CHANGED', True,
             ), task

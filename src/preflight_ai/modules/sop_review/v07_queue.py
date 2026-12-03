@@ -44,7 +44,12 @@ class Queue:
             deadline = settings.v07_minutes_deadline_seconds
             meeting_info = state['operations'][MINUTES]['params']
         else:
-            deadline = settings.v07_final_deadline_seconds if task['phase_final'] else settings.v07_review_deadline_seconds
+            if phase == 'main' and task['phase_final']:
+                deadline = settings.v08_main_final_deadline_seconds
+            elif task['phase_final']:
+                deadline = settings.v07_final_deadline_seconds
+            else:
+                deadline = settings.v07_review_deadline_seconds
             meeting_info = None
         phase_seal = state.get('protocol') == '0.8.0'
         main_scope = task['target'] if phase == 'main' else state['main']['sealed']
@@ -109,7 +114,9 @@ class Queue:
         return None
 
     def _rerun(self, conn, task, now, code, retryable):
-        """Give a sealed V0.8 task one fresh run before its failure becomes a published event."""
+        """Give a sealed V0.8 supplement or minutes task one fresh run before its failure becomes a published event."""
+        if task['phase'] == 'main':
+            return False
         plan = task['plan']
         done = plan.get('reruns', [])
         if (not retryable or not task['phase_final'] or plan.get('protocol') != '0.8.0'

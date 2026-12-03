@@ -171,6 +171,29 @@ def test_far_scan_counterevidence_triggers_conflict_recheck_with_both_neighborho
     assert summary['rechecked_points'][0]['resolved_status'] == 'uncovered'
 
 
+def test_both_uncovered_with_counterevidence_skips_recheck_model_call():
+    rules = [rule('r', ['交接'])]
+    parts = [segment(1, '机下交接取消。')]
+    correction = ref(parts[0])
+    prior = wire(rules, 'main', 1, {})
+    final = wire(rules, 'final', 1, {})
+    rt = ModelDouble(lambda _: pytest.fail('agreed uncovered point with counterevidence should not invoke model'))
+
+    reconciled, summary = reconcile(
+        rt,
+        rules,
+        parts,
+        prior,
+        final,
+        candidates=[finding('交接', [], [correction], status='uncovered')],
+        findings=[finding('交接', [], [correction], status='uncovered')],
+    )
+    assert reconciled == final
+    assert summary['conflict_count'] == 0
+    assert summary['rechecked_points'] == []
+    assert rt.calls == []
+
+
 @pytest.mark.parametrize('bad_reply', [
     recheck_reply('covered', []),
     recheck_reply('uncovered', [ref(segment(1, '原话一。'))]),

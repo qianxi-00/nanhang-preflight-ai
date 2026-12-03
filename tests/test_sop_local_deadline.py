@@ -15,7 +15,7 @@ def test_remaining_uses_monotonic_time_without_opening_database_transactions(tmp
     now = [100.0]
     monkeypatch.setattr('preflight_ai.modules.sop_review.v07_queue.monotonic', lambda: now[0], raising=False)
     monkeypatch.setattr('preflight_ai.platform.sop_v07_runtime.monotonic', lambda: now[0], raising=False)
-    app = api(tmp_path, v07_final_deadline_seconds=10)
+    app = api(tmp_path, v08_main_final_deadline_seconds=10)
     store = app.state.service.store
     store.clock = lambda: 1000.0
     worker = Worker(app.state.service, replay_model)
@@ -38,7 +38,7 @@ def test_remaining_uses_monotonic_time_without_opening_database_transactions(tmp
 
 
 def test_losing_a_lease_while_waiting_for_a_slot_prevents_the_model_call(tmp_path):
-    app = api(tmp_path)
+    app = api(tmp_path, v07_lease_seconds=20)
     worker = Worker(app.state.service, replay_model)
     store = worker.store
     clock = [1000.0]

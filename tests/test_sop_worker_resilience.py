@@ -110,3 +110,21 @@ def test_settlement_failure_is_contained_without_logging_business_text(tmp_path,
     assert worker.run_one()
     assert 'task_settle_error' in caplog.text
     assert 'ValueError' in caplog.text and 'PRIVATE_TRANSCRIPT' not in caplog.text
+
+
+def test_heartbeat_unexpected_exception_sets_cancel_event(tmp_path, monkeypatch, caplog):
+    from threading import Event
+
+    _, worker = prepared(tmp_path, ['healthy'])
+    worker.settings.v07_lease_seconds = 0.03
+    claim = worker.queue.claim('healthy')
+    cancel_event = Event()
+
+    def boom(*args):
+        raise RuntimeError('PRIVATE_RENEW_CRASH')
+
+    monkeypatch.setattr(worker.store, 'renew', boom)
+    with worker.heartbeat(claim, cancel_event=cancel_event):
+        assert cancel_event.wait(timeout=2)
+    assert 'lease_renew_error' in caplog.text
+    assert 'PRIVATE_RENEW_CRASH' not in caplog.text
