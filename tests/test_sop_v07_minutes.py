@@ -635,3 +635,50 @@ def test_minutes_draft_skips_rules_with_no_candidates_or_evidence():
     result = generate(runtime=Replay(respond), **work)
     assert drafted == ['r1']
     assert [t['rule_id'] for s in result['sections'] for t in s['topics']] == ['r1']
+
+
+def test_extraction_clears_stale_scan_issue_once_verified_candidate_covers_location():
+    from preflight_ai.modules.meeting_minutes.v07 import generate
+
+    segment = source('main', 1, '已确认旅客手机充电及时拔除并提示安全要求。')
+    work = data([rule('battery', '锂电池风险')], [segment])
+    valid_cand = candidate('battery', 'statement', segment)
+    bad_cand = {**valid_cand, 'evidence': [ref(segment, '不存在的篡改引文')]}
+
+    def respond(key, payload):
+        if '/scan/' in key:
+            return {'candidates': [valid_cand, bad_cand]}
+        return {'blocks': [{'kind': 'invalid'}]}
+
+    replay = Replay(respond)
+    result = generate(runtime=replay, align_final_evidence=True, **work)
+    assert topic(result['sections'], 'battery')['blocks'] == [
+        rendered_paragraph(segment, '原文摘录：' + segment['text'])
+    ]
+    assert '不存在的篡改引文' not in repr(result)
+
+
+def test_qa_block_without_top_level_evidence_derives_from_turns_while_paragraph_still_requires_it():
+    from preflight_ai.modules.meeting_minutes._v07_content import Block, DraftOutput, Presented, public_block
+
+    q = source('main', 1, '发现手机冒烟怎么组织处置？')
+    a = source('main', 2, '立即启动三人灭火小组并按程序报告。', speaker='other-speaker')
+    shown = Presented([q, a], {('main', q['segment_id'], 1): q, ('main', a['segment_id'], 2): a})
+    qa_without_evidence = {
+        'phase': 'main', 'kind': 'qa', 'title': '锂电池处置组织', 'source_mode': 'dialogue',
+        'turns': [turn('question', q), turn('answer', a)],
+    }
+    parsed = DraftOutput.model_validate({'blocks': [qa_without_evidence]})
+    assert parsed.blocks[0].evidence == []
+    rendered = public_block(parsed.blocks[0], shown)
+    assert rendered['evidence'] == [ref(q), ref(a)]
+    assert [line['evidence'] for line in rendered['turns']] == [[ref(q)], [ref(a)]]
+
+    for bad in (
+        {'phase': 'main', 'kind': 'paragraph', 'text': q['text']},
+        {'phase': 'main', 'kind': 'case', 'title': '案例', 'text': q['text']},
+    ):
+        with pytest.raises(ValueError) as error:
+            public_block(Block.model_validate(bad), shown)
+        assert error.value.code == 'INVALID_EVIDENCE'
+

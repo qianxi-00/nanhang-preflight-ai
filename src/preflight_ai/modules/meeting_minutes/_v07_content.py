@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from preflight_ai.modules.sop_review.v07_review import evidence_for
 
@@ -49,7 +49,7 @@ class Turn(_Output):
 class Block(_Output):
     phase: Phase
     kind: Literal['paragraph', 'qa', 'case']
-    evidence: list[SourceRef]
+    evidence: list[SourceRef] = Field(default_factory=list)
     text: str | None = None
     title: str | None = None
     source_mode: Literal['dialogue', 'summarized'] | None = None
@@ -176,7 +176,10 @@ def public_block(block: Block, presented: Presented) -> dict:
             (cite.phase, cite.segment_id or presented.by_pos.get((cite.phase, cite.seq), ''), cite.seq)
             for turn in block.turns or [] if turn.role == 'question' for cite in turn.evidence
         }
-    spans = presented.evidence(block.evidence, block.phase, question_addresses=question_addresses)
+    block_citations = block.evidence
+    if not block_citations and block.turns and (block.kind == 'qa' or (block.kind == 'case' and block.text is None)):
+        block_citations = [cite for turn in block.turns for cite in turn.evidence]
+    spans = presented.evidence(block_citations, block.phase, question_addresses=question_addresses)
     result = {'kind': block.kind, 'evidence': spans}
     if block.kind == 'paragraph':
         if not (block.text and block.text.strip()) or block.turns:

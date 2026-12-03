@@ -325,7 +325,7 @@ def _draft_topic(runtime, key: str, rule: dict | None, candidates: list[dict], r
         except ValueError as exc:
             code = getattr(exc, 'code', 'MODEL_INVALID_OUTPUT')
             proposal = [{**cite.model_dump(), 'segment_id': cite.segment_id or presented.by_pos.get((cite.phase, cite.seq), '')}
-                        for cite in block.evidence]
+                        for cite in (block.evidence or [cite for turn in block.turns or [] for cite in turn.evidence])]
             location = next((ref for ref in proposal if address(ref) in presented.parts and ref['phase'] == block.phase),
                             next((ref for ref in refs if ref['phase'] == block.phase), refs[0]))
             optional = block.kind == 'case' or (block.kind == 'qa' and block.source_mode == 'summarized')
@@ -452,7 +452,10 @@ def _extract_verified(topic: dict, candidates: list[dict], required: list[dict],
     if not blocks:
         return topic
     draft_errors = {'纪要块响应结构非法', '纪要块证据或结构非法', '真实问句缺少提问候选支持'}
-    return {**topic, 'blocks': blocks, 'issues': [p for p in topic['issues'] if p['detail'] not in draft_errors]}
+    resolved_blocks = [block for block in blocks if not block.get('_verified_anchor')]
+    return {**topic, 'blocks': blocks, 'issues': [
+        p for p in topic['issues'] if p['detail'] not in draft_errors and not _resolves(p, resolved_blocks)
+    ]}
 
 
 def _merge_dialogues(blocks: list[dict]) -> list[dict]:

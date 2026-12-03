@@ -44,7 +44,7 @@ class SyntheticModel:
             sleep(min(delay, limits['timeout']))
             if limited:
                 raise TransportError('MODEL_UNAVAILABLE', status=429, retry_after=0.05)
-            if payload.get('operation') in ('scan', 'reread'):
+            if payload.get('operation') in ('scan', 'reread', 'final_main_search'):
                 points = []
                 for rule in payload['rules']:
                     for point in rule['recognitionPoints']:
@@ -55,10 +55,28 @@ class SyntheticModel:
                                  payload['segments'])
                         evidence = [{**{name: part[name] for name in ('phase', 'seq', 'segment_id')},
                                      'quote': part['text']} for part in parts if point['name'] in part['text']]
-                        points.append(dict(rule_id=rule['id'], point_name=point['name'],
-                                           status='covered' if evidence else 'uncovered',
-                                           explanation='合成负载判定。', evidence=evidence, counterevidence=[]))
+                        row = dict(status='covered' if evidence else 'uncovered',
+                                   explanation='合成负载判定。', evidence=evidence, counterevidence=[])
+                        if 'point_code' in point:
+                            row['point_code'] = point['point_code']
+                        else:
+                            row.update(rule_id=rule['id'], point_name=point['name'])
+                        points.append(row)
                 return schema.model_validate({'points': points})
+            if payload.get('operation') == 'final_evidence_reread':
+                additional = list(payload.get('candidate_evidence', []))
+                checks = []
+                for cand in payload.get('prior_candidates', []):
+                    item = {'group_id': cand['candidate_id'], 'disposition': 'insufficient',
+                            'reason': '合成复核', 'counterevidence': []}
+                    if 'quote_options' in cand:
+                        item['option_id'] = cand['quote_options'][0]['candidate_id']
+                    checks.append(item)
+                data = {'status': 'covered' if additional else 'uncovered', 'explanation': '合成复核。',
+                        'additional_evidence': additional, 'old_checks': checks}
+                if 'criteria' in getattr(schema, 'model_fields', {}):
+                    data['criteria'] = []
+                return schema.model_validate(data)
             if 'include_other' in payload:
                 return schema.model_validate({'candidates': []})
             if 'coverage_evidence' in payload:

@@ -1,4 +1,5 @@
 import argparse
+import inspect
 import logging
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -136,7 +137,13 @@ class Worker:
         try:
             with self.heartbeat(claim, cancel_event=cancel_event):
                 try:
-                    result = self.build_result(claim, cancel_event=cancel_event)
+                    params = inspect.signature(self.build_result).parameters
+                    if 'cancel_event' in params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    ):
+                        result = self.build_result(claim, cancel_event=cancel_event)
+                    else:
+                        result = self.build_result(claim)
                 except (ReviewError, MinutesError, ExecutionError) as exc:
                     log.warning('task_failure task_id=%s kind=%s code=%s', task_id, kind, exc.code)
                     self.queue.fail(claim, exc.code, exc.retryable)

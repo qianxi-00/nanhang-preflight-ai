@@ -94,7 +94,9 @@ class Gateway:
                     item['option_id'] = cand['quote_options'][0]['candidate_id']
                 checks.append(item)
             result = {'status': 'covered' if additional else 'uncovered', 'explanation': '合成复核。',
-                      'additional_evidence': additional, 'old_checks': checks, 'criteria': []}
+                      'additional_evidence': additional, 'old_checks': checks}
+            if (payload.get('point') or {}).get('name') == '飞行装具检查':
+                result['criteria'] = []
         elif 'include_other' in payload:
             category = 'minutes.scan.repair' if 'problems' in payload else 'minutes.scan'
             with self.lock:
