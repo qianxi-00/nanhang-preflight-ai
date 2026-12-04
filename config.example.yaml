@@ -42,12 +42,12 @@ model:
   # 按能力路由（统一 HiAgent 工作流通过 thinking 字段在 IF 选择器分流）
   capabilities:
     sop_review:
-      thinking: disabled
+      thinking: enabled
       model_name: ""
       workflow_id: ""
       profile_id: ""
     sop_final_review:
-      thinking: disabled
+      thinking: enabled
       model_name: ""
       workflow_id: ""
       profile_id: ""
@@ -63,7 +63,7 @@ model:
       profile_id: ""
 
 sop:
-  group_max_points: 15
+  group_max_points: 8
   final_group_max_points: 8
   asr_glossary: {}              # 附加 ASR 同音误识别词表（错词: 标准词），与内置词表合并
   main_min_segments: 50
@@ -74,7 +74,7 @@ sop:
   supplement_overlap_segments: 2
   review_deadline_seconds: 180
   final_deadline_seconds: 300
-  main_final_deadline_seconds: 60
+  main_final_deadline_seconds: 120
 
 minutes:
   deadline_seconds: 600

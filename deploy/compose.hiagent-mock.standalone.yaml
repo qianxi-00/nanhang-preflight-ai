@@ -17,6 +17,7 @@ services:
       HIAGENT_MOCK_ENABLED_MAX_TOKENS: ${HIAGENT_MOCK_ENABLED_MAX_TOKENS:-32768}
       HIAGENT_MOCK_DISABLED_MAX_TOKENS: ${HIAGENT_MOCK_DISABLED_MAX_TOKENS:-16384}
       HIAGENT_MOCK_REASONING_EFFORT: ${HIAGENT_MOCK_REASONING_EFFORT-medium}
+      HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT: ${HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT-sop_review=high}
       HIAGENT_MOCK_LOG_FILE: /var/log/hiagent-mock/runs.jsonl
     volumes:
       - '../tools/hiagent_mock_proxy.py:/app/tools/hiagent_mock_proxy.py:ro'

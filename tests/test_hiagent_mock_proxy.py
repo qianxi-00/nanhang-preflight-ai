@@ -258,8 +258,8 @@ def test_async_submit_poll_thinking_branches_and_telemetry():
                 model.close()
 
         assert (r_review.decision, r_final.decision, r_min.decision, r_qa.decision) == (
-            'retain',
-            'retain',
+            'revoke',
+            'revoke',
             'revoke',
             'retain',
         )
@@ -274,8 +274,8 @@ def test_async_submit_poll_thinking_branches_and_telemetry():
 
         actual_calls = [r['body'] for r in upstream.requests if '结构化能力探测' not in r['body']['messages'][0]['content']]
         assert [(b['thinking'], b['max_tokens'], b.get('reasoning_effort')) for b in actual_calls] == [
-            ({'type': 'disabled'}, 16384, None),
-            ({'type': 'disabled'}, 16384, None),
+            ({'type': 'enabled'}, 32768, 'high'),
+            ({'type': 'enabled'}, 32768, 'medium'),
             ({'type': 'enabled'}, 32768, 'medium'),
             ({'type': 'disabled'}, 16384, None),
         ]
@@ -308,11 +308,11 @@ def test_sync_call_end_to_end():
             finally:
                 model.close()
 
-        assert (res_min.decision, res_review.decision) == ('revoke', 'retain')
+        assert (res_min.decision, res_review.decision) == ('revoke', 'revoke')
         actual_calls = [r['body'] for r in upstream.requests if '结构化能力探测' not in r['body']['messages'][0]['content']]
         assert [(b['thinking'], b['max_tokens'], b.get('reasoning_effort')) for b in actual_calls] == [
             ({'type': 'enabled'}, 32768, 'medium'),
-            ({'type': 'disabled'}, 16384, None),
+            ({'type': 'enabled'}, 32768, 'high'),
         ]
         assert events[-1]['mode'] == 'sync'
         assert events[-1]['cost_token'] == 432
@@ -826,20 +826,51 @@ def test_admin_logs_jsonl_persistence_reload_rotation_and_redaction(tmp_path, mo
 
 def test_proxy_config_env_max_tokens_and_reasoning_effort(monkeypatch):
     monkeypatch.setenv('UPSTREAM_BASE_URL', 'http://127.0.0.1:9/v1')
-    for key in ('HIAGENT_MOCK_ENABLED_MAX_TOKENS', 'HIAGENT_MOCK_DISABLED_MAX_TOKENS', 'HIAGENT_MOCK_REASONING_EFFORT'):
+    for key in (
+        'HIAGENT_MOCK_ENABLED_MAX_TOKENS',
+        'HIAGENT_MOCK_DISABLED_MAX_TOKENS',
+        'HIAGENT_MOCK_REASONING_EFFORT',
+        'HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT',
+    ):
         monkeypatch.delenv(key, raising=False)
 
     default_cfg = ProxyConfig.from_env()
     assert default_cfg.enabled_max_tokens == 32768
     assert default_cfg.disabled_max_tokens == 16384
     assert default_cfg.reasoning_effort == 'medium'
+    assert default_cfg.capability_reasoning_efforts == (('sop_review', 'high'),)
 
     wf_enabled = WorkflowInput('u1', True, 'sys', '{}', 'minutes_compose', 'enabled')
+    wf_sop_review = WorkflowInput('u1', True, 'sys', '{}', 'sop_review', 'enabled')
     wf_disabled = WorkflowInput('u1', True, 'sys', '{}', 'sop_review', 'disabled')
     _, payload_en = build_upstream_payload(default_cfg, wf_enabled)
+    _, payload_rev = build_upstream_payload(default_cfg, wf_sop_review)
     _, payload_dis = build_upstream_payload(default_cfg, wf_disabled)
     assert payload_en['max_tokens'] == 32768 and payload_en['reasoning_effort'] == 'medium'
+    assert payload_rev['max_tokens'] == 32768 and payload_rev['reasoning_effort'] == 'high'
     assert payload_dis['max_tokens'] == 16384 and 'reasoning_effort' not in payload_dis
+
+    # Per-capability overrides can map multiple capabilities and even clear reasoning_effort
+    monkeypatch.setenv('HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT', 'sop_review=medium, minutes_compose=low, sop_final_review=')
+    cap_cfg = ProxyConfig.from_env()
+    assert cap_cfg.reasoning_effort_for('sop_review') == 'medium'
+    assert cap_cfg.reasoning_effort_for('minutes_compose') == 'low'
+    assert cap_cfg.reasoning_effort_for('sop_final_review') == ''
+    _, payload_final_empty = build_upstream_payload(cap_cfg, WorkflowInput('u1', True, 'sys', '{}', 'sop_final_review', 'enabled'))
+    assert 'reasoning_effort' not in payload_final_empty
+
+    # Empty HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT clears capability overrides
+    monkeypatch.setenv('HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT', '')
+    assert ProxyConfig.from_env().capability_reasoning_efforts == ()
+
+    # Malformed capability override rejected
+    monkeypatch.setenv('HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT', 'sop_review=ultra')
+    with pytest.raises(ValueError, match='HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT'):
+        ProxyConfig.from_env()
+    monkeypatch.setenv('HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT', 'bad-no-equals')
+    with pytest.raises(ValueError, match='HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT'):
+        ProxyConfig.from_env()
+    monkeypatch.setenv('HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT', 'sop_review=high')
 
     monkeypatch.setenv('HIAGENT_MOCK_ENABLED_MAX_TOKENS', '24576')
     monkeypatch.setenv('HIAGENT_MOCK_DISABLED_MAX_TOKENS', '12288')
@@ -943,4 +974,50 @@ def test_upstream_finish_reason_length_maps_to_llm_output_limit_error(tmp_path):
     rows = [json.loads(line) for line in log_file.read_text(encoding='utf-8').splitlines() if line.strip()]
     assert len(rows) == 3
     assert all(r['status'] == 'failed' and r['code'] == 422 and r['error_code'] == 'LLMOutputLimitError' for r in rows)
+
+
+def test_transient_transport_error_retries_and_succeeds(monkeypatch):
+    import asyncio
+    from tools import hiagent_mock_proxy as proxy_mod
+
+    monkeypatch.setattr(proxy_mod, '_TRANSPORT_RETRY_DELAYS', (0.01, 0.01))
+    attempts = {'count': 0}
+
+    with _FakeOpenAIUpstream(_default_openai_handler) as upstream:
+        cfg = ProxyConfig(
+            api_key='mock-unified-key',
+            upstream_base_url=upstream.base_url,
+            upstream_model='deepseek-flash',
+        )
+        with _RunningProxy(cfg) as proxy:
+            app = proxy.server.config.app
+            rt = app.state.proxy_runtime
+            orig_post = rt.client.post
+
+            async def flaky_post(*args, **kwargs):
+                attempts['count'] += 1
+                if attempts['count'] == 1:
+                    raise httpx.ConnectError('transient connect reset')
+                return await orig_post(*args, **kwargs)
+
+            monkeypatch.setattr(rt.client, 'post', flaky_post)
+            with httpx.Client(trust_env=False) as http:
+                raw = http.post(
+                    f'{proxy.base_url}{API_PREFIX}/sync_run_app_workflow',
+                    headers={'Apikey': 'mock-unified-key'},
+                    json={
+                        'UserID': 'u1',
+                        'NoDebug': True,
+                        'InputData': json.dumps({
+                            'system_prompt': 'sys',
+                            'user_content': '{}',
+                            'capability': 'minutes_compose',
+                            'thinking': 'enabled',
+                        }),
+                    },
+                )
+            assert raw.status_code == 200
+            assert raw.json()['status'] == 'success'
+            assert attempts['count'] == 2
+            _ = asyncio  # keep flake linters happy if unused
 

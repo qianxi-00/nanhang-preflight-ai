@@ -728,7 +728,13 @@ def test_dynamic_budget_packing_combines_multiple_stages_into_fewer_batches():
     segments = [segment(1, '全部规则均已简要提及。')]
     rt_main = ModelDouble(literal_match)
     review(runtime=rt_main, rules=rules, segments=segments, phase='main', through_seq=1)
-    assert len([p for _, p in rt_main.calls if p['operation'] == 'scan']) == 1
+    main_scans = [p for _, p in rt_main.calls if p['operation'] == 'scan']
+    assert len(main_scans) == 2
+    assert all(sum(len(r['recognitionPoints']) for r in p['rules']) <= 8 for p in main_scans)
+
+    rt_main_15 = ModelDouble(literal_match)
+    review(runtime=rt_main_15, rules=rules, segments=segments, phase='main', through_seq=1, group_max_points=15)
+    assert len([p for _, p in rt_main_15.calls if p['operation'] == 'scan']) == 1
 
     rt_final = ModelDouble(literal_match)
     review(runtime=rt_final, rules=rules, segments=segments, phase='final', through_seq=1)

@@ -310,7 +310,7 @@ class Settings(BaseSettings):
     sop_result_url: str = ''
     sop_result_token: SecretStr = SecretStr('')
     sop_result_ca_file: str = ''
-    sop_group_max_points: int = Field(15, ge=1)
+    sop_group_max_points: int = Field(8, ge=1)
     sop_final_group_max_points: int = Field(8, ge=1)
     asr_glossary: dict[str, str] = Field(default_factory=dict)
     main_review_min_segments: int = Field(50, ge=1)
@@ -323,7 +323,7 @@ class Settings(BaseSettings):
     v07_lease_seconds: float = Field(75, gt=0)
     v07_review_deadline_seconds: int = Field(180, ge=1)
     v07_final_deadline_seconds: int = Field(300, ge=1)
-    v08_main_final_deadline_seconds: int = Field(60, ge=10, le=300)
+    v08_main_final_deadline_seconds: int = Field(120, ge=10, le=300)
     v07_minutes_deadline_seconds: int = Field(600, ge=1)
     v07_max_recoveries: int = Field(2, ge=0)
     v08_final_reruns: int = Field(1, ge=0, le=3)
@@ -364,13 +364,13 @@ class Settings(BaseSettings):
     sop_review_api_key: SecretStr = SecretStr('')
     sop_review_profile_id: str = ''
     sop_review_model_name: str = ''
-    sop_review_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
+    sop_review_thinking: Literal['enabled', 'disabled'] | None = 'enabled'
 
     sop_final_review_workflow_id: str = ''
     sop_final_review_api_key: SecretStr = SecretStr('')
     sop_final_review_profile_id: str = ''
     sop_final_review_model_name: str = ''
-    sop_final_review_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
+    sop_final_review_thinking: Literal['enabled', 'disabled'] | None = 'enabled'
 
     minutes_workflow_id: str = ''
     minutes_api_key: SecretStr = SecretStr('')

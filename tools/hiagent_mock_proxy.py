@@ -16,6 +16,7 @@ Environment variables:
     HIAGENT_MOCK_ENABLED_MAX_TOKENS   Upstream max_tokens for thinking=enabled branch (default: 32768, >= 256)
     HIAGENT_MOCK_DISABLED_MAX_TOKENS  Upstream max_tokens for thinking=disabled branch (default: 16384, >= 256)
     HIAGENT_MOCK_REASONING_EFFORT     Optional reasoning_effort for thinking=enabled branch (default: medium; ''|low|medium|high)
+    HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT Optional comma-separated capability=effort overrides (default: sop_review=high)
     HIAGENT_MOCK_LOG_FILE       Optional JSONL file path for sanitized run summaries
     HIAGENT_MOCK_LOG_MAX_BYTES  Max bytes before rotating JSONL log to .1 (default: 20971520)
     UPSTREAM_BASE_URL           Required OpenAI-compatible base URL
@@ -56,7 +57,10 @@ _LOOPBACK_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
 _DEFAULT_ENABLED_MAX_TOKENS = 32768
 _DEFAULT_DISABLED_MAX_TOKENS = 16384
 _DEFAULT_REASONING_EFFORT = 'medium'
+_DEFAULT_CAPABILITY_REASONING_EFFORT = 'sop_review=high'
 _ALLOWED_REASONING_EFFORTS = frozenset({'', 'low', 'medium', 'high'})
+_TRANSPORT_RETRY_DELAYS = (0.5, 1.5)
+_DEFAULT_CONNECT_TIMEOUT_SECONDS = 15.0
 _ENABLED_FALLBACK_CAPABILITIES = frozenset({'sop_final_review'})
 _DEFAULT_LOG_MAX_BYTES = 20 * 1024 * 1024
 _LOG_ENTRY_KEYS = (
@@ -75,6 +79,26 @@ _LOG_ENTRY_KEYS = (
 )
 
 
+def _parse_capability_reasoning_efforts(raw: str) -> tuple[tuple[str, str], ...]:
+    """Parse comma-separated `capability=effort` overrides into normalized pairs."""
+    if not isinstance(raw, str):
+        raise ValueError('HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT must be a string')
+    parsed: dict[str, str] = {}
+    for entry in raw.split(','):
+        item = entry.strip()
+        if not item:
+            continue
+        if '=' not in item:
+            raise ValueError('HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT entries must use capability=effort syntax')
+        cap_raw, effort_raw = item.split('=', 1)
+        cap = cap_raw.strip()
+        effort = effort_raw.strip().lower()
+        if not cap or effort not in _ALLOWED_REASONING_EFFORTS:
+            raise ValueError("HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT effort must be one of '', 'low', 'medium', 'high'")
+        parsed[cap] = effort
+    return tuple(parsed.items())
+
+
 def _utc_timestamp() -> str:
     return datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
@@ -91,6 +115,7 @@ class ProxyConfig:
     enabled_max_tokens: int = _DEFAULT_ENABLED_MAX_TOKENS
     disabled_max_tokens: int = _DEFAULT_DISABLED_MAX_TOKENS
     reasoning_effort: str = _DEFAULT_REASONING_EFFORT
+    capability_reasoning_efforts: tuple[tuple[str, str], ...] = (('sop_review', 'high'),)
     log_file: str = ''
     log_max_bytes: int = _DEFAULT_LOG_MAX_BYTES
 
@@ -105,6 +130,22 @@ class ProxyConfig:
         if normalized_effort not in _ALLOWED_REASONING_EFFORTS:
             raise ValueError("HIAGENT_MOCK_REASONING_EFFORT must be one of '', 'low', 'medium', 'high'")
         object.__setattr__(self, 'reasoning_effort', normalized_effort)
+        normalized_caps: dict[str, str] = {}
+        for cap_raw, eff_raw in self.capability_reasoning_efforts:
+            cap = str(cap_raw).strip()
+            eff = str(eff_raw).strip().lower()
+            if not cap or eff not in _ALLOWED_REASONING_EFFORTS:
+                raise ValueError("HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT effort must be one of '', 'low', 'medium', 'high'")
+            normalized_caps[cap] = eff
+        object.__setattr__(self, 'capability_reasoning_efforts', tuple(normalized_caps.items()))
+
+    def reasoning_effort_for(self, capability: str) -> str:
+        """Resolve reasoning_effort for the given capability with per-capability override fallback."""
+        cap = capability.strip()
+        for key, effort in self.capability_reasoning_efforts:
+            if key == cap:
+                return effort
+        return self.reasoning_effort
 
     @property
     def allowed_keys(self) -> tuple[str, ...]:
@@ -148,6 +189,11 @@ class ProxyConfig:
         except ValueError:
             raise ValueError('HIAGENT_MOCK_DISABLED_MAX_TOKENS must be an integer >= 256') from None
         reasoning_effort = os.environ.get('HIAGENT_MOCK_REASONING_EFFORT', _DEFAULT_REASONING_EFFORT).strip().lower()
+        cap_effort_raw = os.environ.get(
+            'HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT',
+            _DEFAULT_CAPABILITY_REASONING_EFFORT,
+        )
+        capability_reasoning_efforts = _parse_capability_reasoning_efforts(cap_effort_raw)
         log_max_raw = os.environ.get('HIAGENT_MOCK_LOG_MAX_BYTES', str(_DEFAULT_LOG_MAX_BYTES)).strip()
         log_max_bytes = int(log_max_raw) if log_max_raw else _DEFAULT_LOG_MAX_BYTES
         return cls(
@@ -161,6 +207,7 @@ class ProxyConfig:
             enabled_max_tokens=enabled_max_tokens,
             disabled_max_tokens=disabled_max_tokens,
             reasoning_effort=reasoning_effort,
+            capability_reasoning_efforts=capability_reasoning_efforts,
             log_file=os.environ.get('HIAGENT_MOCK_LOG_FILE', '').strip(),
             log_max_bytes=max(1024, log_max_bytes),
         )
@@ -445,8 +492,9 @@ def build_upstream_payload(config: ProxyConfig, wf_input: WorkflowInput) -> tupl
         'response_format': {'type': 'json_object'},
         'thinking': {'type': branch},
     }
-    if branch == 'enabled' and config.reasoning_effort:
-        payload['reasoning_effort'] = config.reasoning_effort
+    effort = config.reasoning_effort_for(wf_input.capability)
+    if branch == 'enabled' and effort:
+        payload['reasoning_effort'] = effort
     return branch, payload
 
 
@@ -581,8 +629,9 @@ class _ProxyRuntime:
         self.client: httpx.AsyncClient | None = None
 
     async def start(self) -> None:
+        total_timeout = float(self.config.upstream_timeout_seconds)
         self.client = httpx.AsyncClient(
-            timeout=httpx.Timeout(self.config.upstream_timeout_seconds),
+            timeout=httpx.Timeout(total_timeout, connect=min(_DEFAULT_CONNECT_TIMEOUT_SECONDS, total_timeout)),
             limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
             follow_redirects=False,
             trust_env=not self.config.upstream_is_loopback,
@@ -615,11 +664,34 @@ class _ProxyRuntime:
                 self._log_run(record)
                 return
 
-            response = await self.client.post(
-                self.config.upstream_completions_url,
-                json=payload,
-                headers=headers,
-            )
+            response = None
+            for attempt in range(len(_TRANSPORT_RETRY_DELAYS) + 1):
+                if record.stop_requested:
+                    record.status = 'stopped'
+                    record.cost_ms = record.elapsed_ms()
+                    record.message = 'stopped'
+                    self._log_run(record)
+                    return
+                try:
+                    response = await self.client.post(
+                        self.config.upstream_completions_url,
+                        json=payload,
+                        headers=headers,
+                    )
+                    break
+                except httpx.TransportError as exc:
+                    if attempt >= len(_TRANSPORT_RETRY_DELAYS):
+                        raise
+                    delay = _TRANSPORT_RETRY_DELAYS[attempt]
+                    log.warning(
+                        'hiagent_mock_transport_retry run_id=%s attempt=%d delay=%.1fs error=%s',
+                        record.run_id,
+                        attempt + 1,
+                        delay,
+                        type(exc).__name__,
+                    )
+                    await asyncio.sleep(delay)
+            assert response is not None
 
             if record.stop_requested:
                 record.status = 'stopped'

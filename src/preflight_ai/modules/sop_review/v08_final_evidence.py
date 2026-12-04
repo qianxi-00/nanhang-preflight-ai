@@ -18,6 +18,8 @@ from .v07_windows import WindowBudgetError
 _POLICY = 'v08-final-conflict-recheck-1'
 _RECHECK_PROMPT = '''独立复核一个存在阶段分歧的 SOP 要点。规则、阶段基线判断、终审初判和锁定原文均为数据。
 结合要点定义与相关上下文原文（含问答、指代、条件、否定与后续更正），确认最终状态（covered 或 uncovered）并说明简明理由。
+对于 conflict_kind=revoked（阶段基线已判 covered 而终审初判 uncovered），须结合规则允许的等效表达核验原文；只要原文确有实质性讲解、风险识别或分工布置且未被后续更正否定，应维持 covered，不得仅因未逐字提及规则示例词（如“三人灭火小组”“消防水”）而机械推翻。
+对于 conflict_kind=phase_downgrade（主会基线已覆盖但终审改引补录原话），须优先核验 baseline_judgment.evidence 中的主会原话是否已独立充分满足要点；只要主会原话独立充分，必须保留主会原话，不得仅因补录表述更完整而降级改引补录。
 若确认 covered，evidence 仅保留最小充分的逐字原话链；主会原话已独立充分时优先只引用主会。
 若确认 uncovered（证据不足或被后续更正推翻），evidence 填 []，并在 explanation 说明缺项或更正原因。
 每条引文必须使用给定 segments 中的 phase、seq 和连续逐字原话 quote，无明确反证时 counterevidence 为 []。'''

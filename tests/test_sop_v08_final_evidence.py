@@ -321,3 +321,13 @@ def test_conflict_recheck_prompt_includes_asr_glossary_and_keeps_verbatim_quotes
     assert '「九测」→「酒测」' in seen_prompts[0]
     assert '「客舱词」→「标准客舱词」' in seen_prompts[0]
     assert 'evidence.quote' in seen_prompts[0]
+    assert 'conflict_kind=revoked' in seen_prompts[0]
+    assert 'conflict_kind=phase_downgrade' in seen_prompts[0]
+
+
+def test_review_scan_and_reread_prompts_forbid_mechanical_example_rejection():
+    from preflight_ai.modules.sop_review.v07_review import _BATCH_REREAD_PROMPT, _REREAD_PROMPT, _SCAN_PROMPT
+
+    for prompt in (_SCAN_PROMPT, _REREAD_PROMPT, _BATCH_REREAD_PROMPT):
+        assert '非封闭枚举' in prompt
+        assert '三人灭火小组' in prompt

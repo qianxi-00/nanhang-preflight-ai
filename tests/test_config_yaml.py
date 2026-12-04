@@ -55,16 +55,16 @@ def test_config_example_yaml_loads_cleanly():
     assert settings.model_timeout_seconds == 180
     assert settings.v07_model_context_tokens == 112_000
     assert settings.v07_model_output_tokens == 32_768
-    assert settings.sop_group_max_points == 15
+    assert settings.sop_group_max_points == 8
     assert settings.sop_final_group_max_points == 8
     assert settings.asr_glossary == {}
     assert (settings.main_review_min_segments, settings.main_review_max_wait_seconds, settings.main_review_overlap_segments) == (50, 300, 10)
     assert (settings.supplement_review_min_segments, settings.supplement_review_max_wait_seconds, settings.supplement_review_overlap_segments) == (5, 30, 2)
     assert (settings.qa_chunk_max_chars, settings.qa_chunk_overlap_chars, settings.qa_retrieval_top_k) == (1000, 100, 10)
-    assert settings.v08_main_final_deadline_seconds == 60
+    assert settings.v08_main_final_deadline_seconds == 120
     assert settings.qa_file_timeout_seconds == 300
-    assert settings.capability_route('sop_review').thinking == 'disabled'
-    assert settings.capability_route('sop_final_review').thinking == 'disabled'
+    assert settings.capability_route('sop_review').thinking == 'enabled'
+    assert settings.capability_route('sop_final_review').thinking == 'enabled'
     assert settings.capability_route('minutes_compose').thinking == 'enabled'
     assert settings.capability_route('qa').thinking == 'disabled'
 
@@ -378,13 +378,19 @@ def test_missing_explicit_config_file_fails_fast(tmp_path, monkeypatch):
 
 
 def test_new_deadline_and_file_timeout_bounds():
+    from preflight_ai.platform.asr_glossary import DEFAULT_ASR_GLOSSARY
+
     defaults = Settings(_env_file=None)
     assert defaults.v07_model_context_tokens == 112_000
     assert defaults.v07_model_output_tokens == 32_768
+    assert defaults.sop_group_max_points == 8
     assert defaults.sop_final_group_max_points == 8
-    assert defaults.sop_final_review_thinking == 'disabled'
+    assert defaults.sop_review_thinking == 'enabled'
+    assert defaults.sop_final_review_thinking == 'enabled'
     assert defaults.minutes_thinking == 'enabled'
+    assert defaults.v08_main_final_deadline_seconds == 120
     assert defaults.asr_glossary == {}
+    assert {'帕斯', '五格', '新H O P', '淡美值仓'}.issubset(DEFAULT_ASR_GLOSSARY)
     assert Settings(_env_file=None, model_timeout_seconds=600).model_timeout_seconds == 600
     with pytest.raises(ValidationError):
         Settings(_env_file=None, model_timeout_seconds=601)
@@ -424,9 +430,12 @@ def test_sop_asr_glossary_yaml_null_and_helper_prompt(tmp_path):
     cfg.write_text(yaml.safe_dump({'sop': {'asr_glossary': None}}), encoding='utf-8')
     assert Settings(_env_file=None, config_file=cfg).asr_glossary == {}
 
-    assert len(DEFAULT_ASR_GLOSSARY) == 20
+    assert len(DEFAULT_ASR_GLOSSARY) == 27
     assert DEFAULT_ASR_GLOSSARY['九测'] == '酒测'
     assert DEFAULT_ASR_GLOSSARY['新HOP'] == '新SOP'
+    assert DEFAULT_ASR_GLOSSARY['新H O P'] == '新SOP'
+    assert DEFAULT_ASR_GLOSSARY['帕斯'].startswith('PSI')
+    assert DEFAULT_ASR_GLOSSARY['五格'].startswith('五个')
     assert DEFAULT_ASR_GLOSSARY['30R'] == '32R（若上下文为32R/A320neo系列机型）'
 
     merged = merged_asr_glossary({'九测': '酒精测试', '航前会': '航前协作会', ' ': '忽略', '空值': ' '})
