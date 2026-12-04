@@ -46,12 +46,14 @@ _TRANSIENT_ERROR_CODES = (
 _RETRYABLE_EXEC_ERROR_CODES = ('WorkflowError', 'ToolError')
 _REJECTED_EXEC_ERROR_CODES = ('LLMBadRequestError', 'LLMAuthorizationError')
 _STRUCTURE_EXEC_ERROR_CODES = ('LLMNotSupportedError',)
+_OUTPUT_LIMIT_EXEC_ERROR_CODES = ('LLMOutputLimitError',)
 _KNOWN_ERROR_CODES = (
     'LLMTimeoutError',
     *_TRANSIENT_ERROR_CODES,
     *_RETRYABLE_EXEC_ERROR_CODES,
     *_REJECTED_EXEC_ERROR_CODES,
     *_STRUCTURE_EXEC_ERROR_CODES,
+    *_OUTPUT_LIMIT_EXEC_ERROR_CODES,
 )
 
 
@@ -201,6 +203,8 @@ def _raise_for_hiagent_error(error_code: str, *, http_status: int | None = None,
         raise TransportError('MODEL_UNAVAILABLE', status=http_status, retry_after=retry_after)
     if error_code in _STRUCTURE_EXEC_ERROR_CODES:
         raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
+    if error_code in _OUTPUT_LIMIT_EXEC_ERROR_CODES:
+        raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True)
     if error_code in _RETRYABLE_EXEC_ERROR_CODES:
         raise ExecutionError('MODEL_REQUEST_REJECTED', retryable=True)
     if error_code in _REJECTED_EXEC_ERROR_CODES:

@@ -13,6 +13,9 @@ Environment variables:
     HIAGENT_MOCK_API_KEY        Primary HiAgent Apikey accepted by the proxy
     HIAGENT_MOCK_EXTRA_KEYS     Optional comma-separated extra Apikey values
     HIAGENT_MOCK_MAX_RUNS       Max completed/active runs retained in LRU (default: 500)
+    HIAGENT_MOCK_ENABLED_MAX_TOKENS   Upstream max_tokens for thinking=enabled branch (default: 32768, >= 256)
+    HIAGENT_MOCK_DISABLED_MAX_TOKENS  Upstream max_tokens for thinking=disabled branch (default: 16384, >= 256)
+    HIAGENT_MOCK_REASONING_EFFORT     Optional reasoning_effort for thinking=enabled branch (default: medium; ''|low|medium|high)
     HIAGENT_MOCK_LOG_FILE       Optional JSONL file path for sanitized run summaries
     HIAGENT_MOCK_LOG_MAX_BYTES  Max bytes before rotating JSONL log to .1 (default: 20971520)
     UPSTREAM_BASE_URL           Required OpenAI-compatible base URL
@@ -50,8 +53,10 @@ import uvicorn
 log = logging.getLogger('hiagent.mock_proxy')
 API_PREFIX = '/api/proxy/api/v1'
 _LOOPBACK_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
-_ENABLED_BRANCH_MAX_TOKENS = 16384
-_DISABLED_BRANCH_MAX_TOKENS = 8192
+_DEFAULT_ENABLED_MAX_TOKENS = 32768
+_DEFAULT_DISABLED_MAX_TOKENS = 16384
+_DEFAULT_REASONING_EFFORT = 'medium'
+_ALLOWED_REASONING_EFFORTS = frozenset({'', 'low', 'medium', 'high'})
 _ENABLED_FALLBACK_CAPABILITIES = frozenset({'sop_final_review'})
 _DEFAULT_LOG_MAX_BYTES = 20 * 1024 * 1024
 _LOG_ENTRY_KEYS = (
@@ -83,8 +88,23 @@ class ProxyConfig:
     upstream_model: str = 'deepseek-flash'
     upstream_timeout_seconds: float = 180.0
     max_runs: int = 500
+    enabled_max_tokens: int = _DEFAULT_ENABLED_MAX_TOKENS
+    disabled_max_tokens: int = _DEFAULT_DISABLED_MAX_TOKENS
+    reasoning_effort: str = _DEFAULT_REASONING_EFFORT
     log_file: str = ''
     log_max_bytes: int = _DEFAULT_LOG_MAX_BYTES
+
+    def __post_init__(self) -> None:
+        if type(self.enabled_max_tokens) is not int or self.enabled_max_tokens < 256:
+            raise ValueError('HIAGENT_MOCK_ENABLED_MAX_TOKENS must be an integer >= 256')
+        if type(self.disabled_max_tokens) is not int or self.disabled_max_tokens < 256:
+            raise ValueError('HIAGENT_MOCK_DISABLED_MAX_TOKENS must be an integer >= 256')
+        if not isinstance(self.reasoning_effort, str):
+            raise ValueError("HIAGENT_MOCK_REASONING_EFFORT must be one of '', 'low', 'medium', 'high'")
+        normalized_effort = self.reasoning_effort.strip().lower()
+        if normalized_effort not in _ALLOWED_REASONING_EFFORTS:
+            raise ValueError("HIAGENT_MOCK_REASONING_EFFORT must be one of '', 'low', 'medium', 'high'")
+        object.__setattr__(self, 'reasoning_effort', normalized_effort)
 
     @property
     def allowed_keys(self) -> tuple[str, ...]:
@@ -117,6 +137,17 @@ class ProxyConfig:
         extra_keys = tuple(part.strip() for part in extra_raw.split(',') if part.strip())
         timeout_raw = os.environ.get('UPSTREAM_TIMEOUT_SECONDS', '180').strip() or '180'
         max_runs_raw = os.environ.get('HIAGENT_MOCK_MAX_RUNS', '500').strip() or '500'
+        enabled_max_raw = os.environ.get('HIAGENT_MOCK_ENABLED_MAX_TOKENS', str(_DEFAULT_ENABLED_MAX_TOKENS)).strip()
+        disabled_max_raw = os.environ.get('HIAGENT_MOCK_DISABLED_MAX_TOKENS', str(_DEFAULT_DISABLED_MAX_TOKENS)).strip()
+        try:
+            enabled_max_tokens = int(enabled_max_raw) if enabled_max_raw else _DEFAULT_ENABLED_MAX_TOKENS
+        except ValueError:
+            raise ValueError('HIAGENT_MOCK_ENABLED_MAX_TOKENS must be an integer >= 256') from None
+        try:
+            disabled_max_tokens = int(disabled_max_raw) if disabled_max_raw else _DEFAULT_DISABLED_MAX_TOKENS
+        except ValueError:
+            raise ValueError('HIAGENT_MOCK_DISABLED_MAX_TOKENS must be an integer >= 256') from None
+        reasoning_effort = os.environ.get('HIAGENT_MOCK_REASONING_EFFORT', _DEFAULT_REASONING_EFFORT).strip().lower()
         log_max_raw = os.environ.get('HIAGENT_MOCK_LOG_MAX_BYTES', str(_DEFAULT_LOG_MAX_BYTES)).strip()
         log_max_bytes = int(log_max_raw) if log_max_raw else _DEFAULT_LOG_MAX_BYTES
         return cls(
@@ -127,6 +158,9 @@ class ProxyConfig:
             upstream_model=os.environ.get('UPSTREAM_MODEL', 'deepseek-flash').strip() or 'deepseek-flash',
             upstream_timeout_seconds=max(1.0, float(timeout_raw)),
             max_runs=max(1, int(max_runs_raw)),
+            enabled_max_tokens=enabled_max_tokens,
+            disabled_max_tokens=disabled_max_tokens,
+            reasoning_effort=reasoning_effort,
             log_file=os.environ.get('HIAGENT_MOCK_LOG_FILE', '').strip(),
             log_max_bytes=max(1024, log_max_bytes),
         )
@@ -399,8 +433,8 @@ def resolve_thinking_branch(thinking: str, capability: str) -> str:
 
 def build_upstream_payload(config: ProxyConfig, wf_input: WorkflowInput) -> tuple[str, dict[str, Any]]:
     branch = resolve_thinking_branch(wf_input.thinking, wf_input.capability)
-    max_tokens = _ENABLED_BRANCH_MAX_TOKENS if branch == 'enabled' else _DISABLED_BRANCH_MAX_TOKENS
-    payload = {
+    max_tokens = config.enabled_max_tokens if branch == 'enabled' else config.disabled_max_tokens
+    payload: dict[str, Any] = {
         'model': config.upstream_model,
         'messages': [
             {'role': 'system', 'content': wf_input.system_prompt},
@@ -411,6 +445,8 @@ def build_upstream_payload(config: ProxyConfig, wf_input: WorkflowInput) -> tupl
         'response_format': {'type': 'json_object'},
         'thinking': {'type': branch},
     }
+    if branch == 'enabled' and config.reasoning_effort:
+        payload['reasoning_effort'] = config.reasoning_effort
     return branch, payload
 
 
@@ -425,6 +461,19 @@ def _extract_tokens(usage: Any) -> int:
     if type(prompt) is int and type(completion) is int:
         return max(0, prompt + completion)
     return 0
+
+
+def _extract_finish_reason(body: Any) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    choices = body.get('choices')
+    if not isinstance(choices, list) or not choices:
+        return None
+    first = choices[0]
+    if not isinstance(first, dict):
+        return None
+    reason = first.get('finish_reason')
+    return reason if isinstance(reason, str) else None
 
 
 def _extract_content(body: Any) -> str | None:
@@ -600,6 +649,15 @@ class _ProxyRuntime:
                 self._log_run(record)
                 return
 
+            record.cost_token = _extract_tokens(body.get('usage'))
+            if _extract_finish_reason(body) == 'length':
+                record.status = 'failed'
+                record.code = 422
+                record.error_code = 'LLMOutputLimitError'
+                record.message = 'LLMOutputLimitError: upstream response truncated at max_tokens'
+                self._log_run(record)
+                return
+
             content = _extract_content(body)
             if content is None:
                 record.status = 'failed'
@@ -609,7 +667,6 @@ class _ProxyRuntime:
                 self._log_run(record)
                 return
 
-            record.cost_token = _extract_tokens(body.get('usage'))
             record.output = json.dumps({'output': content}, ensure_ascii=False)
             record.status = 'success'
             record.code = 0

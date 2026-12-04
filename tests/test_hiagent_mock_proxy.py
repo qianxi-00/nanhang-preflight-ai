@@ -21,7 +21,15 @@ import uvicorn
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.hiagent_model import HiAgentStructuredModel, HiAgentWorkflowClient
 from preflight_ai.platform.sop_v07_model import CallCancelled, ExecutionError, TransportError, create_structured_model
-from tools.hiagent_mock_proxy import API_PREFIX, ProxyConfig, RunRecord, RunStore, create_app
+from tools.hiagent_mock_proxy import (
+    API_PREFIX,
+    ProxyConfig,
+    RunRecord,
+    RunStore,
+    WorkflowInput,
+    build_upstream_payload,
+    create_app,
+)
 
 
 PROBE_JSON = '{"items":[{"status":"ok","quote":"合成"}]}'
@@ -251,8 +259,8 @@ def test_async_submit_poll_thinking_branches_and_telemetry():
 
         assert (r_review.decision, r_final.decision, r_min.decision, r_qa.decision) == (
             'retain',
-            'revoke',
             'retain',
+            'revoke',
             'retain',
         )
 
@@ -265,11 +273,11 @@ def test_async_submit_poll_thinking_branches_and_telemetry():
         assert all(r['body']['response_format'] == {'type': 'json_object'} for r in upstream.requests)
 
         actual_calls = [r['body'] for r in upstream.requests if '结构化能力探测' not in r['body']['messages'][0]['content']]
-        assert [(b['thinking'], b['max_tokens']) for b in actual_calls] == [
-            ({'type': 'disabled'}, 8192),
-            ({'type': 'enabled'}, 16384),
-            ({'type': 'disabled'}, 8192),
-            ({'type': 'disabled'}, 8192),
+        assert [(b['thinking'], b['max_tokens'], b.get('reasoning_effort')) for b in actual_calls] == [
+            ({'type': 'disabled'}, 16384, None),
+            ({'type': 'disabled'}, 16384, None),
+            ({'type': 'enabled'}, 32768, 'medium'),
+            ({'type': 'disabled'}, 16384, None),
         ]
 
         # Telemetry checks
@@ -295,16 +303,16 @@ def test_sync_call_end_to_end():
             settings = _settings(proxy.base_url, hiagent_transport_mode='sync')
             model = create_structured_model(settings, observer=events.append)
             try:
-                res_final = model('k1', '终审。', {'x': 1}, Choice, timeout=5, output_tokens=512, capability='sop_final_review')
+                res_min = model('k1', '纪要。', {'x': 1}, Choice, timeout=5, output_tokens=512, capability='minutes_compose')
                 res_review = model('k2', '初审。', {'x': 2}, Choice, timeout=5, output_tokens=512, capability='sop_review')
             finally:
                 model.close()
 
-        assert (res_final.decision, res_review.decision) == ('revoke', 'retain')
+        assert (res_min.decision, res_review.decision) == ('revoke', 'retain')
         actual_calls = [r['body'] for r in upstream.requests if '结构化能力探测' not in r['body']['messages'][0]['content']]
-        assert [(b['thinking'], b['max_tokens']) for b in actual_calls] == [
-            ({'type': 'enabled'}, 16384),
-            ({'type': 'disabled'}, 8192),
+        assert [(b['thinking'], b['max_tokens'], b.get('reasoning_effort')) for b in actual_calls] == [
+            ({'type': 'enabled'}, 32768, 'medium'),
+            ({'type': 'disabled'}, 16384, None),
         ]
         assert events[-1]['mode'] == 'sync'
         assert events[-1]['cost_token'] == 432
@@ -512,7 +520,8 @@ def test_capability_fallback_lru_eviction_and_safe_logging(caplog):
                     assert resp.json()['status'] == 'success'
 
         assert upstream.requests[0]['body']['thinking'] == {'type': 'enabled'}
-        assert upstream.requests[0]['body']['max_tokens'] == 16384
+        assert upstream.requests[0]['body']['max_tokens'] == 32768
+        assert upstream.requests[0]['body']['reasoning_effort'] == 'medium'
 
         log_text = '\n'.join(rec.getMessage() for rec in caplog.records)
         assert 'hiagent_mock_run' in log_text
@@ -813,4 +822,125 @@ def test_admin_logs_jsonl_persistence_reload_rotation_and_redaction(tmp_path, mo
     assert backup.is_file()
     assert backup.stat().st_size > 0
     assert rot_file.stat().st_size <= 1024
+
+
+def test_proxy_config_env_max_tokens_and_reasoning_effort(monkeypatch):
+    monkeypatch.setenv('UPSTREAM_BASE_URL', 'http://127.0.0.1:9/v1')
+    for key in ('HIAGENT_MOCK_ENABLED_MAX_TOKENS', 'HIAGENT_MOCK_DISABLED_MAX_TOKENS', 'HIAGENT_MOCK_REASONING_EFFORT'):
+        monkeypatch.delenv(key, raising=False)
+
+    default_cfg = ProxyConfig.from_env()
+    assert default_cfg.enabled_max_tokens == 32768
+    assert default_cfg.disabled_max_tokens == 16384
+    assert default_cfg.reasoning_effort == 'medium'
+
+    wf_enabled = WorkflowInput('u1', True, 'sys', '{}', 'minutes_compose', 'enabled')
+    wf_disabled = WorkflowInput('u1', True, 'sys', '{}', 'sop_review', 'disabled')
+    _, payload_en = build_upstream_payload(default_cfg, wf_enabled)
+    _, payload_dis = build_upstream_payload(default_cfg, wf_disabled)
+    assert payload_en['max_tokens'] == 32768 and payload_en['reasoning_effort'] == 'medium'
+    assert payload_dis['max_tokens'] == 16384 and 'reasoning_effort' not in payload_dis
+
+    monkeypatch.setenv('HIAGENT_MOCK_ENABLED_MAX_TOKENS', '24576')
+    monkeypatch.setenv('HIAGENT_MOCK_DISABLED_MAX_TOKENS', '12288')
+    monkeypatch.setenv('HIAGENT_MOCK_REASONING_EFFORT', 'high')
+    custom_cfg = ProxyConfig.from_env()
+    assert (custom_cfg.enabled_max_tokens, custom_cfg.disabled_max_tokens, custom_cfg.reasoning_effort) == (
+        24576, 12288, 'high',
+    )
+    _, payload_custom = build_upstream_payload(custom_cfg, wf_enabled)
+    assert payload_custom['max_tokens'] == 24576 and payload_custom['reasoning_effort'] == 'high'
+
+    # Explicitly setting HIAGENT_MOCK_REASONING_EFFORT="" omits reasoning_effort even on enabled branch
+    monkeypatch.setenv('HIAGENT_MOCK_REASONING_EFFORT', '')
+    no_effort_cfg = ProxyConfig.from_env()
+    assert no_effort_cfg.reasoning_effort == ''
+    _, payload_no_effort = build_upstream_payload(no_effort_cfg, wf_enabled)
+    assert 'reasoning_effort' not in payload_no_effort
+
+    # Invalid bounds / values rejected
+    monkeypatch.setenv('HIAGENT_MOCK_ENABLED_MAX_TOKENS', '255')
+    with pytest.raises(ValueError, match='HIAGENT_MOCK_ENABLED_MAX_TOKENS'):
+        ProxyConfig.from_env()
+    monkeypatch.setenv('HIAGENT_MOCK_ENABLED_MAX_TOKENS', '32768')
+    monkeypatch.setenv('HIAGENT_MOCK_DISABLED_MAX_TOKENS', 'not-an-int')
+    with pytest.raises(ValueError, match='HIAGENT_MOCK_DISABLED_MAX_TOKENS'):
+        ProxyConfig.from_env()
+    monkeypatch.setenv('HIAGENT_MOCK_DISABLED_MAX_TOKENS', '16384')
+    monkeypatch.setenv('HIAGENT_MOCK_REASONING_EFFORT', 'ultra')
+    with pytest.raises(ValueError, match='HIAGENT_MOCK_REASONING_EFFORT'):
+        ProxyConfig.from_env()
+
+
+def test_upstream_finish_reason_length_maps_to_llm_output_limit_error(tmp_path):
+    log_file = tmp_path / 'truncated.jsonl'
+
+    def truncated_handler(_req: dict):
+        return 200, {
+            'id': 'chatcmpl-trunc',
+            'choices': [
+                {
+                    'index': 0,
+                    'message': {'role': 'assistant', 'content': '{"decision":"ret'},
+                    'finish_reason': 'length',
+                }
+            ],
+            'usage': {'prompt_tokens': 1000, 'completion_tokens': 3096, 'total_tokens': 4096},
+        }
+
+    with _FakeOpenAIUpstream(truncated_handler) as upstream:
+        cfg = ProxyConfig(
+            api_key='mock-unified-key',
+            upstream_base_url=upstream.base_url,
+            upstream_model='deepseek-flash',
+            log_file=str(log_file),
+        )
+        with _RunningProxy(cfg) as proxy:
+            with httpx.Client(trust_env=False) as http:
+                raw = http.post(
+                    f'{proxy.base_url}{API_PREFIX}/sync_run_app_workflow',
+                    headers={'Apikey': 'mock-unified-key'},
+                    json={
+                        'UserID': 'u1',
+                        'NoDebug': True,
+                        'InputData': json.dumps({
+                            'system_prompt': 'sys',
+                            'user_content': '{}',
+                            'capability': 'minutes_compose',
+                            'thinking': 'enabled',
+                        }),
+                    },
+                )
+                assert raw.status_code == 200
+                body = raw.json()
+                assert body['status'] == 'failed'
+                assert body['code'] == 422
+                assert body['error_code'] == 'LLMOutputLimitError'
+                assert body['message'] == 'LLMOutputLimitError: upstream response truncated at max_tokens'
+                assert body['output'] == ''
+                assert body['costToken'] == 4096
+
+                logs = http.get(
+                    f'{proxy.base_url}/admin/logs',
+                    headers={'Apikey': 'mock-unified-key'},
+                ).json()
+                assert logs['summary']['failed'] == 1
+                assert logs['items'][0]['error_code'] == 'LLMOutputLimitError'
+                assert logs['items'][0]['code'] == 422
+                assert logs['items'][0]['cost_token'] == 4096
+
+            for mode in ('async', 'sync'):
+                client = HiAgentWorkflowClient(_settings(proxy.base_url, hiagent_transport_mode=mode))
+                try:
+                    with pytest.raises(ExecutionError) as caught:
+                        client.run('sys', '{}', timeout=5, output_tokens=256, capability='minutes_compose')
+                    assert caught.value.code == 'MODEL_OUTPUT_LIMIT'
+                    assert caught.value.retryable is True
+                    assert not isinstance(caught.value, TransportError)
+                finally:
+                    client.close()
+
+    rows = [json.loads(line) for line in log_file.read_text(encoding='utf-8').splitlines() if line.strip()]
+    assert len(rows) == 3
+    assert all(r['status'] == 'failed' and r['code'] == 422 and r['error_code'] == 'LLMOutputLimitError' for r in rows)
 

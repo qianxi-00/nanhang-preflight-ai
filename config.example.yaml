@@ -13,9 +13,9 @@ model:
   backend: hiagent_workflow     # "openai" | "dify_workflow" | "hiagent_workflow"
   base_url: ""                  # openai 后端地址（亦可在 .env 中用 MODEL_BASE_URL 覆盖）
   model_name: ""                # openai 模型名（HiAgent 后端仅作运行标识）
-  timeout_seconds: 180          # 覆盖 thinking=enabled 终审长推理（默认避免 45s 超时）
-  context_tokens: 96000         # 适配 100k 生产模型窗口（UTF-8 输入字节与协议开销保守预算）
-  output_tokens: 16384
+  timeout_seconds: 180          # 覆盖 thinking=enabled 长推理（上限可配至 600s 适配自建 ~30 tps）
+  context_tokens: 112000        # 适配 128k 生产模型窗口（UTF-8 输入字节与协议开销保守预算）
+  output_tokens: 32768
   max_calls: 160
   retries: 4
   per_meeting_concurrency: 6
@@ -47,12 +47,12 @@ model:
       workflow_id: ""
       profile_id: ""
     sop_final_review:
-      thinking: enabled
+      thinking: disabled
       model_name: ""
       workflow_id: ""
       profile_id: ""
     minutes_compose:
-      thinking: disabled
+      thinking: enabled
       model_name: ""
       workflow_id: ""
       profile_id: ""
@@ -64,6 +64,8 @@ model:
 
 sop:
   group_max_points: 15
+  final_group_max_points: 8
+  asr_glossary: {}              # 附加 ASR 同音误识别词表（错词: 标准词），与内置词表合并
   main_min_segments: 50
   main_max_wait_seconds: 300
   main_overlap_segments: 10

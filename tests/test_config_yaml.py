@@ -4,6 +4,11 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from preflight_ai.platform.asr_glossary import (
+    DEFAULT_ASR_GLOSSARY,
+    format_asr_glossary_prompt,
+    merged_asr_glossary,
+)
 from preflight_ai.platform.config import Settings
 
 
@@ -48,17 +53,19 @@ def test_config_example_yaml_loads_cleanly():
     settings = Settings(_env_file=None, config_file=example_path)
     assert settings.model_backend == 'hiagent_workflow'
     assert settings.model_timeout_seconds == 180
-    assert settings.v07_model_context_tokens == 96_000
-    assert settings.v07_model_output_tokens == 16_384
+    assert settings.v07_model_context_tokens == 112_000
+    assert settings.v07_model_output_tokens == 32_768
     assert settings.sop_group_max_points == 15
+    assert settings.sop_final_group_max_points == 8
+    assert settings.asr_glossary == {}
     assert (settings.main_review_min_segments, settings.main_review_max_wait_seconds, settings.main_review_overlap_segments) == (50, 300, 10)
     assert (settings.supplement_review_min_segments, settings.supplement_review_max_wait_seconds, settings.supplement_review_overlap_segments) == (5, 30, 2)
     assert (settings.qa_chunk_max_chars, settings.qa_chunk_overlap_chars, settings.qa_retrieval_top_k) == (1000, 100, 10)
     assert settings.v08_main_final_deadline_seconds == 60
     assert settings.qa_file_timeout_seconds == 300
     assert settings.capability_route('sop_review').thinking == 'disabled'
-    assert settings.capability_route('sop_final_review').thinking == 'enabled'
-    assert settings.capability_route('minutes_compose').thinking == 'disabled'
+    assert settings.capability_route('sop_final_review').thinking == 'disabled'
+    assert settings.capability_route('minutes_compose').thinking == 'enabled'
     assert settings.capability_route('qa').thinking == 'disabled'
 
 
@@ -111,6 +118,8 @@ def test_yaml_sections_map_all_structured_settings(tmp_path):
                 },
                 'sop': {
                     'group_max_points': 12,
+                    'final_group_max_points': 6,
+                    'asr_glossary': {'九测': '酒测覆写', '测试同音': '标准术语'},
                     'main_min_segments': 40,
                     'main_max_wait_seconds': 240,
                     'main_overlap_segments': 8,
@@ -168,9 +177,10 @@ def test_yaml_sections_map_all_structured_settings(tmp_path):
     assert s.capability_route('sop_final_review').model_name == 'reason-model'
     assert s.minutes_thinking == 'enabled' and s.minutes_workflow_id == 'wf-min'
     assert s.qa_profile_id == 'prof-qa'
-    assert (s.sop_group_max_points, s.main_review_min_segments, s.main_review_max_wait_seconds, s.main_review_overlap_segments) == (
-        12, 40, 240, 8,
+    assert (s.sop_group_max_points, s.sop_final_group_max_points, s.main_review_min_segments, s.main_review_max_wait_seconds, s.main_review_overlap_segments) == (
+        12, 6, 40, 240, 8,
     )
+    assert s.asr_glossary == {'九测': '酒测覆写', '测试同音': '标准术语'}
     assert (s.supplement_review_min_segments, s.supplement_review_max_wait_seconds, s.supplement_review_overlap_segments) == (
         4, 20, 1,
     )
@@ -368,6 +378,18 @@ def test_missing_explicit_config_file_fails_fast(tmp_path, monkeypatch):
 
 
 def test_new_deadline_and_file_timeout_bounds():
+    defaults = Settings(_env_file=None)
+    assert defaults.v07_model_context_tokens == 112_000
+    assert defaults.v07_model_output_tokens == 32_768
+    assert defaults.sop_final_group_max_points == 8
+    assert defaults.sop_final_review_thinking == 'disabled'
+    assert defaults.minutes_thinking == 'enabled'
+    assert defaults.asr_glossary == {}
+    assert Settings(_env_file=None, model_timeout_seconds=600).model_timeout_seconds == 600
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, model_timeout_seconds=601)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, sop_final_group_max_points=0)
     with pytest.raises(ValidationError):
         Settings(_env_file=None, v08_main_final_deadline_seconds=9)
     with pytest.raises(ValidationError):
@@ -376,6 +398,48 @@ def test_new_deadline_and_file_timeout_bounds():
         Settings(_env_file=None, qa_file_timeout_seconds=0)
     with pytest.raises(ValidationError):
         Settings(_env_file=None, qa_file_timeout_seconds=1801)
+
+
+@pytest.mark.parametrize(
+    'bad_glossary',
+    [
+        ['not', 'a', 'dict'],
+        'not-a-dict',
+        42,
+        {123: '标准词'},
+        {'错词': 123},
+        {'错词': None},
+        {'错词': ['列表']},
+    ],
+)
+def test_sop_asr_glossary_yaml_validation(tmp_path, bad_glossary):
+    cfg = tmp_path / 'bad-glossary.yaml'
+    cfg.write_text(yaml.safe_dump({'sop': {'asr_glossary': bad_glossary}}), encoding='utf-8')
+    with pytest.raises(ValueError, match='asr_glossary'):
+        Settings(_env_file=None, config_file=cfg)
+
+
+def test_sop_asr_glossary_yaml_null_and_helper_prompt(tmp_path):
+    cfg = tmp_path / 'null-glossary.yaml'
+    cfg.write_text(yaml.safe_dump({'sop': {'asr_glossary': None}}), encoding='utf-8')
+    assert Settings(_env_file=None, config_file=cfg).asr_glossary == {}
+
+    assert len(DEFAULT_ASR_GLOSSARY) == 20
+    assert DEFAULT_ASR_GLOSSARY['九测'] == '酒测'
+    assert DEFAULT_ASR_GLOSSARY['新HOP'] == '新SOP'
+    assert DEFAULT_ASR_GLOSSARY['30R'] == '32R（若上下文为32R/A320neo系列机型）'
+
+    merged = merged_asr_glossary({'九测': '酒精测试', '航前会': '航前协作会', ' ': '忽略', '空值': ' '})
+    assert merged['九测'] == '酒精测试'
+    assert merged['航前会'] == '航前协作会'
+    assert ' ' not in merged and '空值' not in merged
+    assert DEFAULT_ASR_GLOSSARY['九测'] == '酒测'  # default dict not mutated
+
+    prompt = format_asr_glossary_prompt({'自定义错词': '自定义标准词'})
+    assert '「自定义错词」→「自定义标准词」' in prompt
+    assert '「九测」→「酒测」' in prompt
+    assert 'evidence.quote' in prompt
+    assert 'segments[].text' in prompt
 
 
 @pytest.mark.parametrize(

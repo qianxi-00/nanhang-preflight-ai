@@ -60,6 +60,7 @@ _YAML_SECTION_MAP: dict[str, dict[str, str]] = {
     },
     'sop': {
         'group_max_points': 'sop_group_max_points',
+        'final_group_max_points': 'sop_final_group_max_points',
         'main_min_segments': 'main_review_min_segments',
         'main_max_wait_seconds': 'main_review_max_wait_seconds',
         'main_overlap_segments': 'main_review_overlap_segments',
@@ -184,6 +185,17 @@ def _flatten_yaml_config(raw: Any) -> dict[str, Any]:
                         _put_yaml_value(out, sub_map[sub_key], sub_val)
                     else:
                         unknown_paths.append(f'{section}.{key}.{sub_key}')
+            elif section == 'sop' and key == 'asr_glossary':
+                if val is None:
+                    continue
+                if not isinstance(val, dict):
+                    raise ValueError("config.yaml section 'sop.asr_glossary' must be a YAML mapping")
+                glossary: dict[str, str] = {}
+                for g_key, g_val in val.items():
+                    if not isinstance(g_key, str) or not isinstance(g_val, str):
+                        raise ValueError("config.yaml section 'sop.asr_glossary' keys and values must be strings")
+                    glossary[g_key] = g_val
+                out['asr_glossary'] = glossary
             elif section == 'model' and key == 'capabilities':
                 if val is None:
                     continue
@@ -291,7 +303,7 @@ class Settings(BaseSettings):
     model_base_url: str = ''
     model_name: str = ''
     model_api_key: SecretStr = SecretStr('')
-    model_timeout_seconds: int = Field(45, ge=1, le=300)
+    model_timeout_seconds: int = Field(45, ge=1, le=600)
     worker_concurrency: int = Field(2, ge=1, le=32)
 
     sop_protocol: Literal['0.7.0', '0.8.0'] = '0.7.0'
@@ -299,6 +311,8 @@ class Settings(BaseSettings):
     sop_result_token: SecretStr = SecretStr('')
     sop_result_ca_file: str = ''
     sop_group_max_points: int = Field(15, ge=1)
+    sop_final_group_max_points: int = Field(8, ge=1)
+    asr_glossary: dict[str, str] = Field(default_factory=dict)
     main_review_min_segments: int = Field(50, ge=1)
     main_review_max_wait_seconds: float = Field(300, gt=0)
     main_review_overlap_segments: int = Field(10, ge=0)
@@ -314,8 +328,8 @@ class Settings(BaseSettings):
     v07_max_recoveries: int = Field(2, ge=0)
     v08_final_reruns: int = Field(1, ge=0, le=3)
     v08_final_rerun_delay_seconds: float = Field(30, ge=0)
-    v07_model_context_tokens: int = Field(96_000, ge=2048, description='UTF-8 输入字节与协议开销的保守预算，不是实际 token 数。')
-    v07_model_output_tokens: int = Field(16_384, ge=256)
+    v07_model_context_tokens: int = Field(112_000, ge=2048, description='UTF-8 输入字节与协议开销的保守预算，不是实际 token 数。')
+    v07_model_output_tokens: int = Field(32_768, ge=256)
     v07_model_max_calls: int = Field(160, ge=1)
     v07_model_retries: int = Field(4, ge=0, le=5)
     v07_model_per_meeting: int = Field(6, ge=1, le=32)
@@ -356,13 +370,13 @@ class Settings(BaseSettings):
     sop_final_review_api_key: SecretStr = SecretStr('')
     sop_final_review_profile_id: str = ''
     sop_final_review_model_name: str = ''
-    sop_final_review_thinking: Literal['enabled', 'disabled'] | None = 'enabled'
+    sop_final_review_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
 
     minutes_workflow_id: str = ''
     minutes_api_key: SecretStr = SecretStr('')
     minutes_profile_id: str = ''
     minutes_model_name: str = ''
-    minutes_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
+    minutes_thinking: Literal['enabled', 'disabled'] | None = 'enabled'
 
     qa_workflow_id: str = ''
     qa_api_key: SecretStr = SecretStr('')

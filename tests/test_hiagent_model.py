@@ -211,7 +211,7 @@ def test_sync_mode_over_mock_http_server_and_node_token_fallback():
         assert len(srv.requests) == 2
         input_data = json.loads(srv.requests[1]['body']['InputData'])
         assert input_data['capability'] == 'sop_final_review'
-        assert input_data['thinking'] == 'enabled'
+        assert input_data['thinking'] == 'disabled'
         assert recorder.items[1]['cost_token'] == 100
         assert recorder.items[1]['cost_ms'] == 42
         assert recorder.items[1]['mode'] == 'sync'
@@ -312,8 +312,8 @@ def test_three_capability_key_and_thinking_routing():
         actual_calls = [r for r in submits if '结构化能力探测' not in json.loads(r['body']['InputData'])['system_prompt']]
         assert [(r['apikey'], json.loads(r['body']['InputData'])['thinking']) for r in actual_calls] == [
             ('hi-key-review', 'disabled'),
-            ('hi-key-final', 'enabled'),
-            ('hi-key-minutes', 'disabled'),
+            ('hi-key-final', 'disabled'),
+            ('hi-key-minutes', 'enabled'),
         ]
         for req in submits:
             parsed = json.loads(req['body']['InputData'])
@@ -338,7 +338,7 @@ def test_hiagent_sop_final_review_route_and_identity():
     )
     route = settings.capability_route('sop_final_review')
     assert route.api_key == 'hi-final-key'
-    assert route.thinking == 'enabled'
+    assert route.thinking == 'disabled'
     assert route.transport_mode == 'async'
     assert route.timeout_seconds is None
     assert model_identity(settings) == 'hiagent:deepseek-v3'
@@ -361,6 +361,9 @@ def test_hiagent_sop_final_review_route_and_identity():
         (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'error_code': 'LLMBadRequestError'}), 'MODEL_REQUEST_REJECTED', False, False),
         (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'error_code': 'LLMAuthorizationError'}), 'MODEL_REQUEST_REJECTED', False, False),
         (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'error_code': 'LLMNotSupportedError'}), 'MODEL_STRUCTURE_UNSUPPORTED', False, False),
+        (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'code': 422, 'error_code': 'LLMOutputLimitError', 'message': 'LLMOutputLimitError: upstream response truncated at max_tokens'}), 'MODEL_OUTPUT_LIMIT', False, True),
+        (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'message': 'upstream LLMOutputLimitError'}), 'MODEL_OUTPUT_LIMIT', False, True),
+        (httpx.Response(422, json={'code': 422, 'error_code': 'LLMOutputLimitError', 'message': 'truncated'}), 'MODEL_OUTPUT_LIMIT', False, True),
         (httpx.Response(200, json={'runId': 'r', 'status': 'timeout'}), 'MODEL_TIMEOUT', True, True),
         (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'message': 'unknown transient error'}), 'MODEL_UNAVAILABLE', True, True),
         (httpx.Response(200, json={'runId': 'r', 'status': 'stopped'}), 'MODEL_UNAVAILABLE', True, True),
@@ -372,6 +375,7 @@ def test_hiagent_sop_final_review_route_and_identity():
         'http-429-rate-limit', 'http-504-timeout', 'http-503-unavail',
         'wf-rate-limit', 'wf-timeout-err', 'wf-unavail-msg', 'wf-node-network', 'wf-internal',
         'wf-workflow-err', 'wf-tool-err', 'wf-bad-request', 'wf-auth', 'wf-not-supported',
+        'wf-output-limit-err', 'wf-output-limit-msg', 'http-422-output-limit',
         'wf-status-timeout', 'wf-status-failed-unknown', 'wf-status-stopped', 'wf-status-interrupted',
         'http-401', 'http-422',
     ],
@@ -662,9 +666,10 @@ def test_hiagent_env_vars_and_factory_guards(monkeypatch):
     assert settings.capability_route('sop_review').transport_mode == 'sync'
     final_route = settings.capability_route('sop_final_review')
     assert (final_route.api_key, final_route.transport_mode, final_route.timeout_seconds, final_route.thinking) == (
-        'hi-env-final', 'sync', None, 'enabled',
+        'hi-env-final', 'sync', None, 'disabled',
     )
-    assert settings.capability_route('minutes_compose').api_key == 'hi-env-minutes'
+    minutes_route = settings.capability_route('minutes_compose')
+    assert (minutes_route.api_key, minutes_route.thinking) == ('hi-env-minutes', 'enabled')
 
     with pytest.raises(ValueError, match='http_client'):
         create_structured_model(settings, http_client_factory=lambda: None)
