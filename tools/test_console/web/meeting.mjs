@@ -14,6 +14,238 @@ import {
 } from './utils.mjs';
 
 const TERMINAL_TASK_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'superseded']);
+const READ_ONLY_HINT = '当前为历史回放只读模式，点击顶部“退出历史 / 开始新测试”后可新建测试';
+
+export const COVERAGE_STAGES = [
+  { key: 'main_final', label: '主会末检' },
+  { key: 'supplement_final', label: '补录末检' },
+  { key: 'minutes_final', label: '纪要终审' },
+];
+
+function normalizeStageKey(stage) {
+  if (stage === 'minutes_generate') return 'minutes_final';
+  if (stage === 'main_final' || stage === 'supplement_final' || stage === 'minutes_final') {
+    return stage;
+  }
+  return 'main_final';
+}
+
+function isCoverageObject(candidate) {
+  return Boolean(
+    candidate &&
+      typeof candidate === 'object' &&
+      (Array.isArray(candidate.rules) || candidate.total_rule_count !== undefined || candidate.covered_rule_count !== undefined)
+  );
+}
+
+/**
+ * Pure extractor for a specific SOP evaluation stage (`main_final` | `supplement_final` | `minutes_final`).
+ * Accepts either workbench state or a `schema_version: 1` history snapshot. Zero DOM access.
+ */
+export function extractStageCoverage(stage, context = {}) {
+  const stageKey = normalizeStageKey(stage);
+  const meta = COVERAGE_STAGES.find((s) => s.key === stageKey) || COVERAGE_STAGES[0];
+  const rawTasks = context?.tasks && !(context.tasks instanceof Map) && typeof context.tasks === 'object'
+    ? context.tasks
+    : context || {};
+
+  let task = null;
+  let coverage = null;
+
+  if (stageKey === 'main_final') {
+    task = context?.mainFinalTask ?? rawTasks?.main_final ?? null;
+    if (isCoverageObject(task?.result)) {
+      coverage = task.result;
+    }
+  } else if (stageKey === 'supplement_final') {
+    task = context?.supplementFinalTask ?? rawTasks?.supplement_final ?? null;
+    if (isCoverageObject(task?.result)) {
+      coverage = task.result;
+    }
+  } else if (stageKey === 'minutes_final') {
+    task = context?.minutesTask ?? rawTasks?.minutes_generate ?? null;
+    const minutesResult = context?.minutesResult ?? task?.result ?? null;
+    const candidate =
+      minutesResult?.final_sop_coverage ??
+      minutesResult?.sop_coverage ??
+      minutesResult?.sop_review ??
+      null;
+    if (isCoverageObject(candidate)) {
+      coverage = candidate;
+    }
+  }
+
+  const stats = computeSopStats(coverage);
+  const available = Boolean(coverage);
+  const rawDuration = task?.processing_duration_ms ?? coverage?.processing_duration_ms ?? null;
+  const durationMs =
+    rawDuration !== null && rawDuration !== undefined && Number.isFinite(Number(rawDuration))
+      ? Number(rawDuration)
+      : null;
+  const rules = Array.isArray(coverage?.rules) ? coverage.rules : [];
+  const missingRules = available ? rules.filter((r) => r.status !== 'covered') : [];
+
+  return {
+    stage: stageKey,
+    label: meta.label,
+    available,
+    task,
+    coverage,
+    stats,
+    durationMs,
+    badgeText: available ? `${stats.coveredCount}/${stats.totalCount}` : '无数据',
+    missingRules,
+  };
+}
+
+export function normalizeCoverageForStage(stage, context = {}) {
+  return extractStageCoverage(stage, context);
+}
+
+export function getAllStageCoverages(context = {}) {
+  return COVERAGE_STAGES.map((s) => extractStageCoverage(s.key, context));
+}
+
+export function pickDefaultCoverageStage(context = {}) {
+  for (const key of ['minutes_final', 'supplement_final', 'main_final']) {
+    if (extractStageCoverage(key, context).available) return key;
+  }
+  return 'main_final';
+}
+
+export function formatSegmentsAsText(segments) {
+  if (!Array.isArray(segments) || segments.length === 0) return '';
+  return segments
+    .map((seg) => {
+      const speaker = seg?.speaker_id || seg?.speaker || 'speaker';
+      const ts = formatAudioMs(seg?.audio_start_ms);
+      const prefix = ts ? `[${ts}] ${speaker}` : speaker;
+      return `${prefix}: ${String(seg?.text || '').trim()}`;
+    })
+    .join('\n');
+}
+
+function serializeSnapshotTask(task) {
+  if (!task || typeof task !== 'object') return null;
+  return {
+    task_id: task.task_id || '',
+    kind: task.kind || '',
+    status: task.status || 'succeeded',
+    processing_duration_ms: task.processing_duration_ms ?? null,
+    ...(task.created_at ? { created_at: task.created_at } : {}),
+    ...(task.started_at ? { started_at: task.started_at } : {}),
+    ...(task.ended_at ? { ended_at: task.ended_at } : {}),
+    ...(task.error_code ? { error_code: task.error_code } : {}),
+    result: task.result ?? null,
+  };
+}
+
+/**
+ * Pure builder producing a `schema_version: 1` SOP history snapshot from workbench state.
+ */
+export function formatHistorySnapshot(sourceState = {}, overrides = {}) {
+  const hr = sourceState.historyRecord && typeof sourceState.historyRecord === 'object' ? sourceState.historyRecord : null;
+  const meetingId = String(overrides.meeting_id ?? sourceState.meetingId ?? hr?.meeting_id ?? '').trim();
+  const rawInfo = sourceState.meetingInfo || hr?.meeting_info || {};
+  const meetingInfo = {
+    flight_no: String(rawInfo.flight_no || '').trim(),
+    flight_date: String(rawInfo.flight_date || '').trim(),
+    aircraft_type: String(rawInfo.aircraft_type || '').trim(),
+    departure: String(rawInfo.departure || '').trim(),
+    arrival: String(rawInfo.arrival || '').trim(),
+    crew_leader_name: String(rawInfo.crew_leader_name || '').trim(),
+    crew_leader_employee_no: String(rawInfo.crew_leader_employee_no || '').trim(),
+    department: String(rawInfo.department || '').trim(),
+  };
+  const route = [meetingInfo.departure, meetingInfo.arrival].filter(Boolean).join('-');
+  const defaultTitle =
+    sourceState.minutesResult?.minutes?.title ||
+    [meetingInfo.flight_no || meetingId, route].filter(Boolean).join(' · ') ||
+    meetingId;
+
+  const rulesSrc = Array.isArray(sourceState.rules) ? sourceState.rules : Array.isArray(hr?.rules) ? hr.rules : [];
+  const enabledRules = rulesSrc.filter((r) => r && r.enabled !== false);
+  const snapshotRules = (sourceState.historyMode ? rulesSrc : enabledRules.length ? enabledRules : rulesSrc).map((r) => ({
+    ...r,
+    enabled: r.enabled !== false,
+  }));
+
+  const mainSegs = Array.isArray(sourceState.main?.segments)
+    ? sourceState.main.segments
+    : Array.isArray(sourceState.main_segments)
+      ? sourceState.main_segments
+      : Array.isArray(hr?.main_segments)
+        ? hr.main_segments
+        : [];
+  const suppSegs = Array.isArray(sourceState.supplement?.segments)
+    ? sourceState.supplement.segments
+    : Array.isArray(sourceState.supplement_segments)
+      ? sourceState.supplement_segments
+      : Array.isArray(hr?.supplement_segments)
+        ? hr.supplement_segments
+        : [];
+
+  const plainTasks =
+    sourceState.tasks && !(sourceState.tasks instanceof Map) && typeof sourceState.tasks === 'object'
+      ? sourceState.tasks
+      : {};
+
+  const tasks = {
+    main_final: serializeSnapshotTask(sourceState.mainFinalTask ?? plainTasks.main_final ?? hr?.tasks?.main_final ?? null),
+    supplement_final: serializeSnapshotTask(
+      sourceState.supplementFinalTask ?? plainTasks.supplement_final ?? hr?.tasks?.supplement_final ?? null
+    ),
+    minutes_generate: serializeSnapshotTask(
+      sourceState.minutesTask ??
+        plainTasks.minutes_generate ??
+        hr?.tasks?.minutes_generate ??
+        (sourceState.minutesResult
+          ? {
+              task_id: `minutes-${meetingId || 'snapshot'}`,
+              kind: 'minutes_generate',
+              status: 'succeeded',
+              processing_duration_ms: null,
+              result: sourceState.minutesResult,
+            }
+          : null)
+    ),
+  };
+
+  const nowIso = new Date().toISOString();
+  const rawRecordId = overrides.record_id !== undefined ? overrides.record_id : hr?.record_id;
+  return {
+    schema_version: 1,
+    ...(rawRecordId ? { record_id: rawRecordId } : {}),
+    source: overrides.source ?? hr?.source ?? 'archived',
+    pinned: overrides.pinned !== undefined ? Boolean(overrides.pinned) : Boolean(hr?.pinned),
+    title: String(overrides.title ?? hr?.title ?? defaultTitle).trim() || defaultTitle,
+    notes: String(overrides.notes ?? hr?.notes ?? ''),
+    created_at: overrides.created_at ?? hr?.created_at ?? nowIso,
+    updated_at: overrides.updated_at ?? hr?.updated_at ?? nowIso,
+    meeting_id: meetingId,
+    meeting_info: meetingInfo,
+    rules: snapshotRules,
+    main_segments: mainSegs.map((s) => ({ ...s })),
+    supplement_segments: suppSegs.map((s) => ({ ...s })),
+    tasks,
+  };
+}
+
+export function downloadSnapshotJson(snapshot, filenameHint = '') {
+  const baseName = String(filenameHint || snapshot?.meeting_id || snapshot?.record_id || 'sop-snapshot')
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'sop-snapshot';
+  const jsonText = safeJsonStringify(snapshot, 2);
+  const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${baseName}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 function todayDateStr() {
   const d = new Date();
@@ -40,25 +272,32 @@ function createPhaseState(defaultWaveSize, defaultIntervalSec) {
   };
 }
 
-export function initMeetingModule(root, { showToast }) {
+function defaultMeetingInfo() {
+  return {
+    flight_no: 'CZ3101',
+    flight_date: todayDateStr(),
+    aircraft_type: 'B737-800',
+    departure: '广州白云',
+    arrival: '北京大兴',
+    crew_leader_name: '林乘务长',
+    crew_leader_employee_no: 'NH-8021',
+    department: '客舱部一分部',
+  };
+}
+
+export function initMeetingModule(root, { showToast, onHistoryChanged = null } = {}) {
   const state = {
     step: 1, // 1 | 2 | 3 | 4
+    historyMode: false,
+    historyRecord: null,
     presets: [],
     selectedPresetId: '',
+    defaultRules: [],
     rules: [],
     rulesExpanded: false,
     meetingStarted: false,
     meetingId: generateId('mtg'),
-    meetingInfo: {
-      flight_no: 'CZ3101',
-      flight_date: todayDateStr(),
-      aircraft_type: 'B737-800',
-      departure: '广州白云',
-      arrival: '北京大兴',
-      crew_leader_name: '林乘务长',
-      crew_leader_employee_no: 'NH-8021',
-      department: '客舱部一分部',
-    },
+    meetingInfo: defaultMeetingInfo(),
     startReceipt: null,
 
     main: createPhaseState(50, 60),
@@ -75,6 +314,7 @@ export function initMeetingModule(root, { showToast }) {
     minutesResult: null,
 
     // Coverage view filters
+    coverageStage: 'main_final', // 'main_final' | 'supplement_final' | 'minutes_final'
     coverageFilter: 'all', // all | uncovered | covered
     coverageSearch: '',
     expandedRuleIds: new Set(),
@@ -192,30 +432,41 @@ export function initMeetingModule(root, { showToast }) {
             if (updated.kind === 'minutes_generate') {
               state.minutesTask = updated;
               state.minutesResult = updated.result;
-              if (updated.result.final_sop_coverage) {
-                state.latestCoverage = updated.result.final_sop_coverage;
+              const finalCov =
+                updated.result.final_sop_coverage ??
+                updated.result.sop_coverage ??
+                updated.result.sop_review ??
+                null;
+              if (finalCov) {
+                state.latestCoverage = finalCov;
                 state.latestCoverageTask = updated;
+                state.coverageStage = 'minutes_final';
               }
               showToast(`协作会议纪要已生成（耗时 ${formatDurationMs(updated.processing_duration_ms)}）`, 'success', 4500);
               state.step = 4;
+              onHistoryChanged?.();
             } else {
               // Coverage task (main_live_review / main_final_review / supplement_review)
               state.latestCoverage = updated.result;
               state.latestCoverageTask = updated;
               if (updated.kind === 'main_final_review' || (updated.result.phase_scope === 'main' && updated.result.phase_final)) {
                 state.mainFinalTask = updated;
+                state.coverageStage = 'main_final';
                 showToast(
                   `主会末检完成：覆盖 ${updated.result.covered_rule_count}/${updated.result.total_rule_count}，耗时 ${formatDurationMs(updated.processing_duration_ms)}`,
                   'success',
                   4500
                 );
+                onHistoryChanged?.();
               } else if (updated.result.phase_scope === 'main_and_supplement' && updated.result.phase_final) {
                 state.supplementFinalTask = updated;
+                state.coverageStage = 'supplement_final';
                 showToast(
                   `补录末检完成：累计覆盖 ${updated.result.covered_rule_count}/${updated.result.total_rule_count}，耗时 ${formatDurationMs(updated.processing_duration_ms)}`,
                   'success',
                   4500
                 );
+                onHistoryChanged?.();
               }
 
               if (updated.next_minutes_task_id) {
@@ -246,7 +497,10 @@ export function initMeetingModule(root, { showToast }) {
     ]);
     if (rulesRes.ok) {
       const list = normalizeArrayPayload(rulesRes.body, ['rules', 'items']);
-      state.rules = list.map((r) => ({ ...r, enabled: r.enabled !== false }));
+      state.defaultRules = list.map((r) => ({ ...r, enabled: r.enabled !== false }));
+      if (!state.historyMode) {
+        state.rules = state.defaultRules.map((r) => ({ ...r }));
+      }
     }
     if (presetsRes.ok) {
       state.presets = normalizeArrayPayload(presetsRes.body, ['presets', 'items']);
@@ -254,7 +508,167 @@ export function initMeetingModule(root, { showToast }) {
     render();
   }
 
+  function stopAllTimers() {
+    stopCountdown();
+    if (pollTimer) {
+      window.clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    pollBusy = false;
+  }
+
+  function loadHistoricalRecord(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    stopAllTimers();
+
+    state.historyMode = true;
+    state.historyRecord = { ...snapshot };
+    state.selectedPresetId = '';
+    state.meetingStarted = true;
+    state.startReceipt = null;
+    state.meetingId = snapshot.meeting_id || generateId('mtg');
+
+    const info = snapshot.meeting_info && typeof snapshot.meeting_info === 'object' ? snapshot.meeting_info : {};
+    state.meetingInfo = {
+      flight_no: info.flight_no || '',
+      flight_date: info.flight_date || todayDateStr(),
+      aircraft_type: info.aircraft_type || '',
+      departure: info.departure || '',
+      arrival: info.arrival || '',
+      crew_leader_name: info.crew_leader_name || '',
+      crew_leader_employee_no: info.crew_leader_employee_no || '',
+      department: info.department || '',
+    };
+
+    const snapRules = Array.isArray(snapshot.rules) ? snapshot.rules : [];
+    state.rules = snapRules.length
+      ? snapRules.map((r) => ({ ...r, enabled: r.enabled !== false }))
+      : state.defaultRules.map((r) => ({ ...r }));
+    state.rulesExpanded = false;
+
+    const mainSegs = Array.isArray(snapshot.main_segments) ? snapshot.main_segments : [];
+    const mainMaxSeq = mainSegs.reduce((m, s) => Math.max(m, Number(s?.seq) || 0), mainSegs.length);
+    state.main = {
+      ...createPhaseState(state.main.waveSize, state.main.intervalSec),
+      rawText: formatSegmentsAsText(mainSegs),
+      format: 'history',
+      segments: mainSegs.map((s) => ({ ...s })),
+      pushedCount: mainSegs.length,
+      nextSeq: mainMaxSeq + 1,
+      finished: true,
+    };
+
+    const suppSegs = Array.isArray(snapshot.supplement_segments) ? snapshot.supplement_segments : [];
+    const suppMaxSeq = suppSegs.reduce((m, s) => Math.max(m, Number(s?.seq) || 0), mainMaxSeq);
+    state.supplement = {
+      ...createPhaseState(state.supplement.waveSize, state.supplement.intervalSec),
+      rawText: formatSegmentsAsText(suppSegs),
+      format: suppSegs.length ? 'history' : '',
+      segments: suppSegs.map((s) => ({ ...s })),
+      pushedCount: suppSegs.length,
+      nextSeq: suppMaxSeq + 1,
+      finished: suppSegs.length > 0,
+    };
+
+    state.tasks.clear();
+    state.taskOrder = [];
+    const tasksObj = snapshot.tasks && typeof snapshot.tasks === 'object' ? snapshot.tasks : {};
+    const mainFinal = tasksObj.main_final || null;
+    const suppFinal = tasksObj.supplement_final || null;
+    const minutesGen = tasksObj.minutes_generate || null;
+
+    [mainFinal, suppFinal, minutesGen].filter(Boolean).forEach((t) => {
+      const tid = t.task_id || generateId(t.kind || 'task');
+      state.tasks.set(tid, { ...t, task_id: tid });
+      state.taskOrder.unshift(tid);
+    });
+
+    state.mainFinalTask = mainFinal;
+    state.supplementFinalTask = suppFinal;
+    state.minutesTask = minutesGen;
+    state.minutesResult = minutesGen?.result || null;
+
+    state.coverageStage = pickDefaultCoverageStage(state);
+    const activeInfo = extractStageCoverage(state.coverageStage, state);
+    state.latestCoverage = activeInfo.coverage;
+    state.latestCoverageTask = activeInfo.task;
+    state.coverageFilter = 'all';
+    state.coverageSearch = '';
+    state.expandedRuleIds.clear();
+
+    if (state.minutesResult) {
+      state.step = 4;
+    } else if (state.supplementFinalTask || state.supplement.segments.length > 0) {
+      state.step = 3;
+    } else if (state.mainFinalTask) {
+      state.step = 2;
+    } else {
+      state.step = 1;
+    }
+    render();
+  }
+
+  function exitHistoricalRecord({ silent = false, onlyIfHistory = false } = {}) {
+    if (onlyIfHistory && !state.historyMode) return;
+    stopAllTimers();
+    state.historyMode = false;
+    state.historyRecord = null;
+    state.selectedPresetId = '';
+    state.step = 1;
+    state.meetingStarted = false;
+    state.meetingId = generateId('mtg');
+    state.meetingInfo = defaultMeetingInfo();
+    state.startReceipt = null;
+    state.rules = state.defaultRules.map((r) => ({ ...r, enabled: r.enabled !== false }));
+    state.rulesExpanded = false;
+    state.main = createPhaseState(50, 60);
+    state.supplement = createPhaseState(5, 15);
+    state.tasks.clear();
+    state.taskOrder = [];
+    state.latestCoverage = null;
+    state.latestCoverageTask = null;
+    state.mainFinalTask = null;
+    state.supplementFinalTask = null;
+    state.minutesTask = null;
+    state.minutesResult = null;
+    state.coverageStage = 'main_final';
+    state.coverageFilter = 'all';
+    state.coverageSearch = '';
+    state.expandedRuleIds.clear();
+    if (!silent) {
+      showToast('已退出历史回放模式，已重置为新的空白工作台', 'info');
+    }
+    render();
+  }
+
+  function getCurrentSnapshot(overrides = {}) {
+    return formatHistorySnapshot(state, overrides);
+  }
+
+  function markHistoryArchived(updated = {}) {
+    if (!state.historyRecord) return;
+    const snap = updated.snapshot && typeof updated.snapshot === 'object' ? updated.snapshot : {};
+    state.historyRecord = {
+      ...state.historyRecord,
+      ...snap,
+      record_id: updated.record_id || snap.record_id || state.historyRecord.record_id,
+      source: 'archived',
+      pinned: updated.pinned ?? snap.pinned ?? updated.item?.pinned ?? state.historyRecord.pinned ?? false,
+      title: updated.title ?? snap.title ?? state.historyRecord.title,
+      notes: updated.notes ?? snap.notes ?? state.historyRecord.notes,
+      updated_at: updated.updated_at ?? snap.updated_at ?? state.historyRecord.updated_at,
+    };
+    render();
+  }
+
+  function guardReadOnly() {
+    if (!state.historyMode) return false;
+    showToast(READ_ONLY_HINT, 'warning');
+    return true;
+  }
+
   function applyPreset(presetId) {
+    if (guardReadOnly()) return;
     const preset = state.presets.find((p) => p.id === presetId);
     if (!preset) return;
     state.selectedPresetId = preset.id;
@@ -285,6 +699,7 @@ export function initMeetingModule(root, { showToast }) {
   }
 
   async function handleParseText(phaseKey) {
+    if (guardReadOnly()) return;
     const p = state[phaseKey];
     if (!p.rawText.trim()) {
       showToast('请先粘贴转写文本或上传文件', 'warning');
@@ -302,6 +717,7 @@ export function initMeetingModule(root, { showToast }) {
   }
 
   async function handleParseFile(phaseKey, file) {
+    if (guardReadOnly()) return;
     if (!file) return;
     const res = await api.parseTranscriptFile(file);
     if (!res.ok) {
@@ -321,6 +737,7 @@ export function initMeetingModule(root, { showToast }) {
   }
 
   async function handleStartMeeting(autoStartReplay) {
+    if (guardReadOnly()) return;
     const enabledRules = state.rules.filter((r) => r.enabled);
     if (enabledRules.length === 0) {
       showToast('请至少启用 1 条 SOP 规则后再启动会议', 'warning');
@@ -384,6 +801,7 @@ export function initMeetingModule(root, { showToast }) {
   }
 
   async function dispatchNextWave(phaseKey, pushAllRemaining = false) {
+    if (guardReadOnly()) return;
     const p = state[phaseKey];
     if (!state.meetingStarted) {
       showToast('请先启动会议', 'warning');
@@ -502,6 +920,7 @@ export function initMeetingModule(root, { showToast }) {
   }
 
   async function handleSkipSupplementGenerateMinutes() {
+    if (guardReadOnly()) return;
     if (!state.meetingStarted) return;
     const res = await api.generateMinutes(state.meetingId, { supplement_used: false });
     if (!res.ok) {
@@ -518,11 +937,11 @@ export function initMeetingModule(root, { showToast }) {
   }
 
   function resetSession() {
-    stopCountdown();
-    if (pollTimer) {
-      window.clearInterval(pollTimer);
-      pollTimer = null;
+    if (state.historyMode) {
+      exitHistoricalRecord();
+      return;
     }
+    stopAllTimers();
     state.step = 1;
     state.meetingStarted = false;
     state.meetingId = generateId('mtg');
@@ -547,6 +966,7 @@ export function initMeetingModule(root, { showToast }) {
     state.supplementFinalTask = null;
     state.minutesTask = null;
     state.minutesResult = null;
+    state.coverageStage = 'main_final';
     state.expandedRuleIds.clear();
     showToast('已重置会议测试会话，可重新配置并启动新会议', 'info');
     render();
@@ -579,6 +999,68 @@ export function initMeetingModule(root, { showToast }) {
 
   // ==================== Render Helpers ====================
 
+  async function archiveSnapshotToHistory(payload, triggerBtn = null, successMsg = '已收藏到历史归档') {
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      const res = await api.archiveSopHistory(payload);
+      if (!res.ok) {
+        showToast(`归档收藏失败：${res.error || res.body?.detail || res.statusCode}`, 'danger', 5000);
+        return null;
+      }
+      onHistoryChanged?.();
+      showToast(successMsg, 'success');
+      return res.body;
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  function getDisplayedCoverageContext() {
+    const stages = getAllStageCoverages(state);
+    const hasFinalStages = stages.some((s) => s.available);
+    const activeStageInfo = hasFinalStages
+      ? stages.find((s) => s.stage === state.coverageStage && s.available) || stages.find((s) => s.available)
+      : null;
+    const cov = activeStageInfo ? activeStageInfo.coverage : state.latestCoverage;
+    return { stages, hasFinalStages, activeStageInfo, cov };
+  }
+
+  function renderHistoryBanner() {
+    if (!state.historyMode || !state.historyRecord) return '';
+    const hr = state.historyRecord;
+    const info = state.meetingInfo || {};
+    const isPinned = Boolean(hr.pinned);
+    const isDb = hr.source === 'db';
+    const route = info.departure || info.arrival ? `${info.departure || '—'} → ${info.arrival || '—'}` : '';
+    const title = hr.title || info.flight_no || state.meetingId;
+
+    return `
+      <div id="history-banner" class="history-banner">
+        <div class="history-banner-info">
+          <div class="history-banner-title-row">
+            <span class="badge badge-warning">只读回放</span>
+            ${isPinned ? '<span class="badge badge-pinned">📌 置顶标杆</span>' : ''}
+            <span class="badge ${isDb ? 'badge-navy' : 'badge-primary'}">${isDb ? '实时库' : '已归档'}</span>
+            <span class="history-banner-title">正在查看历史记录（只读回放）：${escapeHtml(title)}</span>
+          </div>
+          <div class="history-banner-meta">
+            <span>会议 ID：<span class="mono">${escapeHtml(state.meetingId)}</span></span>
+            ${info.flight_no ? `<span>航班：<strong>${escapeHtml(info.flight_no)}</strong></span>` : ''}
+            ${info.flight_date ? `<span>日期：<strong>${escapeHtml(info.flight_date)}</strong></span>` : ''}
+            ${route ? `<span>航线：<strong>${escapeHtml(route)}</strong></span>` : ''}
+            ${info.crew_leader_name ? `<span>乘务长：<strong>${escapeHtml(info.crew_leader_name)}</strong></span>` : ''}
+          </div>
+          ${hr.notes ? `<div class="history-banner-notes">备注：${escapeHtml(hr.notes)}</div>` : ''}
+        </div>
+        <div class="history-banner-actions">
+          ${isDb ? '<button type="button" class="btn btn-primary btn-sm" data-action="archive-current-history">归档收藏</button>' : ''}
+          <button type="button" class="btn btn-secondary btn-sm" data-action="export-current-history">导出 JSON</button>
+          <button type="button" class="btn btn-navy btn-sm" data-action="exit-history">退出历史 / 开始新测试</button>
+        </div>
+      </div>
+    `;
+  }
+
   function renderWizardBar() {
     const steps = [
       { n: 1, title: '① 会议与规则配置', desc: state.meetingStarted ? `已建会 · ${state.meetingId}` : '选择预置/转写与 SOP 规则' },
@@ -596,7 +1078,7 @@ export function initMeetingModule(root, { showToast }) {
               (s.n === 2 && Boolean(state.mainFinalTask)) ||
               (s.n === 3 && Boolean(state.supplementFinalTask)) ||
               (s.n === 4 && Boolean(state.minutesResult));
-            const locked = s.n > 1 && !state.meetingStarted;
+            const locked = !state.historyMode && s.n > 1 && !state.meetingStarted;
             return `
               <button type="button" class="wizard-step ${isActive ? 'active' : ''} ${isDone ? 'done' : ''}" data-go-step="${s.n}" ${locked ? 'disabled' : ''}>
                 <span class="wizard-num">${isDone ? '✓' : s.n}</span>
@@ -619,6 +1101,9 @@ export function initMeetingModule(root, { showToast }) {
   }
 
   function renderStep1() {
+    const ro = state.historyMode;
+    const roDis = ro ? `disabled title="${escapeHtml(READ_ONLY_HINT)}"` : '';
+    const roRead = ro ? `readonly title="${escapeHtml(READ_ONLY_HINT)}"` : '';
     const enabledCount = state.rules.filter((r) => r.enabled).length;
     const speakers = new Set(state.main.segments.map((s) => s.speaker_id || 'speaker')).size;
 
@@ -629,14 +1114,14 @@ export function initMeetingModule(root, { showToast }) {
             <h2 class="card-title">快速载入预置测试场景</h2>
             <p class="card-subtitle">选择合成场景可一键填充航班元信息、主会/补录转写，直接验证完整闭环。</p>
           </div>
-          ${state.meetingStarted ? '<button type="button" class="btn btn-danger-outline btn-sm" data-action="reset">重置当前会议</button>' : ''}
+          ${state.meetingStarted ? `<button type="button" class="btn btn-danger-outline btn-sm" data-action="reset" ${roDis}>重置当前会议</button>` : ''}
         </div>
         <div class="preset-chips mt-12">
           ${state.presets.length
             ? state.presets
                 .map(
                   (p) => `
-                  <button type="button" class="preset-chip ${state.selectedPresetId === p.id ? 'selected' : ''}" data-preset-id="${escapeHtml(p.id)}">
+                  <button type="button" class="preset-chip ${state.selectedPresetId === p.id ? 'selected' : ''}" data-preset-id="${escapeHtml(p.id)}" ${roDis}>
                     <span class="preset-chip-title">${escapeHtml(p.name || p.id)}</span>
                     <span class="preset-chip-desc">${escapeHtml(p.description || '')}</span>
                     <div class="mt-8">
@@ -659,42 +1144,42 @@ export function initMeetingModule(root, { showToast }) {
             <label class="field">
               <span class="field-label">会议 ID (meeting_id) <span class="req">*</span></span>
               <div class="input-group">
-                <input type="text" class="input mono" data-meta-field="meetingId" value="${escapeHtml(state.meetingId)}" />
-                <button type="button" class="btn btn-secondary btn-sm" data-action="regen-meeting-id">重新生成</button>
+                <input type="text" class="input mono" data-meta-field="meetingId" value="${escapeHtml(state.meetingId)}" ${roRead} />
+                <button type="button" class="btn btn-secondary btn-sm" data-action="regen-meeting-id" ${roDis}>重新生成</button>
               </div>
             </label>
             <div class="grid-2">
               <label class="field">
                 <span class="field-label">航班号 <span class="req">*</span></span>
-                <input type="text" class="input" data-meta-field="flight_no" value="${escapeHtml(state.meetingInfo.flight_no)}" />
+                <input type="text" class="input" data-meta-field="flight_no" value="${escapeHtml(state.meetingInfo.flight_no)}" ${roRead} />
               </label>
               <label class="field">
                 <span class="field-label">航班日期 <span class="req">*</span></span>
-                <input type="date" class="input" data-meta-field="flight_date" value="${escapeHtml(state.meetingInfo.flight_date)}" />
+                <input type="date" class="input" data-meta-field="flight_date" value="${escapeHtml(state.meetingInfo.flight_date)}" ${roRead} />
               </label>
             </div>
             <div class="grid-3">
               <label class="field">
                 <span class="field-label">机型</span>
-                <input type="text" class="input" data-meta-field="aircraft_type" value="${escapeHtml(state.meetingInfo.aircraft_type || '')}" />
+                <input type="text" class="input" data-meta-field="aircraft_type" value="${escapeHtml(state.meetingInfo.aircraft_type || '')}" ${roRead} />
               </label>
               <label class="field">
                 <span class="field-label">出发地</span>
-                <input type="text" class="input" data-meta-field="departure" value="${escapeHtml(state.meetingInfo.departure || '')}" />
+                <input type="text" class="input" data-meta-field="departure" value="${escapeHtml(state.meetingInfo.departure || '')}" ${roRead} />
               </label>
               <label class="field">
                 <span class="field-label">目的地</span>
-                <input type="text" class="input" data-meta-field="arrival" value="${escapeHtml(state.meetingInfo.arrival || '')}" />
+                <input type="text" class="input" data-meta-field="arrival" value="${escapeHtml(state.meetingInfo.arrival || '')}" ${roRead} />
               </label>
             </div>
             <div class="grid-2">
               <label class="field">
                 <span class="field-label">乘务长姓名</span>
-                <input type="text" class="input" data-meta-field="crew_leader_name" value="${escapeHtml(state.meetingInfo.crew_leader_name || '')}" />
+                <input type="text" class="input" data-meta-field="crew_leader_name" value="${escapeHtml(state.meetingInfo.crew_leader_name || '')}" ${roRead} />
               </label>
               <label class="field">
                 <span class="field-label">所属部门</span>
-                <input type="text" class="input" data-meta-field="department" value="${escapeHtml(state.meetingInfo.department || '')}" />
+                <input type="text" class="input" data-meta-field="department" value="${escapeHtml(state.meetingInfo.department || '')}" ${roRead} />
               </label>
             </div>
           </div>
@@ -706,16 +1191,16 @@ export function initMeetingModule(root, { showToast }) {
               <h3 class="card-title">主会转写文本输入</h3>
               <p class="card-subtitle">支持拖拽上传 <code class="inline-code">.txt</code> / <code class="inline-code">.json</code> 转写文件，或直接粘贴后解析为标准分句。</p>
             </div>
-            <button type="button" class="btn btn-secondary btn-sm" data-parse-phase="main">解析转写</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-parse-phase="main" ${roDis}>解析转写</button>
           </div>
 
           <div class="dropzone mt-12" data-dropzone="main">
-            <input type="file" class="hidden" data-file-input="main" accept=".txt,.json" />
-            <div class="dropzone-title">拖拽主会转写文件到此处，或点击选择文件</div>
+            <input type="file" class="hidden" data-file-input="main" accept=".txt,.json" ${roDis} />
+            <div class="dropzone-title">${ro ? '历史回放只读模式：主会转写已冻结' : '拖拽主会转写文件到此处，或点击选择文件'}</div>
             <div class="dropzone-hint">支持分句时间戳文本、asr_result.json 或逐行对话文本</div>
           </div>
 
-          <textarea class="textarea mt-12" data-transcript-input="main" rows="5" placeholder="粘贴主会转写文本，点击右上角「解析转写」...">${escapeHtml(state.main.rawText)}</textarea>
+          <textarea class="textarea mt-12" data-transcript-input="main" rows="5" placeholder="粘贴主会转写文本，点击右上角「解析转写」..." ${roRead}>${escapeHtml(state.main.rawText)}</textarea>
 
           <div class="toolbar mt-8">
             <div class="toolbar-group">
@@ -767,8 +1252,8 @@ export function initMeetingModule(root, { showToast }) {
             <p class="card-subtitle">默认加载自 docs/静态SOP.json，可按需勾选启用/停用部分规则进行对比测试。</p>
           </div>
           <div class="toolbar-group">
-            <button type="button" class="btn btn-ghost btn-sm" data-action="rules-all-on">全选</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-action="rules-all-off">全不选</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="rules-all-on" ${roDis}>全选</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="rules-all-off" ${roDis}>全不选</button>
             <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-rules-editor">
               ${state.rulesExpanded ? '收起规则清单' : '展开编辑规则'}
             </button>
@@ -777,13 +1262,17 @@ export function initMeetingModule(root, { showToast }) {
         ${state.rulesExpanded ? renderRulesEditorList() : ''}
       </div>
 
+      ${ro
+        ? `<div class="alert alert-warning mt-16">${escapeHtml(READ_ONLY_HINT)}</div>`
+        : ''}
+
       <div class="toolbar mt-16">
         <div class="muted-text text-sm">
           提示：推送主会转写时，控制台会自动将每波（默认 50 段）拆分为 ≤20 段/批依次送入算法，并在最后一批设置 <span class="mono">is_final=true</span>。
         </div>
         <div class="toolbar-group">
-          <button type="button" class="btn btn-secondary btn-lg" data-action="start-only">仅启动会议（手动推流）</button>
-          <button type="button" class="btn btn-primary btn-lg" data-action="start-and-replay">启动会议并开始主会推流</button>
+          <button type="button" class="btn btn-secondary btn-lg" data-action="start-only" ${roDis}>仅启动会议（手动推流）</button>
+          <button type="button" class="btn btn-primary btn-lg" data-action="start-and-replay" ${roDis}>启动会议并开始主会推流</button>
         </div>
       </div>
     `;
@@ -793,6 +1282,7 @@ export function initMeetingModule(root, { showToast }) {
     if (state.rules.length === 0) {
       return '<div class="card-pad muted-text">未加载到默认 SOP 规则。</div>';
     }
+    const roDis = state.historyMode ? `disabled title="${escapeHtml(READ_ONLY_HINT)}"` : '';
     return `
       <div class="card-pad">
         ${state.rules
@@ -801,7 +1291,7 @@ export function initMeetingModule(root, { showToast }) {
             <div class="rule-card">
               <div class="rule-card-summary" style="cursor:default;">
                 <label class="checkbox-row" style="flex:1;">
-                  <input type="checkbox" data-rule-toggle="${idx}" ${r.enabled ? 'checked' : ''} />
+                  <input type="checkbox" data-rule-toggle="${idx}" ${r.enabled ? 'checked' : ''} ${roDis} />
                   <span class="rule-name">${escapeHtml(r.name)}</span>
                   <span class="badge badge-navy">${escapeHtml(r.sopStage || r.itemCategory || '')}</span>
                   <span class="badge badge-muted">${escapeHtml(r.coverageMode || 'any')}</span>
@@ -825,6 +1315,8 @@ export function initMeetingModule(root, { showToast }) {
 
   function renderReplayController(phaseKey) {
     const p = state[phaseKey];
+    const ro = state.historyMode;
+    const roTitle = ro ? `title="${escapeHtml(READ_ONLY_HINT)}"` : '';
     const isMain = phaseKey === 'main';
     const total = p.segments.length;
     const pct = total > 0 ? Math.min(100, Math.round((p.pushedCount / total) * 100)) : 0;
@@ -835,8 +1327,8 @@ export function initMeetingModule(root, { showToast }) {
           <div>
             <h3 class="card-title">
               ${isMain ? '主会实时推流控制器' : '补录阶段推流控制器'}
-              <span class="badge ${p.finished ? 'badge-success' : p.sending ? 'badge-primary' : p.running && !p.paused ? 'badge-primary' : 'badge-muted'}" data-countdown-for="${phaseKey}">
-                ${p.finished ? '阶段已封口' : p.sending ? '正在拆分推送中...' : p.paused ? '已暂停' : p.running ? `下一波倒计时：${p.countdownSec} 秒` : '手动待命'}
+              <span class="badge ${ro ? 'badge-warning' : p.finished ? 'badge-success' : p.sending ? 'badge-primary' : p.running && !p.paused ? 'badge-primary' : 'badge-muted'}" data-countdown-for="${phaseKey}">
+                ${ro ? '历史回放只读' : p.finished ? '阶段已封口' : p.sending ? '正在拆分推送中...' : p.paused ? '已暂停' : p.running ? `下一波倒计时：${p.countdownSec} 秒` : '手动待命'}
               </span>
             </h3>
             <p class="card-subtitle">会议 <span class="mono">${escapeHtml(state.meetingId)}</span> · 单批上限 20 段，超长波次自动连续拆批发送。</p>
@@ -844,22 +1336,22 @@ export function initMeetingModule(root, { showToast }) {
           <div class="replay-params">
             <label class="inline-param">
               <span>每波段数</span>
-              <input type="number" min="1" max="500" class="input input-sm" data-phase-param="${phaseKey}:waveSize" value="${p.waveSize}" ${p.sending ? 'disabled' : ''} />
+              <input type="number" min="1" max="500" class="input input-sm" data-phase-param="${phaseKey}:waveSize" value="${p.waveSize}" ${ro || p.sending ? 'disabled' : ''} ${roTitle} />
             </label>
             <label class="inline-param">
               <span>波次间隔(秒)</span>
-              <input type="number" min="1" max="600" class="input input-sm" data-phase-param="${phaseKey}:intervalSec" value="${p.intervalSec}" ${p.sending ? 'disabled' : ''} />
+              <input type="number" min="1" max="600" class="input input-sm" data-phase-param="${phaseKey}:intervalSec" value="${p.intervalSec}" ${ro || p.sending ? 'disabled' : ''} ${roTitle} />
             </label>
-            <button type="button" class="btn btn-secondary btn-sm" data-replay-action="${phaseKey}:toggle-pause" ${p.finished || total === 0 ? 'disabled' : ''}>
+            <button type="button" class="btn btn-secondary btn-sm" data-replay-action="${phaseKey}:toggle-pause" ${ro || p.finished || total === 0 ? 'disabled' : ''} ${roTitle}>
               ${p.running && !p.paused ? '暂停自动推流' : '开始/继续自动推流'}
             </button>
-            <button type="button" class="btn btn-primary btn-sm" data-replay-action="${phaseKey}:next-wave" ${p.finished || p.sending || total === 0 ? 'disabled' : ''}>
+            <button type="button" class="btn btn-primary btn-sm" data-replay-action="${phaseKey}:next-wave" ${ro || p.finished || p.sending || total === 0 ? 'disabled' : ''} ${roTitle}>
               立即推下一波
             </button>
-            <button type="button" class="btn btn-navy btn-sm" data-replay-action="${phaseKey}:push-all" ${p.finished || p.sending || total === 0 ? 'disabled' : ''}>
+            <button type="button" class="btn btn-navy btn-sm" data-replay-action="${phaseKey}:push-all" ${ro || p.finished || p.sending || total === 0 ? 'disabled' : ''} ${roTitle}>
               ${isMain ? '一键推完主会' : '一键推完补录'}
             </button>
-            <button type="button" class="btn btn-danger-outline btn-sm" data-action="reset">重置会话</button>
+            <button type="button" class="btn btn-danger-outline btn-sm" data-action="reset" ${ro ? 'disabled' : ''} ${roTitle}>重置会话</button>
           </div>
         </div>
 
@@ -921,11 +1413,48 @@ export function initMeetingModule(root, { showToast }) {
     `;
   }
 
+  function renderMissingPointsReminder(cov, stats, stageLabel) {
+    if (!cov || stats.omittedCount <= 0) return '';
+    const rules = Array.isArray(cov.rules) ? cov.rules : [];
+    const omittedRules = rules.filter((r) => r.status !== 'covered');
+    if (omittedRules.length === 0) return '';
+    return `
+      <div class="missing-points-box">
+        <div class="missing-points-title">
+          ⚠ ${escapeHtml(stageLabel || '当前阶段')}缺失要点提醒（共 ${omittedRules.length} 项遗漏规则）
+        </div>
+        <div class="missing-points-grid">
+          ${omittedRules
+            .map((r) => {
+              const missingPts = Array.isArray(r.missing_points) && r.missing_points.length
+                ? r.missing_points
+                : Array.isArray(r.point_results)
+                  ? r.point_results.filter((pt) => pt.status !== 'covered').map((pt) => pt.point_name)
+                  : [];
+              return `
+                <div class="missing-point-row">
+                  <span class="badge badge-danger">${escapeHtml(r.risk_level || '遗漏')}</span>
+                  <strong>${escapeHtml(r.rule_name)}</strong>
+                  <span class="mono text-xs muted-text">${escapeHtml(r.rule_id)}</span>
+                  ${missingPts.length
+                    ? `<span class="text-xs muted-text">缺失要点：${missingPts.map((m) => escapeHtml(m)).join('、')}</span>`
+                    : r.explanation
+                      ? `<span class="text-xs muted-text">${escapeHtml(r.explanation)}</span>`
+                      : ''}
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
   function renderSopCoverageDashboard() {
-    const cov = state.latestCoverage;
-    const stats = computeSopStats(cov);
-    const mainFinalMs = state.mainFinalTask?.processing_duration_ms ?? null;
-    const latestTask = state.latestCoverageTask;
+    const { stages, hasFinalStages, activeStageInfo, cov } = getDisplayedCoverageContext();
+    const stats = activeStageInfo ? activeStageInfo.stats : computeSopStats(cov);
+    const stageDurationMs = activeStageInfo ? activeStageInfo.durationMs : state.latestCoverageTask?.processing_duration_ms ?? null;
+    const latestTask = activeStageInfo?.task || state.latestCoverageTask;
     const activeRunning = Array.from(state.tasks.values()).find((t) => !TERMINAL_TASK_STATUSES.has(t.status));
 
     const filteredGroups = stats.groups
@@ -944,6 +1473,22 @@ export function initMeetingModule(root, { showToast }) {
       }))
       .filter((g) => g.rules.length > 0);
 
+    const durationLabel = activeStageInfo ? `${activeStageInfo.label}耗时` : '主会末检耗时 / 最新任务';
+    const isMainFinalStage = activeStageInfo?.stage === 'main_final';
+    const durationCardCls =
+      stageDurationMs !== null
+        ? isMainFinalStage
+          ? stageDurationMs <= 60000
+            ? 'kpi-emerald'
+            : 'kpi-amber'
+          : 'kpi-emerald'
+        : 'kpi-amber';
+    const covSub = cov
+      ? cov.phase_scope
+        ? `阶段范围：${cov.phase_scope}${cov.through_seq ? ` · through_seq ${cov.through_seq}` : ''}`
+        : `当前视图：${activeStageInfo?.label || 'SOP 复核'}`
+      : '等待首轮审查结果';
+
     return `
       <div class="kpi-strip mt-16">
         <div class="kpi-card kpi-primary">
@@ -954,23 +1499,25 @@ export function initMeetingModule(root, { showToast }) {
         <div class="kpi-card kpi-emerald">
           <span class="kpi-label">已覆盖 / 总规则数</span>
           <span class="kpi-value">${cov ? `${stats.coveredCount} / ${stats.totalCount}` : '—'}</span>
-          <span class="kpi-sub">${cov ? `阶段范围：${escapeHtml(cov.phase_scope)} · through_seq ${cov.through_seq}` : '等待首轮审查结果'}</span>
+          <span class="kpi-sub">${escapeHtml(covSub)}</span>
         </div>
         <div class="kpi-card kpi-crimson">
           <span class="kpi-label">当前遗漏规则数</span>
           <span class="kpi-value" style="color:${stats.omittedCount > 0 ? 'var(--crimson-dark)' : 'var(--emerald-dark)'};">${cov ? stats.omittedCount : '—'}</span>
           <span class="kpi-sub">${stats.omittedCount > 0 ? '建议进入补录或人工确认' : cov ? '所有必讲规则已全部覆盖' : '暂无审查数据'}</span>
         </div>
-        <div class="kpi-card ${mainFinalMs !== null && mainFinalMs <= 60000 ? 'kpi-emerald' : 'kpi-amber'}">
-          <span class="kpi-label">主会末检耗时 / 最新任务</span>
+        <div class="kpi-card ${durationCardCls}">
+          <span class="kpi-label">${escapeHtml(durationLabel)}</span>
           <span class="kpi-value kpi-value-sm">
-            ${mainFinalMs !== null ? formatDurationMs(mainFinalMs) : activeRunning ? `${escapeHtml(activeRunning.status)}...` : latestTask ? formatDurationMs(latestTask.processing_duration_ms) : '待执行'}
+            ${stageDurationMs !== null ? formatDurationMs(stageDurationMs) : activeRunning ? `${escapeHtml(activeRunning.status)}...` : latestTask ? formatDurationMs(latestTask.processing_duration_ms) : '待执行'}
           </span>
           <span class="kpi-sub">
-            ${mainFinalMs !== null
-              ? mainFinalMs <= 60000
-                ? '✓ 达标（≤ 60s）'
-                : '⚠ 超出 60s 目标阈值'
+            ${stageDurationMs !== null
+              ? isMainFinalStage
+                ? stageDurationMs <= 60000
+                  ? '✓ 达标（≤ 60s）'
+                  : '⚠ 超出 60s 目标阈值'
+                : `✓ 已完成（${activeStageInfo?.badgeText || '—'}）`
               : activeRunning
                 ? `正在运行：${escapeHtml(activeRunning.kind)}`
                 : latestTask
@@ -986,19 +1533,49 @@ export function initMeetingModule(root, { showToast }) {
         <div class="toolbar">
           <div>
             <h3 class="card-title">SOP 覆盖明细视图</h3>
-            <p class="card-subtitle">按 SOP 阶段分组展示每条规则的识别要点、判定说明与原文引文证据。</p>
+            <p class="card-subtitle">支持切换主会末检 / 补录末检 / 纪要终审三阶段覆盖结果，逐条查看要点与引文证据。</p>
           </div>
           <div class="toolbar-group">
-            <div class="segmented-control">
-              <button type="button" class="seg-opt ${state.coverageFilter === 'all' ? 'active' : ''}" data-cov-filter="all">全部 (${stats.totalCount})</button>
-              <button type="button" class="seg-opt ${state.coverageFilter === 'uncovered' ? 'active' : ''}" data-cov-filter="uncovered">仅看遗漏 (${stats.omittedCount})</button>
-              <button type="button" class="seg-opt ${state.coverageFilter === 'covered' ? 'active' : ''}" data-cov-filter="covered">仅看已覆盖 (${stats.coveredCount})</button>
+            <div class="stage-switcher-bar" role="tablist" aria-label="SOP 覆盖阶段切换">
+              ${stages
+                .map((s) => {
+                  const isSelected = hasFinalStages && activeStageInfo?.stage === s.stage;
+                  return `
+                    <button
+                      type="button"
+                      class="stage-switch-btn ${isSelected ? 'active' : ''} ${s.available ? '' : 'is-empty'}"
+                      data-cov-stage="${s.stage}"
+                      role="tab"
+                      aria-selected="${isSelected ? 'true' : 'false'}"
+                      ${s.available ? '' : 'disabled'}
+                    >
+                      <span>${escapeHtml(s.label)}</span>
+                      <span class="badge ${s.available ? (s.stats.omittedCount === 0 ? 'badge-success' : 'badge-primary') : 'badge-muted'}">${escapeHtml(s.badgeText)}</span>
+                    </button>
+                  `;
+                })
+                .join('')}
             </div>
-            <input type="search" class="input input-sm" style="width:170px;" placeholder="搜索规则名称/ID..." data-cov-search value="${escapeHtml(state.coverageSearch)}" />
+            ${!state.historyMode && hasFinalStages
+              ? '<button type="button" class="btn btn-secondary btn-sm" data-action="archive-live-session">收藏到历史归档</button>'
+              : ''}
+          </div>
+        </div>
+
+        <div class="toolbar mt-12">
+          <div class="segmented-control">
+            <button type="button" class="seg-opt ${state.coverageFilter === 'all' ? 'active' : ''}" data-cov-filter="all">全部 (${stats.totalCount})</button>
+            <button type="button" class="seg-opt ${state.coverageFilter === 'uncovered' ? 'active' : ''}" data-cov-filter="uncovered">仅看遗漏 (${stats.omittedCount})</button>
+            <button type="button" class="seg-opt ${state.coverageFilter === 'covered' ? 'active' : ''}" data-cov-filter="covered">仅看已覆盖 (${stats.coveredCount})</button>
+          </div>
+          <div class="toolbar-group">
+            <input type="search" class="input input-sm" style="width:180px;" placeholder="搜索规则名称/ID..." data-cov-search value="${escapeHtml(state.coverageSearch)}" />
             <button type="button" class="btn btn-secondary btn-sm" data-action="expand-all-rules">全部展开</button>
             <button type="button" class="btn btn-secondary btn-sm" data-action="collapse-all-rules">全部收起</button>
           </div>
         </div>
+
+        ${renderMissingPointsReminder(cov, stats, activeStageInfo?.label)}
 
         ${!cov
           ? `<div class="empty-cell mt-12">尚未收到 SOP 审查结果。推送转写批次后，控制台会自动轮询任务并在此渲染结构化覆盖详情。</div>`
@@ -1047,6 +1624,7 @@ export function initMeetingModule(root, { showToast }) {
     }
     if (state.step === 3) return '';
     const stats = computeSopStats(state.mainFinalTask.result);
+    const roDis = state.historyMode ? `disabled title="${escapeHtml(READ_ONLY_HINT)}"` : '';
     return `
       <div class="decision-bar">
         <div>
@@ -1057,7 +1635,7 @@ export function initMeetingModule(root, { showToast }) {
         </div>
         <div class="toolbar-group">
           <button type="button" class="btn btn-amber btn-lg" data-go-step="3">进入补录阶段（补齐遗漏项）</button>
-          <button type="button" class="btn btn-primary btn-lg" data-action="skip-supplement">跳过补录，直接生成协作会议纪要</button>
+          <button type="button" class="btn btn-primary btn-lg" data-action="skip-supplement" ${roDis}>跳过补录，直接生成协作会议纪要</button>
         </div>
       </div>
     `;
@@ -1151,7 +1729,10 @@ export function initMeetingModule(root, { showToast }) {
   }
 
   function renderStep3Supplement() {
-    const cov = state.latestCoverage;
+    const ro = state.historyMode;
+    const roDis = ro ? `disabled title="${escapeHtml(READ_ONLY_HINT)}"` : '';
+    const roRead = ro ? `readonly title="${escapeHtml(READ_ONLY_HINT)}"` : '';
+    const cov = state.mainFinalTask?.result || state.latestCoverage;
     const omittedRules = cov && Array.isArray(cov.rules) ? cov.rules.filter((r) => r.status !== 'covered') : [];
 
     return `
@@ -1183,7 +1764,7 @@ export function initMeetingModule(root, { showToast }) {
             `
             : '<div class="alert alert-success mt-12">当前无遗漏规则，可直接跳过补录并查看纪要。</div>'}
           <div class="mt-16">
-            <button type="button" class="btn btn-secondary" data-action="skip-supplement">跳过补录，直接生成协作会议纪要</button>
+            <button type="button" class="btn btn-secondary" data-action="skip-supplement" ${roDis}>跳过补录，直接生成协作会议纪要</button>
           </div>
         </div>
 
@@ -1193,16 +1774,16 @@ export function initMeetingModule(root, { showToast }) {
               <h3 class="card-title">补录转写文本</h3>
               <p class="card-subtitle">上传或粘贴补录内容后点击解析，默认每波 5 段 / 15 秒，也可一键推完补录。</p>
             </div>
-            <button type="button" class="btn btn-secondary btn-sm" data-parse-phase="supplement">解析补录</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-parse-phase="supplement" ${roDis}>解析补录</button>
           </div>
 
           <div class="dropzone mt-12" data-dropzone="supplement">
-            <input type="file" class="hidden" data-file-input="supplement" accept=".txt,.json" />
-            <div class="dropzone-title">拖拽补录转写文件到此处，或点击选择</div>
+            <input type="file" class="hidden" data-file-input="supplement" accept=".txt,.json" ${roDis} />
+            <div class="dropzone-title">${ro ? '历史回放只读模式：补录转写已冻结' : '拖拽补录转写文件到此处，或点击选择'}</div>
             <div class="dropzone-hint">支持 .txt / .json</div>
           </div>
 
-          <textarea class="textarea mt-12" data-transcript-input="supplement" rows="4" placeholder="粘贴补录转写文本...">${escapeHtml(state.supplement.rawText)}</textarea>
+          <textarea class="textarea mt-12" data-transcript-input="supplement" rows="4" placeholder="粘贴补录转写文本..." ${roRead}>${escapeHtml(state.supplement.rawText)}</textarea>
           <div class="mt-8">
             <span class="badge ${state.supplement.segments.length ? 'badge-success' : 'badge-muted'}">已解析补录 ${state.supplement.segments.length} 段</span>
           </div>
@@ -1216,6 +1797,7 @@ export function initMeetingModule(root, { showToast }) {
   }
 
   function renderStep4Minutes() {
+    const roDis = state.historyMode ? `disabled title="${escapeHtml(READ_ONLY_HINT)}"` : '';
     if (!state.minutesResult) {
       const running = Array.from(state.tasks.values()).find((t) => t.kind === 'minutes_generate');
       return `
@@ -1233,7 +1815,7 @@ export function initMeetingModule(root, { showToast }) {
               ? `
                 <div class="alert alert-danger" style="justify-content:center;">纪要生成失败：${escapeHtml(running.error_code || 'UNKNOWN_ERROR')}</div>
                 <div class="mt-16">
-                  <button type="button" class="btn btn-primary" data-action="skip-supplement">重新触发纪要生成</button>
+                  <button type="button" class="btn btn-primary" data-action="skip-supplement" ${roDis}>重新触发纪要生成</button>
                 </div>
               `
               : `
@@ -1274,8 +1856,13 @@ export function initMeetingModule(root, { showToast }) {
             </div>
           </div>
           <div class="toolbar-group">
+            ${!state.historyMode
+              ? '<button type="button" class="topbar-pill" data-action="archive-live-session">收藏到历史归档</button>'
+              : ''}
             <button type="button" class="topbar-pill" data-go-step="2">查看最终 SOP 规则明细</button>
-            <button type="button" class="topbar-pill" data-action="reset">开始新测试</button>
+            ${state.historyMode
+              ? '<button type="button" class="topbar-pill" data-action="exit-history">退出历史 / 开始新测试</button>'
+              : '<button type="button" class="topbar-pill" data-action="reset">开始新测试</button>'}
           </div>
         </div>
       </div>
@@ -1598,6 +2185,7 @@ export function initMeetingModule(root, { showToast }) {
     }
 
     root.innerHTML = `
+      ${renderHistoryBanner()}
       ${renderWizardBar()}
       ${bodyHtml}
       ${renderInspectorShell()}
@@ -1613,7 +2201,7 @@ export function initMeetingModule(root, { showToast }) {
 
     if (target.dataset.goStep) {
       const nextStep = Number(target.dataset.goStep);
-      if (nextStep === 1 || state.meetingStarted) {
+      if (nextStep === 1 || state.meetingStarted || state.historyMode) {
         state.step = nextStep;
         render();
       }
@@ -1631,6 +2219,7 @@ export function initMeetingModule(root, { showToast }) {
     }
 
     if (target.dataset.dropzone && !e.target.matches('input[type="file"]')) {
+      if (guardReadOnly()) return;
       const input = root.querySelector(`[data-file-input="${target.dataset.dropzone}"]`);
       input?.click();
       return;
@@ -1644,6 +2233,12 @@ export function initMeetingModule(root, { showToast }) {
       return;
     }
 
+    if (target.dataset.covStage) {
+      state.coverageStage = target.dataset.covStage;
+      render();
+      return;
+    }
+
     if (target.dataset.covFilter) {
       state.coverageFilter = target.dataset.covFilter;
       render();
@@ -1651,6 +2246,7 @@ export function initMeetingModule(root, { showToast }) {
     }
 
     if (target.dataset.replayAction) {
+      if (guardReadOnly()) return;
       const [phaseKey, act] = target.dataset.replayAction.split(':');
       const p = state[phaseKey];
       if (act === 'toggle-pause') {
@@ -1712,14 +2308,17 @@ export function initMeetingModule(root, { showToast }) {
 
     switch (target.dataset.action) {
       case 'regen-meeting-id':
+        if (guardReadOnly()) break;
         state.meetingId = generateId('mtg');
         render();
         break;
       case 'rules-all-on':
+        if (guardReadOnly()) break;
         state.rules.forEach((r) => { r.enabled = true; });
         render();
         break;
       case 'rules-all-off':
+        if (guardReadOnly()) break;
         state.rules.forEach((r) => { r.enabled = false; });
         render();
         break;
@@ -1739,10 +2338,53 @@ export function initMeetingModule(root, { showToast }) {
       case 'reset':
         resetSession();
         break;
-      case 'expand-all-rules':
-        (state.latestCoverage?.rules || []).forEach((r) => state.expandedRuleIds.add(r.rule_id));
+      case 'exit-history':
+        exitHistoricalRecord();
+        break;
+      case 'export-current-history':
+        downloadSnapshotJson(
+          getCurrentSnapshot(),
+          state.meetingId || state.historyRecord?.record_id
+        );
+        showToast('快照 JSON 已开始下载', 'success');
+        break;
+      case 'archive-current-history': {
+        if (!state.historyMode || state.historyRecord?.source !== 'db') break;
+        const body = await archiveSnapshotToHistory(
+          {
+            from_db_meeting_id: state.meetingId,
+            title: state.historyRecord.title || undefined,
+            notes: state.historyRecord.notes || undefined,
+            pinned: Boolean(state.historyRecord.pinned),
+          },
+          target,
+          '已归档收藏为本地快照'
+        );
+        if (body) {
+          markHistoryArchived(body);
+        }
+        break;
+      }
+      case 'archive-live-session': {
+        if (state.historyMode) break;
+        const snapshot = getCurrentSnapshot();
+        await archiveSnapshotToHistory(
+          {
+            snapshot,
+            title: snapshot.title,
+            pinned: false,
+          },
+          target,
+          '已收藏到历史归档'
+        );
+        break;
+      }
+      case 'expand-all-rules': {
+        const { cov } = getDisplayedCoverageContext();
+        (cov?.rules || []).forEach((r) => state.expandedRuleIds.add(r.rule_id));
         render();
         break;
+      }
       case 'collapse-all-rules':
         state.expandedRuleIds.clear();
         render();
@@ -1770,15 +2412,18 @@ export function initMeetingModule(root, { showToast }) {
   root.addEventListener('input', (e) => {
     const el = e.target;
     if (el.dataset.metaField) {
+      if (state.historyMode) return;
       if (el.dataset.metaField === 'meetingId') state.meetingId = el.value;
       else state.meetingInfo[el.dataset.metaField] = el.value;
       return;
     }
     if (el.dataset.transcriptInput) {
+      if (state.historyMode) return;
       state[el.dataset.transcriptInput].rawText = el.value;
       return;
     }
     if (el.dataset.phaseParam) {
+      if (state.historyMode) return;
       const [phaseKey, param] = el.dataset.phaseParam.split(':');
       const val = Number.parseInt(el.value, 10);
       if (Number.isFinite(val) && val > 0) {
@@ -1801,6 +2446,7 @@ export function initMeetingModule(root, { showToast }) {
   root.addEventListener('change', async (e) => {
     const el = e.target;
     if (el.dataset.ruleToggle !== undefined) {
+      if (state.historyMode) return;
       const idx = Number(el.dataset.ruleToggle);
       if (state.rules[idx]) {
         state.rules[idx].enabled = el.checked;
@@ -1809,6 +2455,10 @@ export function initMeetingModule(root, { showToast }) {
       return;
     }
     if (el.dataset.fileInput && el.files?.[0]) {
+      if (guardReadOnly()) {
+        el.value = '';
+        return;
+      }
       await handleParseFile(el.dataset.fileInput, el.files[0]);
       el.value = '';
     }
@@ -1816,6 +2466,7 @@ export function initMeetingModule(root, { showToast }) {
 
   // Drag & drop support for transcript dropzones
   root.addEventListener('dragover', (e) => {
+    if (state.historyMode) return;
     const dz = e.target.closest('[data-dropzone]');
     if (!dz) return;
     e.preventDefault();
@@ -1829,6 +2480,7 @@ export function initMeetingModule(root, { showToast }) {
   });
 
   root.addEventListener('drop', async (e) => {
+    if (state.historyMode) return;
     const dz = e.target.closest('[data-dropzone]');
     if (!dz) return;
     e.preventDefault();
@@ -1846,5 +2498,11 @@ export function initMeetingModule(root, { showToast }) {
   });
 
   render();
-  return { loadInitialData };
+  return {
+    loadInitialData,
+    loadHistoricalRecord,
+    exitHistoricalRecord,
+    getCurrentSnapshot,
+    markHistoryArchived,
+  };
 }

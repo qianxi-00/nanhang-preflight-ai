@@ -16,9 +16,25 @@ from sqlalchemy.pool import NullPool
 from preflight_ai.platform import qa_sync_ledger as ledger
 from preflight_ai.platform.qa_index_store import chunks, documents, versions
 from preflight_ai.platform.qa_turn_store import faq_current, faq_head, faq_snapshots
+from preflight_ai.platform.sop_v07_store import (
+    meetings as sop_meetings,
+    segments as sop_segments,
+    tasks as sop_tasks,
+)
+from .history_store import (
+    build_history_summary,
+    default_meeting_title,
+    format_utc_iso,
+    normalize_meeting_info,
+)
 
 _VERSION_RE = re.compile(r'^v([1-9][0-9]{0,8})$')
 _PG_READONLY_OPT = '-cdefault_transaction_read_only=on'
+_KIND_TO_STAGE = {
+    'main_final_review': 'main_final',
+    'supplement_review': 'supplement_final',
+    'minutes_generate': 'minutes_generate',
+}
 
 
 def _format_version(num: int | None) -> str | None:
@@ -398,3 +414,296 @@ class DatabaseReader:
                 return {'connected': True, 'items': items, 'total': len(items)}
         except SQLAlchemyError as exc:
             return {'connected': False, 'items': [], 'total': 0, 'detail': f'读取 FAQ 失败（{type(exc).__name__}）'}
+
+    def list_sop_meetings(self, limit: int = 200) -> dict[str, Any]:
+        limit = max(1, min(500, int(limit)))
+        try:
+            with self._engine.connect() as conn:
+                if self._is_sqlite:
+                    conn.exec_driver_sql('BEGIN')
+                inspector = inspect(conn)
+                if not (
+                    inspector.has_table(sop_meetings.name)
+                    and inspector.has_table(sop_segments.name)
+                    and inspector.has_table(sop_tasks.name)
+                ):
+                    return {'connected': True, 'items': [], 'detail': 'SOP 会议表尚未初始化'}
+
+                seg_agg = (
+                    select(
+                        sop_segments.c.meeting_id.label('meeting_id'),
+                        func.max(sop_segments.c.received_at).label('seg_max_ts'),
+                    )
+                    .group_by(sop_segments.c.meeting_id)
+                    .subquery()
+                )
+                task_agg = (
+                    select(
+                        sop_tasks.c.meeting_id.label('meeting_id'),
+                        func.max(
+                            func.coalesce(sop_tasks.c.ended_at, sop_tasks.c.started_at, sop_tasks.c.created_at)
+                        ).label('task_max_ts'),
+                    )
+                    .group_by(sop_tasks.c.meeting_id)
+                    .subquery()
+                )
+                t_ts = func.coalesce(task_agg.c.task_max_ts, 0.0)
+                s_ts = func.coalesce(seg_agg.c.seg_max_ts, 0.0)
+                sort_ts = case((t_ts >= s_ts, t_ts), else_=s_ts)
+
+                meeting_rows = conn.execute(
+                    select(sop_meetings.c.id, sop_meetings.c.state)
+                    .outerjoin(seg_agg, seg_agg.c.meeting_id == sop_meetings.c.id)
+                    .outerjoin(task_agg, task_agg.c.meeting_id == sop_meetings.c.id)
+                    .order_by(sort_ts.desc(), sop_meetings.c.id.asc())
+                    .limit(limit)
+                ).mappings().all()
+
+                if not meeting_rows:
+                    return {'connected': True, 'items': []}
+
+                meeting_ids = [row['id'] for row in meeting_rows]
+
+                seg_counts: dict[str, dict[str, int]] = {}
+                seg_bounds: dict[str, list[float]] = {}
+                seg_rows = conn.execute(
+                    select(
+                        sop_segments.c.meeting_id,
+                        sop_segments.c.phase,
+                        func.count().label('cnt'),
+                        func.min(sop_segments.c.received_at).label('min_ts'),
+                        func.max(sop_segments.c.received_at).label('max_ts'),
+                    )
+                    .where(sop_segments.c.meeting_id.in_(meeting_ids))
+                    .group_by(sop_segments.c.meeting_id, sop_segments.c.phase)
+                ).mappings().all()
+                for row in seg_rows:
+                    mid = row['meeting_id']
+                    seg_counts.setdefault(mid, {})[row['phase']] = int(row['cnt'] or 0)
+                    for key in ('min_ts', 'max_ts'):
+                        val = row[key]
+                        if isinstance(val, (int, float)) and not isinstance(val, bool):
+                            seg_bounds.setdefault(mid, []).append(float(val))
+
+                tasks_by_meeting: dict[str, list[Any]] = {}
+                task_rows = conn.execute(
+                    select(
+                        sop_tasks.c.id,
+                        sop_tasks.c.meeting_id,
+                        sop_tasks.c.position,
+                        sop_tasks.c.kind,
+                        sop_tasks.c.phase_final,
+                        sop_tasks.c.status,
+                        sop_tasks.c.created_at,
+                        sop_tasks.c.started_at,
+                        sop_tasks.c.ended_at,
+                        sop_tasks.c.result,
+                        sop_tasks.c.error_code,
+                        sop_tasks.c.retryable,
+                    )
+                    .where(sop_tasks.c.meeting_id.in_(meeting_ids))
+                    .order_by(sop_tasks.c.meeting_id.asc(), sop_tasks.c.position.asc())
+                ).mappings().all()
+                for row in task_rows:
+                    tasks_by_meeting.setdefault(row['meeting_id'], []).append(row)
+
+                items: list[dict[str, Any]] = []
+                for row in meeting_rows:
+                    mid = row['id']
+                    info = _extract_db_meeting_info(row['state'])
+                    counts = seg_counts.get(mid, {})
+                    selected_tasks, _, max_task_ts = _pick_stage_tasks(tasks_by_meeting.get(mid, []))
+                    all_ts = list(seg_bounds.get(mid, []))
+                    if max_task_ts is not None:
+                        all_ts.append(max_task_ts)
+                    updated_at = format_utc_iso(max(all_ts)) if all_ts else None
+                    items.append(
+                        build_history_summary(
+                            record_id=f'db:{mid}',
+                            meeting_id=mid,
+                            source='db',
+                            pinned=False,
+                            title=default_meeting_title(mid, info),
+                            notes='',
+                            meeting_info=info,
+                            main_segment_count=counts.get('main', 0),
+                            supplement_segment_count=counts.get('supplement', 0),
+                            tasks=selected_tasks,
+                            updated_at=updated_at,
+                        )
+                    )
+                return {'connected': True, 'items': items}
+        except SQLAlchemyError as exc:
+            return {'connected': False, 'items': [], 'detail': f'读取 SOP 会议记录失败（{type(exc).__name__}）'}
+
+    def get_sop_meeting_detail(self, meeting_id: str) -> dict[str, Any] | None:
+        with self._engine.connect() as conn:
+            if self._is_sqlite:
+                conn.exec_driver_sql('BEGIN')
+            inspector = inspect(conn)
+            if not (
+                inspector.has_table(sop_meetings.name)
+                and inspector.has_table(sop_segments.name)
+                and inspector.has_table(sop_tasks.name)
+            ):
+                return None
+
+            meeting_row = conn.execute(
+                select(sop_meetings).where(sop_meetings.c.id == meeting_id)
+            ).mappings().one_or_none()
+            if meeting_row is None:
+                return None
+
+            seg_rows = conn.execute(
+                select(
+                    sop_segments.c.phase,
+                    sop_segments.c.seq,
+                    sop_segments.c.segment_id,
+                    sop_segments.c.received_at,
+                    sop_segments.c.body,
+                )
+                .where(sop_segments.c.meeting_id == meeting_id)
+                .order_by(sop_segments.c.phase.asc(), sop_segments.c.seq.asc())
+            ).mappings().all()
+
+            main_segments: list[dict[str, Any]] = []
+            supplement_segments: list[dict[str, Any]] = []
+            timestamps: list[float] = []
+            for seg in seg_rows:
+                body = dict(seg['body']) if isinstance(seg['body'], dict) else {}
+                body.setdefault('segment_id', seg['segment_id'])
+                body.setdefault('seq', seg['seq'])
+                if isinstance(seg['received_at'], (int, float)) and not isinstance(seg['received_at'], bool):
+                    timestamps.append(float(seg['received_at']))
+                if seg['phase'] == 'supplement':
+                    supplement_segments.append(body)
+                else:
+                    main_segments.append(body)
+
+            main_segments.sort(key=lambda item: int(item.get('seq') or 0))
+            supplement_segments.sort(key=lambda item: int(item.get('seq') or 0))
+
+            task_rows = conn.execute(
+                select(
+                    sop_tasks.c.id,
+                    sop_tasks.c.position,
+                    sop_tasks.c.kind,
+                    sop_tasks.c.phase_final,
+                    sop_tasks.c.status,
+                    sop_tasks.c.created_at,
+                    sop_tasks.c.started_at,
+                    sop_tasks.c.ended_at,
+                    sop_tasks.c.result,
+                    sop_tasks.c.error_code,
+                    sop_tasks.c.retryable,
+                )
+                .where(sop_tasks.c.meeting_id == meeting_id)
+                .order_by(sop_tasks.c.position.asc())
+            ).mappings().all()
+
+            selected_tasks, min_task_ts, max_task_ts = _pick_stage_tasks(task_rows)
+            if min_task_ts is not None:
+                timestamps.append(min_task_ts)
+            if max_task_ts is not None:
+                timestamps.append(max_task_ts)
+
+            info = _extract_db_meeting_info(meeting_row['state'])
+            created_at = format_utc_iso(min(timestamps)) if timestamps else None
+            updated_at = format_utc_iso(max(timestamps)) if timestamps else None
+
+            return {
+                'schema_version': 1,
+                'record_id': f'db:{meeting_id}',
+                'source': 'db',
+                'pinned': False,
+                'title': default_meeting_title(meeting_id, info),
+                'notes': '',
+                'created_at': created_at,
+                'updated_at': updated_at,
+                'meeting_id': meeting_id,
+                'meeting_info': info,
+                'rules': meeting_row['rules'] if isinstance(meeting_row['rules'], list) else [],
+                'main_segments': main_segments,
+                'supplement_segments': supplement_segments,
+                'tasks': selected_tasks,
+            }
+
+
+def _extract_db_meeting_info(state: Any) -> dict[str, Any]:
+    if not isinstance(state, dict):
+        return normalize_meeting_info({})
+    merged: dict[str, Any] = {}
+    ops = state.get('operations')
+    if isinstance(ops, dict):
+        minutes_op = ops.get('minutes_generate')
+        if isinstance(minutes_op, dict) and isinstance(minutes_op.get('params'), dict):
+            for key, val in minutes_op['params'].items():
+                if key != 'supplement_used':
+                    merged[key] = val
+    raw_info = state.get('meeting_info')
+    if isinstance(raw_info, dict):
+        merged.update(raw_info)
+    return normalize_meeting_info(merged)
+
+
+def _serialize_db_task(row: Any) -> dict[str, Any]:
+    started_at = row['started_at']
+    ended_at = row['ended_at']
+    duration_ms: int | None = None
+    if (
+        isinstance(started_at, (int, float))
+        and not isinstance(started_at, bool)
+        and isinstance(ended_at, (int, float))
+        and not isinstance(ended_at, bool)
+    ):
+        duration_ms = max(0, round((float(ended_at) - float(started_at)) * 1000))
+    task_dict: dict[str, Any] = {
+        'task_id': row['id'],
+        'kind': row['kind'],
+        'status': row['status'],
+        'processing_duration_ms': duration_ms,
+        'created_at': format_utc_iso(row['created_at']),
+        'started_at': format_utc_iso(started_at),
+        'ended_at': format_utc_iso(ended_at),
+        'result': row['result'] if isinstance(row['result'], dict) else row['result'],
+    }
+    if row.get('error_code'):
+        task_dict['error_code'] = row['error_code']
+    if row.get('retryable') is not None:
+        task_dict['retryable'] = bool(row['retryable'])
+    return task_dict
+
+
+def _pick_stage_tasks(rows: list[Any]) -> tuple[dict[str, dict[str, Any] | None], float | None, float | None]:
+    selected: dict[str, dict[str, Any] | None] = {
+        'main_final': None,
+        'supplement_final': None,
+        'minutes_generate': None,
+    }
+    buckets: dict[str, list[Any]] = {k: [] for k in selected}
+    timestamps: list[float] = []
+
+    for row in rows:
+        for col in ('created_at', 'started_at', 'ended_at'):
+            val = row[col]
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                timestamps.append(float(val))
+        stage = _KIND_TO_STAGE.get(row['kind'])
+        if stage is not None:
+            buckets[stage].append(row)
+
+    for stage, stage_rows in buckets.items():
+        if not stage_rows:
+            continue
+        pool = stage_rows
+        if stage == 'supplement_final':
+            final_rows = [r for r in stage_rows if r['phase_final']]
+            if final_rows:
+                pool = final_rows
+        succeeded_rows = [r for r in pool if r['status'] == 'succeeded']
+        chosen = succeeded_rows[-1] if succeeded_rows else pool[-1]
+        selected[stage] = _serialize_db_task(chosen)
+
+    min_ts = min(timestamps) if timestamps else None
+    max_ts = max(timestamps) if timestamps else None
+    return selected, min_ts, max_ts

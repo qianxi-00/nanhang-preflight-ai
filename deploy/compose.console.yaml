@@ -12,6 +12,7 @@ services:
     environment:
       PYTHONPATH: /app
       CONSOLE_UPLOAD_DIR: ${CONSOLE_UPLOAD_DIR:-/var/lib/test-console/uploads}
+      CONSOLE_HISTORY_DIR: ${CONSOLE_HISTORY_DIR:-/var/lib/test-console/history}
       CONSOLE_STATIC_SOP_PATH: /app/docs/静态SOP.json
     volumes:
       - '../tools/test_console:/app/tools/test_console:ro'

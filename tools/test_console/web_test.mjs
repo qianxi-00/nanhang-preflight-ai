@@ -11,7 +11,25 @@ import {
   renderRichTextSafe,
   splitWaveIntoBatches,
 } from './web/utils.mjs';
-import { buildTargetHeaders } from './web/api.mjs';
+import {
+  DEFAULT_ENV,
+  archiveSopHistory,
+  buildTargetHeaders,
+  clearTraces,
+  deleteSopHistory,
+  getSopHistoryDetail,
+  getTraces,
+  listSopHistory,
+  saveEnvConfig,
+} from './web/api.mjs';
+import {
+  extractStageCoverage,
+  formatHistorySnapshot,
+  formatSegmentsAsText,
+  getAllStageCoverages,
+  normalizeCoverageForStage,
+  pickDefaultCoverageStage,
+} from './web/meeting.mjs';
 
 test('splitWaveIntoBatches splits 50 segments into 20+20+10 with strict seq and is_final only on final batch', () => {
   const segs = Array.from({ length: 50 }, (_, i) => ({
@@ -192,4 +210,225 @@ test('buildTargetHeaders omits overrides in same mode and emits strict headers i
       'X-Target-Qa-Token': 'qa-tok',
     }
   );
+});
+
+test('SOP history API helpers build exact URLs, queries, headers, bodies, and record sop traces', async (t) => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  clearTraces('sop');
+  saveEnvConfig({
+    mode: 'custom',
+    targetUrl: 'https://192.168.16.69:18117',
+    sopToken: 'sop-secret-mock',
+    qaToken: '',
+    verifyTls: false,
+  });
+
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ ok: true, items: [], total: 0 }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    saveEnvConfig(DEFAULT_ENV);
+    clearTraces('sop');
+  });
+
+  await listSopHistory();
+  await listSopHistory({ q: 'CZ3105', source: 'archived', has_minutes: true, limit: 50 });
+  await getSopHistoryDetail('db:mtg/01');
+  await archiveSopHistory({ from_db_meeting_id: 'mtg-01', pinned: true });
+  await deleteSopHistory('arch-01');
+
+  assert.equal(calls.length, 5);
+  assert.equal(calls[0].init.method, 'GET');
+  assert.equal(calls[0].url, '/api/sop/history?q=&source=all&has_minutes=false&limit=100');
+  assert.equal(calls[0].init.headers['X-Target-Url'], 'https://192.168.16.69:18117');
+  assert.equal(calls[0].init.headers['X-Target-Sop-Token'], 'sop-secret-mock');
+  assert.equal(calls[0].init.headers['X-Target-Verify-Tls'], 'false');
+
+  assert.equal(calls[1].url, '/api/sop/history?q=CZ3105&source=archived&has_minutes=true&limit=50');
+  assert.equal(calls[2].init.method, 'GET');
+  assert.equal(calls[2].url, '/api/sop/history/db%3Amtg%2F01');
+
+  assert.equal(calls[3].init.method, 'POST');
+  assert.equal(calls[3].url, '/api/sop/history/archive');
+  assert.equal(calls[3].init.headers['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(calls[3].init.body), { from_db_meeting_id: 'mtg-01', pinned: true });
+
+  assert.equal(calls[4].init.method, 'DELETE');
+  assert.equal(calls[4].url, '/api/sop/history/arch-01');
+
+  const sopTraces = getTraces('sop');
+  assert.equal(sopTraces.length, 5);
+});
+
+test('extractStageCoverage & normalizeCoverageForStage extract main_final, supplement_final, and minutes_final cleanly', () => {
+  const snapshot = {
+    meeting_id: 'mtg-synth-01',
+    tasks: {
+      main_final: {
+        task_id: 't-main',
+        kind: 'main_final_review',
+        status: 'succeeded',
+        processing_duration_ms: 8200,
+        result: {
+          phase_scope: 'main',
+          through_seq: 20,
+          phase_final: true,
+          covered_rule_count: 1,
+          total_rule_count: 2,
+          coverage_rate: 0.5,
+          rules: [
+            { rule_id: 'r1', rule_name: '航前准备', sop_stage: '准备', status: 'covered' },
+            { rule_id: 'r2', rule_name: '应急处置', sop_stage: '安全', status: 'uncovered', missing_points: ['撤离口令'] },
+          ],
+        },
+      },
+      supplement_final: {
+        task_id: 't-supp',
+        kind: 'supplement_review',
+        status: 'succeeded',
+        processing_duration_ms: 3100,
+        result: {
+          phase_scope: 'main_and_supplement',
+          through_seq: 25,
+          phase_final: true,
+          covered_rule_count: 2,
+          total_rule_count: 2,
+          coverage_rate: 1.0,
+          rules: [
+            { rule_id: 'r1', rule_name: '航前准备', sop_stage: '准备', status: 'covered' },
+            { rule_id: 'r2', rule_name: '应急处置', sop_stage: '安全', status: 'covered', covered_by: 'supplement' },
+          ],
+        },
+      },
+      minutes_generate: {
+        task_id: 't-min',
+        kind: 'minutes_generate',
+        status: 'succeeded',
+        processing_duration_ms: 42000,
+        result: {
+          final_sop_coverage: {
+            covered_rule_count: 2,
+            total_rule_count: 2,
+            coverage_rate: 1.0,
+            rules: [
+              { rule_id: 'r1', rule_name: '航前准备', sop_stage: '准备', status: 'covered' },
+              { rule_id: 'r2', rule_name: '应急处置', sop_stage: '安全', status: 'covered', covered_by: 'supplement' },
+            ],
+          },
+          minutes: { title: '合成航前协作会议纪要' },
+        },
+      },
+    },
+  };
+
+  const mainCov = extractStageCoverage('main_final', snapshot);
+  assert.equal(mainCov.available, true);
+  assert.equal(mainCov.badgeText, '1/2');
+  assert.equal(mainCov.durationMs, 8200);
+  assert.equal(mainCov.missingRules.length, 1);
+  assert.equal(mainCov.missingRules[0].rule_id, 'r2');
+
+  const suppCov = normalizeCoverageForStage('supplement_final', snapshot);
+  assert.equal(suppCov.available, true);
+  assert.equal(suppCov.badgeText, '2/2');
+  assert.equal(suppCov.stats.omittedCount, 0);
+
+  const minCov = extractStageCoverage('minutes_final', snapshot);
+  assert.equal(minCov.available, true);
+  assert.equal(minCov.badgeText, '2/2');
+  assert.equal(minCov.durationMs, 42000);
+
+  assert.equal(pickDefaultCoverageStage(snapshot), 'minutes_final');
+  assert.equal(pickDefaultCoverageStage({ tasks: { main_final: snapshot.tasks.main_final } }), 'main_final');
+
+  const allStages = getAllStageCoverages({ tasks: { main_final: snapshot.tasks.main_final } });
+  assert.deepEqual(
+    allStages.map((s) => [s.stage, s.available, s.badgeText]),
+    [
+      ['main_final', true, '1/2'],
+      ['supplement_final', false, '无数据'],
+      ['minutes_final', false, '无数据'],
+    ]
+  );
+
+  // Fallback to sop_coverage when final_sop_coverage is absent
+  const fallbackMin = extractStageCoverage('minutes_final', {
+    minutesTask: {
+      task_id: 't-min-fb',
+      kind: 'minutes_generate',
+      status: 'succeeded',
+      result: {
+        sop_coverage: {
+          covered_rule_count: 1,
+          total_rule_count: 1,
+          rules: [{ rule_id: 'r1', rule_name: '航前准备', sop_stage: '准备', status: 'covered' }],
+        },
+      },
+    },
+  });
+  assert.equal(fallbackMin.available, true);
+  assert.equal(fallbackMin.badgeText, '1/1');
+});
+
+test('formatHistorySnapshot & formatSegmentsAsText build compliant schema_version=1 snapshot', () => {
+  const synthState = {
+    historyMode: false,
+    meetingId: 'mtg-synth-99',
+    meetingInfo: {
+      flight_no: 'CZ3999',
+      flight_date: '2026-12-04',
+      aircraft_type: 'A321neo',
+      departure: '广州白云',
+      arrival: '上海虹桥',
+      crew_leader_name: '乘务长甲',
+      crew_leader_employee_no: 'NH-9001',
+      department: '客舱部',
+    },
+    rules: [
+      { id: 'r1', name: '规则一', enabled: true },
+      { id: 'r2', name: '规则二', enabled: false },
+    ],
+    main: {
+      segments: [{ segment_id: 'main-0001', seq: 1, speaker_id: 'speaker-01', text: '大家好，开始航前协作。', audio_start_ms: 12000 }],
+    },
+    supplement: {
+      segments: [{ segment_id: 'supplement-0002', seq: 2, speaker_id: 'speaker-02', text: '补充确认设备检查。', audio_start_ms: 65000 }],
+    },
+    mainFinalTask: {
+      task_id: 't-m',
+      kind: 'main_final_review',
+      status: 'succeeded',
+      processing_duration_ms: 5400,
+      result: { covered_rule_count: 1, total_rule_count: 1, rules: [] },
+    },
+    supplementFinalTask: null,
+    minutesTask: null,
+    minutesResult: {
+      minutes: { title: 'CZ3999 合成航前纪要' },
+      final_sop_coverage: { covered_rule_count: 1, total_rule_count: 1, rules: [] },
+    },
+  };
+
+  const snap = formatHistorySnapshot(synthState);
+  assert.equal(snap.schema_version, 1);
+  assert.equal(snap.meeting_id, 'mtg-synth-99');
+  assert.equal(snap.title, 'CZ3999 合成航前纪要');
+  assert.equal(snap.rules.length, 1);
+  assert.equal(snap.rules[0].id, 'r1');
+  assert.equal(snap.main_segments.length, 1);
+  assert.equal(snap.supplement_segments.length, 1);
+  assert.equal(snap.tasks.main_final.task_id, 't-m');
+  assert.equal(snap.tasks.supplement_final, null);
+  assert.equal(snap.tasks.minutes_generate.kind, 'minutes_generate');
+  assert.equal(snap.tasks.minutes_generate.result.minutes.title, 'CZ3999 合成航前纪要');
+
+  const formattedText = formatSegmentsAsText(synthState.main.segments);
+  assert.equal(formattedText, '[00:12] speaker-01: 大家好，开始航前协作。');
 });

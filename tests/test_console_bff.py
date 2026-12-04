@@ -9,14 +9,23 @@ from typing import Any
 from fastapi.testclient import TestClient
 import httpx
 import pytest
-from sqlalchemy import text
+from sqlalchemy import insert, text
 from sqlalchemy.exc import OperationalError
 
 from preflight_ai.contracts.sop_v07 import PhaseBatch, PhaseMeetingStart, TranscriptSegment
 from preflight_ai.modules.qa.sync import validate_item
+from preflight_ai.platform import sop_v07_store
 from preflight_ai.platform.qa_index_store import IndexStore
 from preflight_ai.platform.qa_turn_store import TurnStore
 from tools.test_console.db_reader import DatabaseReader, build_readonly_engine
+from tools.test_console.history_store import (
+    HistoryStore,
+    SnapshotTooLargeError,
+    extract_stage_coverage,
+    normalize_snapshot,
+    summarize_snapshot,
+    validate_record_id,
+)
 from tools.test_console.parsers import parse_transcript
 from tools.test_console.presets import get_qa_presets, get_sop_presets
 from tools.test_console.server import ConsoleConfig, create_app
@@ -752,4 +761,679 @@ async def test_streaming_multipart_handles_tiny_chunk_splits(tmp_path: Path):
         assert parsed.file.filename == '手册.pdf'
         assert parsed.file.size == len(file_bytes)
         assert parsed.file.temp_path.read_bytes() == file_bytes
+
+
+# ── 7. SOP History Store, DB Reader & BFF Endpoints ─────────────────────────
+
+
+def _synthetic_snapshot(
+    *,
+    meeting_id: str = 'mtg-synth-01',
+    record_id: str | None = None,
+    title: str = '',
+    notes: str = '',
+    pinned: bool = False,
+    flight_no: str = 'CZ3105',
+    departure: str = '广州白云',
+    arrival: str = '北京大兴',
+    crew_leader_name: str = '林乘务长',
+    created_at: str | None = None,
+    updated_at: str | None = None,
+    main_cov: tuple[int, int] | None = (7, 13),
+    supp_cov: tuple[int, int] | None = (10, 13),
+    final_cov: tuple[int, int] | None = (12, 13),
+) -> dict[str, Any]:
+    def _cov_rules(covered: int, total: int) -> list[dict[str, Any]]:
+        return [
+            {
+                'rule_id': f'sop-synth-{i + 1:02d}',
+                'rule_name': f'合成规则{i + 1}',
+                'status': 'covered' if i < covered else 'uncovered',
+            }
+            for i in range(total)
+        ]
+
+    main_task = (
+        {
+            'task_id': f'task-main-{meeting_id}',
+            'kind': 'main_final_review',
+            'status': 'succeeded',
+            'processing_duration_ms': 9554,
+            'created_at': '2026-12-04T08:00:00Z',
+            'started_at': '2026-12-04T08:00:01Z',
+            'ended_at': '2026-12-04T08:00:10.554Z',
+            'result': {
+                'covered_rule_count': main_cov[0],
+                'total_rule_count': main_cov[1],
+                'rules': _cov_rules(main_cov[0], main_cov[1]),
+            },
+        }
+        if main_cov is not None
+        else None
+    )
+    supp_task = (
+        {
+            'task_id': f'task-supp-{meeting_id}',
+            'kind': 'supplement_review',
+            'status': 'succeeded',
+            'processing_duration_ms': 6120,
+            'created_at': '2026-12-04T08:02:00Z',
+            'started_at': '2026-12-04T08:02:01Z',
+            'ended_at': '2026-12-04T08:02:07.120Z',
+            'result': {
+                'covered_rule_count': supp_cov[0],
+                'total_rule_count': supp_cov[1],
+                'rules': _cov_rules(supp_cov[0], supp_cov[1]),
+            },
+        }
+        if supp_cov is not None
+        else None
+    )
+    min_task = (
+        {
+            'task_id': f'task-min-{meeting_id}',
+            'kind': 'minutes_generate',
+            'status': 'succeeded',
+            'processing_duration_ms': 18240,
+            'created_at': '2026-12-04T08:03:00Z',
+            'started_at': '2026-12-04T08:03:01Z',
+            'ended_at': '2026-12-04T08:03:19.240Z',
+            'result': {
+                'final_sop_coverage': {
+                    'covered_rule_count': final_cov[0],
+                    'total_rule_count': final_cov[1],
+                    'rules': _cov_rules(final_cov[0], final_cov[1]),
+                },
+                'minutes': {'sections': []},
+            },
+        }
+        if final_cov is not None
+        else None
+    )
+    snap: dict[str, Any] = {
+        'schema_version': 1,
+        'pinned': pinned,
+        'title': title,
+        'notes': notes,
+        'meeting_id': meeting_id,
+        'meeting_info': {
+            'flight_no': flight_no,
+            'flight_date': '2026-12-04',
+            'aircraft_type': 'A321neo',
+            'departure': departure,
+            'arrival': arrival,
+            'crew_leader_name': crew_leader_name,
+            'crew_leader_employee_no': 'EMP9001',
+            'department': '客舱一部',
+        },
+        'rules': [{'id': 'sop-synth-01', 'name': '合成规则1', 'enabled': True}],
+        'main_segments': [
+            {'segment_id': 'main-0001', 'seq': 1, 'text': '合成主会测试分句一。', 'speaker_id': 'Speaker0'},
+            {'segment_id': 'main-0002', 'seq': 2, 'text': '合成主会测试分句二。', 'speaker_id': 'Speaker1'},
+        ],
+        'supplement_segments': (
+            [{'segment_id': 'supp-0003', 'seq': 3, 'text': '合成补录测试分句三。', 'speaker_id': 'Speaker0'}]
+            if supp_cov is not None
+            else []
+        ),
+        'tasks': {
+            'main_final': main_task,
+            'supplement_final': supp_task,
+            'minutes_generate': min_task,
+        },
+    }
+    if record_id is not None:
+        snap['record_id'] = record_id
+    if created_at is not None:
+        snap['created_at'] = created_at
+    if updated_at is not None:
+        snap['updated_at'] = updated_at
+    return snap
+
+
+def _seed_sop_db(db_path: Path) -> str:
+    dsn = f'sqlite:///{db_path.as_posix()}'
+    store = sop_v07_store.Store(dsn)
+    store.setup()
+    try:
+        rules = [{'id': 'sop-synth-01', 'name': '合成规则1', 'enabled': True}]
+        with store.transaction() as conn:
+            # Meeting 1: full lifecycle (main + live supplement + final supplement + minutes)
+            conn.execute(
+                insert(sop_v07_store.meetings).values(
+                    id='mtg-db-full',
+                    snapshot_id='snap-full',
+                    rules=rules,
+                    state={
+                        'protocol': '0.8.0',
+                        'meeting_info': {
+                            'flight_no': 'CZ8801',
+                            'flight_date': '2026-12-04',
+                            'aircraft_type': 'B787-9',
+                            'departure': '广州白云',
+                            'arrival': '上海虹桥',
+                            'crew_leader_name': '周乘务长',
+                        },
+                    },
+                )
+            )
+            # Insert segments out of seq order to verify seq ascending order in detail query
+            conn.execute(
+                insert(sop_v07_store.segments),
+                [
+                    {
+                        'meeting_id': 'mtg-db-full',
+                        'phase': 'main',
+                        'seq': 2,
+                        'segment_id': 'main-0002',
+                        'received_at': 1002.0,
+                        'body': {'segment_id': 'main-0002', 'seq': 2, 'text': '第二句合成内容', 'speaker_id': 'Speaker1'},
+                    },
+                    {
+                        'meeting_id': 'mtg-db-full',
+                        'phase': 'main',
+                        'seq': 1,
+                        'segment_id': 'main-0001',
+                        'received_at': 1001.0,
+                        'body': {'segment_id': 'main-0001', 'seq': 1, 'text': '第一句合成内容', 'speaker_id': 'Speaker0'},
+                    },
+                    {
+                        'meeting_id': 'mtg-db-full',
+                        'phase': 'supplement',
+                        'seq': 3,
+                        'segment_id': 'supp-0003',
+                        'received_at': 1100.0,
+                        'body': {'segment_id': 'supp-0003', 'seq': 3, 'text': '补录合成内容', 'speaker_id': 'Speaker0'},
+                    },
+                ],
+            )
+            conn.execute(
+                insert(sop_v07_store.tasks),
+                [
+                    {
+                        'id': 'task-db-main-final',
+                        'meeting_id': 'mtg-db-full',
+                        'position': 1,
+                        'kind': 'main_final_review',
+                        'phase': 'main',
+                        'phase_final': 1,
+                        'target': 2,
+                        'status': 'succeeded',
+                        'ready_at': 1005.0,
+                        'created_at': 1005.0,
+                        'started_at': 1006.0,
+                        'ended_at': 1015.554,
+                        'result': {'covered_rule_count': 7, 'total_rule_count': 13, 'rules': []},
+                    },
+                    {
+                        'id': 'task-db-supp-live',
+                        'meeting_id': 'mtg-db-full',
+                        'position': 2,
+                        'kind': 'supplement_review',
+                        'phase': 'supplement',
+                        'phase_final': 0,
+                        'target': 3,
+                        'status': 'succeeded',
+                        'ready_at': 1101.0,
+                        'created_at': 1101.0,
+                        'started_at': 1102.0,
+                        'ended_at': 1104.0,
+                        'result': {'covered_rule_count': 8, 'total_rule_count': 13, 'rules': []},
+                    },
+                    {
+                        'id': 'task-db-supp-final',
+                        'meeting_id': 'mtg-db-full',
+                        'position': 3,
+                        'kind': 'supplement_review',
+                        'phase': 'supplement',
+                        'phase_final': 1,
+                        'target': 3,
+                        'status': 'succeeded',
+                        'ready_at': 1105.0,
+                        'created_at': 1106.0,
+                        'started_at': 1106.0,
+                        'ended_at': 1112.25,
+                        'result': {'covered_rule_count': 10, 'total_rule_count': 13, 'rules': []},
+                    },
+                    {
+                        'id': 'task-db-minutes',
+                        'meeting_id': 'mtg-db-full',
+                        'position': 4,
+                        'kind': 'minutes_generate',
+                        'phase': 'final',
+                        'phase_final': 1,
+                        'target': 3,
+                        'status': 'succeeded',
+                        'ready_at': 1113.0,
+                        'created_at': 1113.0,
+                        'started_at': 1114.0,
+                        'ended_at': 1130.0,
+                        'result': {
+                            'final_sop_coverage': {'covered_rule_count': 12, 'total_rule_count': 13, 'rules': []},
+                            'minutes': {'sections': []},
+                        },
+                    },
+                ],
+            )
+
+            # Meeting 2: retry succeeded on main_final, all failed on supplement_final, no minutes
+            conn.execute(
+                insert(sop_v07_store.meetings).values(
+                    id='mtg-db-retry',
+                    snapshot_id='snap-retry',
+                    rules=rules,
+                    state={
+                        'protocol': '0.8.0',
+                        'meeting_info': {
+                            'flight_no': 'CZ6209',
+                            'flight_date': '2026-12-04',
+                            'aircraft_type': 'A320neo',
+                            'departure': '深圳宝安',
+                            'arrival': '成都天府',
+                            'crew_leader_name': '陈乘务长',
+                        },
+                    },
+                )
+            )
+            conn.execute(
+                insert(sop_v07_store.segments).values(
+                    meeting_id='mtg-db-retry',
+                    phase='main',
+                    seq=1,
+                    segment_id='main-0001',
+                    received_at=1200.0,
+                    body={'segment_id': 'main-0001', 'seq': 1, 'text': '重试场景合成文本', 'speaker_id': 'Speaker0'},
+                )
+            )
+            for task_row in (
+                {
+                    'id': 'task-retry-main-1',
+                    'meeting_id': 'mtg-db-retry',
+                    'position': 1,
+                    'kind': 'main_final_review',
+                    'phase': 'main',
+                    'phase_final': 1,
+                    'target': 1,
+                    'status': 'succeeded',
+                    'ready_at': 1201.0,
+                    'created_at': 1201.0,
+                    'started_at': 1202.0,
+                    'ended_at': 1205.5,
+                    'result': {'covered_rule_count': 6, 'total_rule_count': 13, 'rules': []},
+                },
+                {
+                    'id': 'task-retry-main-2',
+                    'meeting_id': 'mtg-db-retry',
+                    'position': 2,
+                    'kind': 'main_final_review',
+                    'phase': 'main',
+                    'phase_final': 1,
+                    'target': 1,
+                    'status': 'failed',
+                    'ready_at': 1206.0,
+                    'created_at': 1206.0,
+                    'started_at': 1206.0,
+                    'ended_at': 1207.0,
+                    'error_code': 'LATE_ERROR',
+                    'retryable': 0,
+                },
+                {
+                    'id': 'task-retry-supp-fail',
+                    'meeting_id': 'mtg-db-retry',
+                    'position': 3,
+                    'kind': 'supplement_review',
+                    'phase': 'supplement',
+                    'phase_final': 1,
+                    'target': 1,
+                    'status': 'failed',
+                    'ready_at': 1210.0,
+                    'created_at': 1210.0,
+                    'started_at': 1211.0,
+                    'ended_at': 1214.0,
+                    'error_code': 'MODEL_OUTPUT_LIMIT',
+                    'retryable': 1,
+                },
+            ):
+                conn.execute(insert(sop_v07_store.tasks).values(**task_row))
+    finally:
+        store.engine.dispose()
+    return dsn
+
+
+def test_history_store_validation_timestamps_coverage_and_atomic_io(tmp_path: Path):
+    hist_dir = tmp_path / 'history'
+    store = HistoryStore(hist_dir, max_bytes=64 * 1024)
+
+    # Validation rejects dangerous / malformed record IDs
+    for bad in ('', 'db:mtg-1', '../evil', 'a..b', 'a/b', 'a\\b', '-start-dash', 'x' * 129):
+        with pytest.raises(ValueError):
+            store.validate_record_id(bad)
+        with pytest.raises(ValueError):
+            validate_record_id(bad, root_dir=hist_dir)
+    assert store.validate_record_id('arch-benchmark_01.v1') == 'arch-benchmark_01.v1'
+
+    # Required type validation in normalize_snapshot
+    with pytest.raises(ValueError):
+        normalize_snapshot({'meeting_id': '   ', 'rules': [], 'main_segments': [], 'supplement_segments': [], 'tasks': {}})
+    with pytest.raises(ValueError):
+        normalize_snapshot({'meeting_id': 'm1', 'rules': {}, 'main_segments': [], 'supplement_segments': [], 'tasks': {}})
+    with pytest.raises(ValueError):
+        normalize_snapshot({'meeting_id': 'm1', 'rules': [], 'main_segments': 'bad', 'supplement_segments': [], 'tasks': {}})
+    with pytest.raises(ValueError):
+        normalize_snapshot({'meeting_id': 'm1', 'rules': [], 'main_segments': [], 'supplement_segments': {}, 'tasks': {}})
+    with pytest.raises(ValueError):
+        normalize_snapshot({'meeting_id': 'm1', 'rules': [], 'main_segments': [], 'supplement_segments': [], 'tasks': []})
+    with pytest.raises(ValueError):
+        normalize_snapshot({'schema_version': 2, 'meeting_id': 'm1', 'rules': [], 'main_segments': [], 'supplement_segments': [], 'tasks': {}})
+
+    # extract_stage_coverage covers primary and fallback keys
+    assert extract_stage_coverage({'result': {'covered_rule_count': 7, 'total_rule_count': 13}}, 'main_final') == '7/13'
+    assert extract_stage_coverage(
+        {'kind': 'minutes_generate', 'result': {'sop_coverage': {'rules': [{'status': 'covered'}, {'status': 'uncovered'}]}}},
+        'minutes_generate',
+    ) == '1/2'
+    assert extract_stage_coverage(
+        {'kind': 'minutes_generate', 'result': {'sop_review': {'covered_rule_count': 11, 'total_rule_count': 13}}},
+        'minutes_generate',
+    ) == '11/13'
+    assert extract_stage_coverage({'status': 'failed', 'result': None}, 'main_final') is None
+
+    # First save sets schema_version=1, source='archived', created_at/updated_at; update preserves created_at and refreshes updated_at
+    snap_first = _synthetic_snapshot(meeting_id='mtg-ts-1', created_at='2026-12-01T00:00:00Z', updated_at='2026-12-01T00:00:00Z')
+    saved_1 = store.save_snapshot(snap_first, record_id='arch-ts-1', notes='首次保存')
+    assert saved_1['schema_version'] == 1
+    assert saved_1['source'] == 'archived'
+    assert saved_1['created_at'] == '2026-12-01T00:00:00Z'
+
+    snap_second = _synthetic_snapshot(meeting_id='mtg-ts-1')  # No explicit created_at / updated_at
+    saved_2 = store.save_snapshot(snap_second, record_id='arch-ts-1', notes='更新备注')
+    assert saved_2['created_at'] == '2026-12-01T00:00:00Z'
+    assert saved_2['updated_at'] != '2026-12-01T00:00:00Z'
+    assert saved_2['notes'] == '更新备注'
+
+    # Importing a db:-prefixed export without record_id override auto-generates safe arch-* ID
+    db_exported = _synthetic_snapshot(meeting_id='mtg:export/1', record_id='db:mtg:export/1')
+    db_exported['source'] = 'db'
+    saved_import = store.save_snapshot(db_exported, pinned=True)
+    assert saved_import['record_id'].startswith('arch-')
+    assert saved_import['source'] == 'archived'
+    assert saved_import['pinned'] is True
+
+    # Corrupt JSON file is safely skipped by list_summaries
+    (hist_dir / 'corrupt-file.json').write_text('{broken-json', encoding='utf-8')
+    summaries = store.list_summaries()
+    assert {item['record_id'] for item in summaries} == {'arch-ts-1', saved_import['record_id']}
+
+    summary = summarize_snapshot(saved_2)
+    assert summary['main_cov'] == '7/13'
+    assert summary['supplement_cov'] == '10/13'
+    assert summary['final_cov'] == '12/13'
+    assert summary['main_ms'] == 9554
+    assert summary['has_minutes'] is True
+
+    # Delete and size limit check
+    assert store.delete_snapshot('arch-ts-1') is True
+    assert store.delete_snapshot('arch-ts-1') is False
+    assert store.get_snapshot('arch-ts-1') is None
+
+    tiny_store = HistoryStore(tmp_path / 'tiny', max_bytes=128)
+    with pytest.raises(SnapshotTooLargeError):
+        tiny_store.save_snapshot(_synthetic_snapshot(meeting_id='mtg-big'), record_id='arch-big')
+
+
+def test_readonly_db_reader_sop_meetings_and_detail(tmp_path: Path):
+    # When SOP tables are missing in a QA-only database
+    qa_only_dsn = _seed_qa_db(tmp_path / 'qa_only.db')
+    qa_reader = DatabaseReader(qa_only_dsn)
+    try:
+        res = qa_reader.list_sop_meetings()
+        assert res == {'connected': True, 'items': [], 'detail': 'SOP 会议表尚未初始化'}
+        assert qa_reader.get_sop_meeting_detail('any') is None
+    finally:
+        qa_reader.close()
+
+    # With seeded SOP tables
+    sop_dsn = _seed_sop_db(tmp_path / 'sop_readonly.db')
+    reader = DatabaseReader(sop_dsn)
+    try:
+        with pytest.raises(OperationalError):
+            with reader._engine.begin() as conn:
+                conn.execute(text('DELETE FROM sop_v07_meetings'))
+
+        listed = reader.list_sop_meetings()
+        assert listed['connected'] is True
+        by_id = {item['meeting_id']: item for item in listed['items']}
+        assert set(by_id) == {'mtg-db-full', 'mtg-db-retry'}
+
+        full_item = by_id['mtg-db-full']
+        assert full_item['record_id'] == 'db:mtg-db-full'
+        assert full_item['source'] == 'db'
+        assert full_item['pinned'] is False
+        assert full_item['main_segment_count'] == 2
+        assert full_item['supplement_segment_count'] == 1
+        assert full_item['main_cov'] == '7/13'
+        assert full_item['supplement_cov'] == '10/13'
+        assert full_item['final_cov'] == '12/13'
+        assert full_item['main_ms'] == 9554
+        assert full_item['supplement_ms'] == 6250
+        assert full_item['minutes_ms'] == 16000
+        assert full_item['has_minutes'] is True
+        assert full_item['status'] == 'succeeded'
+        assert full_item['route'] == '广州白云 → 上海虹桥'
+
+        retry_item = by_id['mtg-db-retry']
+        assert retry_item['main_cov'] == '6/13'
+        assert retry_item['supplement_cov'] is None
+        assert retry_item['final_cov'] is None
+        assert retry_item['has_minutes'] is False
+        assert retry_item['status'] == 'failed'
+
+        detail = reader.get_sop_meeting_detail('mtg-db-full')
+        assert detail is not None
+        assert detail['schema_version'] == 1
+        assert detail['record_id'] == 'db:mtg-db-full'
+        assert detail['source'] == 'db'
+        assert [s['seq'] for s in detail['main_segments']] == [1, 2]
+        assert [s['seq'] for s in detail['supplement_segments']] == [3]
+        assert detail['tasks']['main_final']['processing_duration_ms'] == 9554
+        assert detail['tasks']['supplement_final']['task_id'] == 'task-db-supp-final'
+        assert detail['tasks']['minutes_generate']['result']['final_sop_coverage']['covered_rule_count'] == 12
+
+        retry_detail = reader.get_sop_meeting_detail('mtg-db-retry')
+        assert retry_detail is not None
+        assert retry_detail['tasks']['main_final']['status'] == 'succeeded'
+        assert retry_detail['tasks']['supplement_final']['status'] == 'failed'
+        assert retry_detail['tasks']['supplement_final']['error_code'] == 'MODEL_OUTPUT_LIMIT'
+        assert retry_detail['tasks']['minutes_generate'] is None
+
+        assert reader.get_sop_meeting_detail('missing-mtg') is None
+    finally:
+        reader.close()
+
+
+def test_console_config_history_dir_env_resolution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setenv('CONSOLE_UPLOAD_DIR', str(tmp_path / 'data' / 'uploads'))
+    monkeypatch.delenv('CONSOLE_HISTORY_DIR', raising=False)
+    cfg_default = ConsoleConfig.from_env()
+    assert cfg_default.history_dir == tmp_path / 'data' / 'history'
+
+    explicit = tmp_path / 'custom-history'
+    monkeypatch.setenv('CONSOLE_HISTORY_DIR', str(explicit))
+    cfg_explicit = ConsoleConfig.from_env()
+    assert cfg_explicit.history_dir == explicit
+
+
+def test_sop_history_bff_endpoints_merge_sort_filter_archive_and_auth(tmp_path: Path):
+    sop_dsn = _seed_sop_db(tmp_path / 'sop_bff.db')
+    history_dir = tmp_path / 'history'
+    store = HistoryStore(history_dir)
+
+    # Seed 3 pinned benchmark snapshots sharing exact updated_at + 1 archive shadowing mtg-db-full
+    same_ts = '2026-12-04T06:00:00.000Z'
+    for idx in ('03', '01', '02'):
+        store.save_snapshot(
+            _synthetic_snapshot(
+                meeting_id=f'bench-{idx}',
+                title=f'标杆样本-{idx}',
+                pinned=True,
+                flight_no=f'CZ90{idx}',
+                created_at=same_ts,
+                updated_at=same_ts,
+                final_cov=(13, 13) if idx != '02' else None,
+            ),
+            record_id=f'arch-benchmark-{idx}',
+        )
+    # Archive that shares meeting_id='mtg-db-full' so it overrides the DB row
+    store.save_snapshot(
+        _synthetic_snapshot(
+            meeting_id='mtg-db-full',
+            title='归档覆盖版本',
+            notes='人工标杆备注',
+            pinned=False,
+            flight_no='CZ8801',
+            created_at='2026-12-04T09:00:00.000Z',
+            updated_at='2026-12-04T09:00:00.000Z',
+        ),
+        record_id='arch-mtg-db-full',
+    )
+
+    cfg = ConsoleConfig(
+        database_url=sop_dsn,
+        upload_dir=str(tmp_path / 'uploads'),
+        history_dir=history_dir,
+        access_password='history-pass',
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        # Protected behind passcode auth
+        assert client.get('/api/sop/history').status_code == 401
+        assert client.get('/api/sop/history/arch-benchmark-01').status_code == 401
+        assert client.post('/api/sop/history/archive', json={}).status_code == 401
+        assert client.delete('/api/sop/history/arch-benchmark-01').status_code == 401
+
+        assert client.post('/api/auth/login', json={'passcode': 'history-pass'}).status_code == 200
+
+        # List all: pinned benchmark 01/02/03 first in stable ascending record_id order,
+        # then non-pinned sorted by updated_at desc, with mtg-db-full deduplicated!
+        resp = client.get('/api/sop/history')
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body['db_connected'] is True
+        assert body['archived_count'] == 4
+        assert body['db_count'] == 1  # mtg-db-full shadowed by archived; mtg-db-retry remains
+        assert body['total'] == 5
+        assert [item['record_id'] for item in body['items']] == [
+            'arch-benchmark-01',
+            'arch-benchmark-02',
+            'arch-benchmark-03',
+            'arch-mtg-db-full',
+            'db:mtg-db-retry',
+        ]
+        assert body['items'][3]['source'] == 'archived'
+        assert body['items'][3]['title'] == '归档覆盖版本'
+
+        # Filtering: source, has_minutes, q, limit
+        only_db = client.get('/api/sop/history?source=db').json()
+        assert only_db['total'] == 1
+        assert [i['record_id'] for i in only_db['items']] == ['db:mtg-db-retry']
+
+        only_min = client.get('/api/sop/history?has_minutes=true').json()
+        assert [i['record_id'] for i in only_min['items']] == [
+            'arch-benchmark-01',
+            'arch-benchmark-03',
+            'arch-mtg-db-full',
+        ]
+
+        q_notes = client.get('/api/sop/history?q=人工标杆备注').json()
+        assert [i['record_id'] for i in q_notes['items']] == ['arch-mtg-db-full']
+
+        q_flight = client.get('/api/sop/history?q=cz6209').json()
+        assert [i['record_id'] for i in q_flight['items']] == ['db:mtg-db-retry']
+
+        limited = client.get('/api/sop/history?limit=2').json()
+        assert len(limited['items']) == 2
+        assert limited['total'] == 5
+
+        # Custom target mode disables local DB read while still returning archived snapshots
+        custom_resp = client.get('/api/sop/history', headers={'X-Target-Url': 'https://remote.example:8443'}).json()
+        assert custom_resp['db_connected'] is False
+        assert '自定义目标环境' in custom_resp['db_detail']
+        assert custom_resp['db_count'] == 0
+        assert custom_resp['archived_count'] == 4
+        assert all(item['source'] == 'archived' for item in custom_resp['items'])
+
+        # Detail GET for archived, DB, custom-target error, invalid ID, and 404
+        assert client.get('/api/sop/history/arch-benchmark-01').json()['meeting_id'] == 'bench-01'
+        assert client.get('/api/sop/history/db:mtg-db-retry').json()['tasks']['main_final']['status'] == 'succeeded'
+        assert client.get(
+            '/api/sop/history/db:mtg-db-retry',
+            headers={'X-Target-Url': 'https://remote.example:8443'},
+        ).status_code == 400
+        assert client.get('/api/sop/history/..%2Fsecret').status_code == 400
+        assert client.get('/api/sop/history/db:..%2Fbad').status_code == 400
+        assert client.get('/api/sop/history/arch-missing').status_code == 404
+        assert client.get('/api/sop/history/db:missing').status_code == 404
+
+        # Archive from DB meeting ID
+        arch_db = client.post(
+            '/api/sop/history/archive',
+            json={'from_db_meeting_id': 'mtg-db-retry', 'title': '重试归档', 'notes': '含失败阶段', 'pinned': True},
+        )
+        assert arch_db.status_code == 200
+        arch_db_data = arch_db.json()
+        assert arch_db_data['ok'] is True
+        assert arch_db_data['record_id'] == 'arch-mtg-db-retry'
+        assert arch_db_data['item']['source'] == 'archived'
+        assert arch_db_data['item']['pinned'] is True
+        assert arch_db_data['snapshot']['tasks']['supplement_final']['error_code'] == 'MODEL_OUTPUT_LIMIT'
+
+        # After archiving mtg-db-retry, db_count becomes 0
+        after_arch = client.get('/api/sop/history').json()
+        assert after_arch['archived_count'] == 5
+        assert after_arch['db_count'] == 0
+
+        # Custom target blocks archiving from local DB
+        assert client.post(
+            '/api/sop/history/archive',
+            json={'from_db_meeting_id': 'mtg-db-retry'},
+            headers={'X-Target-Url': 'https://remote.example:8443'},
+        ).status_code == 400
+
+        # Archive/import via snapshot JSON + idempotent overwrite
+        imported_snap = _synthetic_snapshot(meeting_id='mtg-imported-99', flight_no='CZ7777')
+        imp_resp = client.post(
+            '/api/sop/history/archive',
+            json={'snapshot': imported_snap, 'record_id': 'arch-imported-99', 'pinned': False, 'notes': '导入v1'},
+        )
+        assert imp_resp.status_code == 200
+        assert imp_resp.json()['record_id'] == 'arch-imported-99'
+
+        # Reject invalid payload & > 10 MiB payload (both Content-Length and streamed body)
+        assert client.post('/api/sop/history/archive', json={'snapshot': {'meeting_id': ''}}).status_code == 400
+        assert client.post(
+            '/api/sop/history/archive',
+            json={'snapshot': imported_snap, 'record_id': 'db:illegal'},
+        ).status_code == 400
+        assert client.post(
+            '/api/sop/history/archive',
+            content=b'{}',
+            headers={'Content-Type': 'application/json', 'Content-Length': str(10 * 1024 * 1024 + 1)},
+        ).status_code == 413
+        oversized_payload = ('{"snapshot":{"meeting_id":"m1","notes":"' + ('x' * (10 * 1024 * 1024 + 100)) + '"}}').encode('utf-8')
+        assert client.post(
+            '/api/sop/history/archive',
+            content=oversized_payload,
+            headers={'Content-Type': 'application/json'},
+        ).status_code == 413
+
+        # Delete rules: db:* rejected (400), traversal rejected (400), missing (404), archived deleted (200)
+        assert client.delete('/api/sop/history/db:mtg-db-retry').status_code == 400
+        assert client.delete('/api/sop/history/..%2Fbad').status_code == 400
+        assert client.delete('/api/sop/history/arch-never-existed').status_code == 404
+
+        del_resp = client.delete('/api/sop/history/arch-imported-99')
+        assert del_resp.status_code == 200
+        assert del_resp.json() == {'ok': True, 'deleted': 'arch-imported-99'}
+        assert client.get('/api/sop/history/arch-imported-99').status_code == 404
+
 

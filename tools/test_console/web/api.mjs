@@ -320,6 +320,46 @@ export function getCallbacks(kind = 'sop') {
   });
 }
 
+// --- SOP History & Benchmarks ---
+
+export function listSopHistory(
+  { q = '', source = 'all', has_minutes = false, hasMinutes = undefined, limit = 100 } = {},
+  { record = true } = {}
+) {
+  const params = new URLSearchParams();
+  params.set('q', String(q ?? '').trim());
+  params.set('source', source || 'all');
+  const onlyMinutes = hasMinutes !== undefined ? Boolean(hasMinutes) : Boolean(has_minutes);
+  params.set('has_minutes', onlyMinutes ? 'true' : 'false');
+  params.set('limit', String(limit ?? 100));
+  return requestJson('GET', `/api/sop/history?${params.toString()}`, {
+    module: 'sop',
+    record,
+  });
+}
+
+export function getSopHistoryDetail(recordId, { record = true } = {}) {
+  return requestJson('GET', `/api/sop/history/${encodeURIComponent(recordId)}`, {
+    module: 'sop',
+    record,
+  });
+}
+
+export function archiveSopHistory(payload, { record = true } = {}) {
+  return requestJson('POST', '/api/sop/history/archive', {
+    body: payload,
+    module: 'sop',
+    record,
+  });
+}
+
+export function deleteSopHistory(recordId, { record = true } = {}) {
+  return requestJson('DELETE', `/api/sop/history/${encodeURIComponent(recordId)}`, {
+    module: 'sop',
+    record,
+  });
+}
+
 // --- QA & Knowledge Library ---
 
 export function getQaPresets() {

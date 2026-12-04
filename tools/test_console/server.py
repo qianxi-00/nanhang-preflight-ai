@@ -22,10 +22,17 @@ from uuid import uuid4
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 import httpx
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from .db_reader import DatabaseReader
+from .history_store import (
+    HistoryStore,
+    SnapshotTooLargeError,
+    parse_iso_timestamp,
+    summarize_snapshot,
+)
 from .parsers import parse_transcript
 from .presets import get_qa_presets, get_sop_presets
 from .storage import (
@@ -148,6 +155,14 @@ class ConsoleConfig:
     access_password: str = ''
     static_sop_path: str = ''
     web_dir: str = ''
+    history_dir: Path | str | None = None
+
+    def __post_init__(self) -> None:
+        if self.history_dir is None or (isinstance(self.history_dir, str) and not self.history_dir.strip()):
+            resolved = self.effective_upload_dir.parent / 'history'
+        else:
+            resolved = Path(self.history_dir)
+        object.__setattr__(self, 'history_dir', resolved)
 
     @property
     def effective_qa_token(self) -> str:
@@ -156,6 +171,10 @@ class ConsoleConfig:
     @property
     def effective_upload_dir(self) -> Path:
         return Path(self.upload_dir or _default_upload_dir())
+
+    @property
+    def effective_history_dir(self) -> Path:
+        return Path(self.history_dir) if self.history_dir else (self.effective_upload_dir.parent / 'history')
 
     @property
     def effective_web_dir(self) -> Path:
@@ -172,6 +191,10 @@ class ConsoleConfig:
             max_upload_bytes = max(1, int(max_bytes_raw))
         except ValueError:
             max_upload_bytes = DEFAULT_MAX_UPLOAD_BYTES
+        upload_dir = os.environ.get('CONSOLE_UPLOAD_DIR', '').strip()
+        effective_upload = Path(upload_dir or _default_upload_dir())
+        history_dir_raw = os.environ.get('CONSOLE_HISTORY_DIR', '').strip()
+        history_dir = Path(history_dir_raw) if history_dir_raw else (effective_upload.parent / 'history')
         return cls(
             api_base_url=os.environ.get('CONSOLE_API_BASE_URL', '').strip(),
             sop_token=os.environ.get('CONSOLE_SOP_TOKEN', '').strip(),
@@ -181,12 +204,13 @@ class ConsoleConfig:
             database_url=os.environ.get('CONSOLE_DATABASE_URL', '').strip(),
             file_host_origin=os.environ.get('CONSOLE_FILE_HOST_ORIGIN', '').strip(),
             file_token=os.environ.get('CONSOLE_FILE_TOKEN', '').strip(),
-            upload_dir=os.environ.get('CONSOLE_UPLOAD_DIR', '').strip(),
+            upload_dir=upload_dir,
             max_upload_bytes=max_upload_bytes,
             hiagent_mock_url=os.environ.get('CONSOLE_HIAGENT_MOCK_URL', '').strip(),
             hiagent_mock_api_key=os.environ.get('CONSOLE_HIAGENT_MOCK_API_KEY', '').strip(),
             access_password=os.environ.get('CONSOLE_ACCESS_PASSWORD', '').strip(),
             static_sop_path=os.environ.get('CONSOLE_STATIC_SOP_PATH', '').strip(),
+            history_dir=history_dir,
         )
 
 
@@ -260,6 +284,10 @@ def _build_verify_param(ca_file: str, verify_tls: bool) -> ssl.SSLContext | bool
     return True
 
 
+def _has_custom_target(request: Request) -> bool:
+    return bool(request.headers.get('x-target-url', '').strip())
+
+
 def create_app(
     config: ConsoleConfig | None = None,
     *,
@@ -267,6 +295,7 @@ def create_app(
 ) -> FastAPI:
     cfg = config or ConsoleConfig.from_env()
     storage = UploadStorage(cfg.effective_upload_dir, max_upload_bytes=cfg.max_upload_bytes)
+    history_store = HistoryStore(cfg.effective_history_dir)
     callbacks = CallbackStore(maxlen=200)
     db_reader: DatabaseReader | None = None
     db_init_error: str | None = None
@@ -326,6 +355,7 @@ def create_app(
     app = FastAPI(title='航前协作 AI 测试控制台 BFF', lifespan=lifespan)
     app.state.config = cfg
     app.state.storage = storage
+    app.state.history_store = history_store
     app.state.callbacks = callbacks
     app.state.db_reader = db_reader
 
@@ -732,6 +762,212 @@ def create_app(
             token_kind='sop',
             include_request_body=False,
         )
+
+    # ── SOP History Records (Archived Snapshots + Read-Only DB) ──────────
+
+    @app.get('/api/sop/history')
+    async def api_sop_history_list(
+        request: Request,
+        q: str = Query(''),
+        source: Literal['all', 'archived', 'db'] = Query('all'),
+        has_minutes: bool = Query(False),
+        limit: int = Query(100, ge=1, le=200),
+    ) -> dict[str, Any]:
+        archived_items = await run_in_threadpool(history_store.list_summaries)
+        archived_meeting_ids = {item['meeting_id'] for item in archived_items if item.get('meeting_id')}
+
+        if _has_custom_target(request):
+            db_connected = False
+            db_detail: str | None = '自定义目标环境模式下不读取本机数据库，仅展示本地归档记录'
+            db_items: list[dict[str, Any]] = []
+        elif db_reader is None:
+            db_connected = False
+            db_detail = db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）'
+            db_items = []
+        else:
+            db_res = await run_in_threadpool(db_reader.list_sop_meetings, 200)
+            db_connected = bool(db_res.get('connected', False))
+            db_detail = db_res.get('detail')
+            raw_db_items = db_res.get('items')
+            db_items = raw_db_items if isinstance(raw_db_items, list) else []
+
+        deduped_db_items = [
+            item for item in db_items if item.get('meeting_id') not in archived_meeting_ids
+        ]
+        archived_count = len(archived_items)
+        db_count = len(deduped_db_items)
+
+        merged = [*archived_items, *deduped_db_items]
+        # Pinned first, then updated_at desc, then record_id asc for deterministic tie-breaking.
+        merged.sort(key=lambda item: str(item.get('record_id') or ''))
+        merged.sort(key=lambda item: parse_iso_timestamp(item.get('updated_at')), reverse=True)
+        merged.sort(key=lambda item: bool(item.get('pinned')), reverse=True)
+
+        filtered = merged
+        if source != 'all':
+            filtered = [item for item in filtered if item.get('source') == source]
+        if has_minutes:
+            filtered = [item for item in filtered if bool(item.get('has_minutes'))]
+
+        query_text = q.strip().casefold()
+        if query_text:
+            def _matches_query(item: dict[str, Any]) -> bool:
+                for field in ('title', 'flight_no', 'meeting_id', 'crew_leader_name', 'route', 'notes'):
+                    val = item.get(field)
+                    if isinstance(val, str) and query_text in val.casefold():
+                        return True
+                return False
+
+            filtered = [item for item in filtered if _matches_query(item)]
+
+        return {
+            'items': filtered[:limit],
+            'total': len(filtered),
+            'archived_count': archived_count,
+            'db_count': db_count,
+            'db_connected': db_connected,
+            'db_detail': db_detail,
+        }
+
+    @app.post('/api/sop/history/archive')
+    async def api_sop_history_archive(request: Request) -> Response:
+        content_length = request.headers.get('content-length')
+        if content_length is not None:
+            if not re.fullmatch(r'[0-9]{1,15}', content_length.strip()):
+                return _problem(400, 'INVALID_CONTENT_LENGTH', '无效的 Content-Length 请求头。')
+            if int(content_length.strip()) > history_store.max_bytes:
+                return _problem(413, 'ARCHIVE_TOO_LARGE', '归档快照超过 10 MiB 上限。')
+
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > history_store.max_bytes:
+                return _problem(413, 'ARCHIVE_TOO_LARGE', '归档快照超过 10 MiB 上限。')
+            raw.extend(chunk)
+
+        try:
+            body = json.loads(raw.decode('utf-8')) if raw else None
+        except (UnicodeDecodeError, ValueError):
+            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        if not isinstance(body, dict):
+            return _problem(400, 'INVALID_REQUEST', '请求体须为 JSON 对象。')
+
+        override_record_id: str | None = None
+        if 'record_id' in body and body['record_id'] is not None:
+            raw_rid = body['record_id']
+            if not isinstance(raw_rid, str):
+                return _problem(400, 'INVALID_RECORD_ID', 'record_id 须为字符串。')
+            if raw_rid != '':
+                override_record_id = raw_rid
+
+        override_title: str | None = None
+        if 'title' in body and body['title'] is not None:
+            if not isinstance(body['title'], str):
+                return _problem(400, 'INVALID_REQUEST', 'title 须为字符串。')
+            override_title = body['title']
+
+        override_notes: str | None = None
+        if 'notes' in body and body['notes'] is not None:
+            if not isinstance(body['notes'], str):
+                return _problem(400, 'INVALID_REQUEST', 'notes 须为字符串。')
+            override_notes = body['notes']
+
+        override_pinned: bool | None = None
+        if 'pinned' in body and body['pinned'] is not None:
+            if not isinstance(body['pinned'], bool):
+                return _problem(400, 'INVALID_REQUEST', 'pinned 须为布尔值。')
+            override_pinned = body['pinned']
+
+        has_db_id = 'from_db_meeting_id' in body and body['from_db_meeting_id'] is not None
+        has_snapshot = 'snapshot' in body and body['snapshot'] is not None
+        if has_db_id and has_snapshot:
+            return _problem(400, 'INVALID_REQUEST', '不能同时提供 from_db_meeting_id 与 snapshot。')
+        if not has_db_id and not has_snapshot:
+            return _problem(400, 'INVALID_REQUEST', '请提供 from_db_meeting_id 或 snapshot。')
+
+        if has_db_id:
+            from_db_id = body['from_db_meeting_id']
+            if not isinstance(from_db_id, str) or not _SAFE_PATH_ID_RE.fullmatch(from_db_id) or '..' in from_db_id:
+                return _problem(400, 'INVALID_MEETING_ID', 'from_db_meeting_id 格式无效。')
+            if _has_custom_target(request):
+                return _problem(400, 'CUSTOM_TARGET_DB_DISABLED', '自定义目标环境模式下不能从本机数据库归档。')
+            if db_reader is None:
+                return _problem(503, 'DB_UNCONFIGURED', db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）。')
+            try:
+                detail = await run_in_threadpool(db_reader.get_sop_meeting_detail, from_db_id)
+            except SQLAlchemyError as exc:
+                return _problem(503, 'DB_ERROR', f'读取数据库会议失败（{type(exc).__name__}）')
+            if detail is None:
+                return _problem(404, 'MEETING_NOT_FOUND', '未找到指定数据库会议记录。')
+            target_snapshot = detail
+        else:
+            raw_snapshot = body['snapshot']
+            if not isinstance(raw_snapshot, dict):
+                return _problem(400, 'INVALID_SNAPSHOT', 'snapshot 须为 JSON 对象。')
+            target_snapshot = raw_snapshot
+
+        try:
+            saved = await run_in_threadpool(
+                history_store.save_snapshot,
+                target_snapshot,
+                record_id=override_record_id,
+                title=override_title,
+                notes=override_notes,
+                pinned=override_pinned,
+            )
+        except SnapshotTooLargeError as exc:
+            return _problem(413, 'ARCHIVE_TOO_LARGE', str(exc))
+        except ValueError as exc:
+            return _problem(400, 'INVALID_SNAPSHOT', str(exc))
+
+        return JSONResponse(
+            {
+                'ok': True,
+                'record_id': saved['record_id'],
+                'item': summarize_snapshot(saved),
+                'snapshot': saved,
+            },
+            status_code=200,
+        )
+
+    @app.get('/api/sop/history/{record_id:path}')
+    async def api_sop_history_detail(record_id: str, request: Request) -> Response:
+        if record_id.startswith('db:'):
+            meeting_id = record_id[3:]
+            if not _SAFE_PATH_ID_RE.fullmatch(meeting_id) or '..' in meeting_id:
+                return _problem(400, 'INVALID_RECORD_ID', '无效的数据库会议记录 ID。')
+            if _has_custom_target(request):
+                return _problem(400, 'CUSTOM_TARGET_DB_DISABLED', '自定义目标环境模式下不读取本机数据库记录。')
+            if db_reader is None:
+                return _problem(503, 'DB_UNCONFIGURED', db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）。')
+            try:
+                detail = await run_in_threadpool(db_reader.get_sop_meeting_detail, meeting_id)
+            except SQLAlchemyError as exc:
+                return _problem(503, 'DB_ERROR', f'读取数据库会议失败（{type(exc).__name__}）')
+            if detail is None:
+                return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定历史会议记录。')
+            return JSONResponse(detail)
+
+        try:
+            snapshot = await run_in_threadpool(history_store.get_snapshot, record_id)
+        except SnapshotTooLargeError as exc:
+            return _problem(413, 'ARCHIVE_TOO_LARGE', str(exc))
+        except ValueError as exc:
+            return _problem(400, 'INVALID_RECORD_ID', str(exc))
+        if snapshot is None:
+            return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定历史归档快照。')
+        return JSONResponse(snapshot)
+
+    @app.delete('/api/sop/history/{record_id:path}')
+    async def api_sop_history_delete(record_id: str) -> Response:
+        if record_id.startswith('db:'):
+            return _problem(400, 'READONLY_DB_RECORD', '数据库实时记录为只读，仅支持删除本地归档快照。')
+        try:
+            deleted = await run_in_threadpool(history_store.delete_snapshot, record_id)
+        except ValueError as exc:
+            return _problem(400, 'INVALID_RECORD_ID', str(exc))
+        if not deleted:
+            return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定历史归档快照。')
+        return JSONResponse({'ok': True, 'deleted': record_id})
 
     # ── Callbacks Recorder ───────────────────────────────────────────────
 

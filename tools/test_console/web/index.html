@@ -38,6 +38,15 @@
       </nav>
 
       <div class="topbar-right">
+        <button type="button" id="history-btn" class="topbar-pill" title="查看历史测试记录与标杆快照">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <circle cx="10" cy="10" r="7.25"/>
+            <path d="M10 6v4.2l2.8 1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>历史测试记录</span>
+          <span id="history-count-badge" class="topbar-badge hidden">0</span>
+        </button>
+
         <button type="button" id="env-pill-btn" class="topbar-pill" title="切换或测通目标算法环境">
           <span id="env-status-dot" class="status-dot dot-ok"></span>
           <span id="env-pill-label">当前同环境</span>
@@ -192,6 +201,51 @@
                 <tr><td colspan="8" class="empty-cell">点击刷新加载调用日志</td></tr>
               </tbody>
             </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- History Records Slide-Over Drawer -->
+    <div id="history-drawer" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="history-drawer-title">
+      <div class="drawer-panel drawer-xl">
+        <div class="drawer-header">
+          <div>
+            <h2 id="history-drawer-title">历史测试记录（会议流程 SOP &amp; 纪要）</h2>
+            <p class="modal-desc">支持本地标杆归档与实时库会议只读回放，可导出/导入标准快照 JSON。</p>
+          </div>
+          <div class="drawer-head-actions">
+            <input type="file" id="history-import-input" class="hidden" accept=".json,application/json" />
+            <button type="button" id="history-import-btn" class="btn btn-secondary btn-sm">导入快照 JSON</button>
+            <button type="button" class="icon-btn" data-close-drawer="history-drawer" aria-label="关闭">✕</button>
+          </div>
+        </div>
+
+        <div class="drawer-body">
+          <div class="history-toolbar">
+            <input
+              type="search"
+              id="history-search-input"
+              class="input input-sm history-search"
+              placeholder="搜索标题 / 航班号 / 会议ID / 乘务长..."
+              aria-label="搜索历史测试记录"
+            />
+            <div class="segmented-control" id="history-source-segment" role="group" aria-label="按来源筛选">
+              <button type="button" class="seg-opt active" data-history-source="all">全部</button>
+              <button type="button" class="seg-opt" data-history-source="archived">已归档标杆</button>
+              <button type="button" class="seg-opt" data-history-source="db">实时库</button>
+            </div>
+            <label class="checkbox-row compact">
+              <input type="checkbox" id="history-has-minutes" />
+              <span>仅看已生成纪要</span>
+            </label>
+            <button type="button" id="history-refresh-btn" class="btn btn-secondary btn-sm">刷新</button>
+          </div>
+
+          <div id="history-meta-bar" class="history-meta-bar mt-12"></div>
+          <div id="history-error-box" class="alert alert-danger mt-12 hidden"></div>
+          <div id="history-list" class="history-list mt-12">
+            <div class="empty-cell">打开抽屉后自动加载历史测试记录</div>
           </div>
         </div>
       </div>
