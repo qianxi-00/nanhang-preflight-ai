@@ -1,10 +1,10 @@
 # AI 智能问答架构与实现
 
-本文对应 `agent/qa-next` 的 QA 0.8.0 源码，包含 [2026-12-02 审查修复](../../ai-work/tasks/qa-code-review.md)。可选向量降级与重排部分按[接入记录](../../ai-work/tasks/qa-embedding-rerank.md)核对源码。接口字段、状态码及样例见[问答接口](api.md)与 [OpenAPI](openapi.json)，启动配置和版本切换见[运行说明](runbook.md)与[迁移 003](migration-003.md)。
+本文对应当前 `dev` 分支（`release-20261203-2`）的 QA 0.8.0 源码，包含[审查修复记录](../../ai-work/tasks/review-fixes-20261203.md)与[统一集成验收记录](../../ai-work/tasks/unified-dev-integration.md)。接口字段、状态码及样例见[问答接口](api.md)与 [OpenAPI](openapi.json)，启动配置和版本切换见[运行说明](runbook.md)与[迁移 003](migration-003.md)。
 
 ## 1. 组件与职责
 
-用户输入问题并发送，算法自动先匹配标准 FAQ，再按需检索文档。业务后端生成会话 ID，管理快捷问答、访问权限、后台资料和版本化原件，负责离线展示与出处预览。算法侧为所有获准调用者提供同一套共享知识索引，分类用于管理，用户身份和会议 ID 均不参与索引过滤。[V0.7 需求](<../../航前协作需求规格说明书V0.7.docx>) · [iPad V3](<../../原型/ipad端V3(1).html>) · [后台 V6](<../../原型/后台V6(1).html>)
+用户输入问题并发送，算法自动先匹配标准 FAQ，再按需检索文档。业务后端生成会话 ID，管理快捷问答、访问权限、后台资料和版本化原件，负责离线展示与出处预览。算法侧为所有获准调用者提供同一套共享知识索引，分类用于管理，用户身份和会议 ID 均不参与索引过滤。[V0.7 需求](../../需求文档/航前协作需求规格说明书V0.7.docx) · [iPad 原型](../../原型/ipad端.html) · [后台原型](../../原型/后台.html)
 
 ```mermaid
 flowchart LR
@@ -138,7 +138,7 @@ sequenceDiagram
 
 - **下载和格式。** 直连固定源（下载超时由 `qa.file_timeout_seconds` 默认 `300` 秒控制，单件大小上限 `qa.file_max_bytes` 默认 `100,000,000` 字节 / 100 MB），要求 `200`、非空和大小上限。PDF 查文件签名及尾部标记，DOCX 查 Word 包结构及 `word/document.xml` 解压防炸弹校验（`_DOCX_XML_MAX_BYTES = 128 MiB`，按 ElementTree DOM 约 10 倍内存开销控制峰值约 1.3 GB；最大压缩比 `_DOCX_XML_MAX_RATIO = 200`；实测《客舱乘务员手册》`word/document.xml` 为 `19,034,070` 字节、`compress_size=1,804,137`、`ratio=10.55`），DOC 查复合文件头及 Word 流，TXT／Markdown 校验 UTF-8 文本。新推送不传摘要，迁移保留的旧内容按已登记摘要核对。下载、解析和向量请求在事务外运行。[下载实现](../../../src/preflight_ai/platform/qa_provider.py#L118) · [格式与入库校验](../../../src/preflight_ai/modules/qa/knowledge.py#L138)
 - **实际分块与本地无 OCR 解析。** 默认 `QA_DOCREADER_ADDRESS` 留空时不依赖外部 WeKnora 服务，直接走本地无 OCR 解析器：TXT／Markdown 由 Python 线性计算行号切分，其中 Markdown 会按节识别围栏代码块与表格并在跨块拆分时重复表头；PDF 由 `pymupdf` 提取纯文本块与物理页码，去除页眉页脚与孤立页码并修复换行；DOCX 由 Python 标准库 `xml.etree.ElementTree` 流式解压（每次 64 KiB）后解析段落、多列 Markdown 表格及嵌套表格/`w:sdt` 控件。`chunk_max_chars` 默认 `1,000` 字符、`chunk_overlap_chars` 默认 `100` 字符（均通过 `config.yaml` 的 `qa` 节可配）；单文件切块上限 `_MAX_CHUNKS = 4096`。纯扫描件 PDF（无可提取文本）、老式 `.doc`（未配外部解析服务时）、超出 `4096` 块或触发 DOCX XML 大小/压缩比限制时，均直接登记中文 `PARSE_FAILED` 错误提示而不重试。[解析适配与切块](../../../src/preflight_ai/platform/qa_docreader.py#L60)
-- **可选外部 DocReader（非必需）。** 仅当显式配置 `QA_DOCREADER_ADDRESS` 时才调用外部 gRPC `DocReader`（可配合 `tools/weknora-v0.9.1-qa-pdf.patch` 提供物理页 `source_blocks`），当前集成部署默认不启用外部 DocReader。[解析补丁](../../../tools/weknora-v0.9.1-qa-pdf.patch) · [解析回归](../../../tests/test_qa_weknora_pdf.py)
+- **可选外部 DocReader（非必需）。** 仅当显式配置 `QA_DOCREADER_ADDRESS` 时才调用外部 gRPC `DocReader`，当前集成部署默认不启用外部 DocReader。[解析回归](../../../tests/test_qa_weknora_pdf.py)
 - **提交与回调。** 入库在下载、解析和向量请求进行期间按租约三分之一心跳续租，并在步骤间校验归属，终态事务再次检查租约、最新内容及墓碑。作废的迟到作业终止为 `superseded`，不能再次占用队列。文件服务超时、限流、部分 5xx，以及可选外部 DocReader 不可用或超时等临时故障按 30、60、120 秒延迟重试，耗尽三次重试才登记失败；格式、扫描件/`.doc`/切片超限/`word/document.xml` 解压异常及内容错误直接登记 `FILE_FETCH_FAILED`、`PARSE_FAILED` 或 `INDEX_FAILED`（`PARSE_FAILED` 保留具体中文失败原因）。通知按 `(document_id, 内容版本, status)` 唯一记录，收到 `204` 确认，否则按指数退避重发，上限 60 秒。失败日志仅含文档 ID、版本、状态、尝试次数及异常类，第三次起记 ERROR，不输出异常消息中的原文、URL 或凭证。Worker 连续步骤异常按 1、2、4、8、16、32、60 秒退避，正常执行后复位。业务持久化后再确认，忽略过时状态对最新内容的覆盖。[入库及通知循环](../../../src/preflight_ai/modules/qa/knowledge.py#L273) · [作业与通知租约](../../../src/preflight_ai/platform/qa_index_store.py#L226)
 
 ## 4. 在线问答、出处与重放
@@ -250,20 +250,14 @@ erDiagram
 
 新库先初始化 QA 表，再推全量并确认 FAQ 发布。旧库按 003 盘点、预演、执行及对账，保留历史帧、合法原件索引、在途任务和回调状态。迁移已受理操作可凭回执重发，历史版本水位用于阻止重用旧编号；退役文档也逐版本核对内容、状态、租约及版本集合。新业务推送、联想、新问答及 Worker 启动有数据库结构门禁，请求路径成功的检查缓存 10 秒，失败不缓存；已保存轮次可走原样重放路径。[结构门禁与迁移](../../../src/preflight_ai/platform/qa_migration.py) · [迁移步骤](migration-003.md)
 
-## 6. 本机调试、技术边界及验证
+## 6. 统一测试台、技术边界及验证
 
-| 调试台模式 | 数据源及能力 |
-|---|---|
-| 合成演示 | 临时 SQLite，使用正式 QA 路由和 Worker 编排，替身提供模型结果、业务文件及状态接收 |
-| 本机持久库 | 只读检索本机持久 QA 索引，问答轮次保存在单独的临时 SQLite。用离线摘录回答有限问题。可按版本和页浏览切片。显式配置上传目录后，可通过专用管理入口上传、换件、改名改类及启停删除，复用同步账本和索引流程 |
-| 联调转发 | 调试台持有服务凭证，只转发问答和联想。远端目标使用 HTTPS，HTTP 目标限回环。正式业务内网 HTTP 下载和回调遵循第 1 节的配置规则 |
-
-调试台和真实业务服务的路由与数据边界各自独立。上传测试使用专用库或 schema 与原件目录；工作台认领仅限自己原件目录对应的前缀，正式 Worker 认领索引和回调时排除保留原件源 `https://qa-workbench-originals.invalid`。正式新轮的检索范围、显式旧范围的切片查询和补向量范围也排除该源，避免误共用 schema 时调试原文进入正式问答或外部向量服务；本机工作台明确允许读取自己的调试文档。该源只作本机原件标识，不发 HTTP 请求。管理入口加锁后核对当前原件目录前缀及对象键，仅允许修改本目录内的文档；其他来源只读，修改请求返回 `403`。仍须使用专用测试库或 schema。PostgreSQL 读写连接固定回环数值地址及显式端口，省略端口固定为 5432，避免环境变量重定向。浏览器在同一提问入口发问，按当前模式呈现帧、结果和来源。实际上传记录及解析结果在工作台文档管理中核对。[调试台服务](../../../tools/qa_workbench/server.py) · [本机问答](../../../tools/qa_workbench/library_chat.py) · [本机文件管理](../../../tools/qa_workbench/uploads.py) · [调试台验收记录](../../ai-work/tasks/qa-debug-workbench.md)
+旧版独立问答工作台 `tools/qa_workbench/` 已移除，由统一离线测试控制台 `tools/test_console/`（端口 `18118`）替代。测试台 BFF 通过正式公开 API 与上游 QA 服务交互，支持上传文档（经多源 `QA_FILE_ORIGIN` 白名单供 `qa-worker` 拉取解析）、查看只读 PG 切片与任务状态、FAQ 联想、SSE 实时问答与引文预览，以及查看独立 `hiagent-mock` 的脱敏 JSONL 调用日志。[测试台服务](../../../tools/test_console/server.py) · [文件存储](../../../tools/test_console/storage.py) · [只读库视图](../../../tools/test_console/db_reader.py) · [测试台实施与验收记录](../../ai-work/tasks/test-console-and-standalone-hiagent.md)
 
 当前运行时默认采用本地无 OCR 解析器（PDF 用 `pymupdf`，DOCX 用标准库 XML 解析，无需依赖 WeKnora `QA_DOCREADER_ADDRESS`），应用侧由 Python 实现语义/结构切片、`jieba` + BM25 词项精排（含 `section`/`clause` 加权）、可选向量双路召回与重排、有限补查及严格引文校验。仓库现有 PostgreSQL 环境可带 `pgvector` 扩展，当前 QA 索引的物理列仍是 JSON 向量和文本词项。可选 Embedding 与 Reranker 只在获准的 dev 和测试环境使用。
 
 **升级迁移与存量重推提示：** 由于检索分词已从早期单字/双字切分升级为 `jieba` 分词与 `1,000` 字符硬上限切块，存量已部署环境升级后应通过业务接口重新推送既有文档，以刷新 `qa_index_chunks` 中的 `terms` 词项与 `1,000` 字符切片边界。
 
-**已知限制与合规提示：** `pymupdf` 采用 AGPL-3.0 双许可，对外商业或正式生产交付前须完成法务/商业授权核查或替换方案确认；若部署仍显式配置外部 `QA_DOCREADER_ADDRESS`，其远端 gRPC 路径的 Markdown 表格表头重复行为保持原样未改（仅本地 `_text_chunks` 的 `md` 解析路径支持表头重复）。WeKnora 原生 Agent、向量索引（如 HNSW）、PageIndex 类目录检索以及跨页表格重建是独立评测候选，采用前需要用同组样本对照召回、答案引用、时延和调用成本，验证内容版本切换及原件定位。[上游版本](https://github.com/Tencent/WeKnora/releases/tag/v0.9.1) · [上游 DocReader IDL](https://github.com/Tencent/WeKnora/blob/v0.9.1/docreader/proto/docreader.proto) · [早期设计与选型](../../ai-work/tasks/qa-agentic-rag.md)
+**已知限制与合规提示：** `pymupdf` 采用 AGPL-3.0 双许可，对外商业或正式生产交付前须完成法务/商业授权核查或替换方案确认；若部署仍显式配置外部 `QA_DOCREADER_ADDRESS`，其远端 gRPC 路径的 Markdown 表格表头重复行为保持原样未改（仅本地 `_text_chunks` 的 `md` 解析路径支持表头重复）。向量索引（如 HNSW）及跨页表格重建为后续演进候选，采用前须用同组样本对照召回、引文、时延和调用成本。
 
-已有自动回归覆盖同步回执、启停和索引切换、引文、SSE 重放、迁移及与 SOP／纪要同入口。真实文档解析验收覆盖本地 `DocReader()` 对真实手册的解析与 Gate-2 实网验收；业务验收需另行核对实际原件下载、状态落库、版本预览授权及真实模型效果。当前部署状态以环境核验为准。[合成与真实解析器测试](../../../tests/test_qa_integration.py) · [运行回归记录](../../ai-work/tasks/qa-v08-runtime.md) · [本地 dev 集成交接](../../ai-work/handoffs/qa-local-dev.md)
+已有自动回归覆盖同步回执、启停和索引切换、引文、SSE 重放、迁移及与 SOP／纪要同入口。真实文档解析验收覆盖本地 `DocReader()` 对真实手册的解析与 Gate-2 实网验收；业务验收需另行核对实际原件下载、状态落库、版本预览授权及真实模型效果。[合成与真实解析器测试](../../../tests/test_qa_integration.py) · [审查修复记录](../../ai-work/tasks/review-fixes-20261203.md)

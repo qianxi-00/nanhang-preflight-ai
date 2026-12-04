@@ -8,7 +8,7 @@
 - 出站：sender 把四类结果事件推到业务测试服务 `http://192.168.16.102:8088/api/v1/sop-provider/task-results`。只有 `204` 算送达；网络错误、`408`、`425`、`429`、`5xx` 退避重试；其他状态码（含 `400`、`401`、`403`）把该事件隔离，同场后续事件停在队列里，处理后用 `python -m preflight_ai.app.v08_sender --replay EVENT_ID` 重投。发送器不保存业务返回的正文，排查隔离原因要看业务侧日志。问答的原件下载和进度回调也走 `http://192.168.16.102:8088`，进度通知未收到 `204` 时持续重试。
 - 在 18117 上自建的测试会议同样会推给业务测试服务。业务不认识这类会议，会返回 `400`（2026-11-30 的回放会议即如此）。自测回放在本机进行，不要在 18117 上建会。
 - 切换前已创建的 V0.7 会议仍按原协议完成，任务 ID 继续查询。新会议的 `main/end` 返回 `404`。历史协议可用 `git show 664ca25:docs/modules/sop_review/openapi.json` 查阅。
-- 18117 同时挂载问答。`GET /healthz` 验证 API 和数据库连接。问答可用性还取决于业务推送的知识、解析器和问答 Worker。[问答运行说明](../qa/runbook.md) · [切换时逐项实测](../../ai-work/tasks/18117-cutover-review.md)
+- 18117 同时挂载问答。`GET /healthz` 验证 API 和数据库连接。问答可用性还取决于业务推送的知识、本地解析器和问答 Worker。[问答运行说明](../qa/runbook.md) · [统一集成与实网验收记录](../../ai-work/tasks/unified-dev-integration.md)
 
 ## 服务器部署
 
@@ -16,11 +16,11 @@
 
 | 层 | 位置 | 内容 |
 |---|---|---|
-| 仓库 | 检出里的 `compose.v07.yaml`、`compose.pgvector.yaml`、`compose.qa.yaml`、`compose.primary.yaml`、`compose.ingress.yaml` | 服务定义。ingress 层由 nginx 占用 18117 并终结 TLS，api 只在项目内网用明文 8080 监听 |
+| 仓库 | 检出里的 `deploy/compose.v07.yaml`、`deploy/compose.pgvector.yaml`、`deploy/compose.qa.yaml`、`deploy/compose.primary.yaml`、`deploy/compose.ingress.yaml`（可选叠加 `deploy/compose.hiagent-net.yaml`、`deploy/compose.console.yaml`） | 服务定义。ingress 层由 nginx（`deploy/ingress.nginx.conf`）占用 18117 并终结 TLS，api 只在项目内网用明文 8080 监听；编排文件已于 2026-12-04 统一迁入 `deploy/` |
 | 发布 | `/data/caoke/.nanhang-sop-v07/releases/<发布 SHA>/` | 镜像标签和发布专用环境：`compose.release.env`（worker、sender 用的 `SOP_PRIMARY_IMAGE`，sender 环境文件路径）、`compose.release.yaml`（qa-worker 镜像和问答发布环境）、`compose.shared-ingress-f3755a6.yaml`（api 镜像和共享入站开关） |
-| 运行目录 | `/data/caoke/.nanhang-sop-v07/` | `deploy.env`（绑定地址、端口、运行目录）、各服务环境文件、`tls/` |
+| 运行目录 | `/data/caoke/.nanhang-sop-v07/` | `deploy.env`（绑定地址、端口、运行目录）、`config/config.yaml`、各服务环境文件、`tls/` |
 
-运行目录里的 `primary-overlay.env` 是 2026-11-26 切换时的做法，`deploy.sh` 已不读取。服务器检出里 `compose.primary.yaml`、`compose.v07.yaml`、`compose.v08.yaml` 有未提交的本地修改（打开 access log、sender 镜像可单独指定），更新检出时会保留，不要执行 `git checkout -- .`。
+运行目录里的 `primary-overlay.env` 是早期切换做法，`deploy.sh` 已不读取。更新 69 检出至编排迁入 `deploy/` 后的版本时，请同步把 `deploy.sh` 中的 `-f compose.*.yaml` 更新为 `-f deploy/compose.*.yaml`；若服务器检出内保留本地未提交微调，更新前请先核对差异，不要盲目执行 `git checkout -- .`。
 
 ```bash
 D=/data/caoke/.nanhang-sop-v07/deploy.sh
@@ -34,41 +34,27 @@ docker logs --since 10m nanhang-sop-v07-ingress-1   # 每个连接一行：clien
 - **更新检出**：`git -C /data/caoke/nanhang-preflight-ai fetch origin && git -C /data/caoke/nanhang-preflight-ai checkout -B test origin/test`。只改文档时不用重建容器。
 - **重建服务**：先检查在途任务和未确认事件，再按需执行 `$D up -d --no-deps --force-recreate <服务…>`。改 ingress 或 api 时两者一起重建。worker 和 sender 收到停止信号约 10 秒后被强制结束（退出码 137），在途任务靠租约恢复。
 - **构建镜像**：服务器上 `docker build` 的默认构建网络解析不了外网域名，`uv sync` 下载依赖时会报 DNS 错误。构建时加 `--network host`，例如 `docker build --network host -t nanhang-sop-primary:<SHA> /data/caoke/nanhang-preflight-ai`。不要用 `$D build`，它会用新构建覆盖发布层里正在使用的镜像标签。新镜像验证后，复制一份发布目录改镜像标签，再把 `deploy.sh` 的 `R=` 指过去。
-- **回退 ingress**：`docker rm -f nanhang-sop-v07-ingress-1`，恢复 `deploy.sh.before-ingress-20261201`（去掉 `compose.ingress.yaml`），再执行 `$D up -d --no-deps --force-recreate api`。api 恢复自身 TLS 监听 18117，只收 HTTPS。
-- **回退代码**：先停止创建新会议，结清 V0.8 在途任务和未确认事件；旧程序无法承担新会议的封口与主动投递。回退基线为 `664ca25`，切换前镜像标签为 `nanhang-sop-v07:before-18117-v08`。数据库持久卷是 `nanhang-sop-v07_pgvector_data`，切换时的备份及验证方式见[切换记录](../../ai-work/tasks/18117-cutover-review.md)。
+- **回退 ingress**：`docker rm -f nanhang-sop-v07-ingress-1`，恢复 `deploy.sh.before-ingress-20261201`（去掉 `deploy/compose.ingress.yaml`），再执行 `$D up -d --no-deps --force-recreate api`。api 恢复自身 TLS 监听 18117，只收 HTTPS。
+- **回退代码**：先停止创建新会议，结清 V0.8 在途任务和未确认事件；旧程序无法承担新会议的封口与主动投递。数据库持久卷是 `nanhang-sop-v07_pgvector_data`，升级前备份位于 `/data/caoke/backups/`（详见[统一集成与实网验收记录](../../ai-work/tasks/unified-dev-integration.md)）。
 
-## 模型与复验
+## 模型配置、HiAgent 网关与统一测试台
 
-服务器 SOP Worker 和问答 Worker 使用 DeepSeek 官方 `deepseek-flash`，通过 `https://api.deepseek.com/v1` 调用。每次调用输入预算 500,000、输出上限 64,000，另有单任务截止时间与调用次数限制。模型配置在 `/data/caoke/.nanhang-sop-v07/model.env`。可以用 `$D exec -T worker python -m preflight_ai.app.v07_worker --probe-model` 检查结构化响应能力。
+### 配置分层与模型后端
 
-用带 TLS 和地址校验的客户端逐项验证入会、分句收稿与重放、人工跳过补录、任务查询及业务侧回调。真实原转写回放使用已有授权样本和[回放客户端](../../../evals/sop_review/v08_replay.py)，只将凭证和原件放在受限运行环境。[验收表](acceptance.md) · [双环境联调记录](../../ai-work/tasks/sop-v08-runtime.md)
+非敏感业务与模型参数统一在 `config.yaml`（模板见 [config.example.yaml](../../../config.example.yaml)，挂载至容器 `/run/config/config.yaml`）中按 `project` / `model` / `sop` / `minutes` / `qa` 分节配置，默认 `context_tokens=96000`、`output_tokens=16384`、`timeout_seconds=180`；密钥与凭证保存在运行目录 `.env` 文件中。显式指定的 `CONFIG_FILE` 不存在或含未知键时服务立即报错，不静默回退默认值。
 
-本地回归运行 `uv sync --locked`、`uv run --locked pytest -q`。通过 `SOP_V07_TEST_POSTGRES` 提供允许创建临时 schema 的测试连接后，单独运行 `uv run --locked pytest -q tests/test_sop_v07_postgres.py tests/test_sop_v08_postgres.py`，覆盖工作进程接管及并发发送器的事件重投。
+- **主推后端 `hiagent_workflow`**：对接 HiAgent 2.6 Workflow（异步轮询 + 退避重试 + 超时/取消自动 `stop`）。本地与 69 测试环境通过独立解耦的 `tools/hiagent_mock_proxy.py`（`deploy/compose.hiagent-mock.standalone.yaml`，端口 `18095`，共享网络 `nanhang-hiagent-net`）转发至 DeepSeek 官方 `deepseek-flash` 并脱敏落盘 JSONL 日志；主栈通过 `deploy/compose.hiagent-net.yaml` 接入。待内网生产 HiAgent 工作流就绪后，仅需把 `HIAGENT_BASE_URL` 与 `HIAGENT_API_KEY` 指向生产地址即可平滑切换（生产可导入工作流见 [HiAgent 生产导入指南](../../生产HiAgentDSL/生产导入与测试用例指南.md)）。
+- **兼容后端 `openai` / `dify_workflow`**：按 `config.yaml` 中 `model.backend` 切换，保留相同提示词、JSON Schema 校验、任务预算与重试规则；切换后端前须结清在途任务，不支持热切换或自动回退。
 
-### Dify 文本后端（统一开发配置）
+### 统一测试控制台（18118）
 
-`MODEL_BACKEND` 默认 `openai`。选择 `dify_workflow` 后，SOP、终审、纪要及 QA 文本调用使用同一共享客户端；提示词、逐次 JSON Schema、Pydantic 校验、引文核验、任务预算和原重试规则保留。当前 18117 仍使用上述直连配置，未因分支开发而切换。
+`deploy/compose.console.yaml` 启动零构建离线统一测试台（[tools/test_console/](../../../tools/test_console/)，69 测试服地址 `http://192.168.16.69:18118`），覆盖 **会议流程（主会 → 补录 → 纪要生成）**、**AI 智能问答** 与 **HiAgent 模拟代理脱敏日志抽屉**，所有测试走正式公开接口，不改动 OpenAPI 契约（详见 [统一测试台与独立模拟代理记录](../../ai-work/tasks/test-console-and-standalone-hiagent.md)）。
 
-QA 的 Embedding、Reranker 各用独立直连配置，可与任一文本后端组合，不经文本工作流。统一工厂的测试注入边界为 OpenAI `http_client_factory`（每请求异步客户端）、Dify `http_client`（同步客户端）；错误后端或互斥注入会立即报错。统一集成进度和验收门槛见[执行记录](../../ai-work/tasks/unified-dev-integration.md)，来源分支的历史通过数不代表集成通过。
+### 探活与本地回归
 
-| 配置 | Dify 模式要求 |
-|---|---|
-| `DIFY_BASE_URL` | 专用应用的 Service API base，含 `/v1`；不含 userinfo、query 或 fragment |
-| `DIFY_API_KEY` | 该应用的 API Key，独立于 `MODEL_API_KEY` 和控制台登录口令 |
-| `DIFY_WORKFLOW_ID` | 已发布且通过验收的工作流版本 UUID，不是应用、任务或运行 ID |
-| `DIFY_PROFILE_ID` | 与工作流输出的 `profile_id` 一致；换模型或关键参数时换 profile |
-| `DIFY_CA_FILE` | 可选的容器内 CA 文件路径；HTTPS 保持证书校验 |
-| `DIFY_USER` | 固定技术身份，默认 `preflight-ai-test`，不放人员或会议原文 |
-| `MODEL_NAME` | 保留可读的模型身份；Dify 不使用 OpenAI base/key 发请求 |
-| `V07_MODEL_CONTEXT_TOKENS`、`V07_MODEL_OUTPUT_TOKENS` | 按已验收模型设置输入字节预算和输出 token 上限，不能直接照搬 18117 的 500000/64000 |
+可用 `$D exec -T worker python -m preflight_ai.app.v07_worker --probe-model` 检查结构化响应能力。真实原转写回放使用授权样本与 [回放客户端](../../../evals/sop_review/v08_replay.py)，仅在受限运行环境保留原件与凭证。[验收表](acceptance.md)
 
-从[工作流模板](../../ai-work/plans/2026-12-01-dify-model-gateway.workflow.yml)导入后选择本实例模型、填写 `gateway_profile_id`，保留协议 `nanhang-model-v1`。LLM 的 `max_tokens` 应引用开始节点 `output_tokens`，温度为 0，关闭记忆与节点重试，并在结束节点返回正文、结束原因、用量、协议和 profile。发布后先跑合成 probe、两档输出上限和截断验收，再使用固定版本地址。1.20.0 的验收与旧版 0.11.0 的已知差异见[实施记录](../../ai-work/tasks/dify-model-gateway-implementation.md)；不能只修改 DSL 版本号就认为旧实例具备新能力。
-
-本机合成环境入口为 `http://127.0.0.1:18190`，应用配置在根仓库忽略的 `runtime/dify-local/client.env`，控制台凭据在同目录 `admin.json`。本轮已验证模型插件支持动态 64/128 token 截断；本机 profile `nanhang-local-json-v2` 允许 C4 发送其原有 stage0 32768、其他阶段 16384 上限，worker 合成配置为 64000 输入字节预算和 32768 输出上限。8192 上限曾因底层模型推理耗尽额度导致纪要失败，不能照此认定适合业务负载。插件允许的参数范围须覆盖所有调用方，不把请求悄悄缩到插件默认值；小输出成功不等于已验证满额输出容量。协议联调和三条路由运行通过，但补录合成质量仍有漏覆盖和关键事实缺失，同模型直连也复现，详见实施记录；当前不构成业务上线验收。当前客户端不兼容旧实例 0.11.0 缺失的固定版本路径。
-
-客户端不跟随重定向、不使用系统代理、不自动切回 OpenAI。工作流失败、配置变化、输出截断及模型 JSON 不合规分别映射为原任务错误类型。实际输出超过请求上限时记录计数告警；这不代替平台参数验收。blocking 连接超时不代表平台已取消运行，重新尝试可能重复生成，第一版不承诺取消或 exactly-once。
-
-新认领任务冻结 backend/base/workflow/profile/contract 的非敏感绑定；租约恢复沿用旧 plan。无绑定的历史任务只允许按原 OpenAI 路径续跑。切换前结清在途任务，保持 SOP 与 QA 各自的重试策略；回退也须先结清 Dify 任务，不能把同一任务换后端接着运行。真实会议原文评测与 18117 切换须单独获准。
+本地回归运行 `uv sync --locked`、`uv run --locked pytest -q`。通过 `SOP_V07_TEST_POSTGRES` 提供允许创建临时 schema 的测试连接后，可运行 `uv run --locked pytest -q tests/test_sop_v07_postgres.py tests/test_sop_v08_postgres.py`。
 
 ## 凭证台账
 
@@ -83,9 +69,9 @@ QA 的 Embedding、Reranker 各用独立直连配置，可与任一文本后端�
 | `SOP_RESULT_TOKEN` | 算法调用业务结果接收端时携带的 Bearer | `<REL>/sender-release.env` | sender | 接收端校验同一值 |
 | `QA_PROVIDER_TOKEN` | 问答向业务回传文件进度时携带的 Bearer。api 也读取它，用来拒绝把它当入站令牌（`403`） | `<REL>/qa-release-api.env`、`<REL>/qa-release-worker.env` | api、qa-worker | 业务校验。2026-11-30 15:14 更新过 |
 | `QA_FILE_TOKEN` | 问答下载业务原件时携带的 Bearer，当前与 `QA_PROVIDER_TOKEN` 同值 | `<REL>/qa-release-worker.env` | qa-worker | 业务文件服务校验 |
-| `MODEL_BASE_URL`、`MODEL_API_KEY` | 调用 DeepSeek 官方接口的地址和密钥 | `<R7>/model.env`（`model.deepseek.env` 为同值副本） | worker、qa-worker | 不涉及 |
-| `DIFY_API_KEY` | Dify 专用工作流应用鉴权，仅 Dify 测试配置使用 | 本机 `runtime/dify-local/client.env`；用户原实例为 `runtime/dify-test.env`；服务器尚未配置 | 选择 Dify 的测试客户端/worker | 不涉及 |
-| `DIFY_WORKFLOW_ID`、`DIFY_PROFILE_ID` | 已验收发布版本和配置声明，非密钥 | 同上 | 选择 Dify 的测试客户端/worker | 不涉及 |
+| `HIAGENT_BASE_URL`、`HIAGENT_API_KEY`（及按需分组 Key） | HiAgent 2.6 Workflow 地址与鉴权密钥（测试环境指向 `http://hiagent-mock:18095`，生产指向内网 HiAgent） | `<R7>/model.env`、`config/config.yaml` | worker、qa-worker | 不涉及 |
+| `UPSTREAM_BASE_URL`、`UPSTREAM_API_KEY` | 独立 `hiagent-mock` 转发至 DeepSeek 官方接口的上游地址与密钥 | `<R7>/hiagent-mock.env` | hiagent-mock | 不涉及 |
+| `MODEL_BASE_URL`、`MODEL_API_KEY` | 可选直连 OpenAI 兼容接口的地址和密钥（`model.backend=openai` 时使用） | `<R7>/model.env` | worker、qa-worker | 不涉及 |
 | `DATABASE_URL` | 连 PostgreSQL 的连接串，含 `preflight` 角色口令 | `<R7>/database.env` | 全部应用服务 | 不涉及 |
 | `POSTGRES_PASSWORD` | postgres 容器初始化 `preflight` 角色的口令，须与 `DATABASE_URL` 一致 | `<R7>/postgres.env` | postgres | 不涉及 |
 | TLS 私钥 | `server.key` 是 18117 证书私钥，`ca.key` 是测试 CA 私钥 | `<R7>/tls/server.key`、`<R7>/ca.key` | ingress | 业务只需 `tls/ca.crt` |
@@ -103,7 +89,7 @@ QA 的 Embedding、Reranker 各用独立直连配置，可与任一文本后端�
 
 `18128`（V0.8 候选 API 与 worker，库 `nanhang_sop_v08_candidate`）和 `18129`（模拟业务接收器）于 2026-12-01 停用。容器保留为已停止状态，数据库不删除。需要时用 `/data/caoke/.nanhang-sop-v08-candidate/deploy.sh start` 恢复。它的 sender 也指向业务测试服务，恢复前先确认。
 
-本地隔离验收使用独立 [Compose 配置](../../../compose.v08.yaml)。接收器持久化后返回 `204`。处理接收地址或凭证故障后，可以在对应 sender 容器运行 `python -m preflight_ai.app.v08_sender --replay EVENT_ID`，重投已隔离的事件；已决定放弃的历史回放不执行重投。
+本地隔离验收使用独立 [Compose 配置](../../../deploy/compose.v08.yaml)。接收器持久化后返回 `204`。处理接收地址或凭证故障后，可以在对应 sender 容器运行 `python -m preflight_ai.app.v08_sender --replay EVENT_ID`，重投已隔离的事件；已决定放弃的历史回放不执行重投。
 
 候选 receiver 与本地隔离 receiver 都校验已发布的 `TaskResultEvent` schema 和每会议连续 `event_seq`。缺字段或类型错误返回 `400`，跳号或冲突返回 `409`，已持久化的相同事件重放仍返回 `204`。Compose 将本检出的 `openapi.json` 只读挂到 `/docs/modules/sop_review/openapi.json`；重建镜像时运行依赖必须包含锁定的 `jsonschema` 和日期格式校验器。不要用缺少 schema 的旧镜像/旧 Compose 组合验收。
 
@@ -161,7 +147,7 @@ uv run --no-env-file --locked python -m evals.sop_review.v08_load --meetings 20 
 
 ## 正式镜像与合成端到端验收
 
-[v08_synthetic_e2e.py](../../../evals/sop_review/v08_synthetic_e2e.py) 使用 Python 标准库驱动正式 `Dockerfile` 和 `compose.v08.yaml`，通过私有 override 创建独立 PostgreSQL、API、Worker、Sender、严格接收器和本地 HTTP 假网关。需要本机 Docker Compose 2.30.0 以上、已缓存的 `postgres:16-alpine` 和 OpenSSL；Windows 会尝试使用 Git 自带的 OpenSSL。不读取项目 `.env` 或使用外部模型密钥。
+[v08_synthetic_e2e.py](../../../evals/sop_review/v08_synthetic_e2e.py) 使用 Python 标准库驱动正式 `Dockerfile` 和 `deploy/compose.v08.yaml`，通过私有 override 创建独立 PostgreSQL、API、Worker、Sender、严格接收器和本地 HTTP 假网关。需要本机 Docker Compose 2.30.0 以上、已缓存的 `postgres:16-alpine` 和 OpenSSL；Windows 会尝试使用 Git 自带的 OpenSSL。不读取项目 `.env` 或使用外部模型密钥。
 
 ```powershell
 python evals/sop_review/v08_synthetic_e2e.py --timeout 90

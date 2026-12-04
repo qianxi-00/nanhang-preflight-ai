@@ -18,7 +18,7 @@
 
 问答与 SOP 入站默认使用各自 Bearer；只有明确启用共享凭证模式时，二者才共同使用 `SERVICE_TOKEN`。业务提供方的回调仍使用 `QA_PROVIDER_TOKEN`。预览引用沿用提交时保存的版本地址，应在引用保留期内可用。原件下载服务与业务回调服务分别鉴权。模型回答只接收必要的上下文、候选原文和分块 ID，引用地址与原件定位由算法组装。服务侧内网 CA 如有需要，可放入运行目录的 `qa-ca` 子目录，通过 `QA_PROVIDER_CA_FILE` 指定容器内 `/run/qa-ca` 下的文件。
 
-已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 调用 `--init-db` 建立新库所需的 QA 表，已有 0.7.3 数据的库须先执行下文的 003 迁移。`qa-worker` 运行入库、问答和回调循环。默认情况下无需部署 WeKnora 或设置 `QA_DOCREADER_ADDRESS`，本地无 OCR 解析器直接支持可复制文本 PDF、DOCX、TXT、Markdown（仅可选启用外部 DocReader 时才需验证 gRPC 物理页码；`192.168.16.69:18117` 上旧 `nanhang-qa-reader-091-1f9ca2c` 容器已停用）。[Compose 配置](../../../compose.qa.yaml)
+已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 调用 `--init-db` 建立新库所需的 QA 表，已有 0.7.3 数据的库须先执行下文的 003 迁移。`qa-worker` 运行入库、问答和回调循环。默认情况下无需部署 WeKnora 或设置 `QA_DOCREADER_ADDRESS`，本地无 OCR 解析器直接支持可复制文本 PDF、DOCX、TXT、Markdown（仅可选启用外部 DocReader 时才需验证 gRPC 物理页码；`192.168.16.69:18117` 上旧 `nanhang-qa-reader-091-1f9ca2c` 容器已停用）。[Compose 配置](../../../deploy/compose.qa.yaml)
 统一开发版本通过 `config.yaml` 的 `model.backend` 选择文本中间层（支持 `hiagent_workflow`、`openai`、`dify_workflow`）。配置及版本冻结约束见 [运行配置说明](../sop_review/demo-runbook.md)。Embedding 与 Reranker 分别通过 `qa.embedding.*` / `qa.rerank.*`（及对应 API Key）直连，独立于文本后端；没有配置则保持 `jieba` + BM25（含 `section`/`clause` 加权）词项检索，不增加向量工作流。切换文本后端须先停止认领并处理在途任务，再有序重启 Worker，不支持热切换或自动回退。
 
 
@@ -76,10 +76,10 @@ QA_RERANK_API_KEY=<由环境维护者填写>
 ```
 - TXT 和 Markdown 记录原始行号；本地 `_text_chunks` 对 Markdown 表格拆分自动重复表头（远端 `QA_DOCREADER_ADDRESS` gRPC 路径表头重复行为保持原样）。DOCX 由本地 XML 解析（支持嵌套表格与 `w:sdt`），PDF 由 `pymupdf` 提取纯文本与物理页码；扫描件 PDF 与无外部服务时的 `.doc` 直接返回中文 `PARSE_FAILED`。跨页表格、真实文档召回质量以及业务页面跳转需按验收样本核对。
 - **升级重推提示**：索引分词从早期单字/双字切换为 `jieba` 分词、切片上限调整为 `1000` 字符，已运行旧版本的部署在升级后应通过业务端重新推送存量文档，刷新 `terms` 索引与切片粒度。
-- **许可与残余风险提示**：`pymupdf` 采用 AGPL-3.0 双许可协议，对外商业或生产正式交付前须确认法务/商业授权；若需使用可选外部 WeKnora v0.9.1 DocReader，可继续参考[物理页与 PDF 列表引文补丁](../../../tools/weknora-v0.9.1-qa-pdf.patch)（基于 `71c32af9273482e0dad013d0e3bea2f4d719516c`、OpenDataLoader PDF `2.4.7`），并通过 `QA_TEST_DOCREADER_ADDRESS=<本机 gRPC 地址> uv run --locked pytest -q tests/test_qa_weknora_pdf.py` 单独回归。旧轮 SSE 按原样重放。已入库文档如需更新引文，由业务提交新的不可变版本并等待入库完成。
+- **许可与残余风险提示**：`pymupdf` 采用 AGPL-3.0 双许可协议，对外商业或生产正式交付前须确认法务/商业授权；旧外部 WeKnora 补丁文件已于 2026-12-04 随仓库清理移除，若后续仍需对接外部 gRPC DocReader，可通过 `QA_DOCREADER_ADDRESS` 启用并以 `QA_TEST_DOCREADER_ADDRESS=<本机 gRPC 地址> uv run --locked pytest -q tests/test_qa_weknora_pdf.py` 回归。旧轮 SSE 按原样重放。已入库文档如需更新引文，由业务提交新的不可变版本并等待入库完成。
 - 联调顺序为 FAQ 与文件推送、存量对账、联想与标准答案、文件进度回传、文档问答、版本预览和停用后的历史重放。业务端需要准备同一时点的全量清单、按内容版本可访问的原件，以及接收进度的测试回调。
 
-全仓验证使用 `uv run --locked pytest -q`。设置 `QA_TEST_INDEX_DATABASE_URL` 可在允许创建临时 schema 的 PostgreSQL 上重跑知识与统一 API 用例。SOP 的 PostgreSQL 恢复测试使用 `SOP_V07_TEST_POSTGRES`。[实施与验证记录](../../ai-work/tasks/qa-stable-implementation.md)
+全仓验证使用 `uv run --locked pytest -q`。设置 `QA_TEST_INDEX_DATABASE_URL` 可在允许创建临时 schema 的 PostgreSQL 上重跑知识与统一 API 用例。SOP 的 PostgreSQL 恢复测试使用 `SOP_V07_TEST_POSTGRES`。[统一集成与验收记录](../../ai-work/tasks/unified-dev-integration.md)
 
 ### 合成资料的真实模型端到端检查
 
@@ -91,24 +91,12 @@ uv run --no-env-file --locked python -m evals.qa.live_smoke --parallel 4
 
 该检查经过真实 HTTP、Worker 和 PostgreSQL，验证推送与回调、FAQ、补向量幂等、并发问答、逐字引文、无依据回答、同址改名、换件、停用与删除后的历史重放。可加 `--output <本地报告路径>` 保存不含凭证的 JSON 汇总。它不覆盖 PDF、系统质量评测或容量验收。结构化生成模型的锁等待、探测和生成共享总预算，HTTP 收包到期会被取消；不会因持续慢速分片不断重置总预算。
 
-## 本机问答调试台
+## 统一测试控制台（18118）
 
-在仓库根目录运行以下命令，然后打开 [本机调试台](http://127.0.0.1:18120/)。
+旧版独立问答工作台 `tools/qa_workbench/` 已下线移除，现统一由离线控制台 `tools/test_console/`（[deploy/compose.console.yaml](../../../deploy/compose.console.yaml)，默认端口 `18118`）同时承载 **会议流程（SOP + 纪要）**、**AI 智能问答** 与 **HiAgent 模拟代理脱敏日志抽屉**。
 
-```bash
-uv sync --locked
-uv run --locked python -m tools.qa_workbench
-```
-
-直接输入问题并发送。服务先匹配标准 FAQ，未命中再检索本轮已启用且有可用内容版本的文档。输入时，页面从已载入的有效标准问题中筛选最多五个候选，点击候选即发送。问答内部在有指代或需要补查时才改写查询。回答附版本及引文，可点出处展开对应切片。每轮的 SSE 和重放操作在「技术详情」中。
-
-默认启动的是合成演示库。要使用已导入的本机资料，给服务端设置 `QA_WORKBENCH_LIBRARY_URL`，指向本机 QA 数据库和 schema。首页会自动从该库提问。「文档知识库」打开 `/library`，可查看文档和原文切片。问答复用正式检索、引文校验及 SSE 链路。本机摘录器只返回能从原文定位的回答。复杂推理、语义 FAQ 和生成质量需在获准的模型环境另验。问答会话保存在进程内，重启后清空，持久库中的文档和切片保留。
-
-要测试入库，再设置 `QA_WORKBENCH_UPLOAD_DIR` 为本机专用原件目录（默认走本地无 OCR 解析器；仅需测试外部解析器时才设 `QA_WORKBENCH_DOCREADER_ADDRESS`）。使用已初始化的 QA 0.8.0 库，PostgreSQL 连接要明确指定专用 schema。进入「文档知识库 → 新增文档」，选择文件并填写分类，保存后等列表显示「解析成功、已启用」，再回首页提问。支持 PDF、DOCX、TXT、Markdown，单件上限 100 MB（`qa.file_max_bytes`）。列表支持筛选、查看切片、改名及分类、替换、启用、停用、删除。只改元数据沿用原切片，换件按新的内容版本解析。解析与启停分栏显示，有文档在解析时列表会自动刷新。停用立即作用于新轮次。
-
-工作台作业使用保留原件源 `https://qa-workbench-originals.invalid`，正式 Worker 的索引及回调认领、问答检索和补向量范围均排除该源，工作台仍按本机原件目录前缀认领自己的作业，并允许本机问答检索调试文档。管理入口只允许修改当前原件目录内且对象键有效的文档；其他来源只读，修改请求返回 `403`。专用库或 schema 的测试要求继续适用，隔离规则不作为共库运行许可。PostgreSQL 读写连接不继承 `PGHOSTADDR` 或 `PGPORT` 来选择目标；省略端口固定为 5432，其他本机端口须写入连接串。
-
-可在本机环境中设置 `QA_SERVICE_TOKEN` 后，运行 `uv run --locked python -m tools.qa_workbench --upstream <QA服务源地址>`。内部 CA 可用 `--ca-file <证书文件>`。联调模式只调用问答和联想。文档全量状态需从业务管理端或入库通知查看，调试台显示本轮检索回执，并用返回的版本预览地址定位 PDF 物理页。联调地址和凭证使用获准的测试环境。详见[调试台实施与验收记录](../../ai-work/tasks/qa-debug-workbench.md)。
+- 通过 `deploy/compose.console.yaml` 与主栈叠加启动，或本机运行 `uv run --locked python -m tools.test_console`（按 `console.env` 配置 `UPSTREAM_API_URL`、只读 PG 连接与上传目录）。
+- 问答页支持本地上传 PDF/DOCX/TXT/MD 手册（经多源 `QA_FILE_ORIGIN` 白名单由 `qa-worker` 拉取解析）、查看文档切片、FAQ 联想、真实 SSE 问答与引文预览，全程走正式公开接口。详见[统一测试台与独立模拟代理记录](../../ai-work/tasks/test-console-and-standalone-hiagent.md)。
 
 ## QA 0.8.0 切换与验收
 
@@ -140,4 +128,4 @@ uv run --locked python -m tools.qa_workbench
 | 换件、启停和删除 | 更换 URL 后建立一个新内容版本，继承启停。验证成功原子切换、失败保留旧成功版、停用立即清空可见版本、再启用只取最新内容。停用后收到当前内容终态只更新解析状态；删除或再次换件后，迟到任务不能复活旧索引 |
 | 回调与历史引用 | 业务设置 `pending`，算法依内容版发送 `processing` 及 `completed` 或 `failed`。模拟回执丢失，重启后仅重发同一通知；终态后到达的 `processing`、重复／删除／已替换版本通知均获 `204` 且保留当前展示。改名、换件、停用或删除后，已完成轮次原请求仍逐帧重放原标题、引文和定位，业务按所引内容版授权预览 |
 
-0.8.0 的本机实测覆盖推送、问答、迁移、合成业务回调及真实 PDF 解析。真实业务的截止时点、下载鉴权、进度回写和授权预览需在服务端切换时联调。[本轮实施与验证记录](../../ai-work/tasks/qa-v08-runtime.md)
+0.8.0 的本机与 69 实网实测覆盖推送、问答、迁移、合成业务回调及真实双手册无 OCR 解析。真实业务的截止时点、下载鉴权、进度回写和授权预览需在生产切换时联调。[统一集成与实网验收记录](../../ai-work/tasks/unified-dev-integration.md)

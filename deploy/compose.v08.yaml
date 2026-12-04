@@ -1,0 +1,86 @@
+name: nanhang-sop-v08
+
+x-candidate: &candidate
+  image: nanhang-sop-v08:${SOP_V08_BUILD_TAG:?set tested Git SHA}
+  build: ..
+  restart: unless-stopped
+  environment:
+    SOP_PROTOCOL: 0.8.0
+    QA_ENABLED: 'false'
+    CONFIG_FILE: ${CONFIG_FILE:-/run/config/config.yaml}
+  networks: [candidate, database]
+
+services:
+  migrate:
+    <<: *candidate
+    restart: 'no'
+    env_file:
+      - path: ${SOP_V08_RUNTIME_DIR:?}/database.env
+        format: raw
+    volumes:
+      - '${SOP_V08_RUNTIME_DIR}/config:/run/config:ro'
+    command: [python, -m, preflight_ai.app.v07_worker, --init-db]
+  api:
+    <<: *candidate
+    env_file:
+      - path: ${SOP_V08_RUNTIME_DIR}/database.env
+        format: raw
+      - path: ${SOP_V08_RUNTIME_DIR}/api.env
+        format: raw
+    command: [uvicorn, 'preflight_ai.app.v07_api:create_app', --factory, --host, 0.0.0.0, --port, '8443', --no-access-log, --ssl-keyfile, /run/tls/server.key, --ssl-certfile, /run/tls/server.crt]
+    volumes:
+      - '${SOP_V08_TLS_DIR:?}:/run/tls:ro'
+      - '${SOP_V08_RUNTIME_DIR}/config:/run/config:ro'
+    ports:
+      - '${SOP_V08_BIND:-127.0.0.1}:18128:8443'
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, python, -c, 'import ssl,urllib.request; urllib.request.urlopen("https://127.0.0.1:8443/healthz",context=ssl.create_default_context(cafile="/run/tls/ca.crt"),timeout=3)']
+      interval: 5s
+      timeout: 4s
+      retries: 10
+  worker:
+    <<: *candidate
+    env_file:
+      - path: ${SOP_V08_RUNTIME_DIR}/database.env
+        format: raw
+      - path: ${SOP_V08_MODEL_ENV:?}
+        format: raw
+    volumes:
+      - '${SOP_V08_RUNTIME_DIR}/config:/run/config:ro'
+    command: [python, -m, preflight_ai.app.v07_worker]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+  sender:
+    <<: *candidate
+    env_file:
+      - path: ${SOP_V08_RUNTIME_DIR}/database.env
+        format: raw
+      - path: ${SOP_V08_RUNTIME_DIR}/sender.env
+        format: raw
+    volumes:
+      - '${SOP_V08_TLS_DIR}/ca.crt:/run/ca.crt:ro'
+      - '${SOP_V08_RUNTIME_DIR}/config:/run/config:ro'
+    command: [python, -m, preflight_ai.app.v08_sender]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+  receiver:
+    <<: *candidate
+    networks: [candidate]
+    env_file:
+      - path: ${SOP_V08_RUNTIME_DIR}/receiver.env
+        format: raw
+    volumes:
+      - '../evals/sop_review:/app/acceptance:ro'
+      - '../docs/modules/sop_review/openapi.json:/docs/modules/sop_review/openapi.json:ro'
+      - '${SOP_V08_TLS_DIR}:/run/tls:ro'
+      - '${SOP_V08_RUNTIME_DIR}/inbox:/inbox'
+    command: [uvicorn, 'v08_receiver:create_app', --factory, --app-dir, /app/acceptance, --host, 0.0.0.0, --port, '8443', --no-access-log, --ssl-keyfile, /run/tls/server.key, --ssl-certfile, /run/tls/server.crt]
+    ports:
+      - '${SOP_V08_BIND:-127.0.0.1}:18129:8443'
+networks:
+  candidate: {}
+  database:
+    external: true
+    name: ${SOP_V08_DB_NETWORK:?}

@@ -5,6 +5,8 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+pytest-of-*/
+jieba.cache
 *.db*
 ~$*
 recordings/
@@ -16,3 +18,8 @@ runtime/
 *.m4a
 音频/
 /docs/daily-reports/
+.agents/
+.apifox/
+.dsh-ops/
+/docs/知识源文件/
+/docs/智能体接口文档/*_files/

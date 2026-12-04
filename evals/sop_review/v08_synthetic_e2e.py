@@ -112,7 +112,7 @@ class Acceptance:
         self.environment.update(PYTHONUNBUFFERED='1', DOCKER_BUILDKIT='1')
         self.compose = ['docker', 'compose', '--project-name', self.project,
                         '--env-file', str(self.runtime / 'compose.env'),
-                        '--file', str(self.root / 'compose.v08.yaml'),
+                        '--file', str(self.root / 'deploy' / 'compose.v08.yaml'),
                         '--file', str(self.runtime / 'override.yaml')]
         self.report = dict(project=self.project, evidence=str(self.runtime), scope='synthetic-compose-e2e',
                            result='running', cases=[], paid_models=False, business_receiver=False,

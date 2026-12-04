@@ -1,9 +1,9 @@
 # 航前协作算法仓库工作约定
 
-开发在 `dev` 分支。首次接手先读 `docs/ai-work/README.md`，找到当前任务及其计划；再读 `docs/architecture/README.md` 和 `docs/modules/<模块>/` 的正式契约。在首页分支找不到这些文件时请先切换开发分支。
+开发在 `dev` 分支。首次接手先读 [docs/ai-work/README.md](docs/ai-work/README.md) 了解当前状态与计划，再读 [docs/architecture/README.md](docs/architecture/README.md) 与 `docs/modules/<模块>/` 的正式契约。
 
-- 算法只消费业务后端提供的规则和已确认转写。录音、ASR、业务权限和业务入库不在本仓库范围。
-- 涉及 SOP 时核对 `docs/需求文档/航前协作需求规格说明书V0.2.docx` §2.2.1 原图、§2.2.2 轮次及异常表、`docs/静态SOP.json` 和设计中的已确认变更。原型示例不是判定依据。
-- 模块自己的接口、判断和提示词放 `src/preflight_ai/modules/`；模型调用、配置及运行存储放 `platform/`。正式接口有变化，同时改模块文档和契约测试。
-- 使用 `uv sync --locked`、`uv run pytest`。用合成或获准的脱敏样本；明确区分回放通过、真实模型评测、生产验收。不要向未批准模型发送业务原文。
-- 新任务先记计划；收尾在同一任务记录中写命令、结果、未验证项和下一步，更新工作索引。只有已确认的长期决定才进入项目记忆，不复制整段聊天或记录密钥、真实转写。
+- **边界**：算法只消费业务后端提供的规则、知识推送和已确认转写。录音、ASR、用户权限、原件预览鉴权和正式业务入库不在本仓库范围。
+- **权威依据**：涉及 SOP、纪要或问答需求时，核对 `docs/需求文档/航前协作需求规格说明书V0.7.docx`、`docs/静态SOP.json`、设计文档中的已确认变更以及 `docs/生产HiAgentDSL/`。`docs/原型/` 仅用于 UI 交互定位，不作为覆盖语义判定依据。
+- **代码与配置分层**：模块接口、判断和提示词放 `src/preflight_ai/modules/`；配置、模型调用（主推 HiAgent 2.6 Workflow，兼容 OpenAI / Dify）及存储放 `src/preflight_ai/platform/`；Docker 编排与 Nginx 配置放 `deploy/`；本地统一测试台与独立模拟代理放 `tools/test_console/` 与 `tools/hiagent_mock_proxy.py`。非敏感运行参数集中放 `config.yaml`（模板 `config.example.yaml`），密钥与环境路径放 `.env`。正式接口变更须同步更新 `docs/modules/<模块>/` 文档与契约测试。
+- **测试与合规**：使用 `uv sync --locked`、`uv run --locked pytest`。用合成或获准的脱敏样本；明确区分单测/回放、真实模型评测与生产验收。禁止向未批准模型发送真实业务原文，禁止提交密钥、真实录音转写或本地知识源手册。
+- **交接纪律**：新任务先记计划；收尾在同一任务记录中写命令、结果、未验证项和下一步，并更新 `docs/ai-work/README.md`。仅将已确认的长期决定写入 `docs/ai-work/memory/sop-boundaries.md`，不复制整段聊天。
