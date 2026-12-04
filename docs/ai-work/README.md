@@ -2,8 +2,9 @@
 
 ## 当前基线与发布状态
 
-- **最新正式基线**：`release-20261204-2`（`dev` / `test` / `prod` / `main` 已对齐至 `118c07d` 定型版；测试服 `192.168.16.69` 运行容器镜像 `nanhang-sop-primary:118c07d`）。
-- **本轮工作（`dev` / `test`）**：[SOP 与协作纪要质量优化及三场实会回归记录（2026-12-04）](tasks/sop-minutes-quality-opt-20261204.md) —— 四轮 `118c07d` 采用分级思考策略（`sop_live_review`/`sop_review` 关闭思考 + `sop_final_review`/`minutes_compose` 开启 `low`，`6` 要点分组、`10/20` 并发），并在 V0.8 对齐模式过滤纯补录规则泄漏蓝区及禁止 `sop-base-04` 跨规则借用。14 个核心单测 **`267 passed / 0 failed`**，`192.168.16.69` 实测 `146/146` 代理零失败、`9/9` OpenAPI 校验通过、`0` 正文错词；主会 `5.28–9.55s`（`3/3 ≤30s`）、纪要 `154.3–164.7s`（`3/3 ≤180s`）、补录 `2.85–3.10s`（`0919-23` 上游尾抖 `16.35s`）（报告 [runtime/real_meeting_eval_20261204/](../../runtime/real_meeting_eval_20261204/测试总结.md)）。
+- **最新正式基线**：`release-20261204-2`（`prod` / `main` 对齐至 `15bfaa7` / `118c07d` 定型版）。
+- **最新开发/测试进度（`dev` / `test`）**：[统一测试控制台 SOP 会议历史记录与标杆导入（2026-12-04）](tasks/console-sop-history-20261204.md) —— 在 `tools/test_console` 新增双源（只读 Postgres + 持久化 `/var/lib/test-console/history` 归档）历史测试记录抽屉、工作台只读回放与 Step 2 三阶段覆盖对比，测试服 `http://192.168.16.69:18118` 已导入 3 场 `118c07d` 置顶标杆并与 75 条实时库记录合并去重（`total=78`），pytest `14 passed`、`node:test` `13 passed` 及实机浏览器端到端验收全部通过，待用户验收后晋级 `prod` / `main`。
+- **上轮质量基线记录**：[SOP 与协作纪要质量优化及三场实会回归记录（2026-12-04）](tasks/sop-minutes-quality-opt-20261204.md) —— 四轮 `118c07d` 采用分级思考策略（`sop_live_review`/`sop_review` 关闭思考 + `sop_final_review`/`minutes_compose` 开启 `low`，`6` 要点分组、`10/20` 并发），并在 V0.8 对齐模式过滤纯补录规则泄漏蓝区及禁止 `sop-base-04` 跨规则借用。14 个核心单测 **`267 passed / 0 failed`**，`192.168.16.69` 实测 `146/146` 代理零失败、`9/9` OpenAPI 校验通过、`0` 正文错词；主会 `5.28–9.55s`（`3/3 ≤30s`）、纪要 `154.3–164.7s`（`3/3 ≤180s`）、补录 `2.85–3.10s`（`0919-23` 上游尾抖 `16.35s`）（报告 [runtime/real_meeting_eval_20261204/](../../runtime/real_meeting_eval_20261204/测试总结.md)）。
 
 ## 近期里程碑记录
 
