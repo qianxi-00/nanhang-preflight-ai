@@ -10,6 +10,7 @@ from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, Settings
 
 
 _CAPABILITY_PREFIX = {
+    'sop_live_review': 'sop_live_review',
     'sop_review': 'sop_review',
     'sop_final_review': 'sop_final_review',
     'minutes_compose': 'minutes',
@@ -19,6 +20,7 @@ _CAPABILITY_PREFIX = {
 }
 
 _HIAGENT_CAPABILITY_PREFIX = {
+    'sop_live_review': 'sop_review',
     'sop_review': 'sop_review',
     'sop_final_review': 'sop_final_review',
     'minutes_compose': 'minutes_compose',
@@ -29,6 +31,7 @@ _HIAGENT_CAPABILITY_PREFIX = {
 
 _NULLABLE_YAML_FIELDS = frozenset({
     'v07_model_thinking',
+    'sop_live_review_thinking',
     'sop_review_thinking',
     'sop_final_review_thinking',
     'minutes_thinking',
@@ -130,6 +133,7 @@ _YAML_NESTED_MAP: dict[tuple[str, str], dict[str, str]] = {
 }
 
 _YAML_CAPABILITY_PREFIX: dict[str, str] = {
+    'sop_live_review': 'sop_live_review',
     'sop_review': 'sop_review',
     'sop_final_review': 'sop_final_review',
     'minutes_compose': 'minutes',
@@ -310,8 +314,8 @@ class Settings(BaseSettings):
     sop_result_url: str = ''
     sop_result_token: SecretStr = SecretStr('')
     sop_result_ca_file: str = ''
-    sop_group_max_points: int = Field(8, ge=1)
-    sop_final_group_max_points: int = Field(8, ge=1)
+    sop_group_max_points: int = Field(6, ge=1)
+    sop_final_group_max_points: int = Field(6, ge=1)
     asr_glossary: dict[str, str] = Field(default_factory=dict)
     main_review_min_segments: int = Field(50, ge=1)
     main_review_max_wait_seconds: float = Field(300, gt=0)
@@ -332,8 +336,8 @@ class Settings(BaseSettings):
     v07_model_output_tokens: int = Field(32_768, ge=256)
     v07_model_max_calls: int = Field(160, ge=1)
     v07_model_retries: int = Field(4, ge=0, le=5)
-    v07_model_per_meeting: int = Field(6, ge=1, le=32)
-    v07_model_global: int = Field(12, ge=1, le=64)
+    v07_model_per_meeting: int = Field(8, ge=1, le=32)
+    v07_model_global: int = Field(16, ge=1, le=64)
     v07_model_structure: Literal['auto', 'json_schema', 'function_calling', 'json_mode'] = 'auto'
     v07_model_thinking: Literal['enabled', 'disabled'] | None = None
 
@@ -360,6 +364,12 @@ class Settings(BaseSettings):
     hiagent_qa_api_key: SecretStr = SecretStr('')
 
     # Per-capability routing overrides (fall back to default dify_* / model_name when unset).
+    sop_live_review_workflow_id: str = ''
+    sop_live_review_api_key: SecretStr = SecretStr('')
+    sop_live_review_profile_id: str = ''
+    sop_live_review_model_name: str = ''
+    sop_live_review_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
+
     sop_review_workflow_id: str = ''
     sop_review_api_key: SecretStr = SecretStr('')
     sop_review_profile_id: str = ''
@@ -463,7 +473,7 @@ class Settings(BaseSettings):
     def capability_route(self, capability: str | None = None) -> CapabilityRoute:
         """Resolve backend, workflow, and thinking settings for a capability."""
         prefix = _CAPABILITY_PREFIX.get(capability or '')
-        prefixes = (prefix,) if prefix else ()
+        prefixes: tuple[str, ...] = ('sop_live_review', 'sop_review') if capability == 'sop_live_review' else ((prefix,) if prefix else ())
         hprefix = _HIAGENT_CAPABILITY_PREFIX.get(capability or '')
         hiagent_prefixes = (f'hiagent_{hprefix}',) if hprefix else ()
         cap_thinking = getattr(self, f'{prefix}_thinking', None) if prefix else None

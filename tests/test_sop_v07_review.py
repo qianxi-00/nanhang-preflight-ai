@@ -729,8 +729,8 @@ def test_dynamic_budget_packing_combines_multiple_stages_into_fewer_batches():
     rt_main = ModelDouble(literal_match)
     review(runtime=rt_main, rules=rules, segments=segments, phase='main', through_seq=1)
     main_scans = [p for _, p in rt_main.calls if p['operation'] == 'scan']
-    assert len(main_scans) == 2
-    assert all(sum(len(r['recognitionPoints']) for r in p['rules']) <= 8 for p in main_scans)
+    assert len(main_scans) == 3
+    assert all(sum(len(r['recognitionPoints']) for r in p['rules']) <= 6 for p in main_scans)
 
     rt_main_15 = ModelDouble(literal_match)
     review(runtime=rt_main_15, rules=rules, segments=segments, phase='main', through_seq=1, group_max_points=15)
@@ -739,8 +739,8 @@ def test_dynamic_budget_packing_combines_multiple_stages_into_fewer_batches():
     rt_final = ModelDouble(literal_match)
     review(runtime=rt_final, rules=rules, segments=segments, phase='final', through_seq=1)
     final_scans = [p for _, p in rt_final.calls if p['operation'] == 'scan']
-    assert len(final_scans) == 2
-    assert all(sum(len(r['recognitionPoints']) for r in p['rules']) <= 8 for p in final_scans)
+    assert len(final_scans) == 3
+    assert all(sum(len(r['recognitionPoints']) for r in p['rules']) <= 6 for p in final_scans)
 
 
 def test_dynamic_item_category_grouping_packs_small_keeps_fitting_and_splits_oversized():
@@ -853,14 +853,31 @@ def test_supplement_final_zero_call_fast_path_and_partial_main_context():
     assert sealed['phase_final'] is True and sealed['through_seq'] == 2 and sealed['coverage_rate'] == 1.0
 
 
-def test_final_review_uses_sop_final_review_capability_and_live_uses_sop_review():
+def test_final_review_uses_sop_final_review_capability_and_live_uses_sop_live_review():
     from preflight_ai.modules.sop_review.v07_review import review
 
     rules = [rule('r', ['装备'])]
     segs = [segment(1, '装备已确认。')]
-    rt_main = ModelDouble(literal_match)
-    review(runtime=rt_main, rules=rules, segments=segs, phase='main', through_seq=1, phase_seal=True)
-    assert rt_main.capabilities == ['sop_review']
+    rt_live = ModelDouble(literal_match)
+    live_res = review(runtime=rt_live, rules=rules, segments=segs, phase='main', through_seq=1,
+                      phase_final=False, phase_seal=True)
+    assert rt_live.capabilities == ['sop_live_review']
+
+    rt_supp_live = ModelDouble(literal_match)
+    rt_main_sealed = ModelDouble(lambda payload: answer_each(
+        payload, lambda _: judgment([], explanation='主会未提及装备。')))
+    main_base = review(runtime=rt_main_sealed, rules=rules, segments=[segment(1, '开场。')],
+                       phase='main', through_seq=1, phase_final=True, phase_seal=True)
+    review(runtime=rt_supp_live, rules=rules,
+           segments=[segment(1, '补充确认装备。', phase='supplement')],
+           phase='supplement', through_seq=1, main_baseline=main_base,
+           phase_final=False, phase_seal=True)
+    assert rt_supp_live.capabilities == ['sop_live_review']
+
+    rt_main_final = ModelDouble(literal_match)
+    review(runtime=rt_main_final, rules=rules, segments=segs, phase='main', through_seq=1,
+           phase_final=True, phase_seal=True)
+    assert rt_main_final.capabilities == ['sop_review']
 
     rt_final = ModelDouble(literal_match)
     review(runtime=rt_final, rules=rules, segments=segs, phase='final', through_seq=1, phase_seal=True)

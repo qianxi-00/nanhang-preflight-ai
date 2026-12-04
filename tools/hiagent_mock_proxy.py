@@ -15,8 +15,8 @@ Environment variables:
     HIAGENT_MOCK_MAX_RUNS       Max completed/active runs retained in LRU (default: 500)
     HIAGENT_MOCK_ENABLED_MAX_TOKENS   Upstream max_tokens for thinking=enabled branch (default: 32768, >= 256)
     HIAGENT_MOCK_DISABLED_MAX_TOKENS  Upstream max_tokens for thinking=disabled branch (default: 16384, >= 256)
-    HIAGENT_MOCK_REASONING_EFFORT     Optional reasoning_effort for thinking=enabled branch (default: medium; ''|low|medium|high)
-    HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT Optional comma-separated capability=effort overrides (default: sop_review=high)
+    HIAGENT_MOCK_REASONING_EFFORT     Optional reasoning_effort for thinking=enabled branch (default: low; ''|low|medium|high)
+    HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT Optional comma-separated capability=effort overrides (default: empty)
     HIAGENT_MOCK_LOG_FILE       Optional JSONL file path for sanitized run summaries
     HIAGENT_MOCK_LOG_MAX_BYTES  Max bytes before rotating JSONL log to .1 (default: 20971520)
     UPSTREAM_BASE_URL           Required OpenAI-compatible base URL
@@ -56,8 +56,8 @@ API_PREFIX = '/api/proxy/api/v1'
 _LOOPBACK_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
 _DEFAULT_ENABLED_MAX_TOKENS = 32768
 _DEFAULT_DISABLED_MAX_TOKENS = 16384
-_DEFAULT_REASONING_EFFORT = 'medium'
-_DEFAULT_CAPABILITY_REASONING_EFFORT = 'sop_review=high'
+_DEFAULT_REASONING_EFFORT = 'low'
+_DEFAULT_CAPABILITY_REASONING_EFFORT = ''
 _ALLOWED_REASONING_EFFORTS = frozenset({'', 'low', 'medium', 'high'})
 _TRANSPORT_RETRY_DELAYS = (0.5, 1.5)
 _DEFAULT_CONNECT_TIMEOUT_SECONDS = 15.0
@@ -115,7 +115,7 @@ class ProxyConfig:
     enabled_max_tokens: int = _DEFAULT_ENABLED_MAX_TOKENS
     disabled_max_tokens: int = _DEFAULT_DISABLED_MAX_TOKENS
     reasoning_effort: str = _DEFAULT_REASONING_EFFORT
-    capability_reasoning_efforts: tuple[tuple[str, str], ...] = (('sop_review', 'high'),)
+    capability_reasoning_efforts: tuple[tuple[str, str], ...] = ()
     log_file: str = ''
     log_max_bytes: int = _DEFAULT_LOG_MAX_BYTES
 

@@ -274,9 +274,9 @@ def test_async_submit_poll_thinking_branches_and_telemetry():
 
         actual_calls = [r['body'] for r in upstream.requests if '结构化能力探测' not in r['body']['messages'][0]['content']]
         assert [(b['thinking'], b['max_tokens'], b.get('reasoning_effort')) for b in actual_calls] == [
-            ({'type': 'enabled'}, 32768, 'high'),
-            ({'type': 'enabled'}, 32768, 'medium'),
-            ({'type': 'enabled'}, 32768, 'medium'),
+            ({'type': 'enabled'}, 32768, 'low'),
+            ({'type': 'enabled'}, 32768, 'low'),
+            ({'type': 'enabled'}, 32768, 'low'),
             ({'type': 'disabled'}, 16384, None),
         ]
 
@@ -311,8 +311,8 @@ def test_sync_call_end_to_end():
         assert (res_min.decision, res_review.decision) == ('revoke', 'revoke')
         actual_calls = [r['body'] for r in upstream.requests if '结构化能力探测' not in r['body']['messages'][0]['content']]
         assert [(b['thinking'], b['max_tokens'], b.get('reasoning_effort')) for b in actual_calls] == [
-            ({'type': 'enabled'}, 32768, 'medium'),
-            ({'type': 'enabled'}, 32768, 'high'),
+            ({'type': 'enabled'}, 32768, 'low'),
+            ({'type': 'enabled'}, 32768, 'low'),
         ]
         assert events[-1]['mode'] == 'sync'
         assert events[-1]['cost_token'] == 432
@@ -521,7 +521,7 @@ def test_capability_fallback_lru_eviction_and_safe_logging(caplog):
 
         assert upstream.requests[0]['body']['thinking'] == {'type': 'enabled'}
         assert upstream.requests[0]['body']['max_tokens'] == 32768
-        assert upstream.requests[0]['body']['reasoning_effort'] == 'medium'
+        assert upstream.requests[0]['body']['reasoning_effort'] == 'low'
 
         log_text = '\n'.join(rec.getMessage() for rec in caplog.records)
         assert 'hiagent_mock_run' in log_text
@@ -837,18 +837,21 @@ def test_proxy_config_env_max_tokens_and_reasoning_effort(monkeypatch):
     default_cfg = ProxyConfig.from_env()
     assert default_cfg.enabled_max_tokens == 32768
     assert default_cfg.disabled_max_tokens == 16384
-    assert default_cfg.reasoning_effort == 'medium'
-    assert default_cfg.capability_reasoning_efforts == (('sop_review', 'high'),)
+    assert default_cfg.reasoning_effort == 'low'
+    assert default_cfg.capability_reasoning_efforts == ()
 
     wf_enabled = WorkflowInput('u1', True, 'sys', '{}', 'minutes_compose', 'enabled')
     wf_sop_review = WorkflowInput('u1', True, 'sys', '{}', 'sop_review', 'enabled')
     wf_disabled = WorkflowInput('u1', True, 'sys', '{}', 'sop_review', 'disabled')
+    wf_live_disabled = WorkflowInput('u1', True, 'sys', '{}', 'sop_live_review', 'disabled')
     _, payload_en = build_upstream_payload(default_cfg, wf_enabled)
     _, payload_rev = build_upstream_payload(default_cfg, wf_sop_review)
     _, payload_dis = build_upstream_payload(default_cfg, wf_disabled)
-    assert payload_en['max_tokens'] == 32768 and payload_en['reasoning_effort'] == 'medium'
-    assert payload_rev['max_tokens'] == 32768 and payload_rev['reasoning_effort'] == 'high'
+    _, payload_live = build_upstream_payload(default_cfg, wf_live_disabled)
+    assert payload_en['max_tokens'] == 32768 and payload_en['reasoning_effort'] == 'low'
+    assert payload_rev['max_tokens'] == 32768 and payload_rev['reasoning_effort'] == 'low'
     assert payload_dis['max_tokens'] == 16384 and 'reasoning_effort' not in payload_dis
+    assert payload_live['max_tokens'] == 16384 and 'reasoning_effort' not in payload_live
 
     # Per-capability overrides can map multiple capabilities and even clear reasoning_effort
     monkeypatch.setenv('HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT', 'sop_review=medium, minutes_compose=low, sop_final_review=')

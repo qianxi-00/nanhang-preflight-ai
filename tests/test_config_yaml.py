@@ -55,14 +55,15 @@ def test_config_example_yaml_loads_cleanly():
     assert settings.model_timeout_seconds == 180
     assert settings.v07_model_context_tokens == 112_000
     assert settings.v07_model_output_tokens == 32_768
-    assert settings.sop_group_max_points == 8
-    assert settings.sop_final_group_max_points == 8
+    assert settings.sop_group_max_points == 6
+    assert settings.sop_final_group_max_points == 6
     assert settings.asr_glossary == {}
     assert (settings.main_review_min_segments, settings.main_review_max_wait_seconds, settings.main_review_overlap_segments) == (50, 300, 10)
     assert (settings.supplement_review_min_segments, settings.supplement_review_max_wait_seconds, settings.supplement_review_overlap_segments) == (5, 30, 2)
     assert (settings.qa_chunk_max_chars, settings.qa_chunk_overlap_chars, settings.qa_retrieval_top_k) == (1000, 100, 10)
     assert settings.v08_main_final_deadline_seconds == 120
     assert settings.qa_file_timeout_seconds == 300
+    assert settings.capability_route('sop_live_review').thinking == 'disabled'
     assert settings.capability_route('sop_review').thinking == 'enabled'
     assert settings.capability_route('sop_final_review').thinking == 'enabled'
     assert settings.capability_route('minutes_compose').thinking == 'enabled'
@@ -110,6 +111,7 @@ def test_yaml_sections_map_all_structured_settings(tmp_path):
                         'ca_file': '',
                     },
                     'capabilities': {
+                        'sop_live_review': {'thinking': 'disabled', 'model_name': 'live-model'},
                         'sop_review': {'thinking': 'disabled', 'model_name': 'fast-model'},
                         'sop_final_review': {'thinking': 'enabled', 'model_name': 'reason-model'},
                         'minutes_compose': {'thinking': 'enabled', 'workflow_id': 'wf-min'},
@@ -173,6 +175,8 @@ def test_yaml_sections_map_all_structured_settings(tmp_path):
     assert (s.dify_base_url, s.dify_profile_id, s.dify_user, s.dify_transport_mode) == (
         'https://dify.example.test/v1', 'yaml-profile', 'yaml-dify-user', 'streaming',
     )
+    assert s.capability_route('sop_live_review').model_name == 'live-model'
+    assert s.capability_route('sop_live_review').thinking == 'disabled'
     assert s.capability_route('sop_review').model_name == 'fast-model'
     assert s.capability_route('sop_final_review').model_name == 'reason-model'
     assert s.minutes_thinking == 'enabled' and s.minutes_workflow_id == 'wf-min'
@@ -383,8 +387,11 @@ def test_new_deadline_and_file_timeout_bounds():
     defaults = Settings(_env_file=None)
     assert defaults.v07_model_context_tokens == 112_000
     assert defaults.v07_model_output_tokens == 32_768
-    assert defaults.sop_group_max_points == 8
-    assert defaults.sop_final_group_max_points == 8
+    assert defaults.sop_group_max_points == 6
+    assert defaults.sop_final_group_max_points == 6
+    assert defaults.v07_model_per_meeting == 8
+    assert defaults.v07_model_global == 16
+    assert defaults.sop_live_review_thinking == 'disabled'
     assert defaults.sop_review_thinking == 'enabled'
     assert defaults.sop_final_review_thinking == 'enabled'
     assert defaults.minutes_thinking == 'enabled'

@@ -18,8 +18,8 @@ model:
   output_tokens: 32768
   max_calls: 160
   retries: 4
-  per_meeting_concurrency: 6
-  global_concurrency: 12
+  per_meeting_concurrency: 8
+  global_concurrency: 16
   structure: auto               # "auto" | "json_schema" | "function_calling" | "json_mode"
   thinking: null                # 全局默认："enabled" | "disabled" | null
 
@@ -41,6 +41,11 @@ model:
 
   # 按能力路由（统一 HiAgent 工作流通过 thinking 字段在 IF 选择器分流）
   capabilities:
+    sop_live_review:
+      thinking: disabled
+      model_name: ""
+      workflow_id: ""
+      profile_id: ""
     sop_review:
       thinking: enabled
       model_name: ""
@@ -63,8 +68,8 @@ model:
       profile_id: ""
 
 sop:
-  group_max_points: 8
-  final_group_max_points: 8
+  group_max_points: 6
+  final_group_max_points: 6
   asr_glossary: {}              # 附加 ASR 同音误识别词表（错词: 标准词），与内置词表合并
   main_min_segments: 50
   main_max_wait_seconds: 300
