@@ -2,8 +2,8 @@
 
 ## 当前基线与发布状态
 
-- **最新正式基线**：`release-20261203-2`（`dev` / `test` / `prod` / `main` 已对齐至 `fe5f06a`）；`test` / `192.168.16.69` 实网验收通过后将晋级发布 `release-20261204`。
-- **本轮工作（`dev`）**：[SOP 与协作纪要质量优化及三场实会回归记录（2026-12-04）](tasks/sop-minutes-quality-opt-20261204.md) —— 扩容 `112k/32k` 预算与 `reasoning_effort=medium`、代理截断映射 `MODEL_OUTPUT_LIMIT`、终审收敛至 8 点分组并注入民航 ASR 词表、强化纪要红蓝互斥 / `INVALID_EVIDENCE` 容错 / 单主归属；全量 PG `1151 passed / 4 skipped / 0 failed`，三场真实会议默认配置 100% 通过且红蓝 0 重叠、ASR 错词清零（脱敏报告 `runtime/real_meeting_eval_20261204_opt_compare.json`）。
+- **最新正式基线**：`release-20261204`（`prod` / `main` 对齐至 `26c4e3b`）；`dev` / `test` 与测试服 `192.168.16.69` 已进一步升级至 `cfe7859`（待确认时延权衡后晋级）。
+- **本轮工作（`dev` / `test`）**：[SOP 与协作纪要质量优化及三场实会回归记录（2026-12-04）](tasks/sop-minutes-quality-opt-20261204.md) —— 二轮 `cfe7859` 开启 `sop_review(high)` + `sop_final_review(medium)`、`phase_downgrade`/`revoked` 冲突防线、代理传输层重试及 `27` 词 ASR 词表（新增 `PSI/五个`）。定向单测 **`256 passed / 10 skipped`**，`192.168.16.69` 3 场真实会议 `120/120` 代理零失败、`0` 正文错词、`0919-33` `sop-base-11` 修复生效（报告 `runtime/real_meeting_eval_20261204/`）。
 
 ## 近期里程碑记录
 

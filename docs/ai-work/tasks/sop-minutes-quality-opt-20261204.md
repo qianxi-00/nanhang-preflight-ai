@@ -55,7 +55,17 @@
 - **代理日志审计（`/admin/logs`）**：共 `112` 次模型调用，**`112/112` 成功、`0` 错误**（`sop_review` 23 次 avg `3.59s` / max `10.03s` / max_tokens `12197`；`sop_final_review` 52 次 avg `2.16s` / max `6.93s` / max_tokens `11839`；`minutes_compose` 37 次 avg `21.28s` / max `107.47s` / max_tokens `28819`；`0` 次 `MODEL_OUTPUT_LIMIT`、`0` 次 `INVALID_EVIDENCE`、`0` 次 `minutes_compose` 错误）。
 - **观察项记录**：`0919-15` 在 `sop_final_review`（`thinking=disabled`）其中 1 个扫描子批上出现 1 次瞬态 `MODEL_INVALID_OUTPUT`，经 `v08_final_reruns` 复用 6 份缓存备忘录自动重试成功；`0919-23` 终审在 `thinking=disabled` 下收敛至 `11/13`（`sop-base-12,13` 未覆盖，优化前为 `13/13`）。
 
-## 未验证项与下一步
+## 发布基线与二轮高思考加固（`cfe7859`，`dev` / `test` + `192.168.16.69`）
 
-1. 将本地 Docker 栈与 `192.168.16.69`（`18117` / `18118`）同步更新至最新 `origin/test` 镜像、编排路径（`deploy/`）、代理参数与 `config.yaml` 默认值，并执行纯 HiAgent 实网冒烟验收。
-2. `192.168.16.69` 实网验收 100% 通过后，单向晋级 `test -> prod -> main` 并打 `release-20261204` 标签，推送至内网 `origin`。
+1. **一轮发布归档**：`26c4e3b` 已晋级 `prod`/`main` 并打标 `release-20261204`（本地与 `192.168.16.69` 完成升级及冒烟验证）。
+2. **二轮质量加固改动（`cfe7859`）**：
+   - 默认策略切换：`sop_review.thinking=enabled`（代理默认 `HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT=sop_review=high`）、`sop_final_review.thinking=enabled`（`medium`）、`sop.group_max_points=8`、`sop.main_final_deadline_seconds=120`。
+   - 提示词与冲突复核防线：`v07_review.py` 扫描/回读提示词增加非封闭枚举等效措施禁机械否决约束；`v08_final_evidence.py` 的 `_RECHECK_PROMPT` 显式区分并保护 `conflict_kind=revoked` 与 `conflict_kind=phase_downgrade`。
+   - 代理稳定性与词表：新增 `HIAGENT_MOCK_CAPABILITY_REASONING_EFFORT`、15s `connect_timeout` 与 `httpx.TransportError` 指数退避重试（`0.5s, 1.5s`）；`asr_glossary.py` 扩充至 `27` 词条（新增 `淡美值仓/舱`、`新H O P/H O P`、`帕斯/怕是→PSI`、`五格→五个`）。
+3. **验证与实测结果**：
+   - 定向单测与契约检查（12 个测试文件，`--basetemp` 隔离目录）：**`256 passed, 10 skipped, 0 failed`**。
+   - 测试服 `192.168.16.69`（`nanhang-sop-primary:cfe7859`）3 场真实会议端到端全流程（默认配置零调参）：
+     - **可用性与词表**：3/3 全部一次成功，`120/120` 次代理调用成功（`0` 失败、`0` 截断、`0` `INVALID_EVIDENCE`），9/9 OpenAPI `TaskResponse` 校验 OK，3 场正文残余 ASR 错词全部为 `{}`（`750帕斯/五格` 已精准输出 `750 PSI/5个`）。
+     - **`sop-base-11` 与 `phase_downgrade` 修复生效**：`0919-33`（`7/13 → 11/13 → 11/13`）不再误推翻高风险锂电池项，蓝绿红 100% 一致；`0919-15`（`10/13 → 11/13 → 12/13`）`sop-base-07/13` 与 `0919-33` `sop-base-07` 稳定锁定 `covered_by=main`。
+     - **已记录权衡与边界**：开启 `sop_review(high)` 后主会耗时升至 `67.5s–79.6s`（超出 30s 预期），补录 `7.0s–31.1s`，纪要 `270.1s–364.1s`；`0919-23` 主会凭 `main-0008` 宽松覆盖 `03/04` 达 `12/13` 后，终审将 `04` 纠偏改引补录而触发 V0.8 `main_omitted_rule_ids` 蓝绿缺席边界；`0919-15` `sop-base-08` QA #1 含 1 处末句 `role=question`。详情见 `runtime/real_meeting_eval_20261204/`。
+   - **当前待决定事项**：是否因 30s SLA 与防开场泛称过宽将 `sop_review` 从 `high` 回调至 `medium`/`low` 并收紧 `sop-base-03/04` 规则，以及确认 `cfe7859` 是否晋级 `prod`/`main`。
