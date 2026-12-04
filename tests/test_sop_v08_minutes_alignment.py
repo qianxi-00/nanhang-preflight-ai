@@ -264,3 +264,30 @@ def test_openapi_schema_compliance_across_all_block_kinds():
     assert schema_accepts(document, SCHEMAS['MinutesDocument'])
     assert '原文摘录：' not in str(document)
     assert '主会发言摘录' not in str(document)
+
+
+def test_pure_supplement_rule_never_leaks_stray_main_routes_into_blue_sections():
+    rules = [rule('docs', '证照、手册、登机牌及物品确认')]
+    main_seg = source('main', 1, '护照由本人妥善保管，注意携带。')
+    supp_seg = source('supplement', 1, '补录核对电子证照有效期、手册及登机牌均确认正常。')
+    work = data(
+        rules, [main_seg, supp_seg], used=True,
+        claims={('docs', '确认'): [supp_seg]}, origins={'docs': 'supplement'},
+    )
+    assert work['main_baseline']['omitted_rule_ids'] == ['docs']
+
+    seen_drafts = []
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('docs', main_seqs=[1], supplement_seqs=[1])]}
+        seen_drafts.append(payload)
+        assert payload['routed_seqs'] == {'main': [], 'supplement': [1]}
+        assert [seg['phase'] for seg in payload['segments']] == ['supplement']
+        return {'blocks': [paragraph(supp_seg, '补录确认电子证照有效期、手册及登机牌正常。')]}
+
+    document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
+    assert schema_accepts(document, SCHEMAS['MinutesDocument'])
+    assert document['sections'] == []
+    assert topic(document['supplement_sections'], 'docs')['blocks'][0]['evidence'] == [ref(supp_seg)]
+    assert len(seen_drafts) == 1

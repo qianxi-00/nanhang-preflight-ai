@@ -160,7 +160,7 @@ def test_async_polling_flow_and_telemetry_over_mock_http_server():
         assert set(call_input) == {'system_prompt', 'user_content', 'capability', 'thinking'}
         assert all(isinstance(v, str) for v in call_input.values())
         assert call_input['capability'] == 'sop_review'
-        assert call_input['thinking'] == 'enabled'
+        assert call_input['thinking'] == 'disabled'
         assert call_input['user_content'] == '{"n":1}'
         assert call_input['system_prompt'].startswith('判断。')
 
@@ -311,7 +311,7 @@ def test_three_capability_key_and_thinking_routing():
         assert len(submits) == 6
         actual_calls = [r for r in submits if '结构化能力探测' not in json.loads(r['body']['InputData'])['system_prompt']]
         assert [(r['apikey'], json.loads(r['body']['InputData'])['thinking']) for r in actual_calls] == [
-            ('hi-key-review', 'enabled'),
+            ('hi-key-review', 'disabled'),
             ('hi-key-final', 'enabled'),
             ('hi-key-minutes', 'enabled'),
         ]

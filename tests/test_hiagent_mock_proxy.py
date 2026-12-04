@@ -258,7 +258,7 @@ def test_async_submit_poll_thinking_branches_and_telemetry():
                 model.close()
 
         assert (r_review.decision, r_final.decision, r_min.decision, r_qa.decision) == (
-            'revoke',
+            'retain',
             'revoke',
             'revoke',
             'retain',
@@ -274,7 +274,7 @@ def test_async_submit_poll_thinking_branches_and_telemetry():
 
         actual_calls = [r['body'] for r in upstream.requests if '结构化能力探测' not in r['body']['messages'][0]['content']]
         assert [(b['thinking'], b['max_tokens'], b.get('reasoning_effort')) for b in actual_calls] == [
-            ({'type': 'enabled'}, 32768, 'low'),
+            ({'type': 'disabled'}, 16384, None),
             ({'type': 'enabled'}, 32768, 'low'),
             ({'type': 'enabled'}, 32768, 'low'),
             ({'type': 'disabled'}, 16384, None),
@@ -308,11 +308,11 @@ def test_sync_call_end_to_end():
             finally:
                 model.close()
 
-        assert (res_min.decision, res_review.decision) == ('revoke', 'revoke')
+        assert (res_min.decision, res_review.decision) == ('revoke', 'retain')
         actual_calls = [r['body'] for r in upstream.requests if '结构化能力探测' not in r['body']['messages'][0]['content']]
         assert [(b['thinking'], b['max_tokens'], b.get('reasoning_effort')) for b in actual_calls] == [
             ({'type': 'enabled'}, 32768, 'low'),
-            ({'type': 'enabled'}, 32768, 'low'),
+            ({'type': 'disabled'}, 16384, None),
         ]
         assert events[-1]['mode'] == 'sync'
         assert events[-1]['cost_token'] == 432

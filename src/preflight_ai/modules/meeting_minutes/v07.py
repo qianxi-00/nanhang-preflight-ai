@@ -605,12 +605,17 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                     if 'error' in result:
                         err = result['error']
                         raise MinutesError(err['code'], err['message'], retryable=err['retryable'])
+                pure_supplement_ids = {
+                    ident for ident in supplement_allowed
+                    if not any(ref['phase'] == 'main' for ref in required.get(ident, ()))
+                } if align_final_evidence else set()
                 for result in results:
                     for entry in result['routes']:
                         ident = entry['rule_id']
                         if ident is not None and ident not in covered_ids:
                             continue
-                        by_rule_main[ident].update(entry['main_seqs'])
+                        if ident not in pure_supplement_ids:
+                            by_rule_main[ident].update(entry['main_seqs'])
                         if ident in supplement_allowed:
                             by_rule_supp[ident].update(entry['supplement_seqs'])
                         if entry['notes'] and entry['notes'] not in by_rule_notes[ident]:

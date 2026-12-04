@@ -336,8 +336,8 @@ class Settings(BaseSettings):
     v07_model_output_tokens: int = Field(32_768, ge=256)
     v07_model_max_calls: int = Field(160, ge=1)
     v07_model_retries: int = Field(4, ge=0, le=5)
-    v07_model_per_meeting: int = Field(8, ge=1, le=32)
-    v07_model_global: int = Field(16, ge=1, le=64)
+    v07_model_per_meeting: int = Field(10, ge=1, le=32)
+    v07_model_global: int = Field(20, ge=1, le=64)
     v07_model_structure: Literal['auto', 'json_schema', 'function_calling', 'json_mode'] = 'auto'
     v07_model_thinking: Literal['enabled', 'disabled'] | None = None
 
@@ -374,7 +374,7 @@ class Settings(BaseSettings):
     sop_review_api_key: SecretStr = SecretStr('')
     sop_review_profile_id: str = ''
     sop_review_model_name: str = ''
-    sop_review_thinking: Literal['enabled', 'disabled'] | None = 'enabled'
+    sop_review_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
 
     sop_final_review_workflow_id: str = ''
     sop_final_review_api_key: SecretStr = SecretStr('')

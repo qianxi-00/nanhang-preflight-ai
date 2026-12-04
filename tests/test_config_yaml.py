@@ -64,7 +64,7 @@ def test_config_example_yaml_loads_cleanly():
     assert settings.v08_main_final_deadline_seconds == 120
     assert settings.qa_file_timeout_seconds == 300
     assert settings.capability_route('sop_live_review').thinking == 'disabled'
-    assert settings.capability_route('sop_review').thinking == 'enabled'
+    assert settings.capability_route('sop_review').thinking == 'disabled'
     assert settings.capability_route('sop_final_review').thinking == 'enabled'
     assert settings.capability_route('minutes_compose').thinking == 'enabled'
     assert settings.capability_route('qa').thinking == 'disabled'
@@ -389,10 +389,10 @@ def test_new_deadline_and_file_timeout_bounds():
     assert defaults.v07_model_output_tokens == 32_768
     assert defaults.sop_group_max_points == 6
     assert defaults.sop_final_group_max_points == 6
-    assert defaults.v07_model_per_meeting == 8
-    assert defaults.v07_model_global == 16
+    assert defaults.v07_model_per_meeting == 10
+    assert defaults.v07_model_global == 20
     assert defaults.sop_live_review_thinking == 'disabled'
-    assert defaults.sop_review_thinking == 'enabled'
+    assert defaults.sop_review_thinking == 'disabled'
     assert defaults.sop_final_review_thinking == 'enabled'
     assert defaults.minutes_thinking == 'enabled'
     assert defaults.v08_main_final_deadline_seconds == 120

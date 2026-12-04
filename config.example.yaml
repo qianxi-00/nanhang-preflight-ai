@@ -18,8 +18,8 @@ model:
   output_tokens: 32768
   max_calls: 160
   retries: 4
-  per_meeting_concurrency: 8
-  global_concurrency: 16
+  per_meeting_concurrency: 10
+  global_concurrency: 20
   structure: auto               # "auto" | "json_schema" | "function_calling" | "json_mode"
   thinking: null                # 全局默认："enabled" | "disabled" | null
 
@@ -47,7 +47,7 @@ model:
       workflow_id: ""
       profile_id: ""
     sop_review:
-      thinking: enabled
+      thinking: disabled
       model_name: ""
       workflow_id: ""
       profile_id: ""
