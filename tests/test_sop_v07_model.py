@@ -23,8 +23,8 @@ def isolate_http_environment(monkeypatch):
 
 def test_input_budget_is_independent_from_the_output_cap():
     settings = Settings(_env_file=None)
-    assert settings.v07_model_context_tokens == 96_000
-    assert settings.v07_model_output_tokens == 16_384
+    assert settings.v07_model_context_tokens == 112_000
+    assert settings.v07_model_output_tokens == 32_768
     limits = {'context': settings.v07_model_context_tokens, 'output': settings.v07_model_output_tokens}
     runtime = TaskRuntime(None, {'clock_monotonic': 0, 'claimed_at': 0, 'started_at': 0,
                                 'plan': {'limits': limits, 'deadline_seconds': 100}}, None, None)
@@ -59,7 +59,7 @@ def test_deepseek_json_probe_can_disable_thinking_without_changing_gateway_defau
             model.close()
     assert sent[0]['thinking'] == {'type': 'disabled'}
     assert 'thinking' not in sent[2]
-    assert sent[1]['max_completion_tokens'] == 16_384
+    assert sent[1]['max_completion_tokens'] == 32_768
     assert all(request['response_format'] == {'type': 'json_object'} for request in sent)
 
 
@@ -370,13 +370,14 @@ def test_capability_thinking_defaults_and_sop_final_review_override():
 
     defaults = Settings(_env_file=None, model_name='deepseek-chat')
     assert defaults.sop_group_max_points == 15
+    assert defaults.sop_final_group_max_points == 8
     assert (defaults.main_review_min_segments, defaults.main_review_max_wait_seconds, defaults.main_review_overlap_segments) == (50, 300, 10)
     assert (defaults.supplement_review_min_segments, defaults.supplement_review_max_wait_seconds, defaults.supplement_review_overlap_segments) == (5, 30, 2)
     assert defaults.capability_route('sop_review').thinking == 'disabled'
-    assert defaults.capability_route('sop_final_review').thinking == 'enabled'
-    assert defaults.capability_route('minutes_compose').thinking == 'disabled'
+    assert defaults.capability_route('sop_final_review').thinking == 'disabled'
+    assert defaults.capability_route('minutes_compose').thinking == 'enabled'
     assert defaults.capability_route('qa').thinking == 'disabled'
     assert model_identity(defaults) == 'deepseek-chat'
 
-    explicit = Settings(_env_file=None, sop_final_review_thinking='disabled')
-    assert explicit.capability_route('sop_final_review').thinking == 'disabled'
+    explicit = Settings(_env_file=None, sop_final_review_thinking='enabled')
+    assert explicit.capability_route('sop_final_review').thinking == 'enabled'

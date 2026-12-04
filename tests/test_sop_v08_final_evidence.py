@@ -298,3 +298,26 @@ def test_source_binding_rejects_unsealed_or_mismatched_inputs_before_calling_mod
         with pytest.raises(ReviewError) as error:
             reconcile(rt, rules, parts, old, final, **options)
         assert error.value.code == 'INVALID_REVIEW_INPUT'
+
+
+def test_conflict_recheck_prompt_includes_asr_glossary_and_keeps_verbatim_quotes():
+    rules = [rule('r', ['酒测确认'])]
+    parts = [segment(1, '九测已经完成。')]
+    old = ref(parts[0], '九测')
+    prior = wire(rules, 'main', 1, {'酒测确认': [old]})
+    final = wire(rules, 'final', 1, {})
+
+    seen_prompts = []
+
+    class CaptureDouble(ModelDouble):
+        def call(self, key, prompt, payload, schema, **kwargs):
+            seen_prompts.append(prompt)
+            return super().call(key, prompt, payload, schema, **kwargs)
+
+    rt = CaptureDouble(lambda _: recheck_reply('covered', [old], why='确认已完成酒测。'))
+    reconciled, summary = reconcile(rt, rules, parts, prior, final, asr_glossary={'客舱词': '标准客舱词'})
+    assert reconciled['coverage_rate'] == 1.0
+    assert summary['conflict_count'] == 1
+    assert '「九测」→「酒测」' in seen_prompts[0]
+    assert '「客舱词」→「标准客舱词」' in seen_prompts[0]
+    assert 'evidence.quote' in seen_prompts[0]

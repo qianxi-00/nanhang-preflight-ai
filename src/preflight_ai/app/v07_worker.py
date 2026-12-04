@@ -52,7 +52,7 @@ def reconciliation(prior, final):
 
 def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_seq=0, previous=None,
                     main_baseline=None, supplement_baseline=None, phase_final=True, phase_seal=False,
-                    group_max_points=15, overlap_segments=None):
+                    group_max_points=None, overlap_segments=None, asr_glossary=None):
     """Resolve the sealed V0.8 evidence before either the audit or the minutes consume it."""
     adjudicate = phase == 'final' and phase_seal
     prior = supplement_baseline if supplement_baseline is not None else main_baseline
@@ -63,11 +63,13 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
                       reviewed_seq=reviewed_seq, previous=previous, main_baseline=main_baseline,
                       phase_final=phase_final, phase_seal=phase_seal,
                       group_max_points=group_max_points, overlap_segments=overlap_segments,
+                      asr_glossary=asr_glossary,
                       **({'final_candidates': evidence} if adjudicate else {}))
     if not adjudicate:
         return coverage
     reconciled, summary = reconcile_final(runtime=runtime, rules=rules, segments=segments, prior=prior, final=coverage,
-                                          candidates=evidence['scans'], findings=evidence['findings'])
+                                          candidates=evidence['scans'], findings=evidence['findings'],
+                                          asr_glossary=asr_glossary)
     runtime.memo('final_conflict_recheck_summary', lambda: summary)
     return reconciled
 
@@ -124,18 +126,29 @@ class Worker:
             else self.settings.supplement_review_overlap_segments if phase == 'supplement'
             else None
         )
+        group_max_points = (
+            self.settings.sop_final_group_max_points if phase == 'final'
+            else self.settings.sop_group_max_points
+        )
         coverage = review_coverage(
             runtime=runtime, rules=rules, segments=sources, phase=phase, through_seq=claim['target'],
             reviewed_seq=plan['reviewed_seq'], previous=previous, main_baseline=main, supplement_baseline=supplement,
             phase_final=bool(claim['phase_final']), phase_seal=plan.get('protocol') == '0.8.0',
-            group_max_points=self.settings.sop_group_max_points, overlap_segments=overlap_segments,
+            group_max_points=group_max_points, overlap_segments=overlap_segments,
+            asr_glossary=self.settings.asr_glossary,
         )
         if claim['kind'] != MINUTES:
             return coverage
+        minutes_extra = (
+            {'asr_glossary': self.settings.asr_glossary}
+            if 'asr_glossary' in inspect.signature(generate).parameters
+            else {}
+        )
         minutes = generate(runtime=runtime, rules=rules, segments=sources, meeting_info=plan['meeting_info'],
                            main_baseline=main, final_coverage=coverage,
                            align_final_evidence=plan.get('protocol') == '0.8.0',
-                           retry_generation=len(plan.get('reruns', [])))
+                           retry_generation=len(plan.get('reruns', [])),
+                           **minutes_extra)
         runtime.memo('coverage_reconciliation', lambda: {
             'main_task_id': plan['main_baseline'], 'main_changes': reconciliation(main, coverage),
             'supplement_task_id': plan['supplement_baseline'], 'supplement_changes': reconciliation(supplement, coverage),

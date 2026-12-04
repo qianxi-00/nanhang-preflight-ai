@@ -83,3 +83,49 @@ def test_minutes_resolves_a_lost_stage_positive_before_publication(tmp_path, pha
         with worker.store.engine.connect() as conn:
             events = conn.scalars(select(outbox.c.body).where(outbox.c.task_id == task['task_id'])).all()
         assert len(events) == 1 and events[0]['task'] == task
+
+
+def test_worker_uses_smaller_final_group_max_points_and_threads_asr_glossary(tmp_path):
+    rules = [{
+        'id': f'r{i}', 'name': f'规则{i}', 'sopStage': f'阶段{i % 4}', 'itemCategory': f'类{i % 4}',
+        'ruleType': 'base', 'slot': '强制必讲', 'riskLevel': '中', 'coverageMode': 'any',
+        'recognitionPoints': [{'name': f'点{i}', 'description': f'描述{i}'}],
+        'recognitionPrompt': '核对', 'source': '合成', 'schemaVersion': 'sop-v3', 'enabled': True,
+    } for i in range(1, 14)]
+
+    app = api(
+        tmp_path,
+        model_name='synthetic-replay-v1',
+        v07_model_provider='openai',
+        sop_group_max_points=15,
+        sop_final_group_max_points=8,
+        asr_glossary={'自定热词': '标准热词'},
+    )
+    scan_calls = []
+
+    def model(key, prompt, payload, schema, **limits):
+        if payload.get('operation') == 'scan':
+            scan_calls.append((payload['phase'], sum(len(r['recognitionPoints']) for r in payload['rules']), prompt))
+        return replay_model(key, prompt, payload, schema, **limits)
+
+    worker = Worker(app.state.service, model)
+    with TestClient(app, headers=TOKEN) as client:
+        meeting = 'worker-final-batch'
+        res = client.post(f'{BASE}/meetings/start', json={
+            'meeting_id': meeting,
+            'meeting_info': {'flight_no': 'CZ3001', 'flight_date': '2026-12-04'},
+            'rules': rules,
+        })
+        assert res.status_code == 201
+        line = ' '.join(f'点{i}' for i in range(1, 14))
+        resp = ingest(client, meeting, [], phase='main', final=True, segments=[source(1, line, 'main')])
+        assert resp.status_code == 200
+        assert worker.run_one()  # main_final
+        assert worker.run_one()  # minutes (runs phase='final' independent review)
+
+    main_scans = [c for c in scan_calls if c[0] == 'main']
+    final_scans = [c for c in scan_calls if c[0] == 'final']
+    assert [pts for _, pts, _ in main_scans] == [13]
+    assert len(final_scans) == 2 and all(pts <= 8 for _, pts, _ in final_scans)
+    assert sum(pts for _, pts, _ in final_scans) == 13
+    assert all('「九测」→「酒测」' in prompt and '「自定热词」→「标准热词」' in prompt for _, _, prompt in scan_calls)

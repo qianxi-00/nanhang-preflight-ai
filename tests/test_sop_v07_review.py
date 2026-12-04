@@ -726,9 +726,15 @@ def test_dynamic_budget_packing_combines_multiple_stages_into_fewer_batches():
 
     rules = [rule(f'r{i}', [f'点{i}'], stage=f'阶段{i % 5}') for i in range(1, 14)]
     segments = [segment(1, '全部规则均已简要提及。')]
-    runtime = ModelDouble(literal_match)
-    review(runtime=runtime, rules=rules, segments=segments, phase='final', through_seq=1)
-    assert len([p for _, p in runtime.calls if p['operation'] == 'scan']) == 1
+    rt_main = ModelDouble(literal_match)
+    review(runtime=rt_main, rules=rules, segments=segments, phase='main', through_seq=1)
+    assert len([p for _, p in rt_main.calls if p['operation'] == 'scan']) == 1
+
+    rt_final = ModelDouble(literal_match)
+    review(runtime=rt_final, rules=rules, segments=segments, phase='final', through_seq=1)
+    final_scans = [p for _, p in rt_final.calls if p['operation'] == 'scan']
+    assert len(final_scans) == 2
+    assert all(sum(len(r['recognitionPoints']) for r in p['rules']) <= 8 for p in final_scans)
 
 
 def test_dynamic_item_category_grouping_packs_small_keeps_fitting_and_splits_oversized():
@@ -853,3 +859,65 @@ def test_final_review_uses_sop_final_review_capability_and_live_uses_sop_review(
     rt_final = ModelDouble(literal_match)
     review(runtime=rt_final, rules=rules, segments=segs, phase='final', through_seq=1, phase_seal=True)
     assert rt_final.capabilities == ['sop_final_review']
+
+
+def test_asr_glossary_injected_into_review_prompts_while_preserving_verbatim_quote_validation():
+    from preflight_ai.modules.sop_review.v07_review import ReviewError, review
+
+    seen_prompts = []
+
+    class PromptCapture(ModelDouble):
+        def call(self, key, prompt, payload, schema, **kwargs):
+            seen_prompts.append((payload['operation'], prompt))
+            return super().call(key, prompt, payload, schema, **kwargs)
+
+    rules = [rule('r', ['酒测确认'])]
+    segs = [segment(1, '大家都完成了九测，没有异常。')]
+
+    # Verbatim quote from segments[].text ("九测") passes validation, and prompt contains glossary + custom entry.
+    def verbatim_answer(payload):
+        return answer_each(payload, lambda _: judgment([ref(segs[0], '九测')], explanation='原文确认完成酒测。'))
+
+    rt_ok = PromptCapture(verbatim_answer)
+    res = review(runtime=rt_ok, rules=rules, segments=segs, phase='main', through_seq=1,
+                 asr_glossary={'自定词': '标准词'})
+    assert res['rules'][0]['status'] == 'covered'
+    assert res['rules'][0]['evidence'][0]['quote'] == '九测'
+    assert any(op == 'scan' and '「九测」→「酒测」' in prompt and '「自定词」→「标准词」' in prompt
+               and 'evidence.quote' in prompt for op, prompt in seen_prompts)
+
+    # Normalized quote ("酒测") that does not occur verbatim in segments[].text is rejected by validation!
+    def normalized_quote_answer(payload):
+        return answer_each(payload, lambda _: judgment(
+            [{'phase': 'main', 'segment_id': 'main-1', 'seq': 1, 'quote': '酒测'}],
+            explanation='误把标准术语写进了 quote。',
+        ))
+
+    rt_bad = PromptCapture(normalized_quote_answer)
+    with pytest.raises(ReviewError) as exc_info:
+        review(runtime=rt_bad, rules=rules, segments=segs, phase='main', through_seq=1)
+    assert exc_info.value.code == 'INVALID_EVIDENCE'
+    # Repair reread prompt also carries the ASR glossary.
+    assert any(op == 'reread' and '「九测」→「酒测」' in prompt for op, prompt in seen_prompts)
+
+
+def test_static_sop_json_validates_against_schema_and_documents_sop_base_06_check_semantics():
+    import json
+    from pathlib import Path
+    from preflight_ai.contracts.sop_v07 import PhaseMeetingStart, SopRule
+    from preflight_ai.modules.sop_review.v07_review import _SCAN_PROMPT
+
+    raw = json.loads((Path(__file__).parents[1] / 'docs/静态SOP.json').read_text(encoding='utf-8'))
+    assert isinstance(raw, list) and len(raw) == 13
+    parsed_rules = [SopRule.model_validate(item) for item in raw]
+    meeting = PhaseMeetingStart.model_validate({
+        'meeting_id': 'static-sop-schema-check',
+        'meeting_info': {'flight_no': 'CZ3001', 'flight_date': '2026-12-04'},
+        'rules': raw,
+    })
+    assert len(meeting.rules) == 13
+    base_06 = next(r for r in parsed_rules if r.id == 'sop-base-06')
+    assert base_06.name == '党员亮身份'
+    assert '无党员' in base_06.recognitionPrompt and '覆盖' in base_06.recognitionPrompt
+    assert '党员亮身份' in _SCAN_PROMPT and '无党员' in _SCAN_PROMPT
+    assert '手电筒' in _SCAN_PROMPT

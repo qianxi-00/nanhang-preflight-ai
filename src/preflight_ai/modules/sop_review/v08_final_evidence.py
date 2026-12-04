@@ -4,11 +4,12 @@ from typing import Literal
 
 from pydantic import Field
 
+from preflight_ai.platform.asr_glossary import merged_asr_glossary
 from preflight_ai.platform.sop_v07_model import ExecutionError
 
 from .v07_review import (
-    ReviewError, _ModelOutput, _Quote, _address, _assemble, _digest, _evidence, _invalid_input,
-    _invalid_output, _llm_segments, _locked_segments, _model_result, _ordered_parallel,
+    ReviewError, _ModelOutput, _Quote, _address, _append_asr_glossary, _assemble, _digest, _evidence,
+    _invalid_input, _invalid_output, _llm_segments, _locked_segments, _model_result, _ordered_parallel,
     _parallel_limit, _read_baseline, _readback, _snapshot, _valid_text, _visible_refs,
 )
 from .v07_windows import WindowBudgetError
@@ -72,13 +73,14 @@ def _conflict_kind(old_point: dict, final_point: dict, scan_rows: list[dict]) ->
     return None
 
 
-def _recheck_context(runtime, segments: list[dict], anchors: list[dict], build_payload) -> list[dict]:
+def _recheck_context(runtime, segments: list[dict], anchors: list[dict], build_payload,
+                     *, prompt: str = _RECHECK_PROMPT) -> list[dict]:
     positions = {(a['phase'], a['seq'] + delta) for a in anchors for delta in range(-2, 3)}
     parts = [dict(s, source_start=0, source_end=len(s['text'])) for s in segments
              if (s['phase'], s['seq']) in positions]
 
     def fits(window):
-        return runtime.fits(_RECHECK_PROMPT, build_payload(window), _ConflictRecheckDecision)
+        return runtime.fits(prompt, build_payload(window), _ConflictRecheckDecision)
 
     if parts and fits(parts):
         return parts
@@ -101,7 +103,8 @@ def _validate_decision(result: _ConflictRecheckDecision, parts: list[dict], inde
 
 
 def _recheck_point(runtime, key: str, *, rule: dict, conflict_kind: str, old_point: dict, final_point: dict,
-                   scan_evidence: list[dict], counters: list[dict], segments: list[dict], index: dict) -> dict:
+                   scan_evidence: list[dict], counters: list[dict], segments: list[dict], index: dict,
+                   asr_glossary: dict[str, str] | None = None) -> dict:
     point = rule['recognitionPoints'][0]
     rule_id, point_name = rule['id'], point['name']
     anchors = old_point['evidence'] + final_point['evidence'] + scan_evidence + counters
@@ -125,9 +128,10 @@ def _recheck_point(runtime, key: str, *, rule: dict, conflict_kind: str, old_poi
             },
         }
 
-    parts = _recheck_context(runtime, segments, anchors, build_payload)
+    base_prompt = _append_asr_glossary(_RECHECK_PROMPT, asr_glossary)
+    parts = _recheck_context(runtime, segments, anchors, build_payload, prompt=base_prompt)
     payload = build_payload(parts)
-    prompt = _RECHECK_PROMPT
+    prompt = base_prompt
     for attempt in ('model', 'repair'):
         try:
             result = _model_result(runtime, f'{key}:{attempt}', prompt, payload,
@@ -148,7 +152,7 @@ def _recheck_point(runtime, key: str, *, rule: dict, conflict_kind: str, old_poi
         except (ReviewError, ExecutionError) as exc:
             if attempt == 'repair' or exc.code not in ('MODEL_INVALID_OUTPUT', 'INVALID_EVIDENCE'):
                 raise
-            prompt = (_RECHECK_PROMPT
+            prompt = (base_prompt
                       + f'\n上次结构校验失败（{exc}）。covered 必须提供给定 segments 内的连续逐字原话，'
                         'uncovered 的 evidence 必须为 []。')
 
@@ -164,7 +168,8 @@ def validate_stage_prior(rules, segments, prior, *, supplement):
                    through_seq=last['supplement' if supplement else 'main'])
 
 
-def reconcile_final(*, runtime, rules, segments, prior, final, candidates=(), findings=()) -> tuple[dict, dict]:
+def reconcile_final(*, runtime, rules, segments, prior, final, candidates=(), findings=(),
+                    asr_glossary: dict[str, str] | None = None) -> tuple[dict, dict]:
     """Compare sealed baseline vs independent final review; recheck only disagreeing points."""
     rules = _snapshot(rules)
     index, last = _locked_segments(segments)
@@ -195,7 +200,7 @@ def reconcile_final(*, runtime, rules, segments, prior, final, candidates=(), fi
             raise _invalid_input('Private point findings do not match the independent final result')
 
     initial_final = dict(current)
-    seed = _digest([_POLICY, rules, segments, prior, final, candidates, findings])
+    seed = _digest([_POLICY, rules, segments, prior, final, candidates, findings, merged_asr_glossary(asr_glossary)])
     conflicts = {}
     for rule in rules:
         for point in rule['recognitionPoints']:
@@ -226,7 +231,7 @@ def reconcile_final(*, runtime, rules, segments, prior, final, candidates=(), fi
         name, conflict = item
         key = f'final-conflict:{seed}:point:{_digest(name)}'
         return runtime.memo(key, lambda: _recheck_point(
-            runtime, key, **conflict, segments=segments, index=index,
+            runtime, key, **conflict, segments=segments, index=index, asr_glossary=asr_glossary,
         ))
 
     for (name, _), resolved in zip(items, _ordered_parallel(items, decide, limit=_parallel_limit(runtime))):
