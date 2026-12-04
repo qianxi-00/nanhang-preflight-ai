@@ -6,6 +6,11 @@ def _require(condition: bool, detail: str) -> None:
         raise MinutesError('INVALID_COVERAGE', detail)
 
 
+def covered_rule_ids(final_coverage: dict) -> set[str]:
+    """Return rule IDs judged covered in final_coverage."""
+    return {row['rule_id'] for row in final_coverage['rules'] if row['status'] == 'covered'}
+
+
 def supplement_rule_ids(main_baseline: dict, final_coverage: dict) -> set[str]:
     """Return rule IDs that were omitted in main_baseline and covered by supplement in final_coverage."""
     originally_omitted = set(main_baseline['omitted_rule_ids'])

@@ -488,12 +488,15 @@ def test_single_topic_targeted_retry_on_invalid_address_and_missing_anchor():
         generate(runtime=bad_replay, **work)
     assert failure.value.code == 'INVALID_EVIDENCE' and failure.value.retryable is True
     assert len([key for key, _ in bad_replay.calls if '/draft/' in key]) == 1
-    assert len([key for key, _ in bad_replay.calls if '/draft-retry/' in key]) == 1
+    assert [key for key, _ in bad_replay.calls if '/draft-retry/' in key] == [
+        'minutes/v09/draft-retry/0',
+        'minutes/v09/draft-retry/0:2',
+    ]
 
 
 def test_stage1_route_validation_retries_once_then_fails_cleanly():
     s = source('main', 1, '请按既定安排复查。')
-    work = data([rule('duty', '分工')], [s])
+    work = data([rule('duty', '分工')], [s], claims={('duty', '确认'): [s]}, origins={'duty': 'main'})
 
     def recover_route(key, payload):
         if payload['operation'] == 'minutes_route':
@@ -543,7 +546,12 @@ def test_section_order_uses_snapshot_and_skips_empty_topics():
     ]
     first = source('main', 1, '首次确认。')
     second = source('main', 2, '后续确认。')
-    work = data(rules, [first, second])
+    work = data(
+        rules,
+        [first, second],
+        claims={('first', '确认'): [first], ('next', '确认'): [second]},
+        origins={'first': 'main', 'next': 'main'},
+    )
     drafted = []
 
     def respond(key, payload):

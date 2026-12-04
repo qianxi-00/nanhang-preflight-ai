@@ -44,8 +44,15 @@ def make_case(route, rule_mode):
     main_labels, main_frozen = gold_and_frozen('main', [main_refs[0], main_refs[1] if route == 'all' else None])
     final_refs = [main_refs[0], supplement_ref if route == 'supplement' else main_refs[1] if route == 'all' else None]
     final_labels, final_frozen = gold_and_frozen('final', final_refs)
-    final_labels['facts'] = [dict(id=name, phase=ref['phase'], role='paragraph', contains=[ref['quote']],
-                                  evidence=[[ref]], critical=True) for name, ref in zip(names, final_refs) if ref]
+    covered_rule = final_frozen['covered_rule_count'] > 0
+    final_labels['facts'] = [
+        dict(id=name, phase=ref['phase'], role='paragraph', contains=[ref['quote']], evidence=[[ref]], critical=True)
+        for name, ref in zip(names, final_refs)
+        if ref and covered_rule
+    ]
+    if not covered_rule:
+        final_labels['facts'].append(dict(id='uncovered-rule-excluded', phase='main', role='paragraph',
+                                          contains=[main_refs[0]['quote']], forbidden=True))
     if route != 'all':
         final_labels['facts'].append(dict(id='false-affirmation', phase='main', role='answer',
                                           contains=['清点已完成'], forbidden=True))

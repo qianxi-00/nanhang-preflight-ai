@@ -15,6 +15,7 @@ from preflight_ai.modules.meeting_minutes._v07_content import (
 )
 from preflight_ai.modules.meeting_minutes.v07 import (
     MinutesError,
+    _assemble,
     _validate_draft_output,
     _validate_route_output,
     generate,
@@ -111,7 +112,7 @@ def test_case_turns_preserve_background_then_measure_order():
     assert blk['evidence'] == [ref(measure), ref(story)]
 
 
-def test_malformed_draft_schema_retries_once_then_raises_model_invalid_output():
+def test_malformed_draft_schema_retries_twice_then_raises_model_invalid_output():
     s = source('main', 1, '按原定次序检查。')
     work = data([rule('duty', '分工')], [s], claims={('duty', '确认'): [s]}, origins={'duty': 'main'})
 
@@ -125,7 +126,10 @@ def test_malformed_draft_schema_retries_once_then_raises_model_invalid_output():
         generate(runtime=replay, **work)
     assert exc.value.code == 'MODEL_INVALID_OUTPUT' and exc.value.retryable is True
     assert '非法原始响应' not in repr(replay.work)
-    assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == 1
+    assert [key for key, _ in replay.calls if '/draft-retry/' in key] == [
+        'minutes/v09/draft-retry/0',
+        'minutes/v09/draft-retry/0:2',
+    ]
 
 
 def test_qa_and_turn_only_case_ignore_top_level_evidence_and_require_turn_grounding():
@@ -327,3 +331,212 @@ def test_draft_retry_includes_previous_output_and_drops_it_first_on_tight_budget
     assert 'previous_output' not in seen_retry_payloads[0]
     assert seen_retry_payloads[0]['validation_errors']
     assert len(seen_retry_payloads[0]['segments']) == 2
+
+
+def test_uncovered_rule_excluded_at_route_draft_and_assemble_even_if_model_routes_it():
+    rules = [
+        rule('covered_main', '航班信息与重点风险识别', stage='航班信息'),
+        rule('uncovered_rule', '党员亮身份', stage='安全必讲'),
+        rule('covered_supp', '目标关门时间', stage='服务必讲'),
+    ]
+    s1 = source('main', 1, '本班执飞北京大兴，客座率九成。')
+    s2 = source('main', 2, '党员相关事项未完成确认。')
+    s3 = source('supplement', 1, '目标关门时间为起飞前十分钟。')
+    work = data(
+        rules,
+        [s1, s2, s3],
+        used=True,
+        claims={('covered_main', '确认'): [s1], ('covered_supp', '确认'): [s3]},
+        origins={'covered_main': 'main', 'covered_supp': 'supplement'},
+    )
+    route_rules_seen = []
+    draft_rule_ids_seen = []
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            route_rules_seen.append([r['id'] for r in payload['rules']])
+            # Fake route model attempts to route segments to the uncovered rule too!
+            return {'routes': [
+                route_item('covered_main', main_seqs=[1]),
+                route_item('uncovered_rule', main_seqs=[2], supplement_seqs=[1]),
+                route_item('covered_supp', supplement_seqs=[1]),
+            ]}
+        ident = payload['rule']['id'] if payload['rule'] else None
+        draft_rule_ids_seen.append(ident)
+        if ident == 'covered_main':
+            return {'blocks': [paragraph(s1, '本班执飞北京大兴，客座率约九成。')]}
+        return {'blocks': [paragraph(s3, '补录明确目标关门时间为起飞前十分钟。')]}
+
+    result = generate(runtime=Replay(respond), align_final_evidence=True, **work)
+    assert schema_accepts(result, SCHEMAS['MinutesDocument'])
+    assert route_rules_seen == [['covered_main', 'covered_supp']]
+    assert draft_rule_ids_seen == ['covered_main', 'covered_supp']
+    blue_ids = [t['rule_id'] for sec in result['sections'] for t in sec['topics']]
+    green_ids = [t['rule_id'] for sec in result['supplement_sections'] for t in sec['topics']]
+    assert blue_ids == ['covered_main']
+    assert green_ids == ['covered_supp']
+    assert 'uncovered_rule' not in blue_ids and 'uncovered_rule' not in green_ids
+
+    # Defensively verify _assemble also drops any non-None rule missing from covered_ids.
+    fake_items = [
+        (rules[0], {'main_seqs': [1], 'supplement_seqs': [], 'notes': ''}, []),
+        (rules[1], {'main_seqs': [2], 'supplement_seqs': [], 'notes': ''}, []),
+    ]
+    fake_topics = [
+        {'blocks': [{'kind': 'paragraph', 'text': '已覆盖正文', 'evidence': [ref(s1)]}]},
+        {'blocks': [{'kind': 'paragraph', 'text': '未覆盖不应出现', 'evidence': [ref(s2)]}]},
+    ]
+    assembled = _assemble(fake_items, fake_topics, 'main', covered_ids={'covered_main'})
+    assert [t['rule_id'] for sec in assembled for t in sec['topics']] == ['covered_main']
+
+
+def test_draft_second_retry_succeeds_with_valid_seqs_and_missing_anchors_feedback():
+    s1 = source('main', 1, '客舱应急设备检查已完成。')
+    s2 = source('main', 2, '二号位负责后舱灭火瓶确认。')
+    work = data(
+        [rule('equip', '应急设备检查', 'all', ('检查', '确认'))],
+        [s1, s2],
+        claims={('equip', '检查'): [s1], ('equip', '确认'): [s2]},
+        origins={'equip': 'main'},
+    )
+    retry_payloads = []
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('equip', main_seqs=[1, 2])]}
+        if payload['operation'] == 'minutes_draft':
+            # Attempt 0: missing anchor s2.
+            return {'blocks': [paragraph(s1, '客舱应急设备已完成检查。')]}
+        retry_payloads.append((key, payload))
+        if not key.endswith(':2'):
+            # Retry 1: cites invalid seq=99, still missing s2.
+            bad = dict(paragraph(s2), evidence=[{'phase': 'main', 'seq': 99}])
+            return {'blocks': [paragraph(s1, '客舱应急设备已完成检查。'), bad]}
+        # Retry 2: succeeds using valid_seqs + missing_required_anchors feedback.
+        return {'blocks': [
+            paragraph(s1, '客舱应急设备已完成检查。'),
+            paragraph(s2, '二号位负责后舱灭火瓶确认。'),
+        ]}
+
+    replay = Replay(respond)
+    result = generate(runtime=replay, **work)
+    assert schema_accepts(result, SCHEMAS['MinutesDocument'])
+    assert [key for key, _ in retry_payloads] == ['minutes/v09/draft-retry/0', 'minutes/v09/draft-retry/0:2']
+    for _, payload in retry_payloads:
+        assert payload['valid_seqs'] == {'main': [1, 2], 'supplement': []}
+        assert payload['missing_required_anchors'] == [{'phase': 'main', 'seq': 2}]
+    blocks = topic(result['sections'], 'equip')['blocks']
+    assert [blk['evidence'][0]['seq'] for blk in blocks] == [1, 2]
+
+
+def test_draft_final_retry_salvages_valid_blocks_when_all_required_anchors_covered_and_fails_when_missing(caplog):
+    s1 = source('main', 1, '已确认前舱门双人操作要求。')
+    s2 = source('main', 2, '补充说明客舱巡视频次。')
+    work = data(
+        [rule('door', '舱门风险防控')],
+        [s1, s2],
+        claims={('door', '确认'): [s1]},
+        origins={'door': 'main'},
+    )
+
+    # Case 1: required anchor s1 IS covered by a valid block, plus a stray malformed extra block.
+    # Attempt 0 & Retry 1 trigger targeted rewrite; Retry 2 salvages the valid block and logs a warning.
+    def respond_salvageable(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('door', main_seqs=[1, 2])]}
+        stray_bad = dict(paragraph(s2), evidence=[{'phase': 'main', 'seq': 999}])
+        return {'blocks': [paragraph(s1, '会上明确前舱门双人操作要求。'), stray_bad]}
+
+    caplog.clear()
+    with caplog.at_level('WARNING'):
+        replay = Replay(respond_salvageable)
+        result = generate(runtime=replay, **work)
+    assert schema_accepts(result, SCHEMAS['MinutesDocument'])
+    assert [key for key, _ in replay.calls if '/draft-retry/' in key] == [
+        'minutes/v09/draft-retry/0',
+        'minutes/v09/draft-retry/0:2',
+    ]
+    blocks = topic(result['sections'], 'door')['blocks']
+    assert len(blocks) == 1 and blocks[0]['evidence'] == [ref(s1)]
+    assert any('minutes_draft_salvaged_blocks' in rec.message for rec in caplog.records)
+
+    # Case 2: required anchor s1 is MISSING (only valid non-anchor s2 + malformed extra block) -> MUST raise INVALID_EVIDENCE!
+    def respond_missing_anchor(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('door', main_seqs=[1, 2])]}
+        stray_bad = dict(paragraph(s1), evidence=[{'phase': 'main', 'seq': 999}])
+        return {'blocks': [paragraph(s2, '补充说明客舱巡视频次。'), stray_bad]}
+
+    replay_fail = Replay(respond_missing_anchor)
+    with pytest.raises(MinutesError) as exc:
+        generate(runtime=replay_fail, **work)
+    assert exc.value.code == 'INVALID_EVIDENCE' and exc.value.retryable is True
+    assert len([key for key, _ in replay_fail.calls if '/draft-retry/' in key]) == 2
+
+
+def test_route_final_retry_filters_mixed_out_of_range_seqs_while_keeping_strict_attempt0(caplog):
+    s1 = source('main', 1, '本班确认双人操作舱门。')
+    work = data([rule('door', '舱门分工')], [s1], claims={('door', '确认'): [s1]}, origins={'door': 'main'})
+    route_keys = []
+
+    def respond_mixed(key, payload):
+        if payload['operation'] == 'minutes_route':
+            route_keys.append(key)
+            # Both attempt 0 and retry return valid seq 1 mixed with out-of-range seq 99.
+            return {'routes': [route_item('door', main_seqs=[1, 99])]}
+        return {'blocks': [paragraph(s1, '本班确认双人操作舱门。')]}
+
+    caplog.clear()
+    with caplog.at_level('WARNING'):
+        result = generate(runtime=Replay(respond_mixed), **work)
+    assert len(route_keys) == 2 and route_keys[1].endswith('/retry')
+    assert topic(result['sections'], 'door')['blocks'][0]['evidence'] == [ref(s1)]
+    assert any('minutes_route_salvaged_seqs' in rec.message for rec in caplog.records)
+
+
+def test_prompts_and_payload_include_sibling_topics_single_primary_ownership_and_asr_glossary():
+    assert '单主归属原则' in ROUTE_PROMPT
+    assert '航班信息' in ROUTE_PROMPT and '严禁' in ROUTE_PROMPT
+    assert 'sibling_covered_topics' in DRAFT_PROMPT
+    assert '1–3 个块' in DRAFT_PROMPT
+    assert '未展开讲述' in DRAFT_PROMPT
+    assert 'role="answer"' in DRAFT_PROMPT
+    assert '酒测' in DRAFT_PROMPT and '大美客舱' in DRAFT_PROMPT and '灭火瓶' in DRAFT_PROMPT and '新SOP' in DRAFT_PROMPT
+
+    rules = [
+        rule('flight', '航班信息与重点风险识别', stage='航班信息'),
+        rule('door', '舱门风险防控', stage='安全必讲'),
+        rule('omitted', '未覆盖议题', stage='服务必讲'),
+    ]
+    s1 = source('main', 1, '今天九测合格，执飞30R。')
+    s2 = source('main', 2, '舱门双人确认。')
+    work = data(
+        rules,
+        [s1, s2],
+        claims={('flight', '确认'): [s1], ('door', '确认'): [s2]},
+        origins={'flight': 'main', 'door': 'main'},
+    )
+    observed = {}
+
+    class PromptCapturingReplay(Replay):
+        def call(self, key, prompt, payload, schema, *, capability=None):
+            if payload.get('operation') == 'minutes_draft':
+                ident = payload['rule']['id'] if payload['rule'] else None
+                observed[ident] = (prompt, payload['sibling_covered_topics'])
+            return super().call(key, prompt, payload, schema, capability=capability)
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [
+                route_item('flight', main_seqs=[1]),
+                route_item('door', main_seqs=[2]),
+            ]}
+        ident = payload['rule']['id']
+        return {'blocks': [paragraph(s1 if ident == 'flight' else s2)]}
+
+    replay = PromptCapturingReplay(respond)
+    generate(runtime=replay, asr_glossary={'松鼠跑道': '标准跑道'}, **work)
+    assert observed['flight'][1] == ['舱门风险防控']
+    assert observed['door'][1] == ['航班信息与重点风险识别']
+    assert '「松鼠跑道」→「标准跑道」' in observed['flight'][0]
+    assert '「九测」→「酒测」' in observed['flight'][0]

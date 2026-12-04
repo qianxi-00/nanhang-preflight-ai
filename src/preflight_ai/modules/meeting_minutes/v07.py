@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import inspect
 import json
+import logging
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -21,11 +22,20 @@ from ._v07_content import (
     Presented,
     RouteOutput,
     address,
+    build_draft_prompt,
+    build_draft_retry_prompt,
     order,
     public_block,
 )
-from ._v07_coverage import final_contexts, locked_sources, review_anchors, supplement_rule_ids
+from ._v07_coverage import (
+    covered_rule_ids,
+    final_contexts,
+    locked_sources,
+    review_anchors,
+    supplement_rule_ids,
+)
 
+log = logging.getLogger(__name__)
 _PREFIX = 'minutes/v09'
 _OTHER = '其他会议事项'
 
@@ -143,27 +153,55 @@ def _verify_route_windows(windows: list[list[dict]], sources: dict) -> None:
         raise _context_limit()
 
 
+def _valid_seqs(segments: list[dict]) -> dict[str, list[int]]:
+    return {
+        'main': sorted({seg['seq'] for seg in segments if seg['phase'] == 'main'}),
+        'supplement': sorted({seg['seq'] for seg in segments if seg['phase'] == 'supplement'}),
+    }
+
+
+def _missing_required_anchors(valid: list[dict], required: list[dict]) -> list[dict]:
+    cited = {address(cite) for blk in valid for cite in blk['evidence']}
+    return [
+        {'phase': anchor['phase'], 'seq': anchor['seq']}
+        for anchor in required
+        if address(anchor) not in cited
+    ]
+
+
 def _validate_route_output(output: RouteOutput, allowed: set[str | None], include_other: bool,
-                           valid_main: set[int], valid_supp: set[int]) -> tuple[list[dict], list[tuple[str, str]]]:
+                           valid_main: set[int], valid_supp: set[int], *,
+                           ignored_rule_ids: set[str] | frozenset[str] = frozenset(),
+                           salvage_invalid_seqs: bool = False) -> tuple[list[dict], list[tuple[str, str]]]:
     cleaned = []
     errors: list[tuple[str, str]] = []
     for entry in output.routes:
         if entry.rule_id is None and not include_other:
             continue
+        if entry.rule_id in ignored_rule_ids:
+            continue
         if entry.rule_id not in allowed:
             errors.append(('MODEL_INVALID_OUTPUT', f'未知或越界 rule_id: {entry.rule_id!r}'))
             continue
+        good_main = [seq for seq in entry.main_seqs if seq in valid_main]
         bad_main = [seq for seq in entry.main_seqs if seq not in valid_main]
-        if bad_main:
-            errors.append(('INVALID_EVIDENCE', f'rule_id={entry.rule_id!r} 包含不存在的主会段号: {bad_main}'))
         supp_seqs = [] if entry.rule_id is None else list(entry.supplement_seqs)
+        good_supp = [seq for seq in supp_seqs if seq in valid_supp]
         bad_supp = [seq for seq in supp_seqs if seq not in valid_supp]
-        if bad_supp:
-            errors.append(('INVALID_EVIDENCE', f'rule_id={entry.rule_id!r} 包含不存在的补录段号: {bad_supp}'))
         if bad_main or bad_supp:
-            continue
-        main_unique = sorted(set(entry.main_seqs))
-        supp_unique = sorted(set(supp_seqs))
+            if salvage_invalid_seqs and (good_main or good_supp):
+                log.warning(
+                    'minutes_route_salvaged_seqs rule_id=%s dropped_main=%s dropped_supp=%s',
+                    entry.rule_id, bad_main, bad_supp,
+                )
+            else:
+                if bad_main:
+                    errors.append(('INVALID_EVIDENCE', f'rule_id={entry.rule_id!r} 包含不存在的主会段号: {bad_main}'))
+                if bad_supp:
+                    errors.append(('INVALID_EVIDENCE', f'rule_id={entry.rule_id!r} 包含不存在的补录段号: {bad_supp}'))
+                continue
+        main_unique = sorted(set(good_main))
+        supp_unique = sorted(set(good_supp))
         if main_unique or supp_unique:
             cleaned.append({
                 'rule_id': entry.rule_id,
@@ -175,7 +213,8 @@ def _validate_route_output(output: RouteOutput, allowed: set[str | None], includ
 
 
 def _route_window(runtime, work_key: str, rules: list[dict], include_other: bool,
-                  window: list[dict], required: dict[str, list[dict]]) -> dict:
+                  window: list[dict], required: dict[str, list[dict]], *,
+                  ignored_rule_ids: set[str] | frozenset[str] = frozenset()) -> dict:
     payload = _route_payload(rules, include_other, required, window)
     prompt = ROUTE_PROMPT if include_other else (
         ROUTE_PROMPT + '\n本次 include_other=false：严禁返回 rule_id=null，仅路由所给 rules[*].id。'
@@ -188,27 +227,35 @@ def _route_window(runtime, work_key: str, rules: list[dict], include_other: bool
     valid_main = {part['seq'] for part in window if part['phase'] == 'main'}
     valid_supp = {part['seq'] for part in window if part['phase'] == 'supplement'}
 
-    def attempt(call_key: str, call_prompt: str, call_payload: dict) -> tuple[list[dict], list[tuple[str, str]]]:
+    def attempt(call_key: str, call_prompt: str, call_payload: dict, *,
+                salvage_invalid_seqs: bool = False) -> tuple[list[dict], list[tuple[str, str]]]:
         try:
             output = _call_minutes(runtime, call_key, call_prompt, call_payload, RouteOutput)
         except Exception as exc:
             if not isinstance(exc, ValidationError) and getattr(exc, 'code', None) != 'MODEL_INVALID_OUTPUT':
                 raise
             return [], [('MODEL_INVALID_OUTPUT', '模型输出不符合 RouteOutput JSON 结构规范')]
-        return _validate_route_output(output, allowed, include_other, valid_main, valid_supp)
+        return _validate_route_output(
+            output, allowed, include_other, valid_main, valid_supp,
+            ignored_rule_ids=ignored_rule_ids, salvage_invalid_seqs=salvage_invalid_seqs,
+        )
 
-    cleaned, errors = attempt(work_key, prompt, payload)
+    cleaned, errors = attempt(work_key, prompt, payload, salvage_invalid_seqs=False)
     if not errors:
         return {'routes': cleaned}
 
     retry_prompt = ROUTE_RETRY_PROMPT if include_other else (
         ROUTE_RETRY_PROMPT + '\n本次 include_other=false：严禁返回 rule_id=null，仅路由所给 rules[*].id。'
     )
-    retry_payload = {**payload, 'validation_errors': [msg for _, msg in errors]}
+    retry_payload = {
+        **payload,
+        'validation_errors': [msg for _, msg in errors],
+        'valid_seqs': {'main': sorted(valid_main), 'supplement': sorted(valid_supp)},
+    }
     if not runtime.fits(retry_prompt, retry_payload, RouteOutput):
         retry_payload = {**payload, 'validation_errors': [msg for _, msg in errors[:3]]}
     if runtime.fits(retry_prompt, retry_payload, RouteOutput):
-        cleaned, errors = attempt(f'{work_key}/retry', retry_prompt, retry_payload)
+        cleaned, errors = attempt(f'{work_key}/retry', retry_prompt, retry_payload, salvage_invalid_seqs=True)
         if not errors:
             return {'routes': cleaned}
 
@@ -273,7 +320,8 @@ def _topic_segments(runtime, prompt: str, payload: dict, main_seqs: list[int], s
 
 
 def _validate_draft_output(output: DraftOutput, presented: Presented, *,
-                           required: list[dict], supplement_required: bool) -> tuple[list[dict], list[tuple[str, str]]]:
+                           required: list[dict], supplement_required: bool,
+                           salvage: bool = False, topic_label: str = '') -> tuple[list[dict], list[tuple[str, str]]]:
     valid: list[dict] = []
     errors: list[tuple[str, str]] = []
     for idx, block in enumerate(output.blocks):
@@ -287,26 +335,36 @@ def _validate_draft_output(output: DraftOutput, presented: Presented, *,
             continue
         valid.append(public)
 
-    cited = {address(cite) for blk in valid for cite in blk['evidence']}
-    for anchor in required:
-        if address(anchor) not in cited:
-            errors.append((
-                'INVALID_EVIDENCE',
-                f'缺少终审必需依据段址 ({anchor["phase"]}, seq={anchor["seq"]}) 的纪要引用',
-            ))
+    missing_anchors = _missing_required_anchors(valid, required)
+    for anchor in missing_anchors:
+        errors.append((
+            'INVALID_EVIDENCE',
+            f'缺少终审必需依据段址 ({anchor["phase"]}, seq={anchor["seq"]}) 的纪要引用',
+        ))
+
+    if salvage and errors and not missing_anchors and (valid or not required):
+        dropped = len(output.blocks) - len(valid)
+        log.warning(
+            'minutes_draft_salvaged_blocks topic=%s valid=%d dropped=%d errors=%s',
+            topic_label, len(valid), dropped, '; '.join(msg for _, msg in errors[:3]),
+        )
+        return valid, []
     return valid, errors
 
 
 def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
                   win_segments: list[dict], win_required: list[dict], *,
                   supplement_required: bool, sources: dict, rule: dict | None,
-                  compact_fallback: list[dict] | None = None) -> dict:
+                  compact_fallback: list[dict] | None = None,
+                  draft_prompt: str = DRAFT_PROMPT,
+                  draft_retry_prompt: str = DRAFT_RETRY_PROMPT) -> dict:
     win_base = {**base_payload, 'coverage_evidence': win_required}
     payload = {**win_base, 'segments': _llm_segments(win_segments)}
     presented = Presented(win_segments, sources)
+    topic_label = rule['name'] if rule is not None else _OTHER
 
     def attempt(call_key: str, call_prompt: str, call_payload: dict,
-                call_presented: Presented) -> tuple[list[dict], list[tuple[str, str]], DraftOutput | None]:
+                call_presented: Presented, *, salvage: bool = False) -> tuple[list[dict], list[tuple[str, str]], DraftOutput | None]:
         try:
             output = _call_minutes(runtime, call_key, call_prompt, call_payload, DraftOutput)
         except Exception as exc:
@@ -315,47 +373,56 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
             return [], [('MODEL_INVALID_OUTPUT', '模型输出不符合 DraftOutput JSON 结构规范')], None
         valid, errors = _validate_draft_output(
             output, call_presented, required=win_required, supplement_required=supplement_required,
+            salvage=salvage, topic_label=topic_label,
         )
         return valid, errors, output
 
-    valid, errors, prev_output = attempt(draft_key, DRAFT_PROMPT, payload, presented)
+    valid, errors, prev_output = attempt(draft_key, draft_prompt, payload, presented, salvage=False)
     if not errors:
         return {'blocks': valid}
 
-    # Run 1 targeted rewrite retry for this window with explicit validation feedback.
-    retry_base = {
-        **win_base,
-        'operation': 'minutes_draft_retry',
-        'validation_errors': [msg for _, msg in errors],
-    }
-    if prev_output is not None:
-        retry_base['previous_output'] = prev_output.model_dump(exclude_none=True)
+    # Up to 2 targeted rewrite retries for this window with explicit validation feedback.
+    retry_keys = (retry_key, f'{retry_key}:2')
+    for retry_idx, current_retry_key in enumerate(retry_keys):
+        missing_anchors = _missing_required_anchors(valid, win_required)
+        retry_base = {
+            **win_base,
+            'operation': 'minutes_draft_retry',
+            'validation_errors': [msg for _, msg in errors],
+            'valid_seqs': _valid_seqs(win_segments),
+            'missing_required_anchors': missing_anchors,
+        }
+        if prev_output is not None:
+            retry_base['previous_output'] = prev_output.model_dump(exclude_none=True)
 
-    retry_presented = presented
-    retry_payload = {**retry_base, 'segments': _llm_segments(win_segments)}
-    if not runtime.fits(DRAFT_RETRY_PROMPT, retry_payload, DraftOutput) and 'previous_output' in retry_base:
-        retry_base = {k: v for k, v in retry_base.items() if k != 'previous_output'}
+        retry_presented = presented
         retry_payload = {**retry_base, 'segments': _llm_segments(win_segments)}
-    if not runtime.fits(DRAFT_RETRY_PROMPT, retry_payload, DraftOutput):
-        retry_base = {**retry_base, 'validation_errors': [msg for _, msg in errors[:3]]}
-        retry_payload = {**retry_base, 'segments': _llm_segments(win_segments)}
-    if not runtime.fits(DRAFT_RETRY_PROMPT, retry_payload, DraftOutput):
-        if compact_fallback is None:
-            raise _context_limit()
-        retry_payload = {**retry_base, 'segments': _llm_segments(compact_fallback)}
-        if not runtime.fits(DRAFT_RETRY_PROMPT, retry_payload, DraftOutput):
-            raise _context_limit()
-        retry_presented = Presented(compact_fallback, sources)
+        if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput) and 'previous_output' in retry_base:
+            retry_base = {k: v for k, v in retry_base.items() if k != 'previous_output'}
+            retry_payload = {**retry_base, 'segments': _llm_segments(win_segments)}
+        if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput):
+            retry_base = {**retry_base, 'validation_errors': [msg for _, msg in errors[:3]]}
+            retry_payload = {**retry_base, 'segments': _llm_segments(win_segments)}
+        if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput):
+            if compact_fallback is None:
+                raise _context_limit()
+            fallback_base = {**retry_base, 'valid_seqs': _valid_seqs(compact_fallback)}
+            retry_payload = {**fallback_base, 'segments': _llm_segments(compact_fallback)}
+            if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput):
+                raise _context_limit()
+            retry_presented = Presented(compact_fallback, sources)
 
-    valid, retry_errors, _ = attempt(retry_key, DRAFT_RETRY_PROMPT, retry_payload, retry_presented)
-    if not retry_errors:
-        return {'blocks': valid}
+        is_final_retry = retry_idx == len(retry_keys) - 1
+        valid, errors, prev_output = attempt(
+            current_retry_key, draft_retry_prompt, retry_payload, retry_presented, salvage=is_final_retry,
+        )
+        if not errors:
+            return {'blocks': valid}
 
-    topic_label = rule['name'] if rule is not None else _OTHER
-    code = 'INVALID_EVIDENCE' if any(c == 'INVALID_EVIDENCE' for c, _ in retry_errors) else 'MODEL_INVALID_OUTPUT'
+    code = 'INVALID_EVIDENCE' if any(c == 'INVALID_EVIDENCE' for c, _ in errors) else 'MODEL_INVALID_OUTPUT'
     raise MinutesError(
         code,
-        f'议题「{topic_label}」重写校验仍失败：{"; ".join(msg for _, msg in retry_errors[:3])}',
+        f'议题「{topic_label}」重写校验仍失败：{"; ".join(msg for _, msg in errors[:3])}',
         retryable=True,
     )
 
@@ -363,7 +430,10 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
 def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
                  route_entry: dict, required: list[dict], *,
                  supplement_required: bool, final_review: dict | None,
-                 sources: dict, by_position: dict) -> dict:
+                 sources: dict, by_position: dict,
+                 sibling_covered_topics: list[str] | None = None,
+                 draft_prompt: str = DRAFT_PROMPT,
+                 draft_retry_prompt: str = DRAFT_RETRY_PROMPT) -> dict:
     main_seqs = route_entry['main_seqs']
     supp_seqs = route_entry['supplement_seqs'] if supplement_required else []
     if not main_seqs and not supp_seqs and not required:
@@ -374,12 +444,13 @@ def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
         'rule': rule,
         'supplement_required': supplement_required,
         'final_review': final_review,
+        'sibling_covered_topics': list(sibling_covered_topics or ()),
         'coverage_evidence': required,
         'routed_seqs': {'main': main_seqs, 'supplement': supp_seqs},
         'route_notes': route_entry['notes'],
     }
     windows, compact = _topic_segments(
-        runtime, DRAFT_PROMPT, base_payload, main_seqs, supp_seqs, required, by_position,
+        runtime, draft_prompt, base_payload, main_seqs, supp_seqs, required, by_position,
     )
     if len(windows) == 1:
         win = windows[0]
@@ -387,7 +458,7 @@ def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
         return _draft_window(
             runtime, draft_key, retry_key, base_payload, win, required,
             supplement_required=supplement_required, sources=sources, rule=rule,
-            compact_fallback=fallback,
+            compact_fallback=fallback, draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
         )
 
     combined: list[dict] = []
@@ -400,16 +471,26 @@ def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
             lambda dk=win_draft_key, rk=win_retry_key, w=win, wreq=win_required: _draft_window(
                 runtime, dk, rk, base_payload, w, wreq,
                 supplement_required=supplement_required, sources=sources, rule=rule,
-                compact_fallback=None,
+                compact_fallback=None, draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
             ),
         )
         combined.extend(res['blocks'])
     return {'blocks': combined}
 
 
-def _assemble(items: list[tuple[dict | None, dict, list[dict]]], topics: list[dict], phase: str) -> list[dict]:
-    grouped: dict[str, list[dict]] = {rule['sopStage']: [] for rule, _, _ in items if rule is not None}
+def _assemble(items: list[tuple[dict | None, dict, list[dict]]], topics: list[dict], phase: str, *,
+              covered_ids: set[str] | None = None,
+              stage_order: list[str] | None = None) -> list[dict]:
+    if stage_order is not None:
+        grouped: dict[str, list[dict]] = {stage: [] for stage in stage_order}
+    else:
+        grouped = {
+            rule['sopStage']: [] for rule, _, _ in items
+            if rule is not None and (covered_ids is None or rule['id'] in covered_ids)
+        }
     for (rule, _, _), topic in zip(items, topics):
+        if rule is not None and covered_ids is not None and rule['id'] not in covered_ids:
+            continue
         if rule is None and phase == 'supplement':
             continue
         stage = rule['sopStage'] if rule is not None else _OTHER
@@ -429,7 +510,7 @@ def _assemble(items: list[tuple[dict | None, dict, list[dict]]], topics: list[di
 
 def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: dict,
              main_baseline: dict, final_coverage: dict, align_final_evidence: bool = False,
-             retry_generation: int = 0) -> dict:
+             retry_generation: int = 0, asr_glossary: dict[str, str] | None = None) -> dict:
     """Generate a V0.7/V0.8 MinutesDocument via a 2-stage Map-Reduce pipeline."""
     try:
         MeetingInfo.model_validate(meeting_info)
@@ -444,6 +525,8 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         rules, sources, through,
         main_baseline=main_baseline, final_coverage=final_coverage, supplement_used=supplement_used,
     )
+    covered_ids = covered_rule_ids(final_coverage)
+    uncovered_ids = {rule['id'] for rule in rules} - covered_ids
     supplement_allowed = supplement_rule_ids(main_baseline, final_coverage)
     contexts = final_contexts(main_baseline, final_coverage)
 
@@ -452,12 +535,20 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     document_key = f'{base_prefix}/verified/document'
     parallel_limit = _parallel_limit(runtime)
     compact_rules = [_compact_rule(rule) for rule in rules]
+    covered_compact_rules = [rule for rule in compact_rules if rule['id'] in covered_ids]
+
+    effective_glossary = asr_glossary if asr_glossary is not None else getattr(runtime, 'asr_glossary', None)
+    draft_prompt = build_draft_prompt(effective_glossary) if effective_glossary else DRAFT_PROMPT
+    draft_retry_prompt = build_draft_retry_prompt(effective_glossary) if effective_glossary else DRAFT_RETRY_PROMPT
 
     def review_for(rule: dict | None) -> dict | None:
         if rule is None:
             return None
         ctx = contexts[rule['id']]
         return {k: ctx[k] for k in ('status', 'covered_by', 'missing_points')}
+
+    def sibling_topics_for(rule: dict | None) -> list[str]:
+        return [r['name'] for r in covered_compact_rules if rule is None or r['id'] != rule['id']]
 
     speakers: dict[str, int] = {}
     inputs: list[dict] = []
@@ -474,15 +565,15 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         key = f'{prefix}/routed'
 
         def compute():
-            by_rule_main: dict[str | None, set[int]] = {rule['id']: set() for rule in compact_rules}
+            by_rule_main: dict[str | None, set[int]] = {rule['id']: set() for rule in covered_compact_rules}
             by_rule_main[None] = set()
-            by_rule_supp: dict[str | None, set[int]] = {rule['id']: set() for rule in compact_rules}
+            by_rule_supp: dict[str | None, set[int]] = {rule['id']: set() for rule in covered_compact_rules}
             by_rule_supp[None] = set()
-            by_rule_notes: dict[str | None, list[str]] = {rule['id']: [] for rule in compact_rules}
+            by_rule_notes: dict[str | None, list[str]] = {rule['id']: [] for rule in covered_compact_rules}
             by_rule_notes[None] = []
 
             if inputs:
-                plans = _route_plan(runtime, compact_rules, inputs, required)
+                plans = _route_plan(runtime, covered_compact_rules, inputs, required)
                 items = []
                 for group, (batch, include_other, windows) in enumerate(plans):
                     _verify_route_windows(windows, sources)
@@ -496,7 +587,10 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
 
                     def execute_window():
                         try:
-                            return _route_window(runtime, window_key, batch, include_other, window, required)
+                            return _route_window(
+                                runtime, window_key, batch, include_other, window, required,
+                                ignored_rule_ids=uncovered_ids,
+                            )
                         except MinutesError as exc:
                             return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
 
@@ -514,6 +608,8 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                 for result in results:
                     for entry in result['routes']:
                         ident = entry['rule_id']
+                        if ident is not None and ident not in covered_ids:
+                            continue
                         by_rule_main[ident].update(entry['main_seqs'])
                         if ident in supplement_allowed:
                             by_rule_supp[ident].update(entry['supplement_seqs'])
@@ -522,6 +618,8 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
 
             # Always merge authoritative independent final_coverage anchors so no covered rule or key segment is lost.
             for ident, refs in required.items():
+                if ident not in covered_ids:
+                    continue
                 for ref in refs:
                     if ref['phase'] == 'main':
                         by_rule_main[ident].add(ref['seq'])
@@ -529,7 +627,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                         by_rule_supp[ident].add(ref['seq'])
 
             merged = {}
-            for ident in [*[rule['id'] for rule in compact_rules], None]:
+            for ident in [*[rule['id'] for rule in covered_compact_rules], None]:
                 merged_key = '__other__' if ident is None else ident
                 merged[merged_key] = {
                     'main_seqs': sorted(by_rule_main[ident]),
@@ -545,7 +643,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         routed = load(state['route_ref'])['routes']
         items: list[tuple[dict | None, dict, list[dict]]] = [
             (rule, routed[rule['id']], required.get(rule['id'], []))
-            for rule in compact_rules
+            for rule in covered_compact_rules
         ]
         items.append((None, routed['__other__'], []))
         return items
@@ -553,7 +651,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     def verified_topic_key(index: int, rule: dict | None, route_entry: dict, refs: list[dict]) -> str:
         ident = rule['id'] if rule is not None else None
         deps = json.dumps(
-            [rule, route_entry, refs, review_for(rule), ident in supplement_allowed],
+            [rule, route_entry, refs, review_for(rule), ident in supplement_allowed, sibling_topics_for(rule)],
             sort_keys=True, ensure_ascii=False,
         )
         return f'{base_prefix}/verified/topic/{index}/{sha256(deps.encode()).hexdigest()}'
@@ -567,6 +665,8 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
             def run_topic(item):
                 index, (rule, route_entry, refs) = item
                 ident = rule['id'] if rule is not None else None
+                if ident is not None and ident not in covered_ids:
+                    return {'blocks': []}
                 supp_req = ident in supplement_allowed
                 if not route_entry['main_seqs'] and not (supp_req and route_entry['supplement_seqs']) and not refs:
                     return {'blocks': []}
@@ -581,6 +681,8 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                             runtime, draft_key, retry_key, rule, route_entry, refs,
                             supplement_required=supp_req, final_review=review_for(rule),
                             sources=sources, by_position=by_position,
+                            sibling_covered_topics=sibling_topics_for(rule),
+                            draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
                         )
                     except MinutesError as exc:
                         return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
@@ -607,12 +709,15 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         def compute():
             topics = load(state['draft_ref'])['topics']
             items = topic_items(state)
+            stage_order = [rule['sopStage'] for rule in compact_rules]
             return {
                 'title': f"{meeting_info['flight_no']} 航前协作会议纪要",
                 'generated_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
                 'meeting_info': dict(meeting_info),
-                'sections': _assemble(items, topics, 'main'),
-                'supplement_sections': _assemble(items, topics, 'supplement'),
+                'sections': _assemble(items, topics, 'main', covered_ids=covered_ids, stage_order=stage_order),
+                'supplement_sections': _assemble(
+                    items, topics, 'supplement', covered_ids=covered_ids, stage_order=stage_order,
+                ),
             }
 
         runtime.memo(key, lambda: runtime.memo(document_key, compute))

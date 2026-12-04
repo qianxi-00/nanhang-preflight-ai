@@ -152,5 +152,6 @@ def test_synthetic_runner_scores_all_three_routes_and_marks_frozen_input(tmp_pat
                for row in records)
     assert all('score' not in row for row in records if row['mode'] == 'fixed' and row['stage'] == 'main.final')
     assert all(not any(row['score']['counts'][name] for name in (
-        'false_coverage', 'missed_coverage', 'wrong_evidence', 'wrong_rule', 'missed_fact', 'unsupported_fact',
+        'false_coverage', 'missed_coverage', 'wrong_evidence', 'wrong_rule',
+        'missed_fact', 'unsupported_fact', 'forbidden_fact',
     )) for row in records if 'score' in row)

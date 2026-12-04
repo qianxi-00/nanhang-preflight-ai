@@ -92,24 +92,29 @@ def test_main_omitted_rule_covered_by_supplement_goes_to_green_supplement_sectio
     assert block['evidence'] == [ref(supp)]
 
 
-def test_uncovered_rule_receives_final_review_status_and_records_actual_main_discussion():
+def test_uncovered_rule_is_strictly_excluded_from_blue_and_green_sections():
     main = source('main', 1, '到站后请联系地服协助轮椅旅客。')
     work = data([rule('people', '特殊旅客交接')], [main])
+    drafted = []
 
     def respond(key, payload):
         if payload['operation'] == 'minutes_route':
+            # Uncovered rules are never passed into Stage 1 rules.
+            assert payload['rules'] == []
+            # Even if a fake route model tries to emit the uncovered rule, it is strictly excluded.
             return {'routes': [route_item('people', main_seqs=[1])]}
-        assert payload['final_review'] == {'status': 'uncovered', 'covered_by': None, 'missing_points': ['确认']}
-        assert payload['supplement_required'] is False
+        drafted.append(payload['rule'])
         return {'blocks': [paragraph(main, '会上提醒到站后联系地服协助轮椅旅客。')]}
 
     document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
-    block, = topic(document['sections'], 'people')['blocks']
-    assert block['text'] == '会上提醒到站后联系地服协助轮椅旅客。' and block['evidence'] == [ref(main)]
+    assert schema_accepts(document, SCHEMAS['MinutesDocument'])
+    assert document['sections'] == []
+    assert document['supplement_sections'] == []
+    assert drafted == []
 
 
 @pytest.mark.parametrize('recovers_on_retry', [True, False])
-def test_missing_required_anchor_triggers_single_retry_and_never_falls_back_to_literal_excerpt(recovers_on_retry):
+def test_missing_required_anchor_triggers_retry_and_never_falls_back_to_literal_excerpt(recovers_on_retry):
     main = source('main', 1, '起飞前请查验移动终端电量。')
     work = data([rule('check', '移动终端查验')], [main],
                 claims={('check', '确认'): [main]}, origins={'check': 'main'})
@@ -119,6 +124,8 @@ def test_missing_required_anchor_triggers_single_retry_and_never_falls_back_to_l
             return {'routes': []}
         if payload['operation'] == 'minutes_draft_retry':
             assert any('seq=1' in err for err in payload['validation_errors'])
+            assert payload['valid_seqs'] == {'main': [1], 'supplement': []}
+            assert payload['missing_required_anchors'] == [{'phase': 'main', 'seq': 1}]
             return {'blocks': [paragraph(main, '会上要求起飞前查验移动终端电量。')]} if recovers_on_retry else {'blocks': []}
         return {'blocks': []}
 
@@ -133,7 +140,7 @@ def test_missing_required_anchor_triggers_single_retry_and_never_falls_back_to_l
         with pytest.raises(MinutesError) as exc:
             generate(runtime=replay, align_final_evidence=True, **work)
         assert exc.value.code == 'INVALID_EVIDENCE' and exc.value.retryable is True
-    assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == 1
+    assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == (1 if recovers_on_retry else 2)
 
 
 def test_supplement_block_rejected_when_supplement_required_is_false():
@@ -142,7 +149,21 @@ def test_supplement_block_rejected_when_supplement_required_is_false():
     work = data([rule('door', '舱门分工')], [main, supp], used=True,
                 claims={('door', '确认'): [main]}, origins={'door': 'main'})
 
-    def respond(key, payload):
+    # When only an illegal supplement block is emitted (required main anchor missing), fail after 2 retries.
+    def respond_only_supp(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('door', main_seqs=[1], supplement_seqs=[1])]}
+        return {'blocks': [paragraph(supp, '补录重复说明。')]}
+
+    replay = Replay(respond_only_supp)
+    with pytest.raises(MinutesError) as exc:
+        generate(runtime=replay, align_final_evidence=True, **work)
+    assert exc.value.code == 'INVALID_EVIDENCE' and exc.value.retryable is True
+    assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == 2
+
+    # When valid main blocks cover 100% of required anchors alongside a stray supplement block,
+    # attempt 0 and retry 1 still request clean rewrite, and retry 2 salvages only the valid main block.
+    def respond_mixed(key, payload):
         if payload['operation'] == 'minutes_route':
             return {'routes': [route_item('door', main_seqs=[1], supplement_seqs=[1])]}
         return {'blocks': [
@@ -150,11 +171,11 @@ def test_supplement_block_rejected_when_supplement_required_is_false():
             paragraph(supp, '补录重复说明。'),
         ]}
 
-    replay = Replay(respond)
-    with pytest.raises(MinutesError) as exc:
-        generate(runtime=replay, align_final_evidence=True, **work)
-    assert exc.value.code == 'INVALID_EVIDENCE' and exc.value.retryable is True
-    assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == 1
+    mixed_replay = Replay(respond_mixed)
+    document = generate(runtime=mixed_replay, align_final_evidence=True, **work)
+    assert document['supplement_sections'] == []
+    assert topic(document['sections'], 'door')['blocks'][0]['evidence'] == [ref(main)]
+    assert len([key for key, _ in mixed_replay.calls if '/draft-retry/' in key]) == 2
 
 
 def test_all_mode_partial_main_plus_supplement_anchors_must_both_be_covered():

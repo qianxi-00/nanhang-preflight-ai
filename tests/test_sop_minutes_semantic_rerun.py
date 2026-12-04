@@ -39,8 +39,14 @@ def test_cached_minutes_failure_gets_a_bounded_fresh_attempt(
     monkeypatch.setattr('preflight_ai.platform.sop_v07_runtime.monotonic', lambda: ticks[0])
     calls = []
     corrected = [False]
-    transcript = source(1, '备用终端的位置是哪里？')
+    transcript = source(1, '核对岗位：备用终端的位置是哪里？')
     question = {**transcript, 'phase': 'main'}
+    omitted_rule = {
+        **deepcopy(RULE),
+        'id': 'r_omitted',
+        'name': '未覆盖检查项',
+        'recognitionPoints': [{'name': '未覆盖点', 'description': '未覆盖点'}],
+    }
 
     def model(key, prompt, payload, schema, **limits):
         calls.append(deepcopy(payload))
@@ -55,7 +61,7 @@ def test_cached_minutes_failure_gets_a_bounded_fresh_attempt(
 
     worker = Worker(app.state.service, model)
     with TestClient(app, headers=TOKEN) as client:
-        assert open_meeting(client, 'semantic-rerun').status_code == 201
+        assert open_meeting(client, 'semantic-rerun', [RULE, omitted_rule]).status_code == 201
         receipt = ingest(client, 'semantic-rerun', [], final=True, segments=[transcript]).json()
         assert worker.run_one()
         assert client.get(f"{BASE}/tasks/{receipt['review_task_id']}").json()['status'] == 'succeeded'
@@ -173,8 +179,12 @@ def test_semantic_rerun_reuses_independently_valid_minutes_topics(minutes_app, r
 
     worker = Worker(app.state.service, model)
     with TestClient(app, headers=TOKEN) as client:
-        rules = [RULE, {**deepcopy(RULE), 'id': 'r2', 'name': '资料清点'}]
-        assert open_meeting(client, 'independent-topics', rules).status_code == 201
+        r1 = {**deepcopy(RULE), 'recognitionPoints': [{'name': '备用终端', 'description': '确认备用终端'}]}
+        r2 = {**deepcopy(RULE), 'id': 'r2', 'name': '资料清点',
+              'recognitionPoints': [{'name': '资料清点', 'description': '确认资料清点'}]}
+        r_omitted = {**deepcopy(RULE), 'id': 'r_omitted', 'name': '未覆盖规则',
+                     'recognitionPoints': [{'name': '未覆盖点', 'description': '未覆盖点'}]}
+        assert open_meeting(client, 'independent-topics', [r1, r2, r_omitted]).status_code == 201
         ingest(client, 'independent-topics', [], final=True, segments=[
             {key: value for key, value in item.items() if key != 'phase'} for item in (question, statement)])
         assert worker.run_one()
@@ -212,7 +222,12 @@ def test_semantic_rerun_reuses_valid_route_windows_and_rechecks_invalid_windows(
         return {'blocks': [paragraph(by_seq[seq]) for seq in payload['routed_seqs']['main']]}
 
     runtime = Replay(respond, window_parts=3)
-    inputs = data([rule('r1', '合成议题')], segments)
+    inputs = data(
+        [rule('r1', '合成议题')],
+        segments,
+        claims={('r1', '确认'): [segments[0]]},
+        origins={'r1': 'main'},
+    )
     with pytest.raises(MinutesError) as error:
         generate(runtime=runtime, align_final_evidence=True, **inputs)
     assert error.value.code == 'INVALID_EVIDENCE'
@@ -281,7 +296,7 @@ def test_windowed_route_recovery_after_storage_disconnect_reuses_saved_window(mi
     store = app.state.service.store
     clock = [1000.0]
     store.clock = lambda: clock[0]
-    short_sources = {index: {**source(index, f'合成提问{index}在哪里？'), 'phase': 'main'}
+    short_sources = {index: {**source(index, f'核对岗位：合成提问{index}在哪里？'), 'phase': 'main'}
                      for index in range(1, 5)}
     transcript = [{key: value for key, value in item.items() if key != 'phase'} |
                   {'text': item['text'] + '合成资料。' * 500} for item in short_sources.values()]
@@ -293,14 +308,16 @@ def test_windowed_route_recovery_after_storage_disconnect_reuses_saved_window(mi
             routed.append(positions)
             return schema.model_validate({'routes': [route_item('r1', main_seqs=list(positions))]})
         if payload.get('operation') in ('minutes_draft', 'minutes_draft_retry'):
-            return schema.model_validate({'blocks': [paragraph(short_sources[payload['segments'][0]['seq']])]})
+            return schema.model_validate({'blocks': [paragraph(short_sources[seg['seq']]) for seg in payload['segments']]})
         return replay_model(key, prompt, payload, schema, **limits)
 
     worker = Worker(app.state.service, model)
     worker.settings = worker.settings.model_copy(update={'v07_model_context_tokens': 30_000})
     worker.queue.settings = worker.settings
+    r_omitted = {**deepcopy(RULE), 'id': 'r_omitted', 'name': '未覆盖规则',
+                 'recognitionPoints': [{'name': '未覆盖点', 'description': '未覆盖点'}]}
     with TestClient(app, headers=TOKEN) as client:
-        assert open_meeting(client, 'window-recovery').status_code == 201
+        assert open_meeting(client, 'window-recovery', [RULE, r_omitted]).status_code == 201
         ingest(client, 'window-recovery', [], final=True, segments=transcript)
         assert worker.run_one()
         task_id = client.post(f'{BASE}/meetings/window-recovery/minutes/generate',
