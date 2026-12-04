@@ -69,3 +69,25 @@
      - **`sop-base-11` 与 `phase_downgrade` 修复生效**：`0919-33`（`7/13 → 11/13 → 11/13`）不再误推翻高风险锂电池项，蓝绿红 100% 一致；`0919-15`（`10/13 → 11/13 → 12/13`）`sop-base-07/13` 与 `0919-33` `sop-base-07` 稳定锁定 `covered_by=main`。
      - **已记录权衡与边界**：开启 `sop_review(high)` 后主会耗时升至 `67.5s–79.6s`（超出 30s 预期），补录 `7.0s–31.1s`，纪要 `270.1s–364.1s`；`0919-23` 主会凭 `main-0008` 宽松覆盖 `03/04` 达 `12/13` 后，终审将 `04` 纠偏改引补录而触发 V0.8 `main_omitted_rule_ids` 蓝绿缺席边界；`0919-15` `sop-base-08` QA #1 含 1 处末句 `role=question`。详情见 `runtime/real_meeting_eval_20261204/`。
    - **当前待决定事项**：是否因 30s SLA 与防开场泛称过宽将 `sop_review` 从 `high` 回调至 `medium`/`low` 并收紧 `sop-base-03/04` 规则，以及确认 `cfe7859` 是否晋级 `prod`/`main`。
+
+## 三轮压测与四轮定型回归（`362bdbe` → `118c07d`，`dev` / `test` + `192.168.16.69`）
+
+1. **三轮全 `low` 探索（`362bdbe`，已归档）**：
+   - **改动**：拆出独立 `sop_live_review` 能力路由（默认 `thinking=disabled`），`sop_review`/`sop_final_review`/`minutes_compose` 全走 `enabled + low`，并发调为 `8/16`，`group_max_points` 与 `final_group_max_points` 收敛为 `6`；在 `v07_review.py`、`v08_final_evidence.py` 与 `docs/静态SOP.json`（`sop-base-03/04/12`）增加成对防过松与防跨界借用约束。
+   - **实测与发现**：定向单测 `266 passed, 0 failed`；`192.168.16.69` 3 场纪要全面压进 `180s`（`174.2s / 155.4s / 168.9s`），`0919-23`（`9→12→12`）与 `0919-15`（`10→11→11`）过松消除且 `0919-33` 保住 `sop-base-11`。但 `sop_review(low)` 单次均值仍达 `16.8s`（最大 `39.5s`）叠加两阶段回读，导致主会末检 `44.3–56.3s`、补录 `10.1–25.1s`，同时暴露出 `0919-23` `sop-base-03` 蓝绿重复与 `0919-33` `sop-base-04` 跨规则借用 `01/02/05` 两个边界瑕疵。
+2. **四轮定型配置与缺陷清零（`118c07d`，当前 `dev` / `test` + `192.168.16.69` 运行版本）**：
+   - **改动**：
+     - 将 `sop_review_thinking` 设回 `disabled`（仅保留 `sop_final_review` 与 `minutes_compose` 开启 `low` 思考），并发提升至 `per_meeting_concurrency=10`、`global_concurrency=20`。
+     - `src/preflight_ai/modules/meeting_minutes/v07.py` 在 `align_final_evidence=True` 模式下通过 `pure_supplement_ids` 阻止纯补录规则主会碎片泄漏入蓝区（保留 `align_final_evidence=False` 旧契约兼容性）。
+     - 在 `docs/静态SOP.json`、`v07_review.py` 与 `v08_final_evidence.py` 明确禁止将 `01` 职业形象/手表装具、`02` 签到酒测、`05` 身心健康跨规则借用为 `sop-base-04`“个人准备”。
+   - **验证命令与结果**：
+     - 14 个核心单元测试与契约文件：`uv run --no-env-file --locked --isolated pytest --basetemp=...` → **`267 passed, 0 failed`**（含新增纯补录规则防蓝绿重复回归测试）。
+     - `192.168.16.69` 容器校验：`WORKER SETTINGS: disabled disabled enabled enabled 6 6 10 20 120`、`MOCK EFFORTS: low () low low low low`，`18117/healthz`、`18118/healthz` 与 `/api/env/health` 均正常。
+     - `192.168.16.69` 3 场真实会议实测（详见脱敏汇总与报告 `runtime/real_meeting_eval_20261204/`）：
+       - **可用性与合规**：`146/146` 次代理调用全部 `success`（`0` 截断、`0` `INVALID_EVIDENCE`），`9/9` 通过 `OpenAPI TaskResponse` 校验，3 场纪要正文残留 ASR 错词全部为 `{}`，`0` 蓝红重叠、`0` 纯补录跨区重复。
+       - **时延与覆盖矩阵**：
+         - `0919-23`：主会 **`9.55s`**（`7/13`）→ 补录 **`16.35s`**（`10/13`，上游 3 并发回读遇 `11.97–15.56s` 尾抖动）→ 纪要 **`154.30s`**（`12/13`，仅 `sop-base-12` 留红；`01/03/04` 仅入绿区；`sop_final_review` 自动追回 `07/13` 入蓝区）。
+         - `0919-15`：主会 **`9.38s`**（`10/13`）→ 补录 **`2.85s`**（`11/13`）→ 纪要 **`164.72s`**（`11/13`，`03/04` 留红，`12` 仅入绿区，`07/13` 锁 `main`）。
+         - `0919-33`：主会 **`5.28s`**（`6/13`）→ 补录 **`3.10s`**（`11/13`）→ 纪要 **`162.53s`**（`11/13`，`03/04` 留红无跨借，`sop-base-11` 维持覆盖，`07` 由补录覆绿）。
+       - **门禁达成总结**：主会 `3/3` 稳达 `≤30s`（`5.28–9.55s`），纪要 `3/3` 稳达 `≤180s`（`154.30–164.72s`），补录 `2/3` 达 `≤10s`（`2.85–3.10s`；`sop_review` 全量均耗时 `3.34s`）。
+   - **未验证项与下一步**：本地 Docker 保持停止未跑，14 个核心回归之外的非相关 QA/Postgres 长套件本次未全量重跑（已在 `26c4e3b` 全量通过 `1151 passed`）；待用户确认后将 `118c07d` 晋级 `prod`/`main` 并完成内网生产 HiAgent 工作流导入联调。

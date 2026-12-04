@@ -2,8 +2,8 @@
 
 ## 当前基线与发布状态
 
-- **最新正式基线**：`release-20261204`（`prod` / `main` 对齐至 `26c4e3b`）；`dev` / `test` 与测试服 `192.168.16.69` 已进一步升级至 `cfe7859`（待确认时延权衡后晋级）。
-- **本轮工作（`dev` / `test`）**：[SOP 与协作纪要质量优化及三场实会回归记录（2026-12-04）](tasks/sop-minutes-quality-opt-20261204.md) —— 二轮 `cfe7859` 开启 `sop_review(high)` + `sop_final_review(medium)`、`phase_downgrade`/`revoked` 冲突防线、代理传输层重试及 `27` 词 ASR 词表（新增 `PSI/五个`）。定向单测 **`256 passed / 10 skipped`**，`192.168.16.69` 3 场真实会议 `120/120` 代理零失败、`0` 正文错词、`0919-33` `sop-base-11` 修复生效（报告 `runtime/real_meeting_eval_20261204/`）。
+- **最新正式基线**：`release-20261204`（`prod` / `main` 对齐至 `26c4e3b`）；`dev` / `test` 与测试服 `192.168.16.69` 已完成三/四轮优化并部署至 `118c07d`（待用户确认后晋级 `prod` / `main`）。
+- **本轮工作（`dev` / `test`）**：[SOP 与协作纪要质量优化及三场实会回归记录（2026-12-04）](tasks/sop-minutes-quality-opt-20261204.md) —— 四轮 `118c07d` 采用分级思考策略（`sop_live_review`/`sop_review` 关闭思考 + `sop_final_review`/`minutes_compose` 开启 `low`，`6` 要点分组、`10/20` 并发），并在 V0.8 对齐模式过滤纯补录规则泄漏蓝区及禁止 `sop-base-04` 跨规则借用。14 个核心单测 **`267 passed / 0 failed`**，`192.168.16.69` 实测 `146/146` 代理零失败、`9/9` OpenAPI 校验通过、`0` 正文错词；主会 `5.28–9.55s`（`3/3 ≤30s`）、纪要 `154.3–164.7s`（`3/3 ≤180s`）、补录 `2.85–3.10s`（`0919-23` 上游尾抖 `16.35s`）（报告 [runtime/real_meeting_eval_20261204/](../../runtime/real_meeting_eval_20261204/测试总结.md)）。
 
 ## 近期里程碑记录
 
