@@ -6,7 +6,8 @@
 
 | 文件 | 角色 | 适用场景 |
 |---|---|---|
-| `compose.v07.yaml` | 主栈底座（`postgres`、`migrate`、`api`、`worker`） | 本地开发、69 测试服、生产基座 |
+| `compose.local.yaml` | **本地开发一体化编排**（单项目 `nanhang-local`，含 PG / API / Worker / Sender / QA / Ingress / HiAgent Mock / Test Console，全部 `restart: 'no'` 不自启动） | **本机日常开发（推荐）** |
+| `compose.v07.yaml` | 主栈底座（`postgres`、`migrate`、`api`、`worker`） | 69 测试服、生产基座 |
 | `compose.pgvector.yaml` | 将 `postgres` 切换为 `pgvector/pgvector:0.8.2-pg16` 并绑定命名卷 `nanhang-sop-v07_pgvector_data` | 69 测试服与带 pgvector 扩展的环境 |
 | `compose.qa.yaml` | 叠加 QA 服务（`qa-migrate`、`qa-worker`，并开启 `api` 的 `QA_ENABLED=true`） | 启用智能问答模块 |
 | `compose.primary.yaml` | 叠加正式 V0.8 镜像入口（`sop_primary`）与结果投递 `sender` | 主栈正式运行 |
@@ -16,22 +17,20 @@
 | `compose.console.yaml` | 离线统一测试控制台（端口 `18118`，覆盖 SOP/纪要、QA 与 HiAgent 日志抽屉） | 本地开发与测试服可视化联调 |
 | `compose.v08.yaml` | 隔离合成端到端验收专用编排（供 `evals/sop_review/v08_synthetic_e2e.py` 调用） | 自动化 E2E 验收 |
 
-## 本地推荐启动顺序（三容器解耦拓扑）
+## 本地开发一键启停（单编排组，不自启动）
 
-1. **启动独立 HiAgent 模拟代理**（只需启动一次，与主栈生命周期解耦）：
-   ```bash
-   docker compose -f deploy/compose.hiagent-mock.standalone.yaml up -d
-   ```
-2. **启动主栈 + 统一测试控制台**（按需指定 `SOP_V07_RUNTIME_DIR` 等环境变量）：
-   ```bash
-   docker compose \
-     -f deploy/compose.v07.yaml \
-     -f deploy/compose.qa.yaml \
-     -f deploy/compose.primary.yaml \
-     -f deploy/compose.hiagent-net.yaml \
-     -f deploy/compose.console.yaml up -d
-   ```
+本地开发统一使用 `deploy/compose.local.yaml`（在 Docker Desktop 中只显示一个 `nanhang-local` 编排组，所有容器均配置 `restart: 'no'`，开机不会自动拉起，按需手动启停）：
 
-## 测试服务器（`192.168.16.69`）升级提醒
+```bash
+# 手动启动（默认读取 .runtime/local-dev/，开放 18117 / 18118 / 18095）
+docker compose -f deploy/compose.local.yaml up -d
 
-编排文件已从仓库根目录统一迁入 `deploy/`。69 服务器下次更新代码检出前，请同步把 `/data/caoke/.nanhang-sop-v07/deploy.sh` 中的 `-f compose.*.yaml` 改为 `-f deploy/compose.*.yaml`。
+# 用完停止
+docker compose -f deploy/compose.local.yaml stop
+```
+
+## 测试服务器（`192.168.16.69`）分层拓扑
+
+69 服务器保留 `restart: unless-stopped` 与独立的 `hiagent-mock` 生命周期：
+1. `/data/caoke/.nanhang-hiagent-mock/deploy.sh up -d`（使用 `deploy/compose.hiagent-mock.standalone.yaml`）
+2. `/data/caoke/.nanhang-sop-v07/deploy.sh up -d`（叠加 `deploy/compose.{v07,pgvector,qa,primary,ingress,hiagent-net,console}.yaml`）
