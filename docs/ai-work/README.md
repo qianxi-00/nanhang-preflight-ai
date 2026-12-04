@@ -2,10 +2,12 @@
 
 ## 当前基线与发布状态
 
-- **最新正式基线**：`release-20261203-2`（`dev` / `test` / `prod` / `main` 已对齐至 `3b3121a`，已部署至本地 Docker 与 `192.168.16.69:18117` / 测试台 `18118`）。
-- **本轮工作（`dev`）**：[仓库清理、编排归位与文档对齐记录（2026-12-04）](tasks/repo-cleanup-and-docs-refresh-20261204.md) —— 清理废弃 worktree、缓存与历史归档，将 9 个在役 Compose 文件与 `ingress.nginx.conf` 统一迁入 [deploy/](../../deploy/README.md)，并全面刷新仓库入口文档与模块手册。
+- **最新正式基线**：`release-20261203-2`（`dev` / `test` / `prod` / `main` 已对齐至 `fe5f06a`）；`test` / `192.168.16.69` 实网验收通过后将晋级发布 `release-20261204`。
+- **本轮工作（`dev`）**：[SOP 与协作纪要质量优化及三场实会回归记录（2026-12-04）](tasks/sop-minutes-quality-opt-20261204.md) —— 扩容 `112k/32k` 预算与 `reasoning_effort=medium`、代理截断映射 `MODEL_OUTPUT_LIMIT`、终审收敛至 8 点分组并注入民航 ASR 词表、强化纪要红蓝互斥 / `INVALID_EVIDENCE` 容错 / 单主归属；全量 PG `1151 passed / 4 skipped / 0 failed`，三场真实会议默认配置 100% 通过且红蓝 0 重叠、ASR 错词清零（脱敏报告 `runtime/real_meeting_eval_20261204_opt_compare.json`）。
 
 ## 近期里程碑记录
+
+- [仓库清理、编排归位与文档对齐记录（2026-12-04）](tasks/repo-cleanup-and-docs-refresh-20261204.md)：清理废弃 worktree、缓存与历史归档，将 9 个在役 Compose 文件与 `ingress.nginx.conf` 统一迁入 [deploy/](../../deploy/README.md)，并全面刷新仓库入口文档与模块手册。
 
 - [统一测试控制台与独立解耦 HiAgent 模拟代理（2026-12-03）](tasks/test-console-and-standalone-hiagent.md)：交付三容器解耦拓扑（独立 `hiagent-mock` + `nanhang-hiagent-net` + 离线统一测试控制台 `tools/test_console` `18118`），下线旧 `qa_workbench`，纯 HiAgent E2E `33/33` 通过（脱敏报告 `runtime/console-e2e-verify.json`）。
 - [审查修复、文档对齐与 Apifox 同步（2026-12-03）](tasks/review-fixes-20261203.md)：修复 HiAgent 超时/异常停止防孤儿运行、`MAIN_FINAL` 60 秒 0 重跑、纪要多窗起草与证据严格化、DOCX `128 MiB` 解压防炸弹及引文数字/否定词校验，全量 PG `1168 passed / 4 skipped`，Gate-1 实模 `45/45` 通过（报告 `runtime/review-fix-verify.json`）。
