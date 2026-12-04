@@ -151,7 +151,8 @@ def test_registered_qa_worker_and_sop_minute_worker_use_same_http_app(integratio
                 reply = _events(ask('demo-2', question))
                 assert reply[-1][1]['status'] == 'supported'
                 citation, = reply[-1][1]['sources']
-                assert (citation['version'], citation['title'], citation['quote']) == ('v1', body['file_name'], quote)
+                expected_quote = quote if is_pdf else FILE.decode()
+                assert (citation['version'], citation['title'], citation['quote']) == ('v1', body['file_name'], expected_quote)
                 assert citation['preview_url'] == body['file_url']
                 if is_pdf:
                     assert citation['page'] == 2

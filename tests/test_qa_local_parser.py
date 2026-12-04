@@ -514,3 +514,121 @@ def test_local_docx_rejects_zip_bomb_ratio_and_streaming_xml_limit(monkeypatch):
     monkeypatch.setattr(qa_docreader, '_DOCX_XML_MAX_BYTES', 2048)
     with pytest.raises(ParseError, match='DOCX 正文过大或压缩异常'):
         reader('oversized_xml.docx', normal_docx)
+
+
+def test_clause_lookahead_keeps_complete_clause_together_without_mid_clause_cut():
+    clause_a = '3.1.1 航前准备工作总则：' + '客舱乘务员须提前确认岗位分工并检查个人飞行装具完整性。' * 10
+    clause_b_parts = [
+        '3.1.2 客舱安全检查细则：',
+        '（1）检查前客舱应急设备固定销与压力表指针处于正常绿色区域。' * 2,
+        '（2）检查后服务间微波炉、烧水杯锁扣完好且断电保险有效。' * 2,
+        '（3）检查客舱座椅安全带、救生衣及行李架锁扣状态正常。' * 2,
+        '（4）全部检查结果须口头及书面同步报告乘务长汇总确认。' * 2,
+    ]
+    body = (
+        '<w:p><w:r><w:t>3 运行管理</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>3.1 航前要求</w:t></w:r></w:p>'
+        f'<w:p><w:r><w:t>{clause_a}</w:t></w:r></w:p>'
+        + ''.join(f'<w:p><w:r><w:t>{p}</w:t></w:r></w:p>' for p in clause_b_parts)
+    )
+    reader = DocReader(chunk_max_chars=700, chunk_overlap_chars=80)
+    chunks = reader('lookahead.docx', _make_docx(body))
+
+    assert len(chunks) == 2
+    assert '3.1.1' in chunks[0]['quote'] and '3.1.2' not in chunks[0]['quote']
+    assert chunks[1]['quote'].startswith('3.1.2 客舱安全检查细则：')
+    for sub in ('（1）', '（2）', '（3）', '（4）'):
+        assert sub in chunks[1]['quote']
+
+
+def test_oversized_clause_splits_on_subitems_and_repeats_original_title_on_continuations():
+    subs = [
+        f'（{i}）第{i}项值勤规范要求乘务员核对证件资料与装具状态并严格保管防遗失，禁止外借或违规托运重要箱包物品。' * 2
+        for i in range(1, 10)
+    ]
+    body = (
+        '<w:p><w:r><w:t>3 运行规则</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>3.1.5 装具与证件管理</w:t></w:r></w:p>'
+        + ''.join(f'<w:p><w:r><w:t>{s}</w:t></w:r></w:p>' for s in subs)
+    )
+    reader = DocReader(chunk_max_chars=550, chunk_overlap_chars=60)
+    chunks = reader('subitems.docx', _make_docx(body))
+
+    assert len(chunks) >= 3
+    for idx, chunk in enumerate(chunks):
+        _record(chunk, 'docx')
+        assert len(chunk['quote']) <= 550
+        assert '3.1.5 装具与证件管理' in chunk['quote']
+        if idx > 0:
+            assert chunk['quote'].startswith('3.1.5 装具与证件管理')
+
+
+def test_short_fragments_and_repeated_table_banners_are_absorbed_without_tiny_chunks():
+    def table_xml(tag: str) -> str:
+        rows = ['<w:tr><w:tc><w:p><w:r><w:t>物品</w:t></w:r></w:p></w:tc>'
+                '<w:tc><w:p><w:r><w:t>装载限制</w:t></w:r></w:p></w:tc></w:tr>']
+        for i in range(1, 14):
+            rows.append(
+                f'<w:tr><w:tc><w:p><w:r><w:t>{tag}项目{i:02d}</w:t></w:r></w:p></w:tc>'
+                f'<w:tc><w:p><w:r><w:t>按危险品规定第{i}条执行并须核对额定容量参数与包装标识。</w:t></w:r></w:p></w:tc></w:tr>'
+            )
+        return f'<w:tbl>{"".join(rows)}</w:tbl>'
+
+    body = (
+        '<w:p><w:r><w:t>3.4 特殊运输</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>3.4.5 携带规范：</w:t></w:r></w:p>'
+        '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>必须通知机长装载位置</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+        + table_xml('甲类')
+        + '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>必须通知机长装载位置</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+        + table_xml('乙类')
+    )
+    reader = DocReader(chunk_max_chars=600, chunk_overlap_chars=60)
+    chunks = reader('banners.docx', _make_docx(body))
+
+    assert len(chunks) >= 2
+    assert all(len(c['quote']) >= 80 for c in chunks)
+    assert all(len(c['quote']) <= 600 for c in chunks)
+    assert '必须通知机长装载位置' in chunks[0]['quote']
+
+
+def test_local_pdf_extracts_drawn_grid_tables_as_markdown_without_duplication():
+    doc = pymupdf.open()
+    try:
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((80, 70), '3.2 舱门风险防控', fontname='china-s', fontsize=12)
+        page.insert_text((80, 95), '3.2.2 威胁和差错对照表如下：', fontname='china-s', fontsize=11)
+
+        # Draw a crisp 2-column x 3-row bordered grid table below the intro prose.
+        xs = [80, 220, 500]
+        ys = [120, 150, 185, 220]
+        for y in ys:
+            page.draw_line((xs[0], y), (xs[-1], y))
+        for x in xs:
+            page.draw_line((x, ys[0]), (x, ys[-1]))
+
+        cells = [
+            ('威胁类别', '防控举措'),
+            ('误触手柄', '执行双人确认与交叉口述复诵'),
+            ('未查预位', '落座前再次核对滑梯指示状态'),
+        ]
+        for r_idx, (c1, c2) in enumerate(cells):
+            y_pos = ys[r_idx] + 20
+            page.insert_text((90, y_pos), c1, fontname='china-s', fontsize=10)
+            page.insert_text((230, y_pos), c2, fontname='china-s', fontsize=10)
+
+        pdf_bytes = doc.tobytes()
+    finally:
+        doc.close()
+
+    reader = DocReader()
+    chunks = reader('table_grid.pdf', pdf_bytes)
+    assert len(chunks) >= 1
+    combined = '\n'.join(c['quote'] for c in chunks)
+    for chunk in chunks:
+        _record(chunk, 'pdf')
+        assert chunk['locator']['page'] == 1
+        assert len(chunk['quote']) <= 1000
+    assert '| 威胁类别 | 防控举措 |' in combined
+    assert '| --- | --- |' in combined
+    assert '| 误触手柄 | 执行双人确认与交叉口述复诵 |' in combined
+    assert combined.count('执行双人确认与交叉口述复诵') == 1

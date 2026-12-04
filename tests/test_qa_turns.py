@@ -1,6 +1,7 @@
 import pytest
 from sqlalchemy import Text, cast, select
 
+from preflight_ai.modules.qa import turns as qa_turns
 from preflight_ai.modules.qa.turns import TurnError, Turns
 from preflight_ai.platform import qa_turn_store
 from preflight_ai.platform.qa_turn_store import TurnStore
@@ -184,7 +185,7 @@ def test_document_answer_is_published_only_if_all_actual_references_are_valid(se
             'answer': '进入演示记录页即可查看。[1]\n\n打开后可查看相关记录。[1]\n\n资料未覆盖：演示记录能否导出。',
             'sources': [{
                 'type': 'document', 'document_id': 'doc-demo', 'version': 'v1', 'title': '演示手册.pdf',
-                'format': 'pdf', 'page': 2, 'section': '演示记录', 'quote': '进入演示\n记录页即可查看。',
+                'format': 'pdf', 'page': 2, 'section': '演示记录', 'quote': EVIDENCE['quote'],
                 'preview_url': EVIDENCE['preview_url'],
             }],
         })
@@ -485,11 +486,91 @@ def test_citation_grounding_tolerates_minor_punctuation_but_rejects_unrelated_qu
     terminal = turns.events(SESSION, 'ask-01')[-1][1]
     assert terminal['status'] == expected_status
     if expected_status == 'supported':
-        assert terminal['sources'][0]['quote'] == expected_quote
-        assert terminal['sources'][0]['quote'] in manual_chunk['quote']
+        assert qa_turns._ground_quote(manual_chunk['quote'], cited_quote) == expected_quote
+        assert terminal['sources'][0]['quote'] == manual_chunk['quote']
     else:
         assert terminal['error']['code'] == 'SOURCE_VALIDATION_FAILED'
         assert terminal['sources'] == []
+
+
+def test_chunk_level_source_consolidation_merges_same_chunk_and_still_rejects_hallucinations(service):
+    _, store, turns = service
+    turns.refresh_faq(snapshot())
+    clause_chunk = {
+        'chunk_id': 'manual/v1/13',
+        'document_id': 'manual',
+        'version': 'v1',
+        'file_name': '客舱乘务员手册.docx',
+        'preview_url': 'https://files.example.com/qa/manual.docx',
+        'quote': (
+            '2.3.1 预先准备\n'
+            'a. 手表：走时准确且可显示时、分、秒；\n'
+            'b. 手电筒：公司统一配发且处于良好工作状态；\n'
+            'c. 资格证件：训练合格证、空勤登机证及体检合格证。'
+        ),
+        'locator': {'format': 'docx', 'section': '2.3 客舱安全程序 / 2.3.1 预先准备', 'clause': '2.3.1'},
+    }
+    bag_chunk = {
+        'chunk_id': 'manual/v1/47',
+        'document_id': 'manual',
+        'version': 'v1',
+        'file_name': '客舱乘务员手册.docx',
+        'preview_url': 'https://files.example.com/qa/manual.docx',
+        'quote': '3.1.5.3 严禁将资料箱、安全装具箱、装有飞行证件资料的行李箱包托运。',
+        'locator': {'format': 'docx', 'section': '3 运行规则 / 3.1 运行规则', 'clause': '3.1.5.3'},
+    }
+
+    def consolidated_model(operation, payload, schema):
+        assert operation == 'answer'
+        return schema(paragraphs=[
+            {
+                'text': '执勤用具包括手表、手电筒，以及相关资格证件。',
+                'citations': [
+                    {'chunk_id': 'manual/v1/13', 'quote': 'a. 手表：走时准确且可显示时、分、秒；'},
+                    {'chunk_id': 'manual/v1/13', 'quote': 'b. 手电筒：公司统一配发且处于良好工作状态；'},
+                    {'chunk_id': 'manual/v1/13', 'quote': 'c. 资格证件：训练合格证、空勤登机证及体检合格证。'},
+                ],
+            },
+            {
+                'text': '同时仍须确认本人手表、手电筒处于有效状态。',
+                'citations': [{'chunk_id': 'manual/v1/13', 'quote': 'b. 手电筒：公司统一配发且处于良好工作状态；'}],
+            },
+            {
+                'text': '飞行箱包禁止托运资料箱与装具箱。',
+                'citations': [{'chunk_id': 'manual/v1/47', 'quote': '严禁将资料箱、安全装具箱、装有飞行证件资料的行李箱包托运。'}],
+            },
+        ], uncovered=[])
+
+    t1 = Turns(store, knowledge=Knowledge(['v1'], [clause_chunk, bag_chunk]), model=consolidated_model)
+    t1.submit(ask(question='需要携带哪些证件用具，箱包有什么托运规定？'))
+    assert t1.once()
+    done = t1.events(SESSION, 'ask-01')[-1][1]
+    assert done['status'] == 'supported'
+    assert done['answer'] == (
+        '执勤用具包括手表、手电筒，以及相关资格证件。[1]\n\n'
+        '同时仍须确认本人手表、手电筒处于有效状态。[1]\n\n'
+        '飞行箱包禁止托运资料箱与装具箱。[2]'
+    )
+    assert [s['quote'] for s in done['sources']] == [clause_chunk['quote'], bag_chunk['quote']]
+
+    # If any duplicate-chunk citation contains a fabricated claim, grounding must still fail.
+    def hallucinating_model(operation, payload, schema):
+        assert operation == 'answer'
+        return schema(paragraphs=[{
+            'text': '需携带手表、手电筒与 5000 元备用现金。',
+            'citations': [
+                {'chunk_id': 'manual/v1/13', 'quote': 'a. 手表：走时准确且可显示时、分、秒；'},
+                {'chunk_id': 'manual/v1/13', 'quote': '乘务员须额外携带 5000 元现金备用。'},
+            ],
+        }], uncovered=[])
+
+    t2 = Turns(store, knowledge=Knowledge(['v1'], [clause_chunk]), model=hallucinating_model)
+    t2.submit({'session_id': SESSION, 'request_id': 'ask-hallucinate', 'question': '带什么？'})
+    assert t2.once()
+    fail_done = t2.events(SESSION, 'ask-hallucinate')[-1][1]
+    assert fail_done['status'] == 'failed'
+    assert fail_done['error']['code'] == 'SOURCE_VALIDATION_FAILED'
+    assert fail_done['sources'] == []
 
 
 def test_citation_grounding_keeps_valid_q1_q2_q3_manual_patterns(service):

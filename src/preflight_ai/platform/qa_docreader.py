@@ -90,12 +90,14 @@ _BARE_PAGE_NUM = re.compile(
 )
 _BARE_NUM_PREFIX = re.compile(r'^(?:\d{1,2}(?:\.\d{1,2}){0,4}|[（(]\d{1,2}[）)])$')
 _CHAPTER_HEADING = re.compile(r'^(第\s*[0-9一二三四五六七八九十百千]+\s*[章节篇部])(?:\s+(.+))?$')
-_NUMBERED_HEADING = re.compile(r'^(\d{1,2}(?:\.\d{1,2}){0,2})\s+(\S.*)$')
+_NUMBERED_HEADING = re.compile(r'^(\d{1,2}(?:\.\d{1,2}){0,3})\s+(\S.*)$')
 _CLAUSE_PREFIX = re.compile(r'^(\d{1,2}(?:\.\d{1,2}){1,4})(?:\s+|$)')
 _CN_ARTICLE_CLAUSE = re.compile(r'^(第[一二三四五六七八九十百千0-9]+条)(?:\s|$|[：:、，,])')
 _LIST_START = re.compile(
-    r'^(?:[（(]\d{1,2}[）)]|\d{1,2}[、.)）]|[a-zA-Z][.)）]\s*|[•·▪●■◆\-]\s+|n\s+\S|第\s*[0-9一二三四五六七八九十百千]+\s*[章节条])'
+    r'^(?:[（(]\d{1,2}[）)]|\d{1,2}(?:[、）)]|[.)](?!\d))|[a-zA-Z][.)）]\s*|[•·▪●■◆\-]\s+|n\s+\S|第\s*[0-9一二三四五六七八九十百千]+\s*[章节条])'
 )
+_SUBITEM_BOUNDARY_RE = re.compile(r'^(?:[（(]\d{1,2}[）)]|\d{1,2}(?:[、）)]|[.)](?!\d))|[a-zA-Z][.)）])\s*')
+_FIGURE_CALLOUT_RE = re.compile(r'(?:按键|开关|指示灯|灯|手柄|喇叭|话筒|面板|按钮|TEST|RESET|SWITCH|PTT|HORN|---)', re.IGNORECASE)
 _WORD_HEADING_STYLE = re.compile(r'^(?:heading\s*|标题\s*)([1-6])$', re.IGNORECASE)
 _TERMINAL_PUNCT = set('。！？；：.!?;:')
 _CLOSING_WRAP = set('”’"」』》）)]】')
@@ -166,7 +168,12 @@ def _repair_inline_wraps(text: str) -> str:
     return '\n'.join(merged)
 
 
-def _is_heading_line(line: str, *, style_level: int | None = None) -> tuple[bool, int | None, str | None, str | None]:
+def _is_heading_line(
+    line: str,
+    *,
+    style_level: int | None = None,
+    current_top_chapter: int | None = None,
+) -> tuple[bool, int | None, str | None, str | None]:
     """Return (is_heading, level, section_title, clause_id)."""
     s = line.strip()
     if not s or len(s) > 70:
@@ -182,9 +189,24 @@ def _is_heading_line(line: str, *, style_level: int | None = None) -> tuple[bool
 
     if m := _NUMBERED_HEADING.match(s):
         num, rest = m[1], m[2].strip()
-        # Reject long prose sentences or items containing internal commas/colons that look like clause body.
-        if len(rest) <= 45 and not re.search(r'[，,：:]', rest):
-            level = num.count('.') + 1
+        has_trailing_colon = rest.endswith(('：', ':'))
+        rest_body = rest.rstrip(':：')
+        # Allow an optional trailing colon (e.g. "3.4.5.4 危险品的分类（OM9.7.5）："),
+        # but reject prose sentences containing internal commas/colons or mid-sentence wrapped clauses.
+        if len(rest_body) <= 50 and rest_body and not re.search(r'[，,：:]', rest_body):
+            dot_depth = num.count('.')
+            # 4-level numbered items without explicit Word heading style are usually body clauses unless short/colon-ended.
+            if dot_depth >= 3 and style_level is None and not has_trailing_colon:
+                if len(rest_body) > 22 or re.search(r'(?:须|应|应当|必须|严禁|不得|可以|按|经|进行)', rest_body):
+                    return False, None, None, None
+            if '.' not in num and style_level is None:
+                top_num = int(num)
+                if _FIGURE_CALLOUT_RE.search(rest_body):
+                    return False, None, None, None
+                # Do not let an out-of-order panel/callout index (e.g. "1 ... / 2 ...") wipe out chapter 7.
+                if current_top_chapter is not None and top_num < current_top_chapter:
+                    return False, None, None, None
+            level = dot_depth + 1
             clause = num if '.' in num else None
             return True, level, f'{num} {rest}', clause
 
@@ -193,6 +215,13 @@ def _is_heading_line(line: str, *, style_level: int | None = None) -> tuple[bool
         return True, style_level, s, (clause_m[1] if clause_m else None)
 
     return False, None, None, None
+
+
+def _leading_top_chapter(title: str | None) -> int | None:
+    if not title:
+        return None
+    m = re.match(r'^(\d{1,2})(?:\b|\.)', title.strip())
+    return int(m[1]) if m else None
 
 
 def _detect_clause(line: str) -> str | None:
@@ -578,6 +607,15 @@ def _format_section(stack: dict[int, str], *, max_level: int | None = None) -> s
     return title.strip() or None
 
 
+def _parent_clause_heading(stack: dict[int, str]) -> str | None:
+    """Return the deepest section heading above subitem bullets, for context-preserving continuation headers."""
+    for lvl in sorted(stack, reverse=True):
+        title = (stack[lvl] or '').strip()
+        if title and not _SUBITEM_BOUNDARY_RE.match(title) and len(title) <= 60:
+            return title
+    return None
+
+
 def _format_clause_range(clauses: list[str]) -> str | None:
     unique = list(dict.fromkeys(c.strip() for c in clauses if c and c.strip()))
     if not unique:
@@ -587,159 +625,667 @@ def _format_clause_range(clauses: list[str]) -> str | None:
     return f'{unique[0]}-{unique[-1]}'
 
 
-def _chunk_blocks(blocks: list[dict], fmt: str, *,
-                  max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
-                  overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS) -> list[dict]:
-    """Assemble parsed structural blocks into semantic chunks strictly bounded by max_chars."""
-    target = min(max_chars, max(1, int(max_chars * 0.78)))
-    min_len = min(target, max(1, int(max_chars * 0.50)))
-    subsection_break_len = min(min_len, max(1, int(max_chars * 0.42)))
+_SHORT_FRAGMENT_CHARS = 80
+_ANCHOR_TITLE_MAX_LEN = 75
 
-    chunks: list[dict] = []
-    buf_texts: list[str] = []
-    buf_len = 0
-    buf_page: int | None = None
-    buf_section: str | None = None
-    buf_major_section: str | None = None
-    buf_body_clauses: list[str] = []
-    buf_heading_clauses: list[str] = []
-    buf_has_body = False
 
-    def append_chunk(quote: str, *, page: int | None, section: str | None, clause: str | None):
-        quote = quote.strip()
-        if not quote:
-            return
-        pieces = [quote] if len(quote) <= max_chars else _semantic_split(
-            quote, max_chars=max_chars, overlap=overlap, target=target,
+def _unit_text(unit: dict) -> str:
+    parts = [b['text'] for b in unit.get('leading_blocks', [])] + [b['text'] for b in unit['blocks']]
+    return '\n'.join(p for p in parts if p).strip()
+
+
+def _unit_clause(unit: dict) -> str | None:
+    clauses = (
+        unit.get('body_clauses')
+        or unit.get('heading_clauses')
+        or [b['clause'] for b in unit.get('leading_blocks', []) if b.get('clause')]
+    )
+    return _format_clause_range(clauses)
+
+
+def _merge_two_units(target_unit: dict, extra_unit: dict, *, prepend: bool) -> dict:
+    """Merge an adjacent short/heading unit into target_unit without altering section semantics."""
+    if target_unit['is_table']:
+        combined_leading = (
+            extra_unit.get('leading_blocks', []) + extra_unit['blocks'] + target_unit.get('leading_blocks', [])
+            if prepend
+            else target_unit.get('leading_blocks', [])
         )
-        for piece in pieces:
-            loc: dict = {'format': fmt}
-            if fmt == 'pdf' and page is not None:
-                loc['page'] = page
-            if section:
-                loc['section'] = section
-            if clause:
-                loc['clause'] = clause
-            chunks.append({'quote': piece, 'locator': loc})
-
-    def flush():
-        nonlocal buf_texts, buf_len, buf_page, buf_section, buf_major_section, buf_body_clauses, buf_heading_clauses, buf_has_body
-        if not buf_texts:
-            return
-        quote = '\n'.join(buf_texts).strip()
-        if quote:
-            clause_str = _format_clause_range(buf_body_clauses or buf_heading_clauses)
-            append_chunk(quote, page=buf_page, section=buf_section, clause=clause_str)
-        buf_texts = []
-        buf_len = 0
-        buf_page = None
-        buf_section = None
-        buf_major_section = None
-        buf_body_clauses = []
-        buf_heading_clauses = []
-        buf_has_body = False
-
-    def emit_oversized(text: str, *, page: int | None, section: str | None, clause: str | None, is_table: bool):
-        pieces = (
-            _split_markdown_table(text, max_chars=max_chars, overlap=overlap, target=target)
-            if is_table
-            else _semantic_split(text, max_chars=max_chars, overlap=overlap, target=target)
+        trailing = (
+            target_unit.get('trailing_blocks', [])
+            if prepend
+            else target_unit.get('trailing_blocks', []) + extra_unit.get('leading_blocks', []) + extra_unit['blocks']
         )
-        for piece in pieces:
-            append_chunk(piece, page=page, section=section, clause=clause)
+        merged = {
+            **target_unit,
+            'leading_blocks': combined_leading,
+            'trailing_blocks': trailing,
+            'body_clauses': (
+                extra_unit['body_clauses'] + target_unit['body_clauses']
+                if prepend else target_unit['body_clauses'] + extra_unit['body_clauses']
+            ),
+            'heading_clauses': (
+                extra_unit['heading_clauses'] + target_unit['heading_clauses']
+                if prepend else target_unit['heading_clauses'] + extra_unit['heading_clauses']
+            ),
+            'has_body': target_unit['has_body'] or extra_unit['has_body'],
+        }
+        return merged
 
-    for block in blocks:
-        text = block['text'].strip()
+    extra_all = extra_unit.get('leading_blocks', []) + extra_unit['blocks'] + extra_unit.get('trailing_blocks', [])
+    target_all = target_unit.get('leading_blocks', []) + target_unit['blocks'] + target_unit.get('trailing_blocks', [])
+    merged_blocks = (extra_all + target_all) if prepend else (target_all + extra_all)
+    # Keep the substantive unit's section unless it lacks one.
+    section = target_unit['section'] or extra_unit['section']
+    major = target_unit['major_section'] or extra_unit['major_section']
+    return {
+        'blocks': merged_blocks,
+        'leading_blocks': [],
+        'trailing_blocks': [],
+        'page': target_unit['page'],
+        'section': section,
+        'major_section': major,
+        'body_clauses': (
+            extra_unit['body_clauses'] + target_unit['body_clauses']
+            if prepend else target_unit['body_clauses'] + extra_unit['body_clauses']
+        ),
+        'heading_clauses': (
+            extra_unit['heading_clauses'] + target_unit['heading_clauses']
+            if prepend else target_unit['heading_clauses'] + extra_unit['heading_clauses']
+        ),
+        'is_table': False,
+        'has_body': target_unit['has_body'] or extra_unit['has_body'],
+    }
+
+
+def _make_unit(block: dict) -> dict:
+    clause = block.get('clause')
+    is_heading = bool(block.get('is_heading'))
+    return {
+        'blocks': [block],
+        'leading_blocks': [],
+        'trailing_blocks': [],
+        'page': block.get('page'),
+        'section': block.get('section'),
+        'major_section': block.get('major_section') or block.get('section'),
+        'body_clauses': [clause] if (clause and not is_heading) else [],
+        'heading_clauses': [clause] if (clause and is_heading) else [],
+        'is_table': bool(block.get('is_table')),
+        'has_body': not is_heading,
+    }
+
+
+def _append_block_to_unit(unit: dict, block: dict) -> None:
+    unit['blocks'].append(block)
+    clause = block.get('clause')
+    is_heading = bool(block.get('is_heading'))
+    if clause:
+        if is_heading:
+            unit['heading_clauses'].append(clause)
+        else:
+            unit['body_clauses'].append(clause)
+    if not unit['has_body']:
+        if block.get('section'):
+            unit['section'] = block['section']
+        if block.get('major_section'):
+            unit['major_section'] = block['major_section']
+    elif block.get('section') != unit['section'] and unit['major_section']:
+        unit['section'] = unit['major_section']
+    if not is_heading:
+        unit['has_body'] = True
+
+
+def _build_semantic_units(blocks: list[dict], fmt: str) -> list[dict]:
+    """Group sequential structural blocks into atomic clause/section/table semantic units."""
+    units: list[dict] = []
+    cur: dict | None = None
+
+    for raw in blocks:
+        text = raw['text'].strip()
         if not text:
             continue
+        block = {**raw, 'text': text}
         page = block.get('page')
         section = block.get('section')
-        major_section = block.get('major_section') or section
-        clause = block.get('clause')
+        major = block.get('major_section') or section
         is_heading = bool(block.get('is_heading'))
         is_clause_start = bool(block.get('is_clause_start'))
         is_table = bool(block.get('is_table'))
 
-        # Never merge across physical PDF pages.
-        if buf_texts and fmt == 'pdf' and page != buf_page:
-            flush()
-
-        # Always break on major section (Level 1/2) changes once the buffer has body content.
-        if buf_texts and major_section != buf_major_section and buf_has_body:
-            flush()
-
-        # Break on subsection (Level 3+) change only once the current chunk is already substantial.
-        if buf_texts and section != buf_section and buf_has_body and buf_len >= subsection_break_len:
-            flush()
-
-        # Start a fresh chunk at a new heading once buffer already carries substantial body text.
-        if buf_texts and is_heading and buf_has_body and buf_len >= subsection_break_len:
-            flush()
-
-        projected = buf_len + (1 if buf_texts else 0) + len(text)
-
-        # If this single block (or heading + block) exceeds the hard cap, handle it cleanly without ever exceeding max_chars.
-        if len(text) > max_chars or (buf_texts and not buf_has_body and projected > max_chars):
-            if buf_texts and buf_has_body:
-                flush()
-            elif buf_texts and not buf_has_body:
-                heading_prefix = '\n'.join(buf_texts)
-                heading_clause = _format_clause_range(buf_heading_clauses)
-                if not is_table:
-                    buf_texts, buf_len, buf_page, buf_section, buf_major_section = [], 0, None, None, None
-                    buf_body_clauses, buf_heading_clauses, buf_has_body = [], [], False
-                    emit_oversized(heading_prefix + '\n' + text, page=page, section=section,
-                                   clause=clause or heading_clause, is_table=False)
-                    continue
-                pieces = _split_markdown_table(text, max_chars=max_chars, overlap=overlap, target=target)
-                if pieces and len(heading_prefix) + 1 + len(pieces[0]) <= max_chars:
-                    buf_texts, buf_len, buf_page, buf_section, buf_major_section = [], 0, None, None, None
-                    buf_body_clauses, buf_heading_clauses, buf_has_body = [], [], False
-                    append_chunk(heading_prefix + '\n' + pieces[0], page=page, section=section,
-                                 clause=clause or heading_clause)
-                    for piece in pieces[1:]:
-                        append_chunk(piece, page=page, section=section, clause=clause or heading_clause)
-                    continue
-                flush()
-                for piece in pieces:
-                    append_chunk(piece, page=page, section=section, clause=clause)
-                continue
-            emit_oversized(text, page=page, section=section, clause=clause, is_table=is_table)
+        if cur is None:
+            cur = _make_unit(block)
             continue
 
-        if buf_texts:
-            if projected > max_chars:
-                flush()
-            elif buf_has_body:
-                if buf_len >= min_len and (is_clause_start or is_table or projected > target):
-                    flush()
-                elif projected > target and not is_heading:
-                    flush()
+        page_changed = (fmt == 'pdf' and page != cur['page'])
+        major_changed = (major != cur['major_section'] and cur['has_body'])
+        if page_changed or major_changed or cur['is_table']:
+            units.append(cur)
+            cur = _make_unit(block)
+            continue
 
-        if not buf_texts:
-            buf_page = page
-            buf_section = section
-            buf_major_section = major_section
-        elif not buf_has_body:
-            if section:
-                buf_section = section
-            if major_section:
-                buf_major_section = major_section
-        elif section != buf_section and major_section:
-            # Merged adjacent short Level-3 subsections under the same Level-2 parent: use shared parent section.
-            buf_section = major_section
-        buf_texts.append(text)
-        buf_len = buf_len + (1 if len(buf_texts) > 1 else 0) + len(text)
-        if clause:
-            if is_heading:
-                buf_heading_clauses.append(clause)
+        if is_table:
+            if not cur['has_body']:
+                # Keep leading section/clause headers bound to the table that immediately follows.
+                tbl_unit = _make_unit(block)
+                tbl_unit['leading_blocks'] = list(cur['blocks'])
+                tbl_unit['heading_clauses'] = list(cur['heading_clauses'])
+                if not tbl_unit['section']:
+                    tbl_unit['section'] = cur['section']
+                if not tbl_unit['major_section']:
+                    tbl_unit['major_section'] = cur['major_section']
+                units.append(tbl_unit)
+                cur = None
+                continue
+            units.append(cur)
+            cur = _make_unit(block)
+            continue
+
+        if not cur['has_body']:
+            # Previous blocks are only headings/leads; bind body (or nested subheading) cleanly to them.
+            if section != cur['section'] and major != cur['major_section'] and is_heading:
+                units.append(cur)
+                cur = _make_unit(block)
             else:
-                buf_body_clauses.append(clause)
-        if not is_heading:
+                _append_block_to_unit(cur, block)
+            continue
+
+        # cur already has body text: break cleanly before any new heading, clause start, or subsection switch.
+        if is_heading or is_clause_start or section != cur['section']:
+            units.append(cur)
+            cur = _make_unit(block)
+            continue
+
+        _append_block_to_unit(cur, block)
+
+    if cur is not None:
+        units.append(cur)
+    return units
+
+
+def _same_absorption_scope(a: dict, b: dict, fmt: str, *, require_same_major: bool = True) -> bool:
+    if fmt == 'pdf' and a['page'] != b['page']:
+        return False
+    if require_same_major and a['major_section'] and b['major_section'] and a['major_section'] != b['major_section']:
+        return False
+    return True
+
+
+def _unit_contains_line(unit: dict, fragment: str) -> bool:
+    needle = fragment.strip()
+    if not needle:
+        return False
+    return needle in _unit_text(unit)
+
+
+def _absorb_short_units(units: list[dict], fmt: str, *, max_chars: int, short_limit: int = _SHORT_FRAGMENT_CHARS) -> list[dict]:
+    """Absorb orphan headings and <short_limit prose fragments into adjacent same-section units."""
+    if len(units) <= 1:
+        return units
+
+    result = list(units)
+    changed = True
+    while changed and len(result) > 1:
+        changed = False
+        idx = 0
+        while idx < len(result):
+            cur = result[idx]
+            cur_text = _unit_text(cur)
+            cur_len = len(cur_text)
+            is_orphan = (not cur['has_body']) or (not cur['is_table'] and cur_len < short_limit)
+            if not is_orphan:
+                idx += 1
+                continue
+
+            nxt = result[idx + 1] if idx + 1 < len(result) else None
+            prv = result[idx - 1] if idx - 1 >= 0 else None
+
+            # Drop duplicate banner lines repeated verbatim inside an adjacent unit (e.g. table cross-page banners).
+            if cur_len < short_limit and (
+                (prv is not None and _same_absorption_scope(cur, prv, fmt, require_same_major=False) and _unit_contains_line(prv, cur_text))
+                or (nxt is not None and _same_absorption_scope(cur, nxt, fmt, require_same_major=False) and _unit_contains_line(nxt, cur_text))
+            ):
+                result.pop(idx)
+                changed = True
+                break
+
+            # Prefer merging a heading-only or lead-in fragment forward into the following unit.
+            if nxt is not None and _same_absorption_scope(cur, nxt, fmt, require_same_major=cur['has_body']):
+                nxt_len = len(_unit_text(nxt))
+                can_prepend_to_table = nxt['is_table'] and cur_len <= max(120, max_chars // 3)
+                can_prepend_to_prose = (not nxt['is_table']) and (
+                    not cur['has_body'] or (cur_len + 1 + nxt_len <= max_chars) or cur_len < short_limit
+                )
+                if can_prepend_to_table or can_prepend_to_prose:
+                    result[idx + 1] = _merge_two_units(nxt, cur, prepend=True)
+                    result.pop(idx)
+                    changed = True
+                    break
+
+            # Otherwise attach backward to the previous same-page/same-section unit if it fits.
+            if prv is not None and _same_absorption_scope(cur, prv, fmt, require_same_major=True):
+                prv_len = len(_unit_text(prv))
+                if (not prv['is_table'] and prv_len + 1 + cur_len <= max_chars) or (
+                    prv['is_table'] and cur_len < short_limit
+                ):
+                    result[idx - 1] = _merge_two_units(prv, cur, prepend=False)
+                    result.pop(idx)
+                    changed = True
+                    break
+
+            idx += 1
+    return result
+
+
+def _group_subitem_lines(lines: list[str]) -> list[str]:
+    """Group raw lines so numbered subitems ((1), a., 1、) stick together with their continuation lines."""
+    groups: list[str] = []
+    cur: list[str] = []
+    for raw in lines:
+        ln = raw.strip()
+        if not ln:
+            continue
+        if _SUBITEM_BOUNDARY_RE.match(ln) and cur:
+            groups.append('\n'.join(cur))
+            cur = [ln]
+        else:
+            cur.append(ln)
+    if cur:
+        groups.append('\n'.join(cur))
+    return groups
+
+
+def _looks_like_anchor_title(line: str, unit: dict) -> bool:
+    s = line.strip()
+    if not s or len(s) > _ANCHOR_TITLE_MAX_LEN or len(s) < 3:
+        return False
+    first_block = unit['blocks'][0] if unit['blocks'] else {}
+    if first_block.get('is_heading') and s == first_block.get('text', '').splitlines()[0].strip():
+        return True
+    if _is_heading_line(s, style_level=first_block.get('style_level'))[0]:
+        return True
+    if _CLAUSE_PREFIX.match(s) and len(s) <= 45 and not _ends_terminal(s.rstrip(':：')):
+        return True
+    if s.endswith(('：', ':')) and len(s) <= 55:
+        return True
+    return False
+
+
+def _split_oversized_prose_unit(unit: dict, *, max_chars: int, overlap: int, target: int) -> list[str]:
+    """Split an oversized prose clause on subitem boundaries while keeping its original title on continuations."""
+    full_text = _unit_text(unit)
+    if len(full_text) <= max_chars:
+        return [full_text]
+
+    all_blocks = unit.get('leading_blocks', []) + unit['blocks'] + unit.get('trailing_blocks', [])
+    leading_headings: list[str] = []
+    body_start_idx = 0
+    for idx, blk in enumerate(all_blocks):
+        if blk.get('is_heading') and '\n' not in blk.get('text', '').strip():
+            leading_headings.append(blk['text'].strip())
+            body_start_idx = idx + 1
+        else:
+            break
+
+    body_blocks = all_blocks[body_start_idx:]
+    body_text = '\n'.join(b['text'].strip() for b in body_blocks if b.get('text', '').strip()).strip()
+    if not body_blocks:
+        return _semantic_split(full_text, max_chars=max_chars, overlap=overlap, target=target)
+
+    # Single unbroken body paragraph (optionally preceded by pure heading lines): preserve exact sentence-window overlap.
+    if len(body_blocks) == 1 and '\n' not in body_text:
+        return _semantic_split(full_text, max_chars=max_chars, overlap=overlap, target=target)
+
+    lines = [ln.strip() for ln in body_text.splitlines() if ln.strip()]
+    if not lines:
+        return _semantic_split(full_text, max_chars=max_chars, overlap=overlap, target=target)
+
+    anchor_title: str | None = None
+    content_lines = lines
+    if not leading_headings and _looks_like_anchor_title(lines[0], unit) and len(lines[0]) <= max_chars // 4:
+        anchor_title = lines[0]
+        content_lines = lines[1:]
+    elif leading_headings and len(leading_headings[-1]) <= max_chars // 4:
+        anchor_title = leading_headings[-1]
+
+    groups = _group_subitem_lines(content_lines)
+    if len(groups) <= 1 and not anchor_title:
+        return _semantic_split(full_text, max_chars=max_chars, overlap=overlap, target=target)
+
+    first_prefix_lines = list(leading_headings) if leading_headings else ([anchor_title] if anchor_title else [])
+    if first_prefix_lines and len('\n'.join(first_prefix_lines)) > int(max_chars * 0.4):
+        # Trim very tall leading heading stack via semantic split rather than leaving zero room for body.
+        return _semantic_split(full_text, max_chars=max_chars, overlap=overlap, target=target)
+
+    pieces: list[str] = []
+    buf: list[str] = list(first_prefix_lines)
+    buf_has_body = False
+    is_first_piece = True
+
+    def flush_piece():
+        nonlocal buf, buf_has_body, is_first_piece
+        if not buf or not buf_has_body:
+            return
+        text = '\n'.join(buf).strip()
+        if text:
+            pieces.append(text)
+        buf = [anchor_title] if anchor_title else []
+        buf_has_body = False
+        is_first_piece = False
+
+    for grp in groups:
+        cur_text = '\n'.join(buf)
+        projected = len(cur_text) + (1 if cur_text else 0) + len(grp)
+        if buf_has_body and (projected > max_chars or (projected > target and len(cur_text) >= int(max_chars * 0.45))):
+            flush_piece()
+
+        prefix_str = '\n'.join(buf)
+        avail = max_chars - (len(prefix_str) + 1 if prefix_str else 0)
+        if len(grp) <= avail:
+            buf.append(grp)
+            buf_has_body = True
+            continue
+
+        # If leading heading lines still haven't acquired any body text, bind them into Piece 0 of the split group.
+        if not buf_has_body and buf:
+            combined_first = prefix_str + '\n' + grp
+            sub_target = min(max_chars, target)
+            sub_pieces = _semantic_split(combined_first, max_chars=max_chars, overlap=overlap, target=sub_target)
+            for s_idx, sub in enumerate(sub_pieces):
+                if s_idx > 0 and anchor_title and not sub.startswith(anchor_title) and len(anchor_title) + 1 + len(sub) <= max_chars:
+                    # Prefer keeping whole-sentence starts if no subitems; prepend anchor when subitem chunked.
+                    if _SUBITEM_BOUNDARY_RE.match(sub):
+                        sub = f'{anchor_title}\n{sub}'
+                pieces.append(sub)
+            buf = [anchor_title] if anchor_title else []
+            buf_has_body = False
+            is_first_piece = False
+            continue
+
+        if buf_has_body:
+            flush_piece()
+            prefix_str = '\n'.join(buf)
+            avail = max_chars - (len(prefix_str) + 1 if prefix_str else 0)
+
+        sub_budget = max(80, avail)
+        sub_target = min(sub_budget, max(60, int(sub_budget * 0.85)))
+        sub_overlap = min(overlap, max(0, sub_budget // 4))
+        for sub in _semantic_split(grp, max_chars=sub_budget, overlap=sub_overlap, target=sub_target):
+            piece_head = anchor_title if (anchor_title and not sub.startswith(anchor_title)) else ''
+            combined = f'{piece_head}\n{sub}' if (piece_head and len(piece_head) + 1 + len(sub) <= max_chars) else sub
+            pieces.append(combined)
+            is_first_piece = False
+        buf = [anchor_title] if anchor_title else []
+        buf_has_body = False
+
+    if buf_has_body:
+        flush_piece()
+
+    return pieces or _semantic_split(full_text, max_chars=max_chars, overlap=overlap, target=target)
+
+
+def _split_table_unit_into_pieces(unit: dict, *, max_chars: int, overlap: int, target: int) -> list[str]:
+    table_text = unit['blocks'][0]['text'].strip()
+    leading = '\n'.join(b['text'].strip() for b in unit.get('leading_blocks', []) if b.get('text', '').strip()).strip()
+    trailing = '\n'.join(b['text'].strip() for b in unit.get('trailing_blocks', []) if b.get('text', '').strip()).strip()
+
+    first_cap = max_chars
+    raw_pieces = _split_markdown_table(table_text, max_chars=max_chars, overlap=overlap, target=target)
+    if leading and raw_pieces:
+        if len(leading) + 1 + len(raw_pieces[0]) <= max_chars:
+            raw_pieces[0] = f'{leading}\n{raw_pieces[0]}'
+        else:
+            # Re-split with first piece leaving room for the heading/lead-in, or emit lead-in chunks if huge.
+            budget = max_chars - len(leading) - 1
+            if budget >= 160:
+                lines = [ln for ln in table_text.splitlines() if ln.strip()]
+                has_hdr = len(lines) >= 2 and bool(_MD_TABLE_SEP.match(lines[1]))
+                hdr = '\n'.join(lines[:2]) if has_hdr else ''
+                body_rows = lines[2:] if has_hdr else lines
+                first_buf = [hdr] if hdr else []
+                first_len = len(hdr)
+                taken = 0
+                for r in body_rows:
+                    need = (1 if first_buf else 0) + len(r)
+                    if first_len + need > budget:
+                        break
+                    first_buf.append(r)
+                    first_len += need
+                    taken += 1
+                if taken >= 1:
+                    head_piece = f'{leading}\n' + '\n'.join(first_buf)
+                    rest_rows = body_rows[taken:]
+                    rest_pieces: list[str] = []
+                    if rest_rows:
+                        rest_tbl = (f'{hdr}\n' if hdr else '') + '\n'.join(rest_rows)
+                        rest_pieces = _split_markdown_table(rest_tbl, max_chars=max_chars, overlap=overlap, target=target)
+                    raw_pieces = [head_piece, *rest_pieces]
+                else:
+                    raw_pieces = _semantic_split(leading, max_chars=first_cap, overlap=overlap, target=target) + raw_pieces
+            else:
+                raw_pieces = _semantic_split(leading, max_chars=first_cap, overlap=overlap, target=target) + raw_pieces
+
+    if trailing and raw_pieces:
+        if len(raw_pieces[-1]) + 1 + len(trailing) <= max_chars:
+            raw_pieces[-1] = f'{raw_pieces[-1]}\n{trailing}'
+        else:
+            raw_pieces.extend(_semantic_split(trailing, max_chars=max_chars, overlap=overlap, target=target))
+
+    return [p for p in raw_pieces if p.strip()]
+
+
+def _chunk_blocks(blocks: list[dict], fmt: str, *,
+                  max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
+                  overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS) -> list[dict]:
+    """Assemble parsed structural blocks into clause-coherent semantic chunks bounded by max_chars."""
+    target = min(max_chars, max(1, int(max_chars * 0.85)))
+    short_merge_floor = min(target, max(1, int(max_chars * 0.35)))
+
+    units = _build_semantic_units(blocks, fmt)
+    units = _absorb_short_units(units, fmt, max_chars=max_chars)
+
+    chunks: list[dict] = []
+
+    def emit_chunk_record(quote: str, *, page: int | None, section: str | None,
+                          clause: str | None, anchor_heading: str | None = None) -> None:
+        cleaned = quote.strip()
+        if not cleaned:
+            return
+        first_line = cleaned.splitlines()[0].strip()
+        if (anchor_heading and _SUBITEM_BOUNDARY_RE.match(first_line)
+                and anchor_heading not in cleaned
+                and len(anchor_heading) + 1 + len(cleaned) <= max_chars):
+            cleaned = f'{anchor_heading}\n{cleaned}'
+        if len(cleaned) > max_chars:
+            for sub in _semantic_split(cleaned, max_chars=max_chars, overlap=overlap, target=target):
+                emit_chunk_record(sub, page=page, section=section, clause=clause, anchor_heading=anchor_heading)
+            return
+        loc: dict = {'format': fmt}
+        if fmt == 'pdf' and page is not None:
+            loc['page'] = page
+        if section:
+            loc['section'] = section
+        if clause:
+            loc['clause'] = clause
+        chunks.append({'quote': cleaned, 'locator': loc})
+
+    buf_units: list[dict] = []
+    buf_len = 0
+    buf_page: int | None = None
+    buf_section: str | None = None
+    buf_major_section: str | None = None
+    buf_anchor_heading: str | None = None
+    buf_has_body = False
+
+    def unit_anchor(u: dict) -> str | None:
+        for b in u.get('blocks', []):
+            if b.get('leaf_heading'):
+                return b['leaf_heading']
+        for b in u.get('leading_blocks', []):
+            if b.get('leaf_heading'):
+                return b['leaf_heading']
+        return None
+
+    def flush_buf() -> None:
+        nonlocal buf_units, buf_len, buf_page, buf_section, buf_major_section, buf_anchor_heading, buf_has_body
+        if not buf_units:
+            return
+        joined = '\n'.join(_unit_text(u) for u in buf_units if _unit_text(u)).strip()
+        body_clauses: list[str] = []
+        heading_clauses: list[str] = []
+        for u in buf_units:
+            body_clauses.extend(u.get('body_clauses', []))
+            heading_clauses.extend(u.get('heading_clauses', []))
+        clause_str = _format_clause_range(body_clauses or heading_clauses)
+        emit_chunk_record(joined, page=buf_page, section=buf_section, clause=clause_str, anchor_heading=buf_anchor_heading)
+        buf_units = []
+        buf_len = 0
+        buf_page = None
+        buf_section = None
+        buf_major_section = None
+        buf_anchor_heading = None
+        buf_has_body = False
+
+    for unit in units:
+        u_text = _unit_text(unit)
+        if not u_text:
+            continue
+        u_page = unit['page']
+        u_section = unit['section']
+        u_major = unit['major_section'] or u_section
+        u_anchor = unit_anchor(unit)
+        u_len = len(u_text)
+
+        # Oversized single unit (table or long clause) always gets its own coherent emission after flushing prior prose.
+        if u_len > max_chars:
+            if unit['is_table'] and buf_units and not buf_has_body:
+                for bu in buf_units:
+                    unit = _merge_two_units(unit, bu, prepend=True)
+                buf_units, buf_len, buf_page, buf_section, buf_major_section, buf_anchor_heading, buf_has_body = (
+                    [], 0, None, None, None, None, False
+                )
+            else:
+                flush_buf()
+
+            clause_str = _unit_clause(unit)
+            pieces = (
+                _split_table_unit_into_pieces(unit, max_chars=max_chars, overlap=overlap, target=target)
+                if unit['is_table']
+                else _split_oversized_prose_unit(unit, max_chars=max_chars, overlap=overlap, target=target)
+            )
+            for piece in pieces:
+                emit_chunk_record(
+                    piece, page=u_page, section=u_section, clause=clause_str,
+                    anchor_heading=(None if unit['is_table'] else u_anchor),
+                )
+            continue
+
+        # Tables that exceed target or cross section/page flush prior prose; compact same-section tables can stay with lead text.
+        if buf_units:
+            page_changed = (fmt == 'pdf' and u_page != buf_page)
+            major_changed = (u_major != buf_major_section and buf_has_body)
+            sec_changed = (u_section != buf_section and buf_has_body)
+            projected = buf_len + 1 + u_len
+
+            should_break = (
+                page_changed
+                or major_changed
+                or projected > max_chars
+                or (sec_changed and buf_len >= short_merge_floor)
+                or (buf_has_body and projected > target and buf_len >= short_merge_floor)
+                or (unit['is_table'] and buf_has_body and projected > target)
+            )
+            if should_break:
+                flush_buf()
+
+        if not buf_units:
+            buf_page = u_page
+            buf_section = u_section
+            buf_major_section = u_major
+            buf_anchor_heading = u_anchor
+        elif not buf_has_body:
+            if u_section:
+                buf_section = u_section
+            if u_major:
+                buf_major_section = u_major
+            if u_anchor:
+                buf_anchor_heading = u_anchor
+        elif u_section != buf_section and buf_major_section:
+            buf_section = buf_major_section
+
+        buf_units.append(unit)
+        buf_len = buf_len + (1 if len(buf_units) > 1 else 0) + u_len
+        if unit['has_body']:
             buf_has_body = True
 
-    flush()
+    flush_buf()
     return chunks
+
+
+def _extract_pdf_tables(page) -> list[tuple[float, float, float, float, str]]:
+    """Detect structured tables on a PyMuPDF page and convert them to Markdown pipe tables."""
+    try:
+        finder = page.find_tables()
+        tables = getattr(finder, 'tables', None) or []
+    except Exception:
+        return []
+
+    extracted: list[tuple[float, float, float, float, str]] = []
+    for tbl in tables:
+        try:
+            bbox = tbl.bbox
+            raw_rows = tbl.extract()
+        except Exception:
+            continue
+        if not bbox or len(bbox) != 4 or not raw_rows or len(raw_rows) < 2:
+            continue
+        cleaned_rows: list[list[str]] = []
+        for row in raw_rows:
+            if not row:
+                continue
+            cells = [_repair_inline_wraps(str(c or '')) for c in row]
+            if any(cells):
+                cleaned_rows.append(cells)
+        if len(cleaned_rows) < 2:
+            continue
+        cols = max(len(r) for r in cleaned_rows)
+        if cols < 2:
+            continue
+        normalized = [[_escape_md_cell(r[i]) if i < len(r) else '' for i in range(cols)] for r in cleaned_rows]
+        # Drop phantom all-empty columns introduced by double/broken PDF grid rulings.
+        active_cols = [c for c in range(cols) if any(r[c] for r in normalized)]
+        if len(active_cols) < 2:
+            continue
+        compact = [[r[c] for c in active_cols] for r in normalized]
+        col_count = len(active_cols)
+        md_lines = [
+            '| ' + ' | '.join(compact[0]) + ' |',
+            '| ' + ' | '.join(['---'] * col_count) + ' |',
+        ]
+        for r in compact[1:]:
+            if any(cell for cell in r):
+                md_lines.append('| ' + ' | '.join(r) + ' |')
+        if len(md_lines) < 3:
+            continue
+        extracted.append((float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]), '\n'.join(md_lines)))
+    return extracted
+
+
+def _block_covered_by_tables(x0: float, y0: float, x1: float, y1: float,
+                             table_boxes: list[tuple[float, float, float, float, str]]) -> bool:
+    if not table_boxes:
+        return False
+    cx = (x0 + x1) * 0.5
+    cy = (y0 + y1) * 0.5
+    area = max(1.0, (x1 - x0) * (y1 - y0))
+    for tx0, ty0, tx1, ty1, _ in table_boxes:
+        pad = 2.0
+        if (tx0 - pad) <= cx <= (tx1 + pad) and (ty0 - pad) <= cy <= (ty1 + pad):
+            return True
+        ix0, iy0 = max(x0, tx0 - pad), max(y0, ty0 - pad)
+        ix1, iy1 = min(x1, tx1 + pad), min(y1, ty1 + pad)
+        if ix1 > ix0 and iy1 > iy0 and ((ix1 - ix0) * (iy1 - iy0)) / area >= 0.5:
+            return True
+    return False
 
 
 def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
@@ -749,11 +1295,12 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
     except Exception:
         raise ParseError('PDF 文件损坏或无法读取。') from None
 
-    raw_pages: list[tuple[int, float, list[tuple[float, float, float, float, str]]]] = []
+    raw_pages: list[tuple[int, float, list[tuple[float, float, float, float, str]], list[tuple[float, float, float, float, str]]]] = []
     total_non_ws = 0
     try:
         for idx, page in enumerate(doc):
             height = float(page.rect.height) if page.rect and page.rect.height else 1.0
+            table_items = _extract_pdf_tables(page)
             page_blocks = []
             for blk in page.get_text('blocks', sort=False):
                 if len(blk) >= 7 and blk[6] != 0:
@@ -765,7 +1312,7 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                     continue
                 total_non_ws += non_ws
                 page_blocks.append((x0, y0, x1, y1, cleaned))
-            raw_pages.append((idx + 1, height, page_blocks))
+            raw_pages.append((idx + 1, height, page_blocks, table_items))
     finally:
         doc.close()
 
@@ -776,7 +1323,7 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
     # Detect repeated running headers/footers across >= 3 pages in top/bottom margins.
     margin_line_pages: Counter[str] = Counter()
     if num_pages >= 3:
-        for _, height, page_blocks in raw_pages:
+        for _, height, page_blocks, _ in raw_pages:
             seen_on_page: set[str] = set()
             for _, y0, _, y1, text in page_blocks:
                 in_margin = (y1 <= height * 0.12) or (y0 >= height * 0.88)
@@ -798,10 +1345,12 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
     structural_blocks: list[dict] = []
     remaining_non_ws = 0
 
-    for page_num, height, page_blocks in raw_pages:
-        # Filter margin headers/footers and bare page numbers, then normalize each block.
-        cleaned_items: list[tuple[float, float, str]] = []
-        for x0, y0, _, y1, text in page_blocks:
+    for page_num, height, page_blocks, table_items in raw_pages:
+        # Filter margin headers/footers, table-covered duplicate blocks, and bare page numbers.
+        cleaned_items: list[tuple[float, float, str, bool]] = []
+        for x0, y0, x1, y1, text in page_blocks:
+            if _block_covered_by_tables(x0, y0, x1, y1, table_items):
+                continue
             in_top_margin = y1 <= height * 0.09
             in_bottom_margin = y0 >= height * 0.90
             in_margin = (y1 <= height * 0.12) or (y0 >= height * 0.88)
@@ -824,31 +1373,57 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
             else:
                 block_text = _repair_inline_wraps('\n'.join(kept))
             if block_text:
-                cleaned_items.append((x0, y0, block_text))
+                cleaned_items.append((x0, y0, block_text, False))
+
+        # Sort prose blocks top-to-bottom before merging wrapped continuations (handles hanging indents).
+        cleaned_items.sort(key=lambda item: (round(item[1], 1), round(item[0], 1)))
+        merged_prose: list[tuple[float, float, str, bool]] = []
+        for x0, y0, text, is_tbl in cleaned_items:
+            if merged_prose:
+                prev_x0, prev_y0, prev_text, prev_tbl = merged_prose[-1]
+                prev_lines = prev_text.splitlines()
+                cur_lines = text.splitlines()
+                if (not is_tbl and not prev_tbl and prev_lines and cur_lines
+                        and abs(x0 - prev_x0) <= 75.0 and 0 <= (y0 - prev_y0) <= 85.0
+                        and _should_merge_wrapped(prev_lines[-1], cur_lines[0], min_prev_len=14)):
+                    stitched = _join_wrapped(prev_lines[-1], cur_lines[0])
+                    new_lines = prev_lines[:-1] + [stitched] + cur_lines[1:]
+                    merged_prose[-1] = (prev_x0, prev_y0, '\n'.join(new_lines), False)
+                    continue
+            merged_prose.append((x0, y0, text, is_tbl))
+
+        combined_page_items = merged_prose + [
+            (tx0, ty0, md_tbl, True) for tx0, ty0, _, _, md_tbl in table_items
+        ]
+        combined_page_items.sort(key=lambda item: (round(item[1], 1), round(item[0], 1)))
 
         # Drop isolated bare page numbers at the very start/end of a multi-page PDF page.
         if num_pages >= 2:
-            while cleaned_items and _BARE_PAGE_NUM.match(cleaned_items[0][2]):
-                cleaned_items.pop(0)
-            while cleaned_items and _BARE_PAGE_NUM.match(cleaned_items[-1][2]):
-                cleaned_items.pop()
+            while combined_page_items and not combined_page_items[0][3] and _BARE_PAGE_NUM.match(combined_page_items[0][2]):
+                combined_page_items.pop(0)
+            while combined_page_items and not combined_page_items[-1][3] and _BARE_PAGE_NUM.match(combined_page_items[-1][2]):
+                combined_page_items.pop()
 
-        # Merge consecutive PDF blocks that represent wrapped lines of the same paragraph or table cell.
-        merged_items: list[tuple[float, str]] = []
-        for x0, _, text in cleaned_items:
-            if merged_items:
-                prev_x0, prev_text = merged_items[-1]
-                # Only merge single-line wrapped prose sharing the same column margin (never glue table rows).
-                if ('\n' not in prev_text and '\n' not in text and abs(x0 - prev_x0) <= 25.0
-                        and _should_merge_wrapped(prev_text, text, min_prev_len=14)):
-                    merged_items[-1] = (prev_x0, _join_wrapped(prev_text, text))
-                    continue
-            merged_items.append((x0, text))
-
-        for _, text in merged_items:
+        for _, _, text, is_tbl in combined_page_items:
             remaining_non_ws += sum(1 for ch in text if not ch.isspace())
+            if is_tbl:
+                structural_blocks.append({
+                    'text': text,
+                    'page': page_num,
+                    'section': _format_section(section_stack),
+                    'major_section': _format_section(section_stack, max_level=2),
+                    'leaf_heading': _parent_clause_heading(section_stack),
+                    'clause': current_clause,
+                    'is_heading': False,
+                    'is_clause_start': False,
+                    'is_table': True,
+                    'style_level': None,
+                })
+                continue
+
             first_line = text.splitlines()[0]
-            is_heading, level, sec_title, h_clause = _is_heading_line(first_line)
+            top_chapter = _leading_top_chapter(section_stack.get(1))
+            is_heading, level, sec_title, h_clause = _is_heading_line(first_line, current_top_chapter=top_chapter)
             if is_heading and level is not None and sec_title:
                 for lvl in list(section_stack):
                     if lvl >= level:
@@ -860,10 +1435,12 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                     'page': page_num,
                     'section': _format_section(section_stack),
                     'major_section': _format_section(section_stack, max_level=2),
+                    'leaf_heading': _parent_clause_heading(section_stack),
                     'clause': current_clause,
                     'is_heading': True,
                     'is_clause_start': bool(h_clause),
                     'is_table': False,
+                    'style_level': None,
                 })
                 continue
 
@@ -878,10 +1455,12 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                 'page': page_num,
                 'section': _format_section(section_stack),
                 'major_section': _format_section(section_stack, max_level=2),
+                'leaf_heading': _parent_clause_heading(section_stack),
                 'clause': current_clause,
                 'is_heading': False,
                 'is_clause_start': is_clause_start,
                 'is_table': False,
+                'style_level': None,
             })
 
     if remaining_non_ws < _MIN_PDF_TEXT_CHARS or not structural_blocks:
@@ -1088,6 +1667,7 @@ def _parse_docx_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                 'page': None,
                 'section': _format_section(section_stack),
                 'major_section': _format_section(section_stack, max_level=2),
+                'leaf_heading': _parent_clause_heading(section_stack),
                 'clause': current_clause,
                 'is_heading': False,
                 'is_clause_start': False,
@@ -1096,7 +1676,10 @@ def _parse_docx_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
             continue
 
         first_line = text.splitlines()[0]
-        is_heading, level, sec_title, h_clause = _is_heading_line(first_line, style_level=elem['style_level'])
+        top_chapter = _leading_top_chapter(section_stack.get(1))
+        is_heading, level, sec_title, h_clause = _is_heading_line(
+            first_line, style_level=elem['style_level'], current_top_chapter=top_chapter,
+        )
         if is_heading and level is not None and sec_title:
             for lvl in list(section_stack):
                 if lvl >= level:
@@ -1108,10 +1691,12 @@ def _parse_docx_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                 'page': None,
                 'section': _format_section(section_stack),
                 'major_section': _format_section(section_stack, max_level=2),
+                'leaf_heading': _parent_clause_heading(section_stack),
                 'clause': current_clause,
                 'is_heading': True,
                 'is_clause_start': bool(h_clause),
                 'is_table': False,
+                'style_level': elem['style_level'],
             })
             continue
 
@@ -1126,10 +1711,12 @@ def _parse_docx_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
             'page': None,
             'section': _format_section(section_stack),
             'major_section': _format_section(section_stack, max_level=2),
+            'leaf_heading': _parent_clause_heading(section_stack),
             'clause': current_clause,
             'is_heading': False,
             'is_clause_start': is_clause_start,
             'is_table': False,
+            'style_level': elem['style_level'],
         })
 
     chunks = _chunk_blocks(structural_blocks, 'docx', max_chars=max_chars, overlap=overlap)

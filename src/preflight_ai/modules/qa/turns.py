@@ -27,7 +27,8 @@ PROMPTS = {
     ),
     'answer': (
         '仅根据本轮 evidence 回答。历史仅用于理解指代，不作为证据。保留条件、限制、否定、顺序和单位。'
-        '每段返回正文和实际支撑它的 citations：每条包含 chunk_id 及从该块 quote 中直接截取的原文片段。'
+        '每段返回正文和实际支撑它的 citations：每条包含 chunk_id 及从该块 quote 中直接截取的原文片段；'
+        '同一段若有多条要点均由同一个 chunk_id 支撑，该 chunk_id 在本段只输出 1 条最核心的 citation，不要拆成多条重复引用。'
         '不要在正文自写编号或出处。部分回答时在 uncovered 列出资料未覆盖问题点。'
         '没有依据则返回空 paragraphs 和空 uncovered。'
         '若首轮证据不足或仍有未覆盖点，可在 search_query 返回空格分隔的民航手册正式术语、条款号或同义关键词用于二次补查'
@@ -326,7 +327,7 @@ def _public_chunk(citation, chunks):
     chunk = chunks.get(citation.chunk_id)
     if chunk is None or not _text(chunk.get('quote')) or not _text(citation.quote):
         raise _TurnFailure('SOURCE_VALIDATION_FAILED')
-    quote = _ground_quote(chunk['quote'], citation.quote)
+    _ground_quote(chunk['quote'], citation.quote)
 
     locator = chunk.get('locator')
     if not isinstance(locator, dict) or locator.get('format') not in ('pdf', 'txt', 'md', 'docx', 'doc'):
@@ -342,7 +343,7 @@ def _public_chunk(citation, chunks):
 
     source = {
         'type': 'document', 'document_id': chunk['document_id'], 'version': chunk['version'],
-        'title': chunk['file_name'], 'format': locator['format'], 'quote': quote,
+        'title': chunk['file_name'], 'format': locator['format'], 'quote': chunk['quote'].strip(),
         'preview_url': chunk['preview_url'],
     }
     required = {'pdf': {'page'}, 'txt': {'start_line', 'end_line'}, 'md': {'start_line', 'end_line'}}
@@ -368,6 +369,7 @@ def _document_answer(request_id, result, chunks):
     if not result.paragraphs:
         return [_done(request_id, 'unsupported', '不好意思，无法回复您的问题')]
     sources = []
+    chunk_numbers = {}
     deltas = []
     for paragraph in result.paragraphs:
         if not paragraph.citations:
@@ -377,9 +379,10 @@ def _document_answer(request_id, result, chunks):
         numbers = []
         for citation in paragraph.citations:
             source = _public_chunk(citation, chunks)
-            if source not in sources:
+            if citation.chunk_id not in chunk_numbers:
                 sources.append(source)
-            number = sources.index(source) + 1
+                chunk_numbers[citation.chunk_id] = len(sources)
+            number = chunk_numbers[citation.chunk_id]
             if number not in numbers:
                 numbers.append(number)
         prefix = '\n\n' if deltas else ''

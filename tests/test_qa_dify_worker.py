@@ -235,7 +235,7 @@ def test_dify_preserves_document_answers_followup_rewrite_and_http_sse_replay(tm
         expected = {
             'status': 'supported', 'answer': '进入演示记录页即可查看。[1]', 'uncovered': [],
             'sources': [{'type': 'document', 'document_id': 'doc-demo', 'version': 'v1',
-                         'title': '演示手册.pdf', 'format': 'pdf', 'quote': '进入演示\n记录页即可查看。',
+                         'title': '演示手册.pdf', 'format': 'pdf', 'quote': EVIDENCE['quote'],
                          'preview_url': 'https://files.example.com/qa/v1.pdf?signature=synthetic-test',
                          'page': 2, 'section': '演示记录'}],
         }
