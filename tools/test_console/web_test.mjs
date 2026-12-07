@@ -43,6 +43,7 @@ import {
 } from './web/meeting.mjs';
 import {
   applyFormPatchToPayload,
+  buildHistoricalRiskRun,
   extractFormFieldsFromPayload,
   formatRiskErrorInfo,
   formatRiskStatus,
@@ -685,4 +686,51 @@ test('QA and Risk history API helpers build exact URLs and queries', async () =>
   assert.equal(calls[6].url, '/api/risk/history/archive');
   assert.equal(calls[7].method, 'DELETE');
   assert.equal(calls[7].url, '/api/risk/history/arch-risk-1');
+});
+
+test('buildHistoricalRiskRun builds both succeeded and failed replay entries without mutating source', () => {
+  const okSnap = {
+    record_id: 'arch-risk-benchmark-01',
+    run_id: 'risk-1',
+    title: '标杆 1 · 双人舱门操作协作',
+    status: 'succeeded',
+    http_status: 200,
+    processing_duration_ms: 4200,
+    request_payload: {
+      request_id: 'bench-risk-01',
+      flight: { flight_no: 'SYN3102', flight_date: '2026-12-07' },
+      rule: { rule_id: 'r1', rule_name: '双人舱门操作协作', combination_logic: 'AND', ai_prompt: 'p' },
+      factors: [{ factor_name: 'f', source_data: { a: 1 } }],
+    },
+    response_payload: {
+      request_id: 'bench-risk-01',
+      rule_id: 'r1',
+      risk_summary: '摘要文本',
+      briefing_points: ['要点一'],
+      references: [],
+      knowledge_truncated: false,
+      processing_duration_ms: 4200,
+    },
+  };
+  const okRun = buildHistoricalRiskRun(okSnap);
+  assert.equal(okRun.status, 'success');
+  assert.equal(okRun.logicLabel, 'AND');
+  assert.equal(okRun.responseBody.risk_summary, '摘要文本');
+  assert.equal(okRun.historyRecordId, 'arch-risk-benchmark-01');
+  okRun.requestBody.flight.flight_no = 'MUTATED';
+  assert.equal(okSnap.request_payload.flight.flight_no, 'SYN3102');
+
+  const failRun = buildHistoricalRiskRun({
+    record_id: 'db:risk-err-1',
+    run_id: 'risk-err-1',
+    status: 'failed',
+    http_status: 502,
+    error_code: 'VALIDATION_FAILED',
+    retryable: true,
+    request_payload: okSnap.request_payload,
+    response_payload: { code: 'VALIDATION_FAILED', message: '核验失败', request_id: 'r-err', retryable: true },
+  });
+  assert.equal(failRun.status, 'error');
+  assert.equal(failRun.error.code, 'VALIDATION_FAILED');
+  assert.equal(failRun.error.retryable, true);
 });

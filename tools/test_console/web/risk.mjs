@@ -257,6 +257,42 @@ export function summarizeBatchResults(entries, totalWallMs = 0) {
   };
 }
 
+export function buildHistoricalRiskRun(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return null;
+  const reqBody =
+    snapshot.request_payload && typeof snapshot.request_payload === 'object'
+      ? deepClone(snapshot.request_payload)
+      : {};
+  const ok = snapshot.status === 'succeeded';
+  const respBody =
+    snapshot.response_payload && typeof snapshot.response_payload === 'object'
+      ? deepClone(snapshot.response_payload)
+      : null;
+  return {
+    id: generateRiskRequestId('hist'),
+    label: snapshot.title || snapshot.rule_name || snapshot.rule_id || '历史风险解读',
+    logicLabel: reqBody?.rule?.combination_logic || 'SINGLE',
+    status: ok ? 'success' : 'error',
+    requestBody: reqBody,
+    responseBody: respBody,
+    rawResponse: { ok, statusCode: snapshot.http_status || (ok ? 200 : 500), body: respBody },
+    error: ok
+      ? null
+      : {
+          code: snapshot.error_code || respBody?.code || `HTTP_${snapshot.http_status || 500}`,
+          message: respBody?.message || '历史调用失败，点击「重试」可重新发起请求。',
+          requestId: snapshot.request_id || respBody?.request_id || '',
+          retryable: snapshot.retryable !== false,
+          statusCode: snapshot.http_status || 500,
+        },
+    statusCode: snapshot.http_status || (ok ? 200 : 500),
+    latencyMs: snapshot.processing_duration_ms ?? null,
+    presetId: '',
+    historyRecordId: snapshot.record_id || '',
+    historyRunId: snapshot.run_id || '',
+  };
+}
+
 // ==================== Module UI Controller ====================
 
 export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
@@ -961,6 +997,7 @@ export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
       updateActionButtons();
       renderPreview();
       renderTraceList();
+      onHistoryChanged?.();
     }
   }
 
@@ -1170,48 +1207,21 @@ export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
   }
 
   function loadHistoricalRecord(snapshot) {
-    if (!snapshot || typeof snapshot !== 'object') return;
-    const reqBody = snapshot.request_payload && typeof snapshot.request_payload === 'object'
-      ? cloneJson(snapshot.request_payload)
-      : null;
-    if (reqBody) {
+    const run = buildHistoricalRiskRun(snapshot);
+    if (!run) return;
+    if (run.requestBody && Object.keys(run.requestBody).length > 0) {
       state.selectedPresetId = '';
-      state.payload = reqBody;
+      state.payload = deepClone(run.requestBody);
       state.jsonError = '';
       syncFormInputsFromPayload();
       syncJsonTextareaFromPayload();
       renderPresets();
       renderValidationStatus();
     }
-    const ok = snapshot.status === 'succeeded';
-    const respBody = snapshot.response_payload && typeof snapshot.response_payload === 'object'
-      ? cloneJson(snapshot.response_payload)
-      : null;
     state.batch = null;
-    state.activeRun = {
-      id: generateRiskRequestId('hist'),
-      label: snapshot.title || snapshot.rule_name || snapshot.rule_id || '历史风险解读',
-      logicLabel: reqBody?.rule?.combination_logic || 'SINGLE',
-      status: ok ? 'success' : 'error',
-      requestBody: reqBody || {},
-      responseBody: respBody,
-      rawResponse: { ok, statusCode: snapshot.http_status || (ok ? 200 : 500), body: respBody },
-      error: ok
-        ? null
-        : {
-            code: snapshot.error_code || respBody?.code || `HTTP_${snapshot.http_status || 500}`,
-            message: respBody?.message || '历史调用失败，点击「重试」可重新发起请求。',
-            requestId: snapshot.request_id || respBody?.request_id || '',
-            retryable: snapshot.retryable !== false,
-            statusCode: snapshot.http_status || 500,
-          },
-      statusCode: snapshot.http_status || (ok ? 200 : 500),
-      latencyMs: snapshot.processing_duration_ms ?? null,
-      presetId: '',
-      historyRecordId: snapshot.record_id || '',
-      historyRunId: snapshot.run_id || '',
-    };
-    renderBatchPanel();
+    state.viewMode = 'single';
+    state.activeRun = run;
+    renderBatchStrip();
     renderPreview();
     updateActionButtons();
   }
