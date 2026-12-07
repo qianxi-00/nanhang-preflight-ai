@@ -305,7 +305,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "opaque service token",
-        "description": "业务后端调用算法服务的 Bearer 凭证；强制要求配置独立的 RISK_SERVICE_TOKEN（不可与 SERVICE_TOKEN 或 QA_SERVICE_TOKEN 相同）。"
+        "description": "业务后端调用算法服务的 Bearer 凭证；支持通过 RISK_SERVICE_TOKEN 独立配置，留空或设为同值时默认与 SERVICE_TOKEN 共用。"
       }
     },
     "schemas": {

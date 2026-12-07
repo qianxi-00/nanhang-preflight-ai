@@ -170,6 +170,10 @@ class ConsoleConfig:
         return self.qa_token or self.sop_token
 
     @property
+    def effective_risk_token(self) -> str:
+        return self.risk_token or self.sop_token
+
+    @property
     def effective_upload_dir(self) -> Path:
         return Path(self.upload_dir or _default_upload_dir())
 
@@ -399,7 +403,7 @@ def create_app(
             base_url = normalize_origin(override_url)
             sop_tok = override_sop
             qa_tok = override_qa or override_sop
-            risk_tok = override_risk
+            risk_tok = override_risk or override_sop
             verify_tls = _parse_bool(override_tls, default=cfg.api_verify_tls)
             return TargetContext(
                 base_url=base_url,
@@ -415,7 +419,7 @@ def create_app(
         base_url = normalize_origin(default_api_url)
         sop_tok = override_sop or cfg.sop_token
         qa_tok = override_qa or (override_sop if override_sop else cfg.effective_qa_token)
-        risk_tok = override_risk or cfg.risk_token
+        risk_tok = override_risk or (override_sop if override_sop else cfg.effective_risk_token)
         verify_tls = _parse_bool(override_tls, default=cfg.api_verify_tls)
         return TargetContext(
             base_url=base_url,
@@ -528,7 +532,7 @@ def create_app(
                 'api_base_url': default_api_url,
                 'has_sop_token': bool(cfg.sop_token),
                 'has_qa_token': bool(cfg.effective_qa_token),
-                'has_risk_token': bool(cfg.risk_token),
+                'has_risk_token': bool(cfg.effective_risk_token),
                 'has_db': db_reader is not None,
                 'has_file_host': bool(default_file_origin),
                 'file_host_origin': default_file_origin,

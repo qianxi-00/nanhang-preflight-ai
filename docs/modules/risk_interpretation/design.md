@@ -127,7 +127,7 @@ flowchart TD
 
 ## 5. 同步并发控制、鉴权与隐私脱敏红线
 
-- **入站鉴权**：`Authorization: Bearer <token>`（`AlgorithmBearer`）。强制要求在 `.env` 配置独立的 `RISK_SERVICE_TOKEN`，严禁与 `SERVICE_TOKEN` 或 `QA_SERVICE_TOKEN` 相同；若 `RISK_SERVICE_TOKEN` 未配置或与其他模块凭证复用，返回 `503 SERVICE_UNAVAILABLE`；若携带其他模块凭证访问本接口，返回 `403 FORBIDDEN`；凭证缺失或无效返回 `401 UNAUTHENTICATED`。
+- **入站鉴权**：`Authorization: Bearer <token>`（`AlgorithmBearer`）。支持在 `.env` 配置 `RISK_SERVICE_TOKEN`：留空时自动回退使用 `SERVICE_TOKEN`，也允许显式设为与 `SERVICE_TOKEN` 同值以便联调；若设为独立值，则携带其他模块凭证（`SERVICE_TOKEN` / `QA_SERVICE_TOKEN`）访问返回 `403 FORBIDDEN`。仅当 `RISK_SERVICE_TOKEN` 与 `SERVICE_TOKEN` 均为空时返回 `503 SERVICE_UNAVAILABLE`；凭证缺失或无效返回 `401 UNAUTHENTICATED`。
 - **同步超时与并发保护**：
   - 单条请求总时限默认 `30` 秒（`risk_interpretation.timeout_seconds=30`），在首轮调用与纠错重试间统一扣除已耗时间；超时返回 `504 MODEL_TIMEOUT`。
   - 算法进程内设置异步并发保护信号量（默认 `max_concurrency=10`，带短等待队列 `queue_wait_seconds=3`），突发洪峰满槽位时快速返回 `429 RATE_LIMITED`（`retryable: true`），保护 HiAgent 网关不被瞬时刷新风暴打垮。
@@ -146,7 +146,7 @@ flowchart TD
 - `config.yaml`：
   - `model.capabilities.risk_interpretation`：`thinking: disabled`（可覆盖独立 `workflow_id` / `model_name`）
   - `risk_interpretation` 配置节：`enabled: false`（默认关闭，须在 `config.yaml` 显式开启）、`timeout_seconds: 30`、`context_budget_bytes: 48000`、`fact_max_bytes: 44000`、`knowledge_max_bytes: 24000`、`output_tokens: 2048`、`max_concurrency: 10`、`queue_wait_seconds: 3`、`validation_retries: 1`、`request_max_bytes: 262144`
-- `.env`：必填独立 `RISK_SERVICE_TOKEN`（开启模块时必须配置且不可与 `SERVICE_TOKEN` 或 `QA_SERVICE_TOKEN` 相同）；可选 `HIAGENT_RISK_INTERPRETATION_API_KEY`（未设时回退 `HIAGENT_API_KEY`）
+- `.env`：可选 `RISK_SERVICE_TOKEN`（留空回退 `SERVICE_TOKEN`，可设为同值联调或设为独立值隔离）；可选 `HIAGENT_RISK_INTERPRETATION_API_KEY`（未设时回退 `HIAGENT_API_KEY`）
 
 ### 6.2 规划代码落点
 

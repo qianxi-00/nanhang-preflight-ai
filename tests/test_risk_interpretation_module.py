@@ -664,26 +664,41 @@ def test_v07_parent_lifespan_closes_owned_risk_model_and_sop_primary_does_not_le
     assert created[0].closed is True
 
 
-@pytest.mark.parametrize(
-    'token_overrides',
-    [
-        {'risk_service_token': ''},
-        {'risk_service_token': 'sop-secret-token'},
-        {'risk_service_token': 'qa-secret-token'},
-    ],
-)
-def test_risk_api_returns_503_when_token_missing_or_reused(token_overrides):
-    app = create_risk_app(_settings(**token_overrides), model=lambda *_a, **_kw: _valid_output())
+def test_risk_api_returns_503_only_when_no_token_configured():
+    app = create_risk_app(
+        _settings(service_token='', risk_service_token=''),
+        model=lambda *_a, **_kw: _valid_output(),
+    )
     with TestClient(app) as client:
         resp = client.post(
             '/interpret',
             json=_sample_request_dict(),
-            headers={'Authorization': 'Bearer sop-secret-token'},
+            headers={'Authorization': 'Bearer any-token'},
         )
         assert resp.status_code == 503
         body = resp.json()
         assert body['code'] == 'SERVICE_UNAVAILABLE'
         assert body['retryable'] is True
+
+
+@pytest.mark.parametrize(
+    ('token_overrides', 'bearer'),
+    [
+        ({'risk_service_token': ''}, 'sop-secret-token'),
+        ({'risk_service_token': 'sop-secret-token'}, 'sop-secret-token'),
+        ({'risk_service_token': 'qa-secret-token'}, 'qa-secret-token'),
+    ],
+)
+def test_risk_api_allows_fallback_or_shared_service_token(token_overrides, bearer):
+    app = create_risk_app(_settings(**token_overrides), model=lambda *_a, **_kw: _valid_output())
+    with TestClient(app) as client:
+        resp = client.post(
+            '/interpret',
+            json=_sample_request_dict(),
+            headers={'Authorization': f'Bearer {bearer}'},
+        )
+        assert resp.status_code == 200
+        assert resp.json()['rule_id'] == 'rule-door-collab'
 
 
 def test_risk_api_enforces_request_max_bytes_and_lifespan_closes_owned_model(monkeypatch):

@@ -1629,7 +1629,8 @@ def test_risk_config_presets_and_interpret_proxy_strict_token_isolation(
         assert captured[-1]['url'] == 'http://192.168.16.69:18117/api/v1/risk/interpret'
         assert captured[-1]['auth'] == 'Bearer custom-risk-tok'
 
-        custom_no_risk = client.post(
+        # Custom target env falls back to X-Target-Sop-Token when X-Target-Risk-Token is omitted
+        custom_fallback = client.post(
             '/api/risk/interpret',
             json=sample_payload,
             headers={
@@ -1637,8 +1638,18 @@ def test_risk_config_presets_and_interpret_proxy_strict_token_isolation(
                 'X-Target-Sop-Token': 'custom-sop-tok',
             },
         )
-        assert custom_no_risk.status_code == 401
-        assert custom_no_risk.json()['code'] == 'UNAUTHENTICATED'
+        assert custom_fallback.status_code == 200
+        assert captured[-1]['auth'] == 'Bearer custom-sop-tok'
+
+        custom_no_tok = client.post(
+            '/api/risk/interpret',
+            json=sample_payload,
+            headers={
+                'X-Target-Url': 'http://192.168.16.69:18117',
+            },
+        )
+        assert custom_no_tok.status_code == 401
+        assert custom_no_tok.json()['code'] == 'UNAUTHENTICATED'
         assert captured[-1]['auth'] is None
 
         # Upstream timeout -> 504 retryable; connect error -> 502 retryable; bad target/JSON -> 400
@@ -1653,7 +1664,7 @@ def test_risk_config_presets_and_interpret_proxy_strict_token_isolation(
         assert client.post('/api/risk/interpret', content=b'not-json', headers={'Content-Type': 'application/json'}).status_code == 400
         assert client.post('/api/risk/interpret', json=sample_payload, headers={'X-Target-Url': 'ftp://bad'}).status_code == 400
 
-    # Case B: default env WITHOUT risk_token MUST NOT fall back to sop_token or qa_token
+    # Case B: default env WITHOUT risk_token falls back to sop_token (and has_risk_token reflects effective token)
     cfg_no_risk = ConsoleConfig(
         api_base_url='https://ingress:8443',
         sop_token='sop-only-token',
@@ -1663,6 +1674,21 @@ def test_risk_config_presets_and_interpret_proxy_strict_token_isolation(
     )
     app_b = create_app(cfg_no_risk, transport=httpx.MockTransport(handler))
     with TestClient(app_b) as client:
+        assert client.get('/api/config').json()['default_env']['has_risk_token'] is True
+        fallback_resp = client.post('/api/risk/interpret', json=get_risk_presets()[0]['payload'])
+        assert fallback_resp.status_code == 200
+        assert captured[-1]['auth'] == 'Bearer sop-only-token'
+
+    # Case C: default env with neither risk_token nor sop_token sends no Authorization header
+    cfg_empty = ConsoleConfig(
+        api_base_url='https://ingress:8443',
+        sop_token='',
+        qa_token='qa-only-token',
+        risk_token='',
+        upload_dir=str(tmp_path / 'uploads_c'),
+    )
+    app_c = create_app(cfg_empty, transport=httpx.MockTransport(handler))
+    with TestClient(app_c) as client:
         assert client.get('/api/config').json()['default_env']['has_risk_token'] is False
         no_tok_resp = client.post('/api/risk/interpret', json=get_risk_presets()[0]['payload'])
         assert no_tok_resp.status_code == 401

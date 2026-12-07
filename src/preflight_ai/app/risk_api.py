@@ -64,9 +64,10 @@ def _request_id_for(request: Request) -> str:
 class _Ingress:
     def __init__(self, app, settings):
         self.app = app
-        self.risk_token = settings.risk_service_token.get_secret_value().encode()
+        explicit_risk = settings.risk_service_token.get_secret_value().encode()
         self.sop_token = settings.service_token.get_secret_value().encode()
         self.qa_token = settings.qa_service_token.get_secret_value().encode()
+        self.token = explicit_risk or self.sop_token
 
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http':
@@ -80,14 +81,9 @@ class _Ingress:
             state['request_id'] = request_id
 
         auth = [value for name, value in scope['headers'] if name == b'authorization']
-        token_misconfigured = (
-            not self.risk_token
-            or (bool(self.sop_token) and compare_digest(self.risk_token, self.sop_token))
-            or (bool(self.qa_token) and compare_digest(self.risk_token, self.qa_token))
-        )
-        if token_misconfigured:
+        if not self.token:
             response = _problem(503, 'SERVICE_UNAVAILABLE', request_id, retryable=True)
-        elif len(auth) == 1 and compare_digest(auth[0], b'Bearer ' + self.risk_token):
+        elif len(auth) == 1 and compare_digest(auth[0], b'Bearer ' + self.token):
             await self.app(scope, receive, send)
             return
         elif len(auth) == 1 and (

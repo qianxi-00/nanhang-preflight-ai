@@ -2,7 +2,7 @@
 
 本接口面向业务后端，用于在航班风险点触发或用户手动点击「重新生成」时，同步获取单条已触发风险规则的**风险展示内容**与**建议宣讲要点**。算法侧保持**无状态同步直返**，不维护任务队列、数据库状态或回调通知；单条非思考模型常规响应耗时约 `2–5` 秒。[OpenAPI 3.1 文件](openapi.json) · [架构与算法设计](design.md)
 
-联调内网兼容 HTTP 与 HTTPS（UTF-8）。本模块默认关闭（`risk_interpretation.enabled=false`），须在 `config.yaml` 显式开启并配置独立的入站凭证 `RISK_SERVICE_TOKEN`（不可与 `SERVICE_TOKEN` 或 `QA_SERVICE_TOKEN` 相同；未配置或复用返回 `503 SERVICE_UNAVAILABLE`，携带其他模块凭证返回 `403 FORBIDDEN`，缺失或无效返回 `401 UNAUTHENTICATED`）。以下示例全部采用合成航班与模拟数据。
+联调内网兼容 HTTP 与 HTTPS（UTF-8）。本模块默认关闭（`risk_interpretation.enabled=false`），须在 `config.yaml` 显式开启；入站凭证可通过 `.env` 的 `RISK_SERVICE_TOKEN` 独立配置，留空或与 `SERVICE_TOKEN` 设为同值时默认共用方便联调（当配为独立值时，携带其他模块凭证返回 `403 FORBIDDEN`；均未配置返回 `503 SERVICE_UNAVAILABLE`；缺失或无效返回 `401 UNAUTHENTICATED`）。以下示例全部采用合成航班与模拟数据。
 
 ---
 
@@ -359,12 +359,12 @@
 
 | HTTP | `code` | `retryable` | 中文说明与业务处理建议 |
 |---|---|---|---|
-| `401` | `UNAUTHENTICATED` | `false` | 缺少或无效的 Bearer 服务凭证；检查 `RISK_SERVICE_TOKEN` 请求头配置 |
-| `403` | `FORBIDDEN` | `false` | 携带了其他模块（如 `SERVICE_TOKEN` / `QA_SERVICE_TOKEN`）凭证，无权访问本接口；请改用独立的 `RISK_SERVICE_TOKEN` |
+| `401` | `UNAUTHENTICATED` | `false` | 缺少或无效的 Bearer 服务凭证；检查 `RISK_SERVICE_TOKEN`（或共用 `SERVICE_TOKEN`）请求头配置 |
+| `403` | `FORBIDDEN` | `false` | 当服务端启用独立 `RISK_SERVICE_TOKEN` 时携带了其他模块凭证；请改用对应的 `RISK_SERVICE_TOKEN` |
 | `422` | `INVALID_REQUEST` | `false` | 必填项缺失、空白、`factors` 为空、`flight_date` 非法或含未知顶层字段；修正调用载荷后再发 |
 | `422` | `INPUT_TOO_LARGE` | `false` | `flight` + `rule`（不含知识）+ `factors` 的事实内容超过 32k 安全输入上限（`44,000` UTF-8 字节）；请业务后端精简未命中字段或拆分多余上下文 |
 | `429` | `RATE_LIMITED` | `true` | 算法并发保护槽位已满；建议业务端按指数退避（例如 1s / 3s）重新投递 |
 | `502` | `MODEL_CALL_FAILED` | `true` | HiAgent 上游网关调用失败或返回异常状态；标记该风险项失败，支持后台重试或前台点击「重新生成」 |
 | `502` | `VALIDATION_FAILED` | `true` | 模型输出经 1 次定向纠错重试后仍存在缺项、模板占位符泄露或事实/条款越界；禁止发布，标记失败并支持前台「重新生成」 |
-| `503` | `SERVICE_UNAVAILABLE` | `true` | 算法服务或模型网关配置暂不可用，或 `RISK_SERVICE_TOKEN` 未配置 / 与其他模块凭证复用；核对配置后重试 |
+| `503` | `SERVICE_UNAVAILABLE` | `true` | 算法服务或模型网关配置暂不可用，或 `RISK_SERVICE_TOKEN` 与 `SERVICE_TOKEN` 均未配置；核对配置后重试 |
 | `504` | `MODEL_TIMEOUT` | `true` | 单条解读超过服务端总时限（默认 30s）；标记该项失败并允许用户点击「重新生成」 |
