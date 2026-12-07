@@ -439,3 +439,15 @@ def test_page_results_reuse_and_refresh():
     assert any([t['role'] for t in b['turns']] == ['question'] for b in qa)
     assert any([t['role'] for t in b['turns']].count('answer') >= 2 for b in qa)
     assert 'result' not in task('minutesFailed') and task('minutesFailed')['retryable']
+
+
+def test_sop_rule_schema_accepts_dynamic_and_optional_associated_risk_point():
+    rule_schema = SCHEMAS['SopRule']
+    base_example = copy.deepcopy(next(media_examples(START_REQUEST))['rules'][0])
+    assert schema_accepts(base_example, rule_schema)
+
+    dynamic_plain = {**base_example, 'id': 'sop-dyn-01', 'ruleType': 'dynamic', 'itemCategory': '服务地图'}
+    assert schema_accepts(dynamic_plain, rule_schema)
+    assert schema_accepts({**dynamic_plain, 'associatedRiskPoint': '颠簸风险'}, rule_schema)
+    assert schema_accepts({**dynamic_plain, 'associatedRiskPoint': None}, rule_schema)
+    assert not schema_accepts({**dynamic_plain, 'ruleType': 'unknown'}, rule_schema)

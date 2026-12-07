@@ -431,7 +431,10 @@ def test_sop_qa_proxies_sse_health_hiagent_logs_and_callbacks(tmp_path: Path):
         # Static SOP rules
         rules_resp = client.get('/api/sop/rules/default')
         assert rules_resp.status_code == 200
-        assert rules_resp.json()['count'] == 13
+        rules_payload = rules_resp.json()
+        assert rules_payload['count'] == 18
+        assert sum(1 for r in rules_payload['rules'] if r['ruleType'] == 'base') == 13
+        assert sum(1 for r in rules_payload['rules'] if r['ruleType'] == 'dynamic') == 5
 
         # Parse transcript via multipart upload
         upload_txt = '=== 分句（共1句）===\n[00:00:01.00-00:00:04.00] Speaker0: 开始航前协作会。\n'.encode('utf-8')

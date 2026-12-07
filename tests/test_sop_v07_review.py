@@ -931,16 +931,65 @@ def test_static_sop_json_validates_against_schema_and_documents_sop_base_06_chec
     from preflight_ai.modules.sop_review.v07_review import _SCAN_PROMPT
 
     raw = json.loads((Path(__file__).parents[1] / 'docs/静态SOP.json').read_text(encoding='utf-8'))
-    assert isinstance(raw, list) and len(raw) == 13
+    assert isinstance(raw, list) and len(raw) == 18
     parsed_rules = [SopRule.model_validate(item) for item in raw]
     meeting = PhaseMeetingStart.model_validate({
         'meeting_id': 'static-sop-schema-check',
         'meeting_info': {'flight_no': 'CZ3001', 'flight_date': '2026-12-04'},
         'rules': raw,
     })
-    assert len(meeting.rules) == 13
+    assert len(meeting.rules) == 18
+    assert sum(1 for r in parsed_rules if r.ruleType == 'base') == 13
+    assert sum(1 for r in parsed_rules if r.ruleType == 'dynamic') == 5
+    assert all(r.associatedRiskPoint and r.associatedRiskPoint.strip() for r in parsed_rules if r.ruleType == 'dynamic')
+    assert {'协作确认', '党员亮身份', '航班信息', '号位职责', '风险雷达', '服务地图', '旅客画像', '特情预警'} <= {
+        r.itemCategory for r in parsed_rules
+    }
+    base_02 = next(r for r in parsed_rules if r.id == 'sop-base-02')
+    assert '不算完整覆盖' not in base_02.recognitionPrompt
     base_06 = next(r for r in parsed_rules if r.id == 'sop-base-06')
     assert base_06.name == '党员亮身份'
     assert '无党员' in base_06.recognitionPrompt and '覆盖' in base_06.recognitionPrompt
+    assert all(r.itemCategory != '服务雷达' for r in parsed_rules)
+    assert next(r for r in parsed_rules if r.id == 'sop-base-12').itemCategory == '服务地图'
     assert '党员亮身份' in _SCAN_PROMPT and '无党员' in _SCAN_PROMPT
     assert '手电筒' in _SCAN_PROMPT
+
+
+def test_dynamic_rules_eight_item_categories_and_recognition_prompt_guidance():
+    from preflight_ai.modules.sop_review.v07_review import (
+        _BATCH_REREAD_PROMPT, _REREAD_PROMPT, _SCAN_PROMPT, _pack_groups, review,
+    )
+    from preflight_ai.modules.sop_review.v08_final_evidence import _RECHECK_PROMPT
+
+    for prompt_text in (_SCAN_PROMPT, _REREAD_PROMPT, _BATCH_REREAD_PROMPT, _RECHECK_PROMPT):
+        assert 'recognitionPrompt' in prompt_text
+
+    categories = ('协作确认', '党员亮身份', '航班信息', '号位职责', '风险雷达', '服务地图', '旅客画像', '特情预警')
+    eight_rules = [
+        {**rule(f'cat-{idx}', [f'要点{idx}'], category=cat), 'ruleType': 'dynamic' if idx >= 5 else 'base'}
+        for idx, cat in enumerate(categories)
+    ]
+    groups = _pack_groups(eight_rules, max_points=6)
+    assert len(groups) == 2
+    assert [r['id'] for group in groups for r in group] == [f'cat-{i}' for i in range(8)]
+
+    dyn_rule = {
+        **rule('dyn-turb', ['颠簸停服时机'], category='特情预警', stage='服务必讲'),
+        'ruleType': 'dynamic',
+        'associatedRiskPoint': '预计存在颠簸风险',
+        'recognitionPrompt': '仅在结合预报时段明确停止服务要求时判定覆盖。',
+    }
+    captured = []
+
+    class Capture(ModelDouble):
+        def call(self, key, prompt, payload, schema, **kwargs):
+            captured.append((prompt, payload))
+            return super().call(key, prompt, payload, schema, **kwargs)
+
+    seg = segment(1, '结合预报颠簸停服时机已明确暂停服务。')
+    rt = Capture(literal_match)
+    res = review(runtime=rt, rules=[dyn_rule], segments=[seg], phase='main', through_seq=1)
+    assert res['rules'][0]['status'] == 'covered'
+    assert captured and 'recognitionPrompt' in captured[0][0]
+    assert captured[0][1]['rules'][0]['recognitionPrompt'] == dyn_rule['recognitionPrompt']

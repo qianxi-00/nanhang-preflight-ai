@@ -23,7 +23,8 @@ class SopRule(Payload):
     name: NonBlank
     sopStage: NonBlank
     itemCategory: str
-    ruleType: Literal['base']
+    ruleType: Literal['base', 'dynamic']
+    associatedRiskPoint: str | None = None
     slot: str
     riskLevel: str
     coverageMode: Literal['any', 'all']

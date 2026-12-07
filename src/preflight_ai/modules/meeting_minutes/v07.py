@@ -76,7 +76,11 @@ def _llm_segments(window: list[dict]) -> list[dict]:
 
 def _compact_rule(rule: dict) -> dict:
     keys = ('id', 'name', 'sopStage', 'itemCategory', 'riskLevel', 'coverageMode', 'recognitionPoints')
-    return {k: rule[k] for k in keys if k in rule}
+    compacted = {k: rule[k] for k in keys if k in rule}
+    prompt = rule.get('recognitionPrompt')
+    if isinstance(prompt, str) and prompt.strip():
+        compacted['recognitionPrompt'] = prompt.strip()
+    return compacted
 
 
 def _window_anchors(rules: list[dict], required: dict[str, list[dict]], window: list[dict]) -> list[dict]:

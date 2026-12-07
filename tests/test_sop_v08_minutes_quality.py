@@ -540,3 +540,43 @@ def test_prompts_and_payload_include_sibling_topics_single_primary_ownership_and
     assert observed['door'][1] == ['航班信息与重点风险识别']
     assert '「松鼠跑道」→「标准跑道」' in observed['flight'][0]
     assert '「九测」→「酒测」' in observed['flight'][0]
+
+
+def test_minutes_preserves_recognition_prompt_and_accepts_dynamic_rules():
+    from preflight_ai.modules.meeting_minutes.v07 import _compact_rule
+
+    assert 'recognitionPrompt' in ROUTE_PROMPT and 'recognitionPrompt' in DRAFT_PROMPT
+    assert 'recognitionPrompt' not in _compact_rule({**rule('r-blank', '无提示'), 'recognitionPrompt': '   '})
+
+    custom_prompt = '重点核实中度颠簸停服与系好安全带要求。'
+    dyn_rule = {
+        **rule('dyn-01', '颠簸专项提醒', stage='安全必讲'),
+        'itemCategory': '特情预警',
+        'ruleType': 'dynamic',
+        'associatedRiskPoint': '颠簸风险',
+        'recognitionPrompt': custom_prompt,
+    }
+    compacted = _compact_rule(dyn_rule)
+    assert compacted['recognitionPrompt'] == custom_prompt
+
+    s1 = source('main', 1, '结合本班颠簸预报，遇到中度颠簸立即暂停服务并系好安全带。')
+    work = data([dyn_rule], [s1], claims={('dyn-01', '确认'): [s1]}, origins={'dyn-01': 'main'})
+    seen = {'route': [], 'draft': []}
+
+    class CaptureReplay(Replay):
+        def call(self, key, prompt, payload, schema, *, capability=None):
+            if payload.get('operation') == 'minutes_route':
+                seen['route'].append(payload['rules'])
+            elif payload.get('operation') == 'minutes_draft':
+                seen['draft'].append(payload['rule'])
+            return super().call(key, prompt, payload, schema, capability=capability)
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('dyn-01', main_seqs=[1])]}
+        return {'blocks': [paragraph(s1, '会上要求遇到中度颠簸时立即暂停服务并系好安全带。')]}
+
+    result = generate(runtime=CaptureReplay(respond), **work)
+    assert len(result['sections']) == 1
+    assert seen['route'][0][0]['recognitionPrompt'] == custom_prompt
+    assert seen['draft'][0]['recognitionPrompt'] == custom_prompt

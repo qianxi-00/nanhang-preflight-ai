@@ -24,7 +24,7 @@
 
 ## 1. 一键进会：先准备后续自动生成所需的信息
 
-`POST /api/v1/sop/meetings/start`。`meeting_id` 是业务侧稳定 ID；`rules` 是本场**完整**、非空的启用基础规则快照，采用[静态 SOP 字段](../../静态SOP.json)。`meeting_info` 前移到开会请求：至少有 `flight_no`、`flight_date`，其余可选字段以实际已知值为准。不要在此预测是否补录、填假时长或用模型补造元信息；`supplement_used` 是结果中按封存输入形成的事实。`ready=true` 后可以发送首批。相同会议 ID 的精确重放复用快照；篡改已冻结的规则或元信息返回冲突。
+`POST /api/v1/sop/meetings/start`。`meeting_id` 是业务侧稳定 ID；`rules` 是本场**完整**、非空的启用规则快照（含基础规则及开会时已命中风险点的动态风险覆盖规则），采用[静态 SOP 字段](../../静态SOP.json)。`meeting_info` 前移到开会请求：至少有 `flight_no`、`flight_date`，其余可选字段以实际已知值为准。不要在此预测是否补录、填假时长或用模型补造元信息；`supplement_used` 是结果中按封存输入形成的事实。`ready=true` 后可以发送首批。相同会议 ID 的精确重放复用快照；篡改已冻结的规则或元信息返回冲突。
 
 **withoutSupplement · 未补录会议的规则快照**
 

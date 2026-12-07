@@ -3442,10 +3442,19 @@
           "ruleType": {
             "type": "string",
             "enum": [
-              "base"
+              "base",
+              "dynamic"
             ],
-            "description": "规则类型；V1 只接收静态基础规则。",
+            "description": "规则类型；支持 base（静态基础规则）及开会时由业务侧按命中风险点筛入快照的 dynamic（动态风险覆盖识别规则）。",
             "example": "base"
+          },
+          "associatedRiskPoint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "仅动态规则可选透传的关联风险点标识或名称，算法不据此触发判断。",
+            "example": null
           },
           "slot": {
             "type": "string",

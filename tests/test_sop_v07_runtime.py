@@ -105,12 +105,16 @@ def test_requests_fail_without_echoing_raw_text(client):
 
 
 def test_rule_snapshot_validation_and_task_visibility(client):
-    for rules in ([RULE, RULE], [{**RULE, 'enabled': False}], [{**RULE, 'ruleType': 'dynamic'}]):
+    for rules in ([RULE, RULE], [{**RULE, 'enabled': False}], [{**RULE, 'ruleType': 'unknown'}]):
         assert start(client, 'rules', rules).status_code == 422
     rule = deepcopy(RULE)
     rule['recognitionPoints'] *= 2
     assert start(client, 'rules', [rule]).status_code == 422
     assert start(client, 'rules').status_code == 201
+    assert start(client, 'rules-dynamic', [{**RULE, 'id': 'sop-dyn-01', 'ruleType': 'dynamic'}]).status_code == 201
+    assert start(client, 'rules-dynamic-risk', [{
+        **RULE, 'id': 'sop-dyn-02', 'ruleType': 'dynamic', 'associatedRiskPoint': '颠簸风险',
+    }]).status_code == 201
     assert client.get(BASE + '/tasks/absent').status_code == 404
 
 

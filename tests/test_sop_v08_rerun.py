@@ -48,7 +48,7 @@ def outcomes(store, task_id):
 
 
 @pytest.mark.parametrize('protocol', ['0.7.0', '0.8.0'])
-def test_main_final_plans_with_60s_deadline_while_supplement_and_minutes_keep_theirs(tmp_path, protocol):
+def test_main_final_plans_with_120s_deadline_while_supplement_and_minutes_keep_theirs(tmp_path, protocol):
     app = create_app(
         Settings(_env_file=None, database_url=f'sqlite:///{tmp_path / "deadlines.db"}',
                  service_token='integration-token'),
@@ -66,7 +66,7 @@ def test_main_final_plans_with_60s_deadline_while_supplement_and_minutes_keep_th
             main_task_id = end(client, 'deadlines', 1).json()['task_id']
         main_claim = queue.claim('deadlines')
         assert main_claim['id'] == main_task_id
-        assert main_claim['plan']['deadline_seconds'] == 60
+        assert main_claim['plan']['deadline_seconds'] == 120
         queue.complete(main_claim, worker.build_result(main_claim))
 
         sup_task_id = ingest(client, 'deadlines', [], phase='supplement', final=True, segments=COVERED).json()['review_task_id']
@@ -93,7 +93,7 @@ def test_main_final_retryable_failure_publishes_failed_immediately_without_rerun
         open_meeting(client, 'main-no-rerun')
         task_id = ingest(client, 'main-no-rerun', [1], final=True).json()['review_task_id']
         claim = queue.claim('main-no-rerun')
-        assert claim['plan']['deadline_seconds'] == 60
+        assert claim['plan']['deadline_seconds'] == 120
         if mode == 'fail':
             expected = 'MODEL_TIMEOUT'
             queue.fail(claim, expected, True)
