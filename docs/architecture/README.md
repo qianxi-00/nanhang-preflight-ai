@@ -1,13 +1,13 @@
 # 仓库与数据边界
 
-这是一个算法单仓。规划包含四个业务模块，其中 SOP 审查与协作纪要共用会议任务链，智能问答独立维护知识同步与问答循环。每项能力按业务模块划分，不按供应商、模型或页面拆仓。[SOP 与纪要设计](../modules/sop_review/design.md) · [智能问答设计](../modules/qa/design.md)
+这是一个算法单仓。规划包含四个业务模块，其中 SOP 审查与协作纪要共用会议任务链，智能问答独立维护知识同步与问答循环，AI 风险解读提供无状态同步接口。每项能力按业务模块划分，不按供应商、模型或页面拆仓。[SOP 与纪要设计](../modules/sop_review/design.md) · [智能问答设计](../modules/qa/design.md) · [AI 风险解读设计](../modules/risk_interpretation/design.md)
 
 | 模块 | 输入 → 输出 | 自己维护的内容 |
 |---|---|---|
 | `sop_review` | 本场规则、已确认转写 → 分阶段覆盖结果及逐要点证据 | 快照、动态分组、单调实时审查、60 秒主会末检、证据核验与 outbox 回调 |
 | `meeting_minutes` | 快照、主会与补录原文、最终 SOP 结果 → 有来源的正文、补录、遗漏 | 独立全量终审、两阶段 Map-Reduce 路由与起草、最多 3 轮 QA 与案例归属 |
 | `qa` | 问题、启用 FAQ 及索引就绪的共享文档 → 标准答案、带出处的回答或无依据提示 | 0.8.0 知识推送账本、本地无 OCR 解析与 1000 字切片、`jieba` BM25 检索、问答轮次与引文核验 |
-| `risk_interpretation`（规划） | 已触发因子及本班有效事实 → 提醒标题、说明和建议 | 解释和事实核对，不把未触发因子编成风险 |
+| `risk_interpretation` | 已触发规则、本班有效事实与可选关联知识 → 同步返回风险展示内容、建议宣讲要点与出处 | `POST /api/v1/risk/interpret` 无状态同步接口、32k 预算与知识边界裁剪、HiAgent 非思考生成、4 级反幻觉事实核验与单次纠错重试（见[设计](../modules/risk_interpretation/design.md) · [接口](../modules/risk_interpretation/api.md) · [OpenAPI](../modules/risk_interpretation/openapi.json)） |
 
 ## 目录职责
 

@@ -1,0 +1,798 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "航前协作 AI 风险解读接口",
+    "version": "0.1.0",
+    "description": "面向业务后端的单条已触发风险规则同步解读接口。业务后端负责定时与手动刷新航班数据、判定风险规则触发、复用未变更缓存及维护状态；算法侧无状态同步直返风险展示内容、建议宣讲要点与关联知识条款出处，严禁在未通过事实核验时发布半成品结果。入站使用 AlgorithmBearer 服务凭证。"
+  },
+  "servers": [
+    {
+      "url": "http://algorithm.example.com",
+      "description": "算法服务示例地址，导入后替换成联调或测试环境。"
+    }
+  ],
+  "tags": [
+    {
+      "name": "AI风险解读",
+      "description": "业务后端针对单条已触发风险规则同步获取 AI 风险展示内容与建议宣讲要点。"
+    }
+  ],
+  "paths": {
+    "/api/v1/risk/interpret": {
+      "post": {
+        "security": [
+          {
+            "AlgorithmBearer": []
+          }
+        ],
+        "tags": [
+          "AI风险解读"
+        ],
+        "summary": "生成单条已触发风险规则的 AI 风险解读与宣讲要点",
+        "operationId": "interpretRisk",
+        "description": "输入单个航班背景、命中风险规则提示词（含可选关联知识内容）及本规则下已触发单因子源数据；算法按 32k 非思考上下文控制输入并经 HiAgent 2.6 工作流生成结果，经 4 级反幻觉事实核验（失败时自动定向纠错重试 1 次）后同步返回。",
+        "requestBody": {
+          "description": "单条已触发风险规则的上下文与源数据。",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RiskInterpretRequest"
+              },
+              "examples": {
+                "singleNumericFactor": {
+                  "summary": "单因子数值类（环境降雨 + 关联知识）",
+                  "value": {
+                    "request_id": "risk-demo-01",
+                    "flight": {
+                      "flight_no": "SYN1203",
+                      "flight_date": "2026-12-07",
+                      "flight_id": "FLT-SYN1203-01",
+                      "departure": "广州白云",
+                      "arrival": "东京成田",
+                      "aircraft_type": "A330-300",
+                      "data_as_of": "2026-12-07T04:00:00Z"
+                    },
+                    "rule": {
+                      "rule_id": "rule-env-rain",
+                      "rule_name": "环境风险提示",
+                      "ai_prompt": "写明本班命中的天气异常、记录中的降雨量与登机方式，并说明需要关注的登机防滑、舱门关闭与客舱准备事项。",
+                      "knowledge_content": "依据《客舱乘务员手册》2.3.3 机组协同准备会、2.3.5 乘务组上机后-飞机起飞前、3.3.1.5 舱门正常打开与关闭（10）-（12）：雨天廊桥或客梯车登机期间，登机门号位需重点检查门区地面防滑并及时清理积水，雨水可能进入客舱时按现场情况及时关闭舱门。"
+                    },
+                    "factors": [
+                      {
+                        "factor_name": "环境风险提示",
+                        "matched_conditions": [
+                          "降雨量 > 0 mm"
+                        ],
+                        "source_data": {
+                          "天气站点": "广州白云",
+                          "预报时段": "预计起飞前1小时",
+                          "降雨量_mm": 4.2,
+                          "登机方式": "廊桥"
+                        }
+                      }
+                    ]
+                  }
+                },
+                "compositeAndRule": {
+                  "summary": "多因子 AND 组合规则（高客流 + 客舱设备故障）",
+                  "value": {
+                    "request_id": "risk-demo-02",
+                    "flight": {
+                      "flight_no": "SYN1203",
+                      "flight_date": "2026-12-07",
+                      "aircraft_type": "A330-300",
+                      "data_as_of": "2026-12-07T04:00:00Z"
+                    },
+                    "rule": {
+                      "rule_id": "rule-composite-cabin-baggage",
+                      "rule_name": "高客流叠加工装受限行李引导",
+                      "combination_logic": "AND",
+                      "ai_prompt": "综合说明本班客流订座率与受限设备具体位置，提醒对应舱区号位做好行李分流引导、停用限制及通道畅通确认。",
+                      "knowledge_content": "参考《客舱乘务员手册》3.5.8.4、3.5.8.7 手提行李存放规定及 6.8.6.1—6.8.6.2 行李架锁扣故障处置：停用行李架内严禁存放行李或未固定的可移动应急设备；过道及应急出口必须保持畅通。"
+                    },
+                    "factors": [
+                      {
+                        "factor_code": "high_load_factor",
+                        "factor_name": "高客流提醒",
+                        "matched_conditions": [
+                          "订座率 95.7% > 85%"
+                        ],
+                        "source_data": {
+                          "可售座位": 280,
+                          "已售座位": 268,
+                          "订座率_percent": 95.7,
+                          "分舱情况": "公务舱 28/30，前经济舱 121/128，后经济舱 119/122"
+                        }
+                      },
+                      {
+                        "factor_code": "cabin_defect",
+                        "factor_name": "客舱设备故障与使用限制",
+                        "matched_conditions": [
+                          "存在未排除客舱设备故障记录（1条）"
+                        ],
+                        "source_data": [
+                          {
+                            "故障ID": "SIM-DEF-01",
+                            "故障分类": "行李架锁扣故障",
+                            "故障描述": "后经济舱第53排左侧行李架无法锁闭",
+                            "故障状态": "故障未排除",
+                            "处理措施": "机务确认该行李架停用，53排旅客行李引导至其他可用处"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "multiRecordServiceFactor": {
+                  "summary": "服务多记录列表（特殊标记旅客）",
+                  "value": {
+                    "request_id": "risk-demo-03",
+                    "flight": {
+                      "flight_no": "SYN1203",
+                      "flight_date": "2026-12-07",
+                      "data_as_of": "2026-12-07T04:30:00Z"
+                    },
+                    "rule": {
+                      "rule_id": "rule-special-pax",
+                      "rule_name": "特殊标记旅客",
+                      "ai_prompt": "按本班实际标记写明服务类别、涉及人数、座位与已确认交接要求，并向对应号位交代服务重点与应急协助分工。",
+                      "knowledge_content": "参考《客舱乘务员手册》3.5.7.2（4）—（5）无人陪伴儿童交接要求，3.5.7.7（7）残疾旅客协助，3.5.7.9 轮椅旅客：无陪儿童需全程保管交接资料并由地服陪同接机核验；轮椅旅客须在起飞前明确紧急撤离时的对应出口与协助分工。"
+                    },
+                    "factors": [
+                      {
+                        "factor_name": "特殊标记旅客",
+                        "matched_conditions": [
+                          "存在无陪儿童服务",
+                          "存在残疾/轮椅旅客服务"
+                        ],
+                        "source_data": [
+                          {
+                            "座位号": "61C",
+                            "类别": "无陪儿童",
+                            "年龄": 9,
+                            "服务要求": "地服已确认需办理到达交接"
+                          },
+                          {
+                            "座位号": "54C",
+                            "类别": "轮椅旅客（WCHC）",
+                            "服务要求": "残疾旅客轮椅服务已确认，到达需地服协助离开客舱"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "withoutKnowledge": {
+                  "summary": "未配置关联知识内容（仅据源数据生成）",
+                  "value": {
+                    "request_id": "risk-demo-04",
+                    "flight": {
+                      "flight_no": "SYN1203",
+                      "flight_date": "2026-12-07",
+                      "departure": "广州白云",
+                      "arrival": "东京成田"
+                    },
+                    "rule": {
+                      "rule_id": "rule-temp-diff",
+                      "rule_name": "出发地与目的地预计温差准备",
+                      "ai_prompt": "对照预计起飞与落地时点的两地温度，写明温差与升降方向，并提出对应的航前毛毯准备与旅客到达提醒事项。"
+                    },
+                    "factors": [
+                      {
+                        "factor_name": "出发地与目的地预计温差准备",
+                        "matched_conditions": [
+                          "两地绝对温差 15℃ > 10℃"
+                        ],
+                        "source_data": {
+                          "出发地温度": "广州白云 12:40（北京时间）预计 23℃",
+                          "目的地温度": "东京成田 17:40（当地时间）预计 8℃",
+                          "温差_摄氏度": 15,
+                          "变化方向": "到达比出发地低 15℃"
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已完成生成并通过全部反幻觉事实核验，返回风险展示正文、建议宣讲要点与出处列表。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RiskInterpretResponse"
+                },
+                "examples": {
+                  "singleNumericFactor": {
+                    "summary": "单因子数值类成功结果",
+                    "value": {
+                      "request_id": "risk-demo-01",
+                      "rule_id": "rule-env-rain",
+                      "flight_no": "SYN1203",
+                      "flight_date": "2026-12-07",
+                      "data_as_of": "2026-12-07T04:00:00Z",
+                      "risk_summary": "本班预计起飞前1小时广州白云机场降雨量达 4.2 mm（廊桥登机），需关注雨天登机期间舱门口地面湿滑及雨水溅入客舱风险。",
+                      "briefing_points": [
+                        "航前与飞行机组核实广州白云最新降雨变化及廊桥登机安排，向登机门号位交代门区防滑重点。",
+                        "登机门号位全程关注门区地面状况，发现积水及时清理，旅客经过门区时做好防滑口头提醒；如雨水可能进入客舱，按现场情况及时关闭舱门。"
+                      ],
+                      "references": [
+                        "《客舱乘务员手册》2.3.3 机组协同准备会",
+                        "《客舱乘务员手册》2.3.5 乘务组上机后-飞机起飞前",
+                        "《客舱乘务员手册》3.3.1.5 舱门正常打开与关闭（10）-（12）"
+                      ],
+                      "knowledge_truncated": false,
+                      "processing_duration_ms": 2380
+                    }
+                  },
+                  "compositeAndRule": {
+                    "summary": "多因子组合规则成功结果",
+                    "value": {
+                      "request_id": "risk-demo-02",
+                      "rule_id": "rule-composite-cabin-baggage",
+                      "flight_no": "SYN1203",
+                      "flight_date": "2026-12-07",
+                      "data_as_of": "2026-12-07T04:00:00Z",
+                      "risk_summary": "本班总订座率达 95.7%（后经济舱已售 119/122），同时后经济舱第 53 排左侧行李架锁扣故障已停用，后舱手提行李存放空间进一步受限。",
+                      "briefing_points": [
+                        "后舱登机期间提前分流 53 排及周边等待放置行李的旅客，引导至本区其余可用行李架妥善存放。",
+                        "乘务长核对《客舱设备记录本》停用范围，确认停用行李架内不存放任何行李或未固定可移动应急设备；关门前复核过道与应急出口畅通，无法客舱安放的行李及时联动地服处理。"
+                      ],
+                      "references": [
+                        "《客舱乘务员手册》3.5.8.4",
+                        "《客舱乘务员手册》3.5.8.7",
+                        "《客舱乘务员手册》6.8.6.1—6.8.6.2"
+                      ],
+                      "knowledge_truncated": false,
+                      "processing_duration_ms": 3120
+                    }
+                  },
+                  "withoutKnowledge": {
+                    "summary": "无关联知识内容（references 为空数组）",
+                    "value": {
+                      "request_id": "risk-demo-04",
+                      "rule_id": "rule-temp-diff",
+                      "flight_no": "SYN1203",
+                      "flight_date": "2026-12-07",
+                      "data_as_of": null,
+                      "risk_summary": "本班预计起飞时广州白云为 23℃，落地时东京成田为 8℃，到达温度较出发地低 15℃（温差达 15℃），超出 10℃ 提醒阈值。",
+                      "briefing_points": [
+                        "航前对照机上毛毯等保暖客舱用品配置，做好客舱温度调节与跨温差服务准备。",
+                        "预计着陆前与飞行机组再次核实目的地实际气温与预达时间，向旅客做好下机添衣保暖提示。"
+                      ],
+                      "references": [],
+                      "knowledge_truncated": false,
+                      "processing_duration_ms": 1940
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidOrTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "502": {
+            "$ref": "#/components/responses/ModelOrValidationFailed"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/ModelTimeout"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "AlgorithmBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "opaque service token",
+        "description": "业务后端调用算法服务的 Bearer 凭证；强制要求配置独立的 RISK_SERVICE_TOKEN（不可与 SERVICE_TOKEN 或 QA_SERVICE_TOKEN 相同）。"
+      }
+    },
+    "schemas": {
+      "RiskInterpretRequest": {
+        "type": "object",
+        "description": "单条已触发风险规则的同步 AI 风险解读请求。",
+        "additionalProperties": false,
+        "required": [
+          "flight",
+          "rule",
+          "factors"
+        ],
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "\\S",
+            "description": "业务侧请求追踪 ID；未传时由算法生成并回显。",
+            "example": "risk-demo-01"
+          },
+          "flight": {
+            "$ref": "#/components/schemas/FlightContext"
+          },
+          "rule": {
+            "$ref": "#/components/schemas/RiskRuleInput"
+          },
+          "factors": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "description": "本规则下当前已触发的单因子列表；AND 规则传全部命中因子，OR 规则仅传本次实际命中的因子。",
+            "items": {
+              "$ref": "#/components/schemas/TriggeredFactor"
+            }
+          }
+        }
+      },
+      "FlightContext": {
+        "type": "object",
+        "description": "本趟航班基础背景与数据时点。",
+        "additionalProperties": false,
+        "required": [
+          "flight_no",
+          "flight_date"
+        ],
+        "properties": {
+          "flight_no": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "pattern": "\\S",
+            "description": "航班号。",
+            "example": "SYN1203"
+          },
+          "flight_date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "description": "航班日期（YYYY-MM-DD，须为合法公历日期）。",
+            "example": "2026-12-07"
+          },
+          "flight_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "\\S",
+            "description": "业务后端分配的航班唯一 ID，用于日志关联及区同天多航段。",
+            "example": "FLT-SYN1203-01"
+          },
+          "departure": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "\\S",
+            "description": "出发地（机场名称或代码）。",
+            "example": "广州白云"
+          },
+          "arrival": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "\\S",
+            "description": "目的地（机场名称或代码）。",
+            "example": "东京成田"
+          },
+          "aircraft_type": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "\\S",
+            "description": "执飞机型。",
+            "example": "A330-300"
+          },
+          "data_as_of": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64,
+            "description": "业务本轮最新同步源数据时点（建议 ISO-8601）；原样回显用于防止异步并发乱序写入。",
+            "example": "2026-12-07T04:00:00Z"
+          }
+        }
+      },
+      "RiskRuleInput": {
+        "type": "object",
+        "description": "命中的后台风险规则表达指导与关联知识内容。",
+        "additionalProperties": false,
+        "required": [
+          "rule_id",
+          "rule_name",
+          "ai_prompt"
+        ],
+        "properties": {
+          "rule_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "\\S",
+            "description": "后台风险规则稳定 ID。",
+            "example": "rule-env-rain"
+          },
+          "rule_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "\\S",
+            "description": "后台维护的规则名称。",
+            "example": "环境风险提示"
+          },
+          "combination_logic": {
+            "type": "string",
+            "enum": [
+              "AND",
+              "OR"
+            ],
+            "description": "多因子组合关系；单因子规则可省略。",
+            "example": "AND"
+          },
+          "ai_prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "pattern": "\\S",
+            "description": "后台维护的 AI 提示词要求；用于指导正文与要点的表达焦点，严禁原样作为前台正文展示。",
+            "example": "写明本班命中的天气异常、记录中的降雨量与登机方式，并说明需要关注的登机防滑、舱门关闭与客舱准备事项。"
+          },
+          "knowledge_content": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 100000,
+            "description": "可选。后台维护的关联知识内容原文；留空则仅依据已确认源数据生成建议且禁止编造手册条款号；超出 32k 预算时按段/句边界裁剪。",
+            "example": "依据《客舱乘务员手册》2.3.3 机组协同准备会、2.3.5 乘务组上机后-飞机起飞前、3.3.1.5 舱门正常打开与关闭（10）-（12）。"
+          }
+        }
+      },
+      "TriggeredFactor": {
+        "type": "object",
+        "description": "规则下已触发的单个风险因子及其确认源数据。source_data 采用 schema 无关自由 JSON，适配任意现有与未来风险因子。",
+        "additionalProperties": false,
+        "required": [
+          "factor_name",
+          "source_data"
+        ],
+        "properties": {
+          "factor_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 128,
+            "description": "可选。系统预置单因子编码，仅用于日志/指标聚合，算法逻辑不依赖固定枚举字典。",
+            "example": "env_weather_rain"
+          },
+          "factor_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "\\S",
+            "description": "单因子名称。",
+            "example": "环境风险提示"
+          },
+          "matched_conditions": {
+            "type": "array",
+            "maxItems": 20,
+            "description": "可选。业务后端判定的命中条件摘要，供模型准确陈述触发依据。",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500,
+              "pattern": "\\S"
+            },
+            "example": [
+              "降雨量 > 0 mm"
+            ]
+          },
+          "source_data": {
+            "description": "该因子的确认源数据（须为非空 JSON 对象或非空 JSON 数组）；建议采用直观中文或自解释英文键名，仅传触发相关的确认事实，勿透传冗余 false 标记或图片 URL 列表。",
+            "oneOf": [
+              {
+                "type": "object",
+                "minProperties": 1,
+                "additionalProperties": true
+              },
+              {
+                "type": "array",
+                "minItems": 1
+              }
+            ]
+          }
+        }
+      },
+      "RiskInterpretResponse": {
+        "type": "object",
+        "description": "同步 AI 风险解读成功响应，所有字段均已通过结构与事实核验。",
+        "additionalProperties": false,
+        "required": [
+          "request_id",
+          "rule_id",
+          "flight_no",
+          "flight_date",
+          "data_as_of",
+          "risk_summary",
+          "briefing_points",
+          "references",
+          "knowledge_truncated",
+          "processing_duration_ms"
+        ],
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "回显或自动生成的追踪 ID。",
+            "example": "risk-demo-01"
+          },
+          "rule_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "回显对应的规则 ID。",
+            "example": "rule-env-rain"
+          },
+          "flight_no": {
+            "type": "string",
+            "minLength": 1,
+            "description": "回显航班号。",
+            "example": "SYN1203"
+          },
+          "flight_date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "description": "回显航班日期。",
+            "example": "2026-12-07"
+          },
+          "data_as_of": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "原样回显请求中的源数据时点（未提供则为 null）。",
+            "example": "2026-12-07T04:00:00Z"
+          },
+          "risk_summary": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "面向前台展示的 AI 风险解读正文，写明实际命中事实、关键数值及关注影响。",
+            "example": "本班预计起飞前1小时广州白云机场降雨量达 4.2 mm（廊桥登机），需关注雨天登机期间舱门口地面湿滑及雨水溅入客舱风险。"
+          },
+          "briefing_points": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "description": "建议宣讲要点列表，供航前协作会宣讲及岗位分工对齐。",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          },
+          "references": {
+            "type": "array",
+            "description": "依据的手册或知识条款标识（仅从请求 knowledge_content 原文提取；未传关联知识或无明确条款时为空数组 []）。",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          },
+          "knowledge_truncated": {
+            "type": "boolean",
+            "description": "当关联知识内容超过 32k 窗口剩余预算并按段/句边界截断时为 true，否则为 false。",
+            "example": false
+          },
+          "processing_duration_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "算法侧总处理耗时（毫秒）。",
+            "example": 2380
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "description": "非 200 响应的统一结构化错误体。",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "message",
+          "request_id",
+          "retryable"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "UNAUTHENTICATED",
+              "FORBIDDEN",
+              "INVALID_REQUEST",
+              "INPUT_TOO_LARGE",
+              "RATE_LIMITED",
+              "MODEL_CALL_FAILED",
+              "VALIDATION_FAILED",
+              "SERVICE_UNAVAILABLE",
+              "MODEL_TIMEOUT"
+            ],
+            "description": "机器可识别的错误码。"
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "description": "简明中文错误说明，不包含旅客细节、源数据正文或密钥。"
+          },
+          "request_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "本次请求的追踪 ID。"
+          },
+          "retryable": {
+            "type": "boolean",
+            "description": "业务端原样重试或前台触发重新生成是否可能成功。"
+          }
+        }
+      }
+    },
+    "responses": {
+      "Unauthenticated": {
+        "description": "服务凭证缺失或无效。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "code": "UNAUTHENTICATED",
+              "message": "服务凭证缺失或无效。",
+              "request_id": "risk-err-401",
+              "retryable": false
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "调用方凭证无权访问风险解读接口。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "code": "FORBIDDEN",
+              "message": "无权访问 AI 风险解读接口。",
+              "request_id": "risk-err-403",
+              "retryable": false
+            }
+          }
+        }
+      },
+      "InvalidOrTooLarge": {
+        "description": "参数格式不符合契约，或强制保留的事实源数据超出 32k 安全输入上限。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "examples": {
+              "invalidRequest": {
+                "summary": "必填字段缺失或格式非法",
+                "value": {
+                  "code": "INVALID_REQUEST",
+                  "message": "factors 不能为空，且每项须提供 factor_name 与非空 source_data。",
+                  "request_id": "risk-err-422a",
+                  "retryable": false
+                }
+              },
+              "inputTooLarge": {
+                "summary": "事实源数据超出 32k 窗口安全上限",
+                "value": {
+                  "code": "INPUT_TOO_LARGE",
+                  "message": "事实源数据（flight 与 factors）超出 32k 安全输入预算，请精简冗余字段后重试。",
+                  "request_id": "risk-err-422b",
+                  "retryable": false
+                }
+              }
+            }
+          }
+        }
+      },
+      "RateLimited": {
+        "description": "算法并发保护槽位已满且等待超限，请业务后端退避重试。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "code": "RATE_LIMITED",
+              "message": "当前风险解读并发请求过多，请稍后退避重试。",
+              "request_id": "risk-err-429",
+              "retryable": true
+            }
+          }
+        }
+      },
+      "ModelOrValidationFailed": {
+        "description": "上游模型调用异常，或输出经单次纠错重试后仍未通过反幻觉事实核验；业务端标记失败并允许用户重新生成。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "examples": {
+              "modelCallFailed": {
+                "summary": "HiAgent 模型调用失败",
+                "value": {
+                  "code": "MODEL_CALL_FAILED",
+                  "message": "模型服务调用失败，请稍后重试或点击重新生成。",
+                  "request_id": "risk-err-502a",
+                  "retryable": true
+                }
+              },
+              "validationFailed": {
+                "summary": "输出缺项或事实核验未通过",
+                "value": {
+                  "code": "VALIDATION_FAILED",
+                  "message": "模型输出未通过事实锚点核验，请稍后重试或点击重新生成。",
+                  "request_id": "risk-err-502b",
+                  "retryable": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "ServiceUnavailable": {
+        "description": "服务或模型网关配置暂不可用。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "code": "SERVICE_UNAVAILABLE",
+              "message": "风险解读服务暂不可用，请稍后重试。",
+              "request_id": "risk-err-503",
+              "retryable": true
+            }
+          }
+        }
+      },
+      "ModelTimeout": {
+        "description": "超过单条风险解读同步处理时限（默认 30 秒）。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "code": "MODEL_TIMEOUT",
+              "message": "风险解读处理超时，请稍后重试或点击重新生成。",
+              "request_id": "risk-err-504",
+              "retryable": true
+            }
+          }
+        }
+      }
+    }
+  }
+}
