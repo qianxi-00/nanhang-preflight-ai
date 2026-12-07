@@ -3,11 +3,14 @@
 ## 当前基线与发布状态
 
 - **最新正式基线**：`release-20261204-3`（`prod` / `main` 对齐至 `ac6f726`，已同步内网 `origin` 与 GitHub 私密仓库 `qianxi-00/nanhang-preflight-ai`）。
-- **最新开发/测试进度（`dev` / `test`）**：[智能问答片级引用归并与语义切片重构（2026-12-04）](tasks/qa-chunking-and-source-consolidation-20261204.md) —— 在 `turns.py` 实现片级 `chunk_id` 引用归并（同片共享 `[N]`、保留严核验、对外返回整片原文），并在 `qa_docreader.py` 实现条款整块前瞻分块、`<80` 碎片吸收、续片原标题锚点及 PDF 表格转 Markdown。QA 与控制台全量单测 **`321 passed / 6 skipped / 0 failed`**；`192.168.16.69`（`nanhang-sop-primary:30b5cf0`）两本手册已重切激活 `v3`（`<80` 碎片 `20→0`、`true_mid_list` `0`、PDF Markdown 表 `0→16`），实测 Q1 引用由 `16` 条收敛至 `4` 条并消除原跨片漏句误报，待用户验收后晋级 `prod` / `main`。
+- **最新开发进度（`dev`）**：[AI 风险解读模块实现、控制台接入与测试服验收记录（2026-12-07）](tasks/risk-interpretation-impl-20261207.md) —— 完成 `POST /api/v1/risk/interpret` 后端无状态同步模块（默认 `enabled=false`、强制独立 `RISK_SERVICE_TOKEN`、32k UTF-8 预算裁剪、4 级防幻觉校验 + 单次定向纠错重试）、Compose `api` 挂载 `model.env`/`hiagent_net`、测试控制台第 3 Tab（4 组 `SYN` 合成预设 + 4 路并发实测）及 Apifox 项目 `9082858`（`main` 分支）7 条自动化测试用例。本地门禁全通过（`pytest` **`1171 passed, 26 skipped`**、`web_test.mjs` **`16 passed`**），待补充 `192.168.16.69` 真实模型验收结果。
+- **上轮开发/测试进度（`test`）**：[智能问答片级引用归并与语义切片重构（2026-12-04）](tasks/qa-chunking-and-source-consolidation-20261204.md) —— 在 `turns.py` 实现片级 `chunk_id` 引用归并（同片共享 `[N]`、保留严核验、对外返回整片原文），并在 `qa_docreader.py` 实现条款整块前瞻分块、`<80` 碎片吸收、续片原标题锚点及 PDF 表格转 Markdown。QA 与控制台全量单测 **`321 passed / 6 skipped / 0 failed`**；`192.168.16.69`（`nanhang-sop-primary:30b5cf0`）两本手册已重切激活 `v3`（`<80` 碎片 `20→0`、`true_mid_list` `0`、PDF Markdown 表 `0→16`），实测 Q1 引用由 `16` 条收敛至 `4` 条并消除原跨片漏句误报，待用户验收后晋级 `prod` / `main`。
 - **上轮控制台发布记录**：[统一测试控制台 SOP 会议历史记录与标杆导入（2026-12-04）](tasks/console-sop-history-20261204.md) —— 在 `tools/test_console` 新增双源（只读 Postgres + 持久化 `/var/lib/test-console/history` 归档）历史测试记录抽屉、工作台只读回放与 Step 2 三阶段覆盖对比，测试服 `http://192.168.16.69:18118` 已导入 3 场 `118c07d` 置顶标杆并与 75 条实时库记录合并去重（`total=78`），pytest `14 passed`、`node:test` `13 passed` 及实机浏览器端到端验收全部通过。
 - **上轮质量基线记录**：[SOP 与协作纪要质量优化及三场实会回归记录（2026-12-04）](tasks/sop-minutes-quality-opt-20261204.md) —— 四轮 `118c07d` 采用分级思考策略（`sop_live_review`/`sop_review` 关闭思考 + `sop_final_review`/`minutes_compose` 开启 `low`，`6` 要点分组、`10/20` 并发），并在 V0.8 对齐模式过滤纯补录规则泄漏蓝区及禁止 `sop-base-04` 跨规则借用。14 个核心单测 **`267 passed / 0 failed`**，`192.168.16.69` 实测 `146/146` 代理零失败、`9/9` OpenAPI 校验通过、`0` 正文错词；主会 `5.28–9.55s`（`3/3 ≤30s`）、纪要 `154.3–164.7s`（`3/3 ≤180s`）、补录 `2.85–3.10s`（`0919-23` 上游尾抖 `16.35s`）（报告 [runtime/real_meeting_eval_20261204/](../../runtime/real_meeting_eval_20261204/测试总结.md)）。
 
 ## 近期里程碑记录
+
+- [AI 风险解读设计方案与接口契约定稿（2026-12-07）](tasks/risk-interpretation-design-20261207.md)：对标最新 V0.7 需求（`\\192.168.16.99\Share\航前协作需求规格说明书V0.7.docx`）与《风险因子详情-20261204.xlsx》（14 个一期有效因子 + 4 个暂缓橙色因子），锁定**同步单条无状态直返**（`POST /api/v1/risk/interpret`、`factor_code` 可选、`factors[].source_data` schema 无关）、**仅消费透传关联知识不耦合 `qa` 知识库**、**32k 非思考 HiAgent 预算与句段安全裁剪**及 **4 级反幻觉核验 + 单次纠错重试**方案，交付 [risk_interpretation 契约三件套](../modules/risk_interpretation/design.md)，待 Apifox 导入并评审后实现代码。
 
 - [仓库清理、编排归位与文档对齐记录（2026-12-04）](tasks/repo-cleanup-and-docs-refresh-20261204.md)：清理废弃 worktree、缓存与历史归档，将 9 个在役 Compose 文件与 `ingress.nginx.conf` 统一迁入 [deploy/](../../deploy/README.md)，并全面刷新仓库入口文档与模块手册。
 
@@ -23,6 +26,7 @@
 - **生产 HiAgent 工作流**：[生产导入与测试用例指南](../生产HiAgentDSL/生产导入与测试用例指南.md) · [生产导入-航前协作统一非思考工作流.yaml](../生产HiAgentDSL/生产导入-航前协作统一非思考工作流.yaml)（全模块统一非思考模式，`DeepSeek-V4-1-Flash-1017-Non-Thinking` + `OutputFormat: text`，含 128k 基准与 32k 回退说明）
 - **SOP 审查与协作纪要契约**：[设计](../modules/sop_review/design.md) · [接口](../modules/sop_review/api.md) · [OpenAPI](../modules/sop_review/openapi.json) · [后端接收](../modules/sop_review/backend-result-receiver.md) · [验收表](../modules/sop_review/acceptance.md) · [运行手册](../modules/sop_review/demo-runbook.md)
 - **AI 智能问答契约**：[设计](../modules/qa/design.md) · [接口](../modules/qa/api.md) · [OpenAPI](../modules/qa/openapi.json) · [运行说明](../modules/qa/runbook.md) · [003 迁移](../modules/qa/migration-003.md)
+- **AI 风险解读契约（0.1.0，已实现）**：[设计](../modules/risk_interpretation/design.md) · [接口](../modules/risk_interpretation/api.md) · [OpenAPI](../modules/risk_interpretation/openapi.json)
 
 ## 当前待办（下一步）
 
