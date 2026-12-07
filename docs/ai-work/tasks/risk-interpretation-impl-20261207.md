@@ -38,9 +38,54 @@
 
 ## 4. `192.168.16.69` 测试环境部署与真实模型端到端验收
 
-> 待 69 测试环境部署与真实 HiAgent 网关实测完成后回填（含检出分支与 commit SHA、4 组预设逐条实测、4 路并发实测、鉴权与边界实测及 HiAgent 网关日志核验）。
+### 4.1 部署拓扑与配置变更
+
+- **检出分支与镜像**：`/data/caoke/nanhang-preflight-ai` 切换并同步至 `dev` @ `77bc633`（`77bc6330fedd0f397e3a80264a5735120bcd9a24`），按 69 既有 release 惯例创建 `/data/caoke/.nanhang-sop-v07/releases/77bc6330fedd0f397e3a80264a5735120bcd9a24/`，构建镜像 `nanhang-sop-primary:77bc633` 并仅重建重启 `api` 与 `test-console`（原有 `deploy.sh`/`config.yaml`/`api.env`/`console.env` 均留有 `*-20261207` 备份，`worker`/`qa-worker`/`sender`/`ingress`/`postgres`/`hiagent-mock` 无中断运行）。
+- **模块启用与安全隔离**：
+  - `/data/caoke/.nanhang-sop-v07/config/config.yaml` 显式启用 `risk_interpretation.enabled: true` 及 `model.capabilities.risk_interpretation.thinking: disabled`；
+  - 生成独立随机 `RISK_SERVICE_TOKEN`（43 字符，与 `SERVICE_TOKEN`/`QA_SERVICE_TOKEN` 严格区分，未在任何日志或输出打印明文），同步写入 `api.env` 与 `console.env`（`CONSOLE_RISK_TOKEN`）；
+  - `nanhang-sop-v07-api-1` 挂载 `model.env` / `model-route:ro` / `config:ro`，并同时接入 `nanhang-hiagent-net`、`nanhang-sop-v07_default`、`nanhang-sop-v07_ingress`（保留 `sop-api` alias）。
+- **基础健康与既有业务回归**：
+  - `GET http://192.168.16.69:18117/healthz` → `200 OK`（`17ms`）
+  - `GET http://127.0.0.1:18118/healthz` → `200 OK`（`6ms`）；`GET /api/config` → `200 OK`（`has_sop_token: true`、`has_qa_token: true`、`has_risk_token: true`、`has_hiagent_mock: true`）
+  - 既有 SOP：控制台 `GET /api/sop/history?limit=1` → `200 OK`；直调 `GET /api/v1/sop/meetings/health-probe-nonexistent`（带 `SERVICE_TOKEN`）→ `404 Not Found`（鉴权与路由正常）
+  - 既有 QA：直调 `POST /api/v1/qa/suggestions`（带 `CONSOLE_QA_TOKEN`）→ `200 OK`（`{"items":[]}`）
+
+### 4.2 逐条真实模型实测（4 组 `SYN` 合成预设 · 全部 `200 OK`）
+
+经测试台 BFF（`POST /api/risk/interpret`）通过真实 HiAgent 网关（`deepseek-flash`、`thinking=disabled`）执行：
+
+| # | 预设 ID | HTTP | 算法耗时 / 墙钟耗时 | `knowledge_truncated` | 要点数 | 出处（`references`） | 结果摘要 |
+|---|---|---:|---:|:---:|---:|---|---|
+| 1 | `risk-preset-door-coop` | `200` | `5602ms` / `5642ms` | `false` | `6` | 3 条（`2.3.3`、`3.3.1.5（10）-（12）`、`3.3.2.1`） | 准确覆盖 `SYN3102`、`A330-300`、`AT3/L4(95天)`、`AT4/R4(70天)` 双新放单督导与口令复核 |
+| 2 | `risk-preset-special-pax` | `200` | `6646ms` / `6667ms` | `false` | `7` | **`[]`**（无知识严守零编造） | 准确覆盖 `SYN5208`、`51A(WCHC)`、`61C(UM/8岁)`、`58A-58C(STCR)` 与 `58A(DBML)` |
+| 3 | `risk-preset-weather-diversion` | `200` | `9657ms` / `9671ms` | `false` | `8` | 3 条（`4.2.3`、`4.2.4`、`5.4.2`） | 准确覆盖 `SYN6805`、`28 kt` 侧风、`1200 m` 能见度、`EDR 0.48`、`FL310-FL350` 与备降重庆江北 |
+| 4 | `risk-preset-cabin-mel` | `200` | `6644ms` / `6658ms` | `false` | `6` | 2 条（`6.8.3.2`、`6.8.5.1`） | 准确覆盖 `SY7412`、前厨房 2 号烤箱（`SIM-MEL-OVEN-02`）与 `32B`（`SIM-DEF-01`），省略 `factor_code` 正常通过 |
+
+### 4.3 4 路并发真实模型实测
+
+并发同时发送全部 4 组 `SYN` 预设，**4/4 全部 `200 OK`**，**总墙钟耗时 `6712ms`**（无 502、无 429 限流）：
+
+- `#1 risk-preset-door-coop`：`200`，算法 `6646ms` / 墙钟 `6673ms`（`7` 要点、`3` 出处）
+- `#2 risk-preset-special-pax`：`200`，算法 `6658ms` / 墙钟 `6704ms`（`7` 要点、`0` 出处）
+- `#3 risk-preset-weather-diversion`：`200`，算法 `6649ms` / 墙钟 `6688ms`（`7` 要点、`0` 出处）
+- `#4 risk-preset-cabin-mel`：`200`，算法 `4115ms` / 墙钟 `4164ms`（`6` 要点、`2` 出处）
+
+### 4.4 鉴权与边界实测（直调 `http://192.168.16.69:18117/api/v1/risk/interpret`）
+
+- 不带 Token → `401 UNAUTHENTICATED`（`retryable: false`）
+- 携带 `SERVICE_TOKEN` → `403 FORBIDDEN`（`retryable: false`）
+- 携带 `QA_SERVICE_TOKEN` → `403 FORBIDDEN`（`retryable: false`）
+- 合法 `RISK_SERVICE_TOKEN` + `factors: []` → `422 INVALID_REQUEST`（`retryable: false`）
+
+### 4.5 HiAgent 网关日志核验
+
+查询 `GET /api/hiagent/logs?capability=risk_interpretation&limit=20` 返回 `200 OK`，共 `9` 条记录全部满足 `capability="risk_interpretation"`、`thinking="disabled"`、`status="success"`、`code=0`、`http_status=200`、`transport="async"`、`upstream_model="deepseek-flash"`：
+
+- 首次模型结构能力探测 1 条（`run-9bc8a16f3f984b10bbfaeeb648280b74`）：`cost_ms=738`、`cost_token=183`；
+- 业务请求 8 条（4 逐条 + 4 并发，均一次通过 4 级校验、0 次纠错重试）：单次 `cost_ms` 范围 `2946–7484ms`，单次 `cost_token` 范围 `1330–1728`。
 
 ## 5. 未验证项与下一步
 
-- 待补充 69 测试环境真实模型端到端验收证据；
-- 待业务侧基于测试服（`18117` / 控制台 `18118`）联调确认后，按单向分支流 `dev → test → prod → main` 晋级发布。
+- **未验证项**：超长知识（`> 24,000` UTF-8 字节触发 `knowledge_truncated: true`）与真实业务侧并发联调（当前 4 组 `SYN` 合成预设均为未裁剪场景，裁剪逻辑已由本地单测覆盖）；内网真实生产 HiAgent（非 `hiagent-mock`）实测。
+- **下一步**：通知业务后端基于 `192.168.16.69`（API `18117` / 测试控制台 `http://192.168.16.69:18118`「AI 风险解读」Tab）与 Apifox 项目 `9082858` 开展联调，确认后按单向分支流 `dev → test → prod → main` 晋级发布。
