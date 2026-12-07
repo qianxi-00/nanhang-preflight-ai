@@ -14,15 +14,18 @@ const state = {
   hiagentTimer: null,
   envDraftMode: 'same',
   history: {
+    module: 'sop', // 'sop' | 'qa' | 'risk'
     q: '',
     source: 'all',
     hasMinutes: false,
+    status: '',
     items: [],
     total: 0,
     archivedCount: 0,
     dbCount: 0,
     dbConnected: true,
     dbDetail: '',
+    counts: { sop: 0, qa: 0, risk: 0 },
     debounceTimer: null,
   },
 };
@@ -299,7 +302,29 @@ function closeDrawer(id) {
   }
 }
 
-// ==================== SOP History Records Drawer ====================
+// ==================== Unified 3-Module History Records Drawer ====================
+
+const HISTORY_SEARCH_PLACEHOLDERS = {
+  sop: '搜索标题 / 航班号 / 会议ID / 乘务长...',
+  qa: '搜索标题 / 问题内容 / Session ID...',
+  risk: '搜索标题 / 航班号 / 规则名 / 错误码 / Request ID...',
+};
+
+const HISTORY_STATUS_OPTIONS = {
+  qa: [
+    ['', '全部状态'],
+    ['supported', '完整支撑'],
+    ['partially_supported', '部分覆盖'],
+    ['faq_answered', '标准 QA 命中'],
+    ['unsupported', '无知识支撑'],
+    ['failed', '处理失败'],
+  ],
+  risk: [
+    ['', '全部状态'],
+    ['succeeded', '200 成功'],
+    ['failed', '失败/报错'],
+  ],
+};
 
 function updateHistoryCountBadge(total) {
   const badge = document.getElementById('history-count-badge');
@@ -314,20 +339,75 @@ function updateHistoryCountBadge(total) {
   }
 }
 
+function updateHistoryTabCounts() {
+  const { sop, qa, risk } = state.history.counts;
+  const setTabCount = (mod, val) => {
+    const el = document.getElementById(`history-tab-count-${mod}`);
+    if (el) el.textContent = val > 0 ? `(${val})` : '';
+  };
+  setTabCount('sop', sop);
+  setTabCount('qa', qa);
+  setTabCount('risk', risk);
+  updateHistoryCountBadge(sop + qa + risk);
+}
+
+function syncHistoryToolbarForModule() {
+  const mod = state.history.module;
+  document.querySelectorAll('#history-module-segment .seg-opt').forEach((btn) => {
+    const active = btn.dataset.historyModule === mod;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  const searchInput = document.getElementById('history-search-input');
+  if (searchInput) {
+    searchInput.placeholder = HISTORY_SEARCH_PLACEHOLDERS[mod] || HISTORY_SEARCH_PLACEHOLDERS.sop;
+  }
+  const minutesWrap = document.getElementById('history-sop-minutes-wrap');
+  if (minutesWrap) {
+    minutesWrap.classList.toggle('hidden', mod !== 'sop');
+  }
+  const statusSelect = document.getElementById('history-status-filter');
+  if (statusSelect) {
+    const opts = HISTORY_STATUS_OPTIONS[mod];
+    if (opts) {
+      statusSelect.innerHTML = opts
+        .map(([val, label]) => `<option value="${escapeHtml(val)}"${state.history.status === val ? ' selected' : ''}>${escapeHtml(label)}</option>`)
+        .join('');
+      statusSelect.classList.remove('hidden');
+    } else {
+      statusSelect.innerHTML = '';
+      statusSelect.classList.add('hidden');
+    }
+  }
+}
+
+function setHistoryModule(mod, { fetchNow = true } = {}) {
+  const normalized = mod === 'qa' || mod === 'risk' ? mod : 'sop';
+  state.history.module = normalized;
+  state.history.status = '';
+  syncHistoryToolbarForModule();
+  if (fetchNow) {
+    fetchHistoryList();
+  }
+}
+
 function resetHistoryState() {
   if (state.history.debounceTimer) {
     window.clearTimeout(state.history.debounceTimer);
     state.history.debounceTimer = null;
   }
+  state.history.module = 'sop';
   state.history.q = '';
   state.history.source = 'all';
   state.history.hasMinutes = false;
+  state.history.status = '';
   state.history.items = [];
   state.history.total = 0;
   state.history.archivedCount = 0;
   state.history.dbCount = 0;
   state.history.dbConnected = true;
   state.history.dbDetail = '';
+  state.history.counts = { sop: 0, qa: 0, risk: 0 };
 
   const searchInput = document.getElementById('history-search-input');
   if (searchInput) searchInput.value = '';
@@ -336,12 +416,13 @@ function resetHistoryState() {
   document.querySelectorAll('#history-source-segment .seg-opt').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.historySource === 'all');
   });
+  syncHistoryToolbarForModule();
   document.getElementById('history-error-box')?.classList.add('hidden');
   const metaBar = document.getElementById('history-meta-bar');
   if (metaBar) metaBar.innerHTML = '';
   const listEl = document.getElementById('history-list');
   if (listEl) listEl.innerHTML = '<div class="empty-cell">打开抽屉后自动加载历史测试记录</div>';
-  updateHistoryCountBadge(0);
+  updateHistoryTabCounts();
 }
 
 function renderHistoryMetaBar() {
@@ -373,12 +454,126 @@ function formatCovBadge(label, covText, msValue) {
   return `<span class="badge ${hasCov ? 'badge-primary' : 'badge-muted'}">${escapeHtml(label)} ${escapeHtml(covText || '-')}${escapeHtml(dur)}</span>`;
 }
 
+function renderQaHistoryCard(item) {
+  const recordId = String(item.record_id || '');
+  const sessionId = String(item.session_id || '');
+  const isPinned = Boolean(item.pinned);
+  const isArchived = item.source === 'archived';
+  const title = item.title || item.first_question || sessionId || recordId;
+  const statusMap = {
+    supported: ['完整支撑', 'badge-success'],
+    partially_supported: ['部分覆盖', 'badge-warning'],
+    faq_answered: ['标准 QA 命中', 'badge-purple'],
+    unsupported: ['无知识支撑', 'badge-muted'],
+    failed: ['处理失败', 'badge-danger'],
+  };
+  const [stLabel, stCls] = statusMap[item.status] || [item.status || '未知', 'badge-muted'];
+  return `
+    <div class="history-card ${isPinned ? 'is-pinned' : ''}" data-record-id="${escapeHtml(recordId)}">
+      <div class="history-card-head">
+        <div class="history-card-title-row">
+          ${isPinned ? '<span class="badge badge-pinned">📌 置顶标杆</span>' : ''}
+          <span class="badge ${isArchived ? 'badge-primary' : 'badge-navy'}">${isArchived ? '已归档' : '实时库'}</span>
+          <span class="badge ${stCls}">${escapeHtml(stLabel)}</span>
+          <span class="history-card-title">${escapeHtml(title)}</span>
+        </div>
+        <span class="text-xs muted-text">更新于 ${escapeHtml(formatDateTime(item.updated_at))}</span>
+      </div>
+      <div class="history-card-meta">
+        <span>共 ${escapeHtml(item.turn_count ?? 0)} 轮对话</span>
+        <span>引用来源 ${escapeHtml(item.source_count ?? 0)} 条</span>
+        <span class="mono text-xs muted-text">${escapeHtml(sessionId)}</span>
+      </div>
+      ${item.notes ? `<div class="history-card-notes">${escapeHtml(item.notes)}</div>` : ''}
+      <div class="history-card-footer">
+        <div class="history-card-metrics">
+          ${item.last_question ? `<span class="text-xs muted-text">末问：${escapeHtml(String(item.last_question).slice(0, 48))}</span>` : ''}
+        </div>
+        <div class="history-card-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-history-action="view" data-record-id="${escapeHtml(recordId)}">回放</button>
+          ${!isArchived
+            ? `<button type="button" class="btn btn-secondary btn-sm" data-history-action="archive" data-record-id="${escapeHtml(recordId)}" data-db-id="${escapeHtml(sessionId)}" data-title="${escapeHtml(title)}">设为标杆</button>`
+            : ''}
+          <button type="button" class="btn btn-secondary btn-sm" data-history-action="export" data-record-id="${escapeHtml(recordId)}" data-db-id="${escapeHtml(sessionId)}">导出 JSON</button>
+          ${isArchived
+            ? `<button type="button" class="btn btn-danger-outline btn-sm" data-history-action="delete" data-record-id="${escapeHtml(recordId)}" data-title="${escapeHtml(title)}">删除归档</button>`
+            : ''}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderRiskHistoryCard(item) {
+  const recordId = String(item.record_id || '');
+  const runId = String(item.run_id || '');
+  const isPinned = Boolean(item.pinned);
+  const isArchived = item.source === 'archived';
+  const title = item.title || item.rule_name || item.rule_id || recordId;
+  const ok = item.status === 'succeeded';
+  const statusBadge = ok
+    ? `<span class="badge badge-success">200 OK</span>`
+    : `<span class="badge badge-danger">${escapeHtml(item.http_status || 'ERR')} ${escapeHtml(item.error_code || 'FAILED')}</span>`;
+  const logic = item.combination_logic || 'SINGLE';
+  return `
+    <div class="history-card ${isPinned ? 'is-pinned' : ''}" data-record-id="${escapeHtml(recordId)}">
+      <div class="history-card-head">
+        <div class="history-card-title-row">
+          ${isPinned ? '<span class="badge badge-pinned">📌 置顶标杆</span>' : ''}
+          <span class="badge ${isArchived ? 'badge-primary' : 'badge-navy'}">${isArchived ? '已归档' : '实时库'}</span>
+          ${statusBadge}
+          <span class="badge badge-muted">${escapeHtml(logic)}</span>
+          <span class="history-card-title">${escapeHtml(title)}</span>
+        </div>
+        <span class="text-xs muted-text">${escapeHtml(formatDateTime(item.updated_at))}</span>
+      </div>
+      <div class="history-card-meta">
+        ${item.flight_no ? `<span>航班 ${escapeHtml(item.flight_no)}</span>` : ''}
+        ${item.flight_date ? `<span>${escapeHtml(item.flight_date)}</span>` : ''}
+        <span>因子 ${escapeHtml(item.factor_count ?? 0)} 项</span>
+        ${item.processing_duration_ms !== null && item.processing_duration_ms !== undefined
+          ? `<span>耗时 ${escapeHtml(formatDurationMs(item.processing_duration_ms))}</span>`
+          : ''}
+        <span class="mono text-xs muted-text">${escapeHtml(item.request_id || runId)}</span>
+      </div>
+      ${item.notes ? `<div class="history-card-notes">${escapeHtml(item.notes)}</div>` : ''}
+      <div class="history-card-footer">
+        <div class="history-card-metrics">
+          ${ok
+            ? `<span class="badge badge-primary">宣讲要点 ${escapeHtml(item.point_count ?? 0)} 条</span>
+               <span class="badge badge-muted">手册依据 ${escapeHtml(item.reference_count ?? 0)} 条</span>`
+            : `<span class="badge ${item.retryable ? 'badge-warning' : 'badge-danger'}">retryable: ${item.retryable ? 'true' : 'false'}</span>`}
+          ${item.knowledge_truncated ? '<span class="badge badge-warning">知识已裁剪</span>' : ''}
+        </div>
+        <div class="history-card-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-history-action="view" data-record-id="${escapeHtml(recordId)}">${ok ? '回放/重测' : '查看/重试'}</button>
+          ${!isArchived
+            ? `<button type="button" class="btn btn-secondary btn-sm" data-history-action="archive" data-record-id="${escapeHtml(recordId)}" data-db-id="${escapeHtml(runId)}" data-title="${escapeHtml(title)}">设为标杆</button>`
+            : ''}
+          <button type="button" class="btn btn-secondary btn-sm" data-history-action="export" data-record-id="${escapeHtml(recordId)}" data-db-id="${escapeHtml(runId)}">导出 JSON</button>
+          ${isArchived
+            ? `<button type="button" class="btn btn-danger-outline btn-sm" data-history-action="delete" data-record-id="${escapeHtml(recordId)}" data-title="${escapeHtml(title)}">删除归档</button>`
+            : ''}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderHistoryList() {
   const listEl = document.getElementById('history-list');
   if (!listEl) return;
   const items = state.history.items;
   if (!items.length) {
     listEl.innerHTML = '<div class="empty-cell">暂无匹配的历史测试记录（可尝试切换筛选条件或导入快照 JSON）</div>';
+    return;
+  }
+  if (state.history.module === 'qa') {
+    listEl.innerHTML = items.map(renderQaHistoryCard).join('');
+    return;
+  }
+  if (state.history.module === 'risk') {
+    listEl.innerHTML = items.map(renderRiskHistoryCard).join('');
     return;
   }
 
@@ -432,9 +627,9 @@ function renderHistoryList() {
             <div class="history-card-actions">
               <button type="button" class="btn btn-primary btn-sm" data-history-action="view" data-record-id="${escapeHtml(recordId)}">查看</button>
               ${!isArchived
-                ? `<button type="button" class="btn btn-secondary btn-sm" data-history-action="archive" data-record-id="${escapeHtml(recordId)}" data-meeting-id="${escapeHtml(meetingId)}" data-title="${escapeHtml(title)}">归档收藏</button>`
+                ? `<button type="button" class="btn btn-secondary btn-sm" data-history-action="archive" data-record-id="${escapeHtml(recordId)}" data-db-id="${escapeHtml(meetingId)}" data-meeting-id="${escapeHtml(meetingId)}" data-title="${escapeHtml(title)}">归档收藏</button>`
                 : ''}
-              <button type="button" class="btn btn-secondary btn-sm" data-history-action="export" data-record-id="${escapeHtml(recordId)}" data-meeting-id="${escapeHtml(meetingId)}">导出 JSON</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-history-action="export" data-record-id="${escapeHtml(recordId)}" data-db-id="${escapeHtml(meetingId)}" data-meeting-id="${escapeHtml(meetingId)}">导出 JSON</button>
               ${isArchived
                 ? `<button type="button" class="btn btn-danger-outline btn-sm" data-history-action="delete" data-record-id="${escapeHtml(recordId)}" data-title="${escapeHtml(title)}">删除归档</button>`
                 : ''}
@@ -449,15 +644,24 @@ function renderHistoryList() {
 async function fetchHistoryList({ silent = false } = {}) {
   const errBox = document.getElementById('history-error-box');
   errBox?.classList.add('hidden');
-  const res = await api.listSopHistory(
-    {
-      q: state.history.q,
-      source: state.history.source,
-      has_minutes: state.history.hasMinutes,
-      limit: 100,
-    },
-    { record: !silent }
-  );
+  const mod = state.history.module;
+  let res;
+  if (mod === 'qa') {
+    res = await api.listQaHistory(
+      { q: state.history.q, source: state.history.source, status: state.history.status, limit: 100 },
+      { record: !silent }
+    );
+  } else if (mod === 'risk') {
+    res = await api.listRiskHistory(
+      { q: state.history.q, source: state.history.source, status: state.history.status, limit: 100 },
+      { record: !silent }
+    );
+  } else {
+    res = await api.listSopHistory(
+      { q: state.history.q, source: state.history.source, has_minutes: state.history.hasMinutes, limit: 100 },
+      { record: !silent }
+    );
+  }
   if (!res.ok || !res.body || typeof res.body !== 'object') {
     if (!silent && errBox) {
       errBox.textContent = res.error || res.body?.detail || '获取历史测试记录失败。';
@@ -474,9 +678,9 @@ async function fetchHistoryList({ silent = false } = {}) {
   state.history.dbConnected = body.db_connected !== false;
   state.history.dbDetail = String(body.db_detail || '');
 
-  // Keep global badge synced when unfiltered or on initial load
-  if (!state.history.q && state.history.source === 'all' && !state.history.hasMinutes) {
-    updateHistoryCountBadge(state.history.total);
+  if (!state.history.q && state.history.source === 'all' && !state.history.hasMinutes && !state.history.status) {
+    state.history.counts[mod] = state.history.total;
+    updateHistoryTabCounts();
   }
   renderHistoryMetaBar();
   renderHistoryList();
@@ -484,14 +688,23 @@ async function fetchHistoryList({ silent = false } = {}) {
 }
 
 async function preloadHistoryCount() {
-  const res = await api.listSopHistory({ limit: 100 }, { record: false });
-  if (res.ok && res.body && typeof res.body === 'object') {
-    const total = Number(res.body.total ?? res.body.items?.length ?? 0) || 0;
-    updateHistoryCountBadge(total);
-  }
+  const [sopRes, qaRes, riskRes] = await Promise.all([
+    api.listSopHistory({ limit: 100 }, { record: false }),
+    api.listQaHistory({ limit: 100 }, { record: false }),
+    api.listRiskHistory({ limit: 100 }, { record: false }),
+  ]);
+  const extractTotal = (r) => (r?.ok && r.body ? Number(r.body.total ?? r.body.items?.length ?? 0) || 0 : 0);
+  state.history.counts = {
+    sop: extractTotal(sopRes),
+    qa: extractTotal(qaRes),
+    risk: extractTotal(riskRes),
+  };
+  updateHistoryTabCounts();
 }
 
 function openHistoryDrawer() {
+  const autoMod = state.activeModule === 'qa' ? 'qa' : state.activeModule === 'risk' ? 'risk' : 'sop';
+  setHistoryModule(autoMod, { fetchNow: false });
   document.getElementById('history-drawer')?.classList.remove('hidden');
   fetchHistoryList();
 }
@@ -517,9 +730,13 @@ async function handleImportHistoryFile(file) {
       ? parsed.snapshot
       : parsed;
 
-  if (!rawSnap.meeting_id || typeof rawSnap.meeting_id !== 'string') {
-    showToast('导入失败：快照缺少有效的 meeting_id 字段', 'danger');
-    return;
+  let targetMod = state.history.module;
+  if (rawSnap.module === 'qa' || (rawSnap.session_id && Array.isArray(rawSnap.turns))) {
+    targetMod = 'qa';
+  } else if (rawSnap.module === 'risk' || rawSnap.request_payload) {
+    targetMod = 'risk';
+  } else if (rawSnap.meeting_id) {
+    targetMod = 'sop';
   }
 
   const cleanedSnapshot = { ...rawSnap };
@@ -542,39 +759,75 @@ async function handleImportHistoryFile(file) {
     payload.notes = parsed.notes.trim();
   }
 
-  const res = await api.archiveSopHistory(payload);
+  let res;
+  if (targetMod === 'qa') {
+    res = await api.archiveQaHistory(payload);
+  } else if (targetMod === 'risk') {
+    res = await api.archiveRiskHistory(payload);
+  } else {
+    if (!rawSnap.meeting_id || typeof rawSnap.meeting_id !== 'string') {
+      showToast('导入失败：快照缺少有效的 meeting_id / session_id / request_payload 字段', 'danger');
+      return;
+    }
+    res = await api.archiveSopHistory(payload);
+  }
   if (!res.ok) {
     showToast(`导入快照失败：${res.error || res.body?.detail || res.statusCode}`, 'danger', 5000);
     return;
   }
   showToast('快照已成功导入并归档', 'success');
+  if (targetMod !== state.history.module) {
+    setHistoryModule(targetMod, { fetchNow: false });
+  }
   await fetchHistoryList();
   await preloadHistoryCount();
 }
 
 async function handleHistoryCardAction(btn) {
+  const mod = state.history.module;
   const action = btn.dataset.historyAction;
   const recordId = btn.dataset.recordId || '';
-  const meetingId = btn.dataset.meetingId || '';
-  const title = btn.dataset.title || meetingId || recordId;
+  const dbId = btn.dataset.dbId || btn.dataset.meetingId || '';
+  const title = btn.dataset.title || dbId || recordId;
   if (!action || !recordId) return;
+
+  const detailFn =
+    mod === 'qa' ? api.getQaHistoryDetail : mod === 'risk' ? api.getRiskHistoryDetail : api.getSopHistoryDetail;
+  const deleteFn =
+    mod === 'qa' ? api.deleteQaHistory : mod === 'risk' ? api.deleteRiskHistory : api.deleteSopHistory;
 
   if (action === 'view') {
     btn.disabled = true;
     try {
-      const res = await api.getSopHistoryDetail(recordId);
+      const res = await detailFn(recordId);
       if (!res.ok || !res.body) {
         showToast(`加载历史详情失败：${res.error || res.body?.detail || res.statusCode}`, 'danger');
         return;
       }
-      if (!state.meetingApi?.loadHistoricalRecord) {
-        showToast('会议工作台模块尚未就绪', 'danger');
-        return;
+      if (mod === 'qa') {
+        if (!state.qaApi?.loadHistoricalRecord) {
+          showToast('智能问答模块尚未就绪', 'danger');
+          return;
+        }
+        state.qaApi.loadHistoricalRecord(res.body);
+        setActiveModule('qa');
+      } else if (mod === 'risk') {
+        if (!state.riskApi?.loadHistoricalRecord) {
+          showToast('AI 风险解读模块尚未就绪', 'danger');
+          return;
+        }
+        state.riskApi.loadHistoricalRecord(res.body);
+        setActiveModule('risk');
+      } else {
+        if (!state.meetingApi?.loadHistoricalRecord) {
+          showToast('会议工作台模块尚未就绪', 'danger');
+          return;
+        }
+        state.meetingApi.loadHistoricalRecord(res.body);
+        setActiveModule('meeting');
       }
-      state.meetingApi.loadHistoricalRecord(res.body);
-      setActiveModule('meeting');
       closeDrawer('history-drawer');
-      showToast(`已载入历史记录（只读回放）：${res.body.title || res.body.meeting_id || recordId}`, 'info');
+      showToast(`已载入历史记录：${res.body.title || dbId || recordId}`, 'info');
     } finally {
       btn.disabled = false;
     }
@@ -584,17 +837,20 @@ async function handleHistoryCardAction(btn) {
   if (action === 'archive') {
     btn.disabled = true;
     try {
-      const res = await api.archiveSopHistory({
-        from_db_meeting_id: meetingId,
-        title: title || undefined,
-        pinned: false,
-      });
+      let res;
+      if (mod === 'qa') {
+        res = await api.archiveQaHistory({ from_db_session_id: dbId, title: title || undefined, pinned: true });
+      } else if (mod === 'risk') {
+        res = await api.archiveRiskHistory({ from_db_run_id: dbId, title: title || undefined, pinned: true });
+      } else {
+        res = await api.archiveSopHistory({ from_db_meeting_id: dbId, title: title || undefined, pinned: false });
+      }
       if (!res.ok) {
         showToast(`归档收藏失败：${res.error || res.body?.detail || res.statusCode}`, 'danger');
         return;
       }
-      showToast('已归档收藏为本地快照', 'success');
-      if (state.meetingApi?.getCurrentSnapshot?.()?.record_id === recordId) {
+      showToast(mod === 'sop' ? '已归档收藏为本地快照' : '已设为置顶标杆快照', 'success');
+      if (mod === 'sop' && state.meetingApi?.getCurrentSnapshot?.()?.record_id === recordId) {
         state.meetingApi?.markHistoryArchived?.(res.body);
       }
       await fetchHistoryList();
@@ -608,12 +864,12 @@ async function handleHistoryCardAction(btn) {
   if (action === 'export') {
     btn.disabled = true;
     try {
-      const res = await api.getSopHistoryDetail(recordId);
+      const res = await detailFn(recordId);
       if (!res.ok || !res.body) {
         showToast(`导出失败：${res.error || res.body?.detail || res.statusCode}`, 'danger');
         return;
       }
-      downloadSnapshotJson(res.body, meetingId || recordId);
+      downloadSnapshotJson(res.body, `${mod}-${dbId || recordId}`);
       showToast('快照 JSON 已开始下载', 'success');
     } finally {
       btn.disabled = false;
@@ -626,7 +882,7 @@ async function handleHistoryCardAction(btn) {
     if (!confirmed) return;
     btn.disabled = true;
     try {
-      const res = await api.deleteSopHistory(recordId);
+      const res = await deleteFn(recordId);
       if (!res.ok) {
         showToast(`删除归档失败：${res.error || res.body?.detail || res.statusCode}`, 'danger');
         return;
@@ -658,17 +914,18 @@ async function bootstrapModules() {
   const meetingRoot = document.getElementById('module-meeting');
   const qaRoot = document.getElementById('module-qa');
   const riskRoot = document.getElementById('risk-view');
+  const notifyHistoryChanged = () => {
+    preloadHistoryCount();
+    const drawer = document.getElementById('history-drawer');
+    if (drawer && !drawer.classList.contains('hidden')) {
+      fetchHistoryList({ silent: true });
+    }
+  };
   if (!state.meetingApi && meetingRoot) {
     try {
       state.meetingApi = initMeetingModule(meetingRoot, {
         showToast,
-        onHistoryChanged: () => {
-          preloadHistoryCount();
-          const drawer = document.getElementById('history-drawer');
-          if (drawer && !drawer.classList.contains('hidden')) {
-            fetchHistoryList({ silent: true });
-          }
-        },
+        onHistoryChanged: notifyHistoryChanged,
       });
     } catch (err) {
       meetingRoot.innerHTML = `<div class="card card-pad"><div class="alert alert-danger">会议流程模块初始化失败：${escapeHtml(err?.message || String(err))}</div></div>`;
@@ -677,7 +934,7 @@ async function bootstrapModules() {
   }
   if (!state.qaApi && qaRoot) {
     try {
-      state.qaApi = initQaModule(qaRoot, { showToast });
+      state.qaApi = initQaModule(qaRoot, { showToast, onHistoryChanged: notifyHistoryChanged });
     } catch (err) {
       qaRoot.innerHTML = `<div class="card card-pad"><div class="alert alert-danger">智能问答模块初始化失败：${escapeHtml(err?.message || String(err))}</div></div>`;
       console.error('initQaModule failed:', err);
@@ -685,7 +942,7 @@ async function bootstrapModules() {
   }
   if (!state.riskApi && riskRoot) {
     try {
-      state.riskApi = initRiskModule(riskRoot, { showToast });
+      state.riskApi = initRiskModule(riskRoot, { showToast, onHistoryChanged: notifyHistoryChanged });
     } catch (err) {
       riskRoot.innerHTML = `<div class="card card-pad"><div class="alert alert-danger">AI 风险解读模块初始化失败：${escapeHtml(err?.message || String(err))}</div></div>`;
       console.error('initRiskModule failed:', err);
@@ -778,6 +1035,15 @@ function bindGlobalEvents() {
   // History records drawer
   document.getElementById('history-btn')?.addEventListener('click', openHistoryDrawer);
   document.getElementById('history-refresh-btn')?.addEventListener('click', () => fetchHistoryList());
+  document.querySelectorAll('#history-module-segment .seg-opt').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setHistoryModule(btn.dataset.historyModule || 'sop');
+    });
+  });
+  document.getElementById('history-status-filter')?.addEventListener('change', (e) => {
+    state.history.status = e.target.value || '';
+    fetchHistoryList();
+  });
   document.getElementById('history-search-input')?.addEventListener('input', (e) => {
     state.history.q = e.target.value;
     if (state.history.debounceTimer) window.clearTimeout(state.history.debounceTimer);

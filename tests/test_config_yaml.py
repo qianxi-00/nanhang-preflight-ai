@@ -615,6 +615,7 @@ def test_risk_interpretation_yaml_config_and_hiagent_routing(tmp_path):
         hiagent_risk_interpretation_api_key='risk-hi-key',
     )
     assert s.risk_interpretation_enabled is True
+    assert s.risk_interpretation_record_history is True
     assert s.risk_interpretation_thinking is None
     assert s.risk_interpretation_timeout_seconds == 25
     assert s.risk_interpretation_context_budget_bytes == 40_000
@@ -649,3 +650,11 @@ def test_risk_interpretation_yaml_config_and_hiagent_routing(tmp_path):
         hiagent_api_key='shared-hi-key',
     )
     assert s_hi_fallback.capability_route('risk_interpretation').api_key == 'shared-hi-key'
+
+    cfg_off = tmp_path / 'risk-no-history.yaml'
+    cfg_off.write_text(
+        yaml.safe_dump({'risk_interpretation': {'enabled': True, 'record_history': False}}),
+        encoding='utf-8',
+    )
+    s_off = Settings(_env_file=None, config_file=cfg_off)
+    assert s_off.risk_interpretation_record_history is False

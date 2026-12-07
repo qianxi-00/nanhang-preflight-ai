@@ -13,14 +13,22 @@ import {
 } from './web/utils.mjs';
 import {
   DEFAULT_ENV,
+  archiveQaHistory,
+  archiveRiskHistory,
   archiveSopHistory,
   buildTargetHeaders,
   clearTraces,
+  deleteQaHistory,
+  deleteRiskHistory,
   deleteSopHistory,
+  getQaHistoryDetail,
+  getRiskHistoryDetail,
   getRiskPresets,
   getSopHistoryDetail,
   getTraces,
   interpretRisk,
+  listQaHistory,
+  listRiskHistory,
   listSopHistory,
   onAuthRequired,
   saveEnvConfig,
@@ -639,4 +647,42 @@ test('risk.mjs pure helpers validate payloads, sync form patches, format status,
   assert.equal(summary.avgLatencyMs, 2000);
   assert.equal(summary.avgProcessingMs, 2300);
   assert.equal(summary.truncatedCount, 1);
+});
+
+test('QA and Risk history API helpers build exact URLs and queries', async () => {
+  const calls = [];
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, method: init?.method || 'GET', body: init?.body });
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ items: [], total: 0 }),
+    };
+  };
+  try {
+    await listQaHistory({ q: '舱门', source: 'archived', status: 'supported', limit: 20 });
+    await getQaHistoryDetail('db:sess-1');
+    await archiveQaHistory({ from_db_session_id: 'sess-1', pinned: true });
+    await deleteQaHistory('arch-qa-1');
+    await listRiskHistory({ q: 'SYN', source: 'db', status: 'failed', limit: 30 });
+    await getRiskHistoryDetail('db:risk-1');
+    await archiveRiskHistory({ from_db_run_id: 'risk-1', pinned: true });
+    await deleteRiskHistory('arch-risk-1');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+
+  assert.equal(calls[0].url, '/api/qa/history?q=%E8%88%B1%E9%97%A8&source=archived&status=supported&limit=20');
+  assert.equal(calls[1].url, '/api/qa/history/db%3Asess-1');
+  assert.equal(calls[2].method, 'POST');
+  assert.equal(calls[2].url, '/api/qa/history/archive');
+  assert.equal(calls[3].method, 'DELETE');
+  assert.equal(calls[3].url, '/api/qa/history/arch-qa-1');
+  assert.equal(calls[4].url, '/api/risk/history?q=SYN&source=db&status=failed&limit=30');
+  assert.equal(calls[5].url, '/api/risk/history/db%3Arisk-1');
+  assert.equal(calls[6].method, 'POST');
+  assert.equal(calls[6].url, '/api/risk/history/archive');
+  assert.equal(calls[7].method, 'DELETE');
+  assert.equal(calls[7].url, '/api/risk/history/arch-risk-1');
 });

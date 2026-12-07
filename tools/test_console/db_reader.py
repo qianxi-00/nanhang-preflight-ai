@@ -15,7 +15,14 @@ from sqlalchemy.pool import NullPool
 
 from preflight_ai.platform import qa_sync_ledger as ledger
 from preflight_ai.platform.qa_index_store import chunks, documents, versions
-from preflight_ai.platform.qa_turn_store import faq_current, faq_head, faq_snapshots
+from preflight_ai.platform.qa_turn_store import (
+    faq_current,
+    faq_head,
+    faq_snapshots,
+    sessions as qa_sessions,
+    turns as qa_turns,
+)
+from preflight_ai.platform.risk_store import risk_runs
 from preflight_ai.platform.sop_v07_store import (
     meetings as sop_meetings,
     segments as sop_segments,
@@ -26,6 +33,8 @@ from .history_store import (
     default_meeting_title,
     format_utc_iso,
     normalize_meeting_info,
+    summarize_qa_snapshot,
+    summarize_risk_snapshot,
 )
 
 _VERSION_RE = re.compile(r'^v([1-9][0-9]{0,8})$')
@@ -628,6 +637,121 @@ class DatabaseReader:
                 'tasks': selected_tasks,
             }
 
+    def list_qa_sessions(self, limit: int = 100) -> dict[str, Any]:
+        capped = max(1, min(int(limit), 200))
+        try:
+            with self._engine.connect() as conn:
+                inspector = inspect(conn)
+                if not (inspector.has_table(qa_sessions.name) and inspector.has_table(qa_turns.name)):
+                    return {'connected': True, 'items': [], 'detail': 'QA 会话表尚未初始化'}
+
+                rows = conn.execute(
+                    select(
+                        qa_turns.c.session_id,
+                        qa_turns.c.request_id,
+                        qa_turns.c.question,
+                        qa_turns.c.position,
+                        qa_turns.c.status,
+                        qa_turns.c.created_at,
+                        qa_turns.c.events,
+                    ).order_by(qa_turns.c.created_at.asc(), qa_turns.c.position.asc())
+                ).mappings().all()
+
+                grouped: dict[str, list[dict[str, Any]]] = {}
+                max_ts: dict[str, float] = {}
+                min_ts: dict[str, float] = {}
+                for row in rows:
+                    sid = str(row['session_id'])
+                    ts = float(row['created_at']) if isinstance(row['created_at'], (int, float)) else 0.0
+                    max_ts[sid] = max(max_ts.get(sid, 0.0), ts)
+                    min_ts[sid] = min(min_ts.get(sid, ts), ts) if sid in min_ts else ts
+                    grouped.setdefault(sid, []).append(_serialize_db_qa_turn(row))
+
+                ordered_sids = sorted(grouped.keys(), key=lambda s: max_ts.get(s, 0.0), reverse=True)[:capped]
+                items: list[dict[str, Any]] = []
+                for sid in ordered_sids:
+                    turns = grouped[sid]
+                    snap = {
+                        'schema_version': 1,
+                        'module': 'qa',
+                        'record_id': f'db:{sid}',
+                        'source': 'db',
+                        'pinned': False,
+                        'title': '',
+                        'notes': '',
+                        'created_at': format_utc_iso(min_ts.get(sid)),
+                        'updated_at': format_utc_iso(max_ts.get(sid)),
+                        'session_id': sid,
+                        'turns': turns,
+                    }
+                    items.append(summarize_qa_snapshot(snap))
+                return {'connected': True, 'items': items}
+        except SQLAlchemyError as exc:
+            return {'connected': False, 'items': [], 'detail': f'读取 QA 会话历史失败（{type(exc).__name__}）'}
+
+    def get_qa_session_detail(self, session_id: str) -> dict[str, Any] | None:
+        with self._engine.connect() as conn:
+            inspector = inspect(conn)
+            if not (inspector.has_table(qa_sessions.name) and inspector.has_table(qa_turns.name)):
+                return None
+            rows = conn.execute(
+                select(
+                    qa_turns.c.session_id,
+                    qa_turns.c.request_id,
+                    qa_turns.c.question,
+                    qa_turns.c.position,
+                    qa_turns.c.status,
+                    qa_turns.c.created_at,
+                    qa_turns.c.events,
+                )
+                .where(qa_turns.c.session_id == session_id)
+                .order_by(qa_turns.c.position.asc(), qa_turns.c.created_at.asc())
+            ).mappings().all()
+            if not rows:
+                return None
+            turns = [_serialize_db_qa_turn(row) for row in rows]
+            timestamps = [float(r['created_at']) for r in rows if isinstance(r['created_at'], (int, float))]
+            first_q = turns[0]['question'] if turns else session_id
+            title = first_q if len(first_q) <= 36 else f'{first_q[:36]}…'
+            return {
+                'schema_version': 1,
+                'module': 'qa',
+                'record_id': f'db:{session_id}',
+                'source': 'db',
+                'pinned': False,
+                'title': title,
+                'notes': '',
+                'created_at': format_utc_iso(min(timestamps)) if timestamps else None,
+                'updated_at': format_utc_iso(max(timestamps)) if timestamps else None,
+                'session_id': session_id,
+                'turns': turns,
+            }
+
+    def list_risk_runs(self, limit: int = 100) -> dict[str, Any]:
+        capped = max(1, min(int(limit), 200))
+        try:
+            with self._engine.connect() as conn:
+                inspector = inspect(conn)
+                if not inspector.has_table(risk_runs.name):
+                    return {'connected': True, 'items': [], 'detail': '风险解读留痕表尚未初始化'}
+                rows = conn.execute(
+                    select(risk_runs).order_by(risk_runs.c.created_at.desc()).limit(capped)
+                ).mappings().all()
+                items = [summarize_risk_snapshot(_serialize_db_risk_run(row)) for row in rows]
+                return {'connected': True, 'items': items}
+        except SQLAlchemyError as exc:
+            return {'connected': False, 'items': [], 'detail': f'读取风险解读记录失败（{type(exc).__name__}）'}
+
+    def get_risk_run_detail(self, run_id: str) -> dict[str, Any] | None:
+        with self._engine.connect() as conn:
+            inspector = inspect(conn)
+            if not inspector.has_table(risk_runs.name):
+                return None
+            row = conn.execute(select(risk_runs).where(risk_runs.c.run_id == run_id)).mappings().one_or_none()
+            if row is None:
+                return None
+            return _serialize_db_risk_run(row)
+
 
 def _extract_db_meeting_info(state: Any) -> dict[str, Any]:
     if not isinstance(state, dict):
@@ -707,3 +831,64 @@ def _pick_stage_tasks(rows: list[Any]) -> tuple[dict[str, dict[str, Any] | None]
     min_ts = min(timestamps) if timestamps else None
     max_ts = max(timestamps) if timestamps else None
     return selected, min_ts, max_ts
+
+
+def _serialize_db_qa_turn(row: Any) -> dict[str, Any]:
+    raw_question = row['question']
+    question = raw_question if isinstance(raw_question, str) else str(raw_question or '')
+    events = row['events'] if isinstance(row['events'], list) else []
+    done_data: dict[str, Any] = {}
+    for ev in reversed(events):
+        if isinstance(ev, (list, tuple)) and len(ev) == 2 and ev[0] == 'done' and isinstance(ev[1], dict):
+            done_data = ev[1]
+            break
+    status = str(done_data.get('status') or row['status'] or 'pending')
+    answer = str(done_data.get('answer') or '')
+    sources = done_data.get('sources') if isinstance(done_data.get('sources'), list) else []
+    uncovered = done_data.get('uncovered') if isinstance(done_data.get('uncovered'), list) else []
+    error = done_data.get('error') if isinstance(done_data.get('error'), dict) else None
+    return {
+        'request_id': str(row['request_id']),
+        'question': question,
+        'status': status,
+        'answer': answer,
+        'sources': sources,
+        'uncovered': uncovered,
+        'error': error,
+        'latency_ms': None,
+        'created_at': format_utc_iso(row['created_at']),
+    }
+
+
+def _serialize_db_risk_run(row: Any) -> dict[str, Any]:
+    created_iso = format_utc_iso(row['created_at'])
+    rule_name = str(row['rule_name'] or '')
+    rule_id = str(row['rule_id'] or '')
+    flight_no = str(row['flight_no'] or '')
+    label = rule_name or rule_id or 'AI 风险解读'
+    title = f'{flight_no} · {label}' if flight_no else label
+    return {
+        'schema_version': 1,
+        'module': 'risk',
+        'record_id': f"db:{row['run_id']}",
+        'source': 'db',
+        'pinned': False,
+        'title': title,
+        'notes': '',
+        'created_at': created_iso,
+        'updated_at': created_iso,
+        'run_id': str(row['run_id']),
+        'request_id': str(row['request_id']),
+        'rule_id': rule_id,
+        'rule_name': rule_name,
+        'flight_no': flight_no,
+        'flight_date': str(row['flight_date'] or ''),
+        'status': str(row['status'] or 'failed'),
+        'http_status': int(row['http_status'] or 0),
+        'error_code': row['error_code'],
+        'retryable': row['retryable'],
+        'knowledge_truncated': bool(row['knowledge_truncated']),
+        'processing_duration_ms': row['processing_duration_ms'],
+        'request_payload': row['request_payload'] if isinstance(row['request_payload'], dict) else {},
+        'response_payload': row['response_payload'] if isinstance(row['response_payload'], dict) else None,
+    }

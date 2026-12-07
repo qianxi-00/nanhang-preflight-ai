@@ -29,8 +29,12 @@ from starlette.concurrency import run_in_threadpool
 from .db_reader import DatabaseReader
 from .history_store import (
     HistoryStore,
+    QaHistoryStore,
+    RiskHistoryStore,
     SnapshotTooLargeError,
     parse_iso_timestamp,
+    summarize_qa_snapshot,
+    summarize_risk_snapshot,
     summarize_snapshot,
 )
 from .parsers import parse_transcript
@@ -303,6 +307,8 @@ def create_app(
     cfg = config or ConsoleConfig.from_env()
     storage = UploadStorage(cfg.effective_upload_dir, max_upload_bytes=cfg.max_upload_bytes)
     history_store = HistoryStore(cfg.effective_history_dir)
+    qa_history_store = QaHistoryStore(cfg.effective_history_dir / 'qa')
+    risk_history_store = RiskHistoryStore(cfg.effective_history_dir / 'risk')
     callbacks = CallbackStore(maxlen=200)
     db_reader: DatabaseReader | None = None
     db_init_error: str | None = None
@@ -363,6 +369,8 @@ def create_app(
     app.state.config = cfg
     app.state.storage = storage
     app.state.history_store = history_store
+    app.state.qa_history_store = qa_history_store
+    app.state.risk_history_store = risk_history_store
     app.state.callbacks = callbacks
     app.state.db_reader = db_reader
 
@@ -980,6 +988,355 @@ def create_app(
             return _problem(400, 'INVALID_RECORD_ID', str(exc))
         if not deleted:
             return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定历史归档快照。')
+        return JSONResponse({'ok': True, 'deleted': record_id})
+
+    # ── QA History Records (Archived Benchmarks + Read-Only DB) ──────────
+
+    @app.get('/api/qa/history')
+    async def api_qa_history_list(
+        request: Request,
+        q: str = Query(''),
+        source: Literal['all', 'archived', 'db'] = Query('all'),
+        status: str = Query(''),
+        limit: int = Query(100, ge=1, le=200),
+    ) -> dict[str, Any]:
+        archived_items = await run_in_threadpool(qa_history_store.list_summaries)
+        archived_session_ids = {item['session_id'] for item in archived_items if item.get('session_id')}
+
+        if _has_custom_target(request):
+            db_connected = False
+            db_detail: str | None = '自定义目标环境模式下不读取本机数据库，仅展示本地归档记录'
+            db_items: list[dict[str, Any]] = []
+        elif db_reader is None:
+            db_connected = False
+            db_detail = db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）'
+            db_items = []
+        else:
+            db_res = await run_in_threadpool(db_reader.list_qa_sessions, 200)
+            db_connected = bool(db_res.get('connected', False))
+            db_detail = db_res.get('detail')
+            raw_db_items = db_res.get('items')
+            db_items = raw_db_items if isinstance(raw_db_items, list) else []
+
+        deduped_db_items = [
+            item for item in db_items if item.get('session_id') not in archived_session_ids
+        ]
+        archived_count = len(archived_items)
+        db_count = len(deduped_db_items)
+
+        merged = [*archived_items, *deduped_db_items]
+        merged.sort(key=lambda item: str(item.get('record_id') or ''))
+        merged.sort(key=lambda item: parse_iso_timestamp(item.get('updated_at')), reverse=True)
+        merged.sort(key=lambda item: bool(item.get('pinned')), reverse=True)
+
+        filtered = merged
+        if source != 'all':
+            filtered = [item for item in filtered if item.get('source') == source]
+        status_filter = status.strip()
+        if status_filter:
+            filtered = [item for item in filtered if item.get('status') == status_filter]
+        query_text = q.strip().casefold()
+        if query_text:
+            filtered = [
+                item
+                for item in filtered
+                if any(
+                    isinstance(item.get(f), str) and query_text in item[f].casefold()
+                    for f in ('title', 'session_id', 'first_question', 'last_question', 'notes')
+                )
+            ]
+
+        return {
+            'items': filtered[:limit],
+            'total': len(filtered),
+            'archived_count': archived_count,
+            'db_count': db_count,
+            'db_connected': db_connected,
+            'db_detail': db_detail,
+        }
+
+    async def _parse_archive_envelope(
+        request: Request,
+        *,
+        store_max_bytes: int,
+        db_id_field: str,
+    ) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+        content_length = request.headers.get('content-length')
+        if content_length is not None:
+            if not re.fullmatch(r'[0-9]{1,15}', content_length.strip()):
+                return None, _problem(400, 'INVALID_CONTENT_LENGTH', '无效的 Content-Length 请求头。')
+            if int(content_length.strip()) > store_max_bytes:
+                return None, _problem(413, 'ARCHIVE_TOO_LARGE', '归档快照超过大小上限。')
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > store_max_bytes:
+                return None, _problem(413, 'ARCHIVE_TOO_LARGE', '归档快照超过大小上限。')
+            raw.extend(chunk)
+        try:
+            body = json.loads(raw.decode('utf-8')) if raw else None
+        except (UnicodeDecodeError, ValueError):
+            return None, _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        if not isinstance(body, dict):
+            return None, _problem(400, 'INVALID_REQUEST', '请求体须为 JSON 对象。')
+        has_db_id = db_id_field in body and body[db_id_field] is not None
+        has_snapshot = 'snapshot' in body and body['snapshot'] is not None
+        if has_db_id and has_snapshot:
+            return None, _problem(400, 'INVALID_REQUEST', f'不能同时提供 {db_id_field} 与 snapshot。')
+        if not has_db_id and not has_snapshot:
+            return None, _problem(400, 'INVALID_REQUEST', f'请提供 {db_id_field} 或 snapshot。')
+        return body, None
+
+    @app.post('/api/qa/history/archive')
+    async def api_qa_history_archive(request: Request) -> Response:
+        body, err = await _parse_archive_envelope(
+            request,
+            store_max_bytes=qa_history_store.max_bytes,
+            db_id_field='from_db_session_id',
+        )
+        if err is not None or body is None:
+            return err or _problem(400, 'INVALID_REQUEST', '请求无效。')
+
+        override_record_id = body.get('record_id') if isinstance(body.get('record_id'), str) and body.get('record_id') else None
+        override_title = body.get('title') if isinstance(body.get('title'), str) else None
+        override_notes = body.get('notes') if isinstance(body.get('notes'), str) else None
+        override_pinned = body.get('pinned') if isinstance(body.get('pinned'), bool) else None
+
+        if body.get('from_db_session_id') is not None:
+            sid = body['from_db_session_id']
+            if not isinstance(sid, str) or not _SAFE_PATH_ID_RE.fullmatch(sid) or '..' in sid:
+                return _problem(400, 'INVALID_SESSION_ID', 'from_db_session_id 格式无效。')
+            if _has_custom_target(request):
+                return _problem(400, 'CUSTOM_TARGET_DB_DISABLED', '自定义目标环境模式下不能从本机数据库归档。')
+            if db_reader is None:
+                return _problem(503, 'DB_UNCONFIGURED', db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）。')
+            try:
+                detail = await run_in_threadpool(db_reader.get_qa_session_detail, sid)
+            except SQLAlchemyError as exc:
+                return _problem(503, 'DB_ERROR', f'读取数据库 QA 会话失败（{type(exc).__name__}）')
+            if detail is None:
+                return _problem(404, 'SESSION_NOT_FOUND', '未找到指定数据库 QA 会话记录。')
+            target_snapshot = detail
+        else:
+            raw_snap = body['snapshot']
+            if not isinstance(raw_snap, dict):
+                return _problem(400, 'INVALID_SNAPSHOT', 'snapshot 须为 JSON 对象。')
+            target_snapshot = raw_snap
+
+        try:
+            saved = await run_in_threadpool(
+                qa_history_store.save_snapshot,
+                target_snapshot,
+                record_id=override_record_id,
+                title=override_title,
+                notes=override_notes,
+                pinned=override_pinned,
+            )
+        except SnapshotTooLargeError as exc:
+            return _problem(413, 'ARCHIVE_TOO_LARGE', str(exc))
+        except ValueError as exc:
+            return _problem(400, 'INVALID_SNAPSHOT', str(exc))
+
+        return JSONResponse(
+            {'ok': True, 'record_id': saved['record_id'], 'item': summarize_qa_snapshot(saved), 'snapshot': saved},
+            status_code=200,
+        )
+
+    @app.get('/api/qa/history/{record_id:path}')
+    async def api_qa_history_detail(record_id: str, request: Request) -> Response:
+        if record_id.startswith('db:'):
+            sid = record_id[3:]
+            if not _SAFE_PATH_ID_RE.fullmatch(sid) or '..' in sid:
+                return _problem(400, 'INVALID_RECORD_ID', '无效的数据库 QA 会话 ID。')
+            if _has_custom_target(request):
+                return _problem(400, 'CUSTOM_TARGET_DB_DISABLED', '自定义目标环境模式下不读取本机数据库记录。')
+            if db_reader is None:
+                return _problem(503, 'DB_UNCONFIGURED', db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）。')
+            try:
+                detail = await run_in_threadpool(db_reader.get_qa_session_detail, sid)
+            except SQLAlchemyError as exc:
+                return _problem(503, 'DB_ERROR', f'读取数据库 QA 会话失败（{type(exc).__name__}）')
+            if detail is None:
+                return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定 QA 历史会话。')
+            return JSONResponse(detail)
+        try:
+            snapshot = await run_in_threadpool(qa_history_store.get_snapshot, record_id)
+        except SnapshotTooLargeError as exc:
+            return _problem(413, 'ARCHIVE_TOO_LARGE', str(exc))
+        except ValueError as exc:
+            return _problem(400, 'INVALID_RECORD_ID', str(exc))
+        if snapshot is None:
+            return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定 QA 归档快照。')
+        return JSONResponse(snapshot)
+
+    @app.delete('/api/qa/history/{record_id:path}')
+    async def api_qa_history_delete(record_id: str) -> Response:
+        if record_id.startswith('db:'):
+            return _problem(400, 'READONLY_DB_RECORD', '数据库实时记录为只读，仅支持删除本地归档快照。')
+        try:
+            deleted = await run_in_threadpool(qa_history_store.delete_snapshot, record_id)
+        except ValueError as exc:
+            return _problem(400, 'INVALID_RECORD_ID', str(exc))
+        if not deleted:
+            return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定 QA 归档快照。')
+        return JSONResponse({'ok': True, 'deleted': record_id})
+
+    # ── AI Risk History Records (Archived Benchmarks + Read-Only DB) ─────
+
+    @app.get('/api/risk/history')
+    async def api_risk_history_list(
+        request: Request,
+        q: str = Query(''),
+        source: Literal['all', 'archived', 'db'] = Query('all'),
+        status: str = Query(''),
+        limit: int = Query(100, ge=1, le=200),
+    ) -> dict[str, Any]:
+        archived_items = await run_in_threadpool(risk_history_store.list_summaries)
+        archived_run_ids = {item['run_id'] for item in archived_items if item.get('run_id')}
+
+        if _has_custom_target(request):
+            db_connected = False
+            db_detail: str | None = '自定义目标环境模式下不读取本机数据库，仅展示本地归档记录'
+            db_items: list[dict[str, Any]] = []
+        elif db_reader is None:
+            db_connected = False
+            db_detail = db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）'
+            db_items = []
+        else:
+            db_res = await run_in_threadpool(db_reader.list_risk_runs, 200)
+            db_connected = bool(db_res.get('connected', False))
+            db_detail = db_res.get('detail')
+            raw_db_items = db_res.get('items')
+            db_items = raw_db_items if isinstance(raw_db_items, list) else []
+
+        deduped_db_items = [
+            item for item in db_items if item.get('run_id') not in archived_run_ids
+        ]
+        archived_count = len(archived_items)
+        db_count = len(deduped_db_items)
+
+        merged = [*archived_items, *deduped_db_items]
+        merged.sort(key=lambda item: str(item.get('record_id') or ''))
+        merged.sort(key=lambda item: parse_iso_timestamp(item.get('updated_at')), reverse=True)
+        merged.sort(key=lambda item: bool(item.get('pinned')), reverse=True)
+
+        filtered = merged
+        if source != 'all':
+            filtered = [item for item in filtered if item.get('source') == source]
+        status_filter = status.strip()
+        if status_filter:
+            filtered = [item for item in filtered if item.get('status') == status_filter]
+        query_text = q.strip().casefold()
+        if query_text:
+            filtered = [
+                item
+                for item in filtered
+                if any(
+                    isinstance(item.get(f), str) and query_text in item[f].casefold()
+                    for f in ('title', 'flight_no', 'rule_id', 'rule_name', 'request_id', 'error_code', 'notes')
+                )
+            ]
+
+        return {
+            'items': filtered[:limit],
+            'total': len(filtered),
+            'archived_count': archived_count,
+            'db_count': db_count,
+            'db_connected': db_connected,
+            'db_detail': db_detail,
+        }
+
+    @app.post('/api/risk/history/archive')
+    async def api_risk_history_archive(request: Request) -> Response:
+        body, err = await _parse_archive_envelope(
+            request,
+            store_max_bytes=risk_history_store.max_bytes,
+            db_id_field='from_db_run_id',
+        )
+        if err is not None or body is None:
+            return err or _problem(400, 'INVALID_REQUEST', '请求无效。')
+
+        override_record_id = body.get('record_id') if isinstance(body.get('record_id'), str) and body.get('record_id') else None
+        override_title = body.get('title') if isinstance(body.get('title'), str) else None
+        override_notes = body.get('notes') if isinstance(body.get('notes'), str) else None
+        override_pinned = body.get('pinned') if isinstance(body.get('pinned'), bool) else None
+
+        if body.get('from_db_run_id') is not None:
+            run_id = body['from_db_run_id']
+            if not isinstance(run_id, str) or not _SAFE_PATH_ID_RE.fullmatch(run_id) or '..' in run_id:
+                return _problem(400, 'INVALID_RUN_ID', 'from_db_run_id 格式无效。')
+            if _has_custom_target(request):
+                return _problem(400, 'CUSTOM_TARGET_DB_DISABLED', '自定义目标环境模式下不能从本机数据库归档。')
+            if db_reader is None:
+                return _problem(503, 'DB_UNCONFIGURED', db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）。')
+            try:
+                detail = await run_in_threadpool(db_reader.get_risk_run_detail, run_id)
+            except SQLAlchemyError as exc:
+                return _problem(503, 'DB_ERROR', f'读取数据库风险解读记录失败（{type(exc).__name__}）')
+            if detail is None:
+                return _problem(404, 'RUN_NOT_FOUND', '未找到指定数据库风险解读记录。')
+            target_snapshot = detail
+        else:
+            raw_snap = body['snapshot']
+            if not isinstance(raw_snap, dict):
+                return _problem(400, 'INVALID_SNAPSHOT', 'snapshot 须为 JSON 对象。')
+            target_snapshot = raw_snap
+
+        try:
+            saved = await run_in_threadpool(
+                risk_history_store.save_snapshot,
+                target_snapshot,
+                record_id=override_record_id,
+                title=override_title,
+                notes=override_notes,
+                pinned=override_pinned,
+            )
+        except SnapshotTooLargeError as exc:
+            return _problem(413, 'ARCHIVE_TOO_LARGE', str(exc))
+        except ValueError as exc:
+            return _problem(400, 'INVALID_SNAPSHOT', str(exc))
+
+        return JSONResponse(
+            {'ok': True, 'record_id': saved['record_id'], 'item': summarize_risk_snapshot(saved), 'snapshot': saved},
+            status_code=200,
+        )
+
+    @app.get('/api/risk/history/{record_id:path}')
+    async def api_risk_history_detail(record_id: str, request: Request) -> Response:
+        if record_id.startswith('db:'):
+            run_id = record_id[3:]
+            if not _SAFE_PATH_ID_RE.fullmatch(run_id) or '..' in run_id:
+                return _problem(400, 'INVALID_RECORD_ID', '无效的数据库风险解读记录 ID。')
+            if _has_custom_target(request):
+                return _problem(400, 'CUSTOM_TARGET_DB_DISABLED', '自定义目标环境模式下不读取本机数据库记录。')
+            if db_reader is None:
+                return _problem(503, 'DB_UNCONFIGURED', db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）。')
+            try:
+                detail = await run_in_threadpool(db_reader.get_risk_run_detail, run_id)
+            except SQLAlchemyError as exc:
+                return _problem(503, 'DB_ERROR', f'读取数据库风险解读记录失败（{type(exc).__name__}）')
+            if detail is None:
+                return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定风险解读历史记录。')
+            return JSONResponse(detail)
+        try:
+            snapshot = await run_in_threadpool(risk_history_store.get_snapshot, record_id)
+        except SnapshotTooLargeError as exc:
+            return _problem(413, 'ARCHIVE_TOO_LARGE', str(exc))
+        except ValueError as exc:
+            return _problem(400, 'INVALID_RECORD_ID', str(exc))
+        if snapshot is None:
+            return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定风险解读归档快照。')
+        return JSONResponse(snapshot)
+
+    @app.delete('/api/risk/history/{record_id:path}')
+    async def api_risk_history_delete(record_id: str) -> Response:
+        if record_id.startswith('db:'):
+            return _problem(400, 'READONLY_DB_RECORD', '数据库实时记录为只读，仅支持删除本地归档快照。')
+        try:
+            deleted = await run_in_threadpool(risk_history_store.delete_snapshot, record_id)
+        except ValueError as exc:
+            return _problem(400, 'INVALID_RECORD_ID', str(exc))
+        if not deleted:
+            return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定风险解读归档快照。')
         return JSONResponse({'ok': True, 'deleted': record_id})
 
     # ── Callbacks Recorder ───────────────────────────────────────────────

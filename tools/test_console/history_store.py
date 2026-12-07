@@ -590,3 +590,527 @@ class HistoryStore:
             return False
         path.unlink()
         return True
+
+
+def _write_json_atomic(root_dir: Path, target: Path, rid: str, payload_bytes: bytes) -> None:
+    resolved_root = root_dir.resolve()
+    resolved_root.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode='wb',
+            dir=resolved_root,
+            prefix=f'.{rid}-',
+            suffix='.tmp',
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(payload_bytes)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _derive_prefixed_record_id(prefix: str, key: str, *, root_dir: Path | None = None) -> str:
+    cleaned = re.sub(r'[^A-Za-z0-9._-]+', '-', (key or '').strip())
+    while '..' in cleaned:
+        cleaned = cleaned.replace('..', '-')
+    cleaned = re.sub(r'-{2,}', '-', cleaned).strip('._-')
+    if not cleaned:
+        return validate_record_id(f'{prefix}-{uuid4().hex[:12]}', root_dir=root_dir)
+    candidate = f'{prefix}-{cleaned}'
+    if len(candidate) > 128:
+        digest = sha256(key.encode('utf-8')).hexdigest()[:8]
+        keep = max(8, 128 - len(prefix) - 10)
+        candidate = f"{prefix}-{cleaned[:keep].rstrip('._-')}-{digest}"
+    return validate_record_id(candidate, root_dir=root_dir)
+
+
+def _default_qa_title(session_id: str, turns: list[dict[str, Any]]) -> str:
+    for turn in turns:
+        q = str(turn.get('question') or '').strip()
+        if q:
+            return q if len(q) <= 36 else f'{q[:36]}…'
+    return session_id
+
+
+def normalize_qa_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    record_id: str | None = None,
+    title: str | None = None,
+    notes: str | None = None,
+    pinned: bool | None = None,
+    existing: dict[str, Any] | None = None,
+    root_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize an archived QA session snapshot (`schema_version: 1, module: 'qa'`)."""
+    if not isinstance(snapshot, dict):
+        raise ValueError('QA 快照须为 JSON 对象。')
+    schema_ver = snapshot.get('schema_version')
+    if schema_ver is not None and (isinstance(schema_ver, bool) or schema_ver != 1):
+        raise ValueError('仅支持 schema_version=1 的快照格式。')
+    module_val = snapshot.get('module')
+    if module_val is not None and module_val != 'qa':
+        raise ValueError('快照 module 字段必须为 qa。')
+
+    raw_session_id = snapshot.get('session_id')
+    if not isinstance(raw_session_id, str) or not raw_session_id.strip():
+        raise ValueError('QA 快照缺少非空 session_id。')
+    session_id = raw_session_id.strip()
+
+    raw_turns = snapshot.get('turns')
+    if not isinstance(raw_turns, list) or not raw_turns:
+        raise ValueError('QA 快照字段 turns 须为非空数组。')
+    turns: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_turns):
+        if not isinstance(item, dict):
+            raise ValueError(f'QA 快照 turns[{idx}] 须为对象。')
+        question = str(item.get('question') or '').strip()
+        if not question:
+            raise ValueError(f'QA 快照 turns[{idx}] 缺少非空 question。')
+        req_id = str(item.get('request_id') or f'turn-{idx + 1}').strip()
+        status = str(item.get('status') or 'supported').strip() or 'supported'
+        answer = str(item.get('answer') or '')
+        sources = item.get('sources') if isinstance(item.get('sources'), list) else []
+        uncovered = item.get('uncovered') if isinstance(item.get('uncovered'), list) else []
+        error = item.get('error') if isinstance(item.get('error'), dict) else None
+        latency_raw = item.get('latency_ms')
+        latency_ms = (
+            max(0, round(float(latency_raw)))
+            if isinstance(latency_raw, (int, float)) and not isinstance(latency_raw, bool)
+            else None
+        )
+        created = item.get('created_at')
+        turns.append(
+            {
+                'request_id': req_id,
+                'question': question,
+                'status': status,
+                'answer': answer,
+                'sources': deepcopy(sources),
+                'uncovered': deepcopy(uncovered),
+                'error': deepcopy(error),
+                'latency_ms': latency_ms,
+                'created_at': created if isinstance(created, str) and created.strip() else None,
+            }
+        )
+
+    if record_id is not None:
+        resolved_rid = validate_record_id(record_id, root_dir=root_dir)
+    else:
+        snap_rid = snapshot.get('record_id')
+        if snap_rid is None or (isinstance(snap_rid, str) and (not snap_rid.strip() or snap_rid.startswith('db:'))):
+            resolved_rid = _derive_prefixed_record_id('arch-qa', session_id, root_dir=root_dir)
+        elif isinstance(snap_rid, str):
+            resolved_rid = validate_record_id(snap_rid, root_dir=root_dir)
+        else:
+            raise ValueError('快照 record_id 须为字符串。')
+
+    now_iso = now_utc_iso()
+    raw_created = snapshot.get('created_at')
+    if isinstance(raw_created, str) and raw_created.strip():
+        created_at = raw_created.strip()
+    elif isinstance(existing, dict) and isinstance(existing.get('created_at'), str) and existing['created_at'].strip():
+        created_at = existing['created_at'].strip()
+    else:
+        created_at = now_iso
+
+    raw_updated = snapshot.get('updated_at')
+    updated_at = raw_updated.strip() if isinstance(raw_updated, str) and raw_updated.strip() else now_iso
+
+    if title is not None:
+        if not isinstance(title, str):
+            raise ValueError('title 须为字符串。')
+        resolved_title = title.strip() or _default_qa_title(session_id, turns)
+    else:
+        raw_title = snapshot.get('title')
+        resolved_title = (
+            raw_title.strip()
+            if isinstance(raw_title, str) and raw_title.strip()
+            else _default_qa_title(session_id, turns)
+        )
+
+    if notes is not None:
+        if not isinstance(notes, str):
+            raise ValueError('notes 须为字符串。')
+        resolved_notes = notes
+    else:
+        raw_notes = snapshot.get('notes')
+        resolved_notes = raw_notes if isinstance(raw_notes, str) else ''
+
+    resolved_pinned = bool(pinned) if pinned is not None else bool(snapshot.get('pinned', False))
+
+    return {
+        'schema_version': 1,
+        'module': 'qa',
+        'record_id': resolved_rid,
+        'source': 'archived',
+        'pinned': resolved_pinned,
+        'title': resolved_title,
+        'notes': resolved_notes,
+        'created_at': created_at,
+        'updated_at': updated_at,
+        'session_id': session_id,
+        'turns': turns,
+    }
+
+
+def summarize_qa_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Build list-view summary for a QA session snapshot."""
+    turns = snapshot.get('turns') if isinstance(snapshot.get('turns'), list) else []
+    last_turn = turns[-1] if turns and isinstance(turns[-1], dict) else {}
+    first_turn = turns[0] if turns and isinstance(turns[0], dict) else {}
+    source_count = sum(
+        len(t.get('sources') or []) for t in turns if isinstance(t, dict) and isinstance(t.get('sources'), list)
+    )
+    return {
+        'module': 'qa',
+        'record_id': str(snapshot.get('record_id') or ''),
+        'session_id': str(snapshot.get('session_id') or ''),
+        'source': str(snapshot.get('source') or 'archived'),
+        'pinned': bool(snapshot.get('pinned', False)),
+        'title': str(snapshot.get('title') or _default_qa_title(str(snapshot.get('session_id') or ''), turns)),
+        'notes': str(snapshot.get('notes') or ''),
+        'turn_count': len(turns),
+        'first_question': str(first_turn.get('question') or ''),
+        'last_question': str(last_turn.get('question') or ''),
+        'status': str(last_turn.get('status') or 'pending'),
+        'source_count': source_count,
+        'updated_at': snapshot.get('updated_at') or snapshot.get('created_at'),
+    }
+
+
+def _default_risk_title(rule_name: str, rule_id: str, flight_no: str) -> str:
+    label = rule_name.strip() or rule_id.strip() or 'AI 风险解读'
+    return f'{flight_no.strip()} · {label}' if flight_no.strip() else label
+
+
+def normalize_risk_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    record_id: str | None = None,
+    title: str | None = None,
+    notes: str | None = None,
+    pinned: bool | None = None,
+    existing: dict[str, Any] | None = None,
+    root_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize an archived AI risk interpretation snapshot (`schema_version: 1, module: 'risk'`)."""
+    if not isinstance(snapshot, dict):
+        raise ValueError('风险解读快照须为 JSON 对象。')
+    schema_ver = snapshot.get('schema_version')
+    if schema_ver is not None and (isinstance(schema_ver, bool) or schema_ver != 1):
+        raise ValueError('仅支持 schema_version=1 的快照格式。')
+    module_val = snapshot.get('module')
+    if module_val is not None and module_val != 'risk':
+        raise ValueError('快照 module 字段必须为 risk。')
+
+    req_payload = snapshot.get('request_payload')
+    if not isinstance(req_payload, dict):
+        raise ValueError('风险解读快照缺少合法的 request_payload 对象。')
+    resp_payload = snapshot.get('response_payload')
+    if resp_payload is not None and not isinstance(resp_payload, dict):
+        raise ValueError('风险解读快照 response_payload 须为 JSON 对象或 null。')
+
+    flight_obj = req_payload.get('flight') if isinstance(req_payload.get('flight'), dict) else {}
+    rule_obj = req_payload.get('rule') if isinstance(req_payload.get('rule'), dict) else {}
+
+    request_id = str(snapshot.get('request_id') or req_payload.get('request_id') or '').strip()
+    if not request_id:
+        request_id = f'risk-req-{uuid4().hex[:8]}'
+    run_id = str(snapshot.get('run_id') or request_id).strip()
+    rule_id = str(snapshot.get('rule_id') or rule_obj.get('rule_id') or '-').strip()
+    rule_name = str(snapshot.get('rule_name') or rule_obj.get('rule_name') or '').strip()
+    flight_no = str(snapshot.get('flight_no') or flight_obj.get('flight_no') or '').strip()
+    flight_date = str(snapshot.get('flight_date') or flight_obj.get('flight_date') or '').strip()
+
+    http_status_raw = snapshot.get('http_status')
+    if isinstance(http_status_raw, int) and not isinstance(http_status_raw, bool):
+        http_status = http_status_raw
+    else:
+        http_status = 200 if str(snapshot.get('status') or '') == 'succeeded' else 500
+
+    status = str(snapshot.get('status') or ('succeeded' if 200 <= http_status < 300 else 'failed')).strip()
+    if status not in ('succeeded', 'failed'):
+        status = 'succeeded' if 200 <= http_status < 300 else 'failed'
+
+    error_code_raw = snapshot.get('error_code')
+    if error_code_raw is None and status == 'failed' and isinstance(resp_payload, dict):
+        error_code_raw = resp_payload.get('code')
+    error_code = str(error_code_raw).strip() if isinstance(error_code_raw, str) and error_code_raw.strip() else None
+
+    retryable_raw = snapshot.get('retryable')
+    if retryable_raw is None and status == 'failed' and isinstance(resp_payload, dict):
+        retryable_raw = resp_payload.get('retryable')
+    retryable = bool(retryable_raw) if isinstance(retryable_raw, bool) else None
+
+    truncated_raw = snapshot.get('knowledge_truncated')
+    if truncated_raw is None and isinstance(resp_payload, dict):
+        truncated_raw = resp_payload.get('knowledge_truncated')
+    knowledge_truncated = bool(truncated_raw)
+
+    dur_raw = snapshot.get('processing_duration_ms')
+    if dur_raw is None and isinstance(resp_payload, dict):
+        dur_raw = resp_payload.get('processing_duration_ms')
+    processing_duration_ms = (
+        max(0, round(float(dur_raw)))
+        if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool)
+        else None
+    )
+
+    if record_id is not None:
+        resolved_rid = validate_record_id(record_id, root_dir=root_dir)
+    else:
+        snap_rid = snapshot.get('record_id')
+        if snap_rid is None or (isinstance(snap_rid, str) and (not snap_rid.strip() or snap_rid.startswith('db:'))):
+            resolved_rid = _derive_prefixed_record_id('arch-risk', run_id or rule_id, root_dir=root_dir)
+        elif isinstance(snap_rid, str):
+            resolved_rid = validate_record_id(snap_rid, root_dir=root_dir)
+        else:
+            raise ValueError('快照 record_id 须为字符串。')
+
+    now_iso = now_utc_iso()
+    raw_created = snapshot.get('created_at')
+    if isinstance(raw_created, str) and raw_created.strip():
+        created_at = raw_created.strip()
+    elif isinstance(existing, dict) and isinstance(existing.get('created_at'), str) and existing['created_at'].strip():
+        created_at = existing['created_at'].strip()
+    else:
+        created_at = now_iso
+
+    raw_updated = snapshot.get('updated_at')
+    updated_at = raw_updated.strip() if isinstance(raw_updated, str) and raw_updated.strip() else now_iso
+
+    if title is not None:
+        if not isinstance(title, str):
+            raise ValueError('title 须为字符串。')
+        resolved_title = title.strip() or _default_risk_title(rule_name, rule_id, flight_no)
+    else:
+        raw_title = snapshot.get('title')
+        resolved_title = (
+            raw_title.strip()
+            if isinstance(raw_title, str) and raw_title.strip()
+            else _default_risk_title(rule_name, rule_id, flight_no)
+        )
+
+    if notes is not None:
+        if not isinstance(notes, str):
+            raise ValueError('notes 须为字符串。')
+        resolved_notes = notes
+    else:
+        raw_notes = snapshot.get('notes')
+        resolved_notes = raw_notes if isinstance(raw_notes, str) else ''
+
+    resolved_pinned = bool(pinned) if pinned is not None else bool(snapshot.get('pinned', False))
+
+    return {
+        'schema_version': 1,
+        'module': 'risk',
+        'record_id': resolved_rid,
+        'source': 'archived',
+        'pinned': resolved_pinned,
+        'title': resolved_title,
+        'notes': resolved_notes,
+        'created_at': created_at,
+        'updated_at': updated_at,
+        'run_id': run_id,
+        'request_id': request_id,
+        'rule_id': rule_id,
+        'rule_name': rule_name,
+        'flight_no': flight_no,
+        'flight_date': flight_date,
+        'status': status,
+        'http_status': http_status,
+        'error_code': error_code,
+        'retryable': retryable,
+        'knowledge_truncated': knowledge_truncated,
+        'processing_duration_ms': processing_duration_ms,
+        'request_payload': deepcopy(req_payload),
+        'response_payload': deepcopy(resp_payload) if resp_payload is not None else None,
+    }
+
+
+def summarize_risk_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Build list-view summary for an AI risk interpretation snapshot."""
+    resp = snapshot.get('response_payload') if isinstance(snapshot.get('response_payload'), dict) else {}
+    req = snapshot.get('request_payload') if isinstance(snapshot.get('request_payload'), dict) else {}
+    factors = req.get('factors') if isinstance(req.get('factors'), list) else []
+    rule_obj = req.get('rule') if isinstance(req.get('rule'), dict) else {}
+    points = resp.get('briefing_points') if isinstance(resp.get('briefing_points'), list) else []
+    refs = resp.get('references') if isinstance(resp.get('references'), list) else []
+    return {
+        'module': 'risk',
+        'record_id': str(snapshot.get('record_id') or ''),
+        'run_id': str(snapshot.get('run_id') or ''),
+        'request_id': str(snapshot.get('request_id') or ''),
+        'source': str(snapshot.get('source') or 'archived'),
+        'pinned': bool(snapshot.get('pinned', False)),
+        'title': str(
+            snapshot.get('title')
+            or _default_risk_title(
+                str(snapshot.get('rule_name') or ''),
+                str(snapshot.get('rule_id') or ''),
+                str(snapshot.get('flight_no') or ''),
+            )
+        ),
+        'notes': str(snapshot.get('notes') or ''),
+        'rule_id': str(snapshot.get('rule_id') or ''),
+        'rule_name': str(snapshot.get('rule_name') or ''),
+        'combination_logic': rule_obj.get('combination_logic'),
+        'flight_no': str(snapshot.get('flight_no') or ''),
+        'flight_date': str(snapshot.get('flight_date') or ''),
+        'factor_count': len(factors),
+        'status': str(snapshot.get('status') or 'failed'),
+        'http_status': int(snapshot.get('http_status') or 0),
+        'error_code': snapshot.get('error_code'),
+        'retryable': snapshot.get('retryable'),
+        'knowledge_truncated': bool(snapshot.get('knowledge_truncated', False)),
+        'processing_duration_ms': snapshot.get('processing_duration_ms'),
+        'point_count': len(points),
+        'reference_count': len(refs),
+        'updated_at': snapshot.get('updated_at') or snapshot.get('created_at'),
+    }
+
+
+class _BaseSubHistoryStore:
+    """Shared file-backed JSON archive store parameterized by normalizer & summarizer."""
+
+    def __init__(
+        self,
+        root_dir: Path,
+        *,
+        normalizer,
+        summarizer,
+        max_bytes: int = DEFAULT_MAX_HISTORY_BYTES,
+    ):
+        self.root_dir = Path(root_dir)
+        self.max_bytes = max(1, int(max_bytes))
+        self._normalizer = normalizer
+        self._summarizer = summarizer
+
+    def _record_path(self, record_id: str) -> Path:
+        rid = validate_record_id(record_id, root_dir=self.root_dir)
+        return self.root_dir.resolve() / f'{rid}.json'
+
+    def _read_existing_raw(self, path: Path) -> dict[str, Any] | None:
+        if not path.is_file():
+            return None
+        try:
+            if path.stat().st_size > self.max_bytes:
+                return None
+            data = json.loads(path.read_text(encoding='utf-8'))
+            return data if isinstance(data, dict) else None
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None
+
+    def list_summaries(self) -> list[dict[str, Any]]:
+        if not self.root_dir.exists():
+            return []
+        resolved_root = self.root_dir.resolve()
+        summaries: list[dict[str, Any]] = []
+        for path in sorted(resolved_root.glob('*.json')):
+            if not path.is_file():
+                continue
+            try:
+                path.resolve().relative_to(resolved_root)
+                rid = validate_record_id(path.stem, root_dir=self.root_dir)
+            except ValueError:
+                continue
+            try:
+                if path.stat().st_size > self.max_bytes:
+                    continue
+                data = json.loads(path.read_text(encoding='utf-8'))
+                normalized = self._normalizer(data, record_id=rid, root_dir=self.root_dir)
+                summaries.append(self._summarizer(normalized))
+            except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+                log.warning('skipping invalid snapshot %s: %s', path.name, exc)
+                continue
+        return summaries
+
+    def get_snapshot(self, record_id: str) -> dict[str, Any] | None:
+        rid = validate_record_id(record_id, root_dir=self.root_dir)
+        path = self._record_path(rid)
+        if not path.is_file():
+            return None
+        if path.stat().st_size > self.max_bytes:
+            raise SnapshotTooLargeError('归档快照文件超过大小上限。')
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f'归档快照读取失败：{type(exc).__name__}') from exc
+        return self._normalizer(data, record_id=rid, root_dir=self.root_dir)
+
+    def save_snapshot(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        record_id: str | None = None,
+        title: str | None = None,
+        notes: str | None = None,
+        pinned: bool | None = None,
+    ) -> dict[str, Any]:
+        prelim = self._normalizer(
+            snapshot,
+            record_id=record_id,
+            title=title,
+            notes=notes,
+            pinned=pinned,
+            root_dir=self.root_dir,
+        )
+        rid = prelim['record_id']
+        target = self._record_path(rid)
+        existing = self._read_existing_raw(target)
+        normalized = (
+            self._normalizer(
+                snapshot,
+                record_id=rid,
+                title=title,
+                notes=notes,
+                pinned=pinned,
+                existing=existing,
+                root_dir=self.root_dir,
+            )
+            if existing is not None
+            else prelim
+        )
+        payload_bytes = json.dumps(normalized, ensure_ascii=False, indent=2).encode('utf-8')
+        if len(payload_bytes) > self.max_bytes:
+            raise SnapshotTooLargeError(f'归档快照超过上限（{self.max_bytes} 字节）。')
+        _write_json_atomic(self.root_dir, target, rid, payload_bytes)
+        return normalized
+
+    def delete_snapshot(self, record_id: str) -> bool:
+        path = self._record_path(record_id)
+        if not path.is_file():
+            return False
+        path.unlink()
+        return True
+
+
+class QaHistoryStore(_BaseSubHistoryStore):
+    """File-backed atomic JSON store for archived QA session benchmarks."""
+
+    def __init__(self, root_dir: Path, max_bytes: int = DEFAULT_MAX_HISTORY_BYTES):
+        super().__init__(
+            root_dir,
+            normalizer=normalize_qa_snapshot,
+            summarizer=summarize_qa_snapshot,
+            max_bytes=max_bytes,
+        )
+
+
+class RiskHistoryStore(_BaseSubHistoryStore):
+    """File-backed atomic JSON store for archived AI risk interpretation benchmarks."""
+
+    def __init__(self, root_dir: Path, max_bytes: int = DEFAULT_MAX_HISTORY_BYTES):
+        super().__init__(
+            root_dir,
+            normalizer=normalize_risk_snapshot,
+            summarizer=summarize_risk_snapshot,
+            max_bytes=max_bytes,
+        )

@@ -368,6 +368,78 @@ export function deleteSopHistory(recordId, { record = true } = {}) {
   });
 }
 
+// --- QA History ---
+
+export function listQaHistory({ q = '', source = 'all', status = '', limit = 100 } = {}, { record = false } = {}) {
+  const params = new URLSearchParams();
+  if (q) params.set('q', q);
+  if (source) params.set('source', source);
+  if (status) params.set('status', status);
+  params.set('limit', String(limit ?? 100));
+  return requestJson('GET', `/api/qa/history?${params.toString()}`, {
+    module: 'qa',
+    record,
+  });
+}
+
+export function getQaHistoryDetail(recordId, { record = true } = {}) {
+  return requestJson('GET', `/api/qa/history/${encodeURIComponent(recordId)}`, {
+    module: 'qa',
+    record,
+  });
+}
+
+export function archiveQaHistory(payload, { record = true } = {}) {
+  return requestJson('POST', '/api/qa/history/archive', {
+    body: payload,
+    module: 'qa',
+    record,
+  });
+}
+
+export function deleteQaHistory(recordId, { record = true } = {}) {
+  return requestJson('DELETE', `/api/qa/history/${encodeURIComponent(recordId)}`, {
+    module: 'qa',
+    record,
+  });
+}
+
+// --- Risk History ---
+
+export function listRiskHistory({ q = '', source = 'all', status = '', limit = 100 } = {}, { record = false } = {}) {
+  const params = new URLSearchParams();
+  if (q) params.set('q', q);
+  if (source) params.set('source', source);
+  if (status) params.set('status', status);
+  params.set('limit', String(limit ?? 100));
+  return requestJson('GET', `/api/risk/history?${params.toString()}`, {
+    module: 'risk',
+    record,
+  });
+}
+
+export function getRiskHistoryDetail(recordId, { record = true } = {}) {
+  return requestJson('GET', `/api/risk/history/${encodeURIComponent(recordId)}`, {
+    module: 'risk',
+    record,
+  });
+}
+
+export function archiveRiskHistory(payload, { record = true } = {}) {
+  return requestJson('POST', '/api/risk/history/archive', {
+    body: payload,
+    module: 'risk',
+    record,
+  });
+}
+
+export function deleteRiskHistory(recordId, { record = true } = {}) {
+  return requestJson('DELETE', `/api/risk/history/${encodeURIComponent(recordId)}`, {
+    module: 'risk',
+    record,
+  });
+}
+
 // --- QA & Knowledge Library ---
 
 export function getQaPresets() {

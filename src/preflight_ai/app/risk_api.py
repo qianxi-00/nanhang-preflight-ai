@@ -96,9 +96,17 @@ class _Ingress:
         await response(scope, receive, send)
 
 
-def create_risk_app(settings, *, service: RiskInterpretationService | None = None, model=None) -> FastAPI:
+def create_risk_app(
+    settings,
+    *,
+    service: RiskInterpretationService | None = None,
+    model=None,
+    run_store=None,
+) -> FastAPI:
     owns_service = service is None
-    active_service = service if service is not None else RiskInterpretationService(settings, model=model)
+    active_service = (
+        service if service is not None else RiskInterpretationService(settings, model=model, run_store=run_store)
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -175,6 +183,26 @@ def create_risk_app(settings, *, service: RiskInterpretationService | None = Non
         try:
             return RiskInterpretRequest.model_validate(decoded)
         except ValidationError:
+            flight_raw = decoded.get('flight') if isinstance(decoded.get('flight'), dict) else {}
+            rule_raw = decoded.get('rule') if isinstance(decoded.get('rule'), dict) else {}
+            await active_service.record_run_best_effort(
+                request_id=req_id,
+                rule_id=str(rule_raw.get('rule_id') or '-'),
+                rule_name=str(rule_raw.get('rule_name') or ''),
+                flight_no=str(flight_raw.get('flight_no') or ''),
+                flight_date=str(flight_raw.get('flight_date') or ''),
+                status='failed',
+                http_status=422,
+                error_code='INVALID_REQUEST',
+                retryable=False,
+                request_payload=decoded,
+                response_payload={
+                    'code': 'INVALID_REQUEST',
+                    'message': _MESSAGES['INVALID_REQUEST'],
+                    'request_id': req_id,
+                    'retryable': False,
+                },
+            )
             raise RiskServiceError(
                 422,
                 'INVALID_REQUEST',

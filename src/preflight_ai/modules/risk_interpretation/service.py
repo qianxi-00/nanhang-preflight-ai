@@ -65,9 +65,10 @@ class RiskServiceError(Exception):
 class RiskInterpretationService:
     """Stateless synchronous AI risk interpretation orchestrator."""
 
-    def __init__(self, settings, *, model=None):
+    def __init__(self, settings, *, model=None, run_store=None):
         self.settings = settings
         self._owns_model = model is None
+        self._run_store = run_store
         if model is not None:
             self._model = model
         else:
@@ -79,6 +80,49 @@ class RiskInterpretationService:
             )
             self._model = create_structured_model(model_settings)
         self._semaphore = asyncio.Semaphore(settings.risk_interpretation_max_concurrency)
+
+    async def record_run_best_effort(
+        self,
+        *,
+        request_id: str,
+        rule_id: str,
+        rule_name: str,
+        flight_no: str,
+        flight_date: str,
+        status: str,
+        http_status: int,
+        error_code: str | None = None,
+        retryable: bool | None = None,
+        knowledge_truncated: bool = False,
+        processing_duration_ms: int | None = None,
+        request_payload: dict[str, Any] | None = None,
+        response_payload: dict[str, Any] | None = None,
+    ) -> None:
+        if self._run_store is None or not getattr(self.settings, 'risk_interpretation_record_history', True):
+            return
+        try:
+            await asyncio.to_thread(
+                self._run_store.record_run,
+                request_id=request_id,
+                rule_id=rule_id,
+                rule_name=rule_name,
+                flight_no=flight_no,
+                flight_date=flight_date,
+                status=status,
+                http_status=http_status,
+                error_code=error_code,
+                retryable=retryable,
+                knowledge_truncated=knowledge_truncated,
+                processing_duration_ms=processing_duration_ms,
+                request_payload=request_payload,
+                response_payload=response_payload,
+            )
+        except Exception as exc:
+            log.warning(
+                'risk_history_write_failed request_id=%s error_type=%s',
+                request_id,
+                type(exc).__name__,
+            )
 
     def close(self) -> None:
         if self._owns_model and self._model is not None and hasattr(self._model, 'close'):
@@ -277,7 +321,7 @@ class RiskInterpretationService:
                         validation = validate_risk_output(raw_output, request, budgeted)
                         if validation.ok and validation.cleaned is not None:
                             duration_ms = max(0, int(round((monotonic() - started) * 1000)))
-                            return RiskInterpretResponse(
+                            response = RiskInterpretResponse(
                                 request_id=req_id,
                                 rule_id=request.rule.rule_id,
                                 flight_no=request.flight.flight_no,
@@ -289,6 +333,20 @@ class RiskInterpretationService:
                                 knowledge_truncated=budgeted.knowledge_truncated,
                                 processing_duration_ms=duration_ms,
                             )
+                            await self.record_run_best_effort(
+                                request_id=req_id,
+                                rule_id=request.rule.rule_id,
+                                rule_name=request.rule.rule_name,
+                                flight_no=request.flight.flight_no,
+                                flight_date=request.flight.flight_date,
+                                status='succeeded',
+                                http_status=200,
+                                knowledge_truncated=budgeted.knowledge_truncated,
+                                processing_duration_ms=duration_ms,
+                                request_payload=request.model_dump(mode='json'),
+                                response_payload=response.model_dump(mode='json'),
+                            )
+                            return response
                         previous_output = raw_output.model_dump(mode='json')
                         violations = validation.violations
 
@@ -316,6 +374,27 @@ class RiskInterpretationService:
             error_type = type(exc).__name__
             if exc.request_id is None:
                 exc.request_id = req_id
+            duration_ms = max(0, int(round((monotonic() - started) * 1000)))
+            await self.record_run_best_effort(
+                request_id=exc.request_id,
+                rule_id=request.rule.rule_id,
+                rule_name=request.rule.rule_name,
+                flight_no=request.flight.flight_no,
+                flight_date=request.flight.flight_date,
+                status='failed',
+                http_status=exc.status,
+                error_code=exc.code,
+                retryable=exc.retryable,
+                knowledge_truncated=knowledge_truncated,
+                processing_duration_ms=duration_ms,
+                request_payload=request.model_dump(mode='json'),
+                response_payload={
+                    'code': exc.code,
+                    'message': exc.message,
+                    'request_id': exc.request_id,
+                    'retryable': exc.retryable,
+                },
+            )
             raise
         except Exception as exc:
             outcome = 'INTERNAL_ERROR'

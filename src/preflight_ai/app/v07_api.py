@@ -215,7 +215,17 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
     if settings.risk_interpretation_enabled:
         from preflight_ai.app.risk_api import PREFIX as RISK_PREFIX, create_risk_app
 
-        risk_app = create_risk_app(settings, model=risk_model)
+        risk_run_store = None
+        if getattr(settings, 'risk_interpretation_record_history', True):
+            from preflight_ai.platform.risk_store import RiskRunStore
+
+            risk_run_store = RiskRunStore(store.engine)
+            try:
+                risk_run_store.setup()
+            except SQLAlchemyError as exc:
+                log.warning('risk_history_setup_failed error_type=%s', type(exc).__name__)
+                risk_run_store = None
+        risk_app = create_risk_app(settings, model=risk_model, run_store=risk_run_store)
         app.state.risk_service = risk_app.state.risk_service
         app.mount(RISK_PREFIX, risk_app)
     return app

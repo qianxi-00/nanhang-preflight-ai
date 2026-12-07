@@ -100,6 +100,7 @@ _YAML_SECTION_MAP: dict[str, dict[str, str]] = {
     },
     'risk_interpretation': {
         'enabled': 'risk_interpretation_enabled',
+        'record_history': 'risk_interpretation_record_history',
         'timeout_seconds': 'risk_interpretation_timeout_seconds',
         'context_budget_bytes': 'risk_interpretation_context_budget_bytes',
         'fact_max_bytes': 'risk_interpretation_fact_max_bytes',
@@ -420,6 +421,7 @@ class Settings(BaseSettings):
 
     risk_service_token: SecretStr = SecretStr('')
     risk_interpretation_enabled: bool = False
+    risk_interpretation_record_history: bool = True
     risk_interpretation_timeout_seconds: float = Field(30, gt=0, le=300)
     risk_interpretation_context_budget_bytes: int = Field(48_000, ge=1024, le=200_000)
     risk_interpretation_fact_max_bytes: int = Field(44_000, ge=512, le=200_000)

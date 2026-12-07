@@ -221,8 +221,8 @@
       <div class="drawer-panel drawer-xl">
         <div class="drawer-header">
           <div>
-            <h2 id="history-drawer-title">历史测试记录（会议流程 SOP &amp; 纪要）</h2>
-            <p class="modal-desc">支持本地标杆归档与实时库会议只读回放，可导出/导入标准快照 JSON。</p>
+            <h2 id="history-drawer-title">历史测试记录</h2>
+            <p class="modal-desc">统一管理会议流程、智能问答与 AI 风险解读的标杆归档及实时库只读回放，支持导出/导入标准快照 JSON。</p>
           </div>
           <div class="drawer-head-actions">
             <input type="file" id="history-import-input" class="hidden" accept=".json,application/json" />
@@ -232,7 +232,22 @@
         </div>
 
         <div class="drawer-body">
-          <div class="history-toolbar">
+          <div class="toolbar">
+            <div class="segmented-control" id="history-module-segment" role="tablist" aria-label="历史记录模块">
+              <button type="button" class="seg-opt active" data-history-module="sop" role="tab" aria-selected="true">
+                会议流程 <span id="history-tab-count-sop" class="muted-text text-xs"></span>
+              </button>
+              <button type="button" class="seg-opt" data-history-module="qa" role="tab" aria-selected="false">
+                智能问答 <span id="history-tab-count-qa" class="muted-text text-xs"></span>
+              </button>
+              <button type="button" class="seg-opt" data-history-module="risk" role="tab" aria-selected="false">
+                AI 风险解读 <span id="history-tab-count-risk" class="muted-text text-xs"></span>
+              </button>
+            </div>
+            <button type="button" id="history-refresh-btn" class="btn btn-secondary btn-sm">刷新</button>
+          </div>
+
+          <div class="history-toolbar mt-12">
             <input
               type="search"
               id="history-search-input"
@@ -245,11 +260,11 @@
               <button type="button" class="seg-opt" data-history-source="archived">已归档标杆</button>
               <button type="button" class="seg-opt" data-history-source="db">实时库</button>
             </div>
-            <label class="checkbox-row compact">
+            <label class="checkbox-row compact" id="history-sop-minutes-wrap">
               <input type="checkbox" id="history-has-minutes" />
               <span>仅看已生成纪要</span>
             </label>
-            <button type="button" id="history-refresh-btn" class="btn btn-secondary btn-sm">刷新</button>
+            <select id="history-status-filter" class="select select-sm hidden" aria-label="按状态筛选"></select>
           </div>
 
           <div id="history-meta-bar" class="history-meta-bar mt-12"></div>

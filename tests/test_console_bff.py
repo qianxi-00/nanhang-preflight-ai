@@ -1696,4 +1696,128 @@ def test_risk_config_presets_and_interpret_proxy_strict_token_isolation(
         assert captured[-1]['auth'] is None
 
 
+def test_qa_and_risk_history_bff_list_archive_detail_and_delete(tmp_path):
+    from sqlalchemy import create_engine, insert
+    from preflight_ai.platform import qa_turn_store, risk_store
+
+    db_file = tmp_path / 'console_hist.sqlite'
+    engine = create_engine(f'sqlite:///{db_file.as_posix()}')
+    qa_turn_store.metadata.create_all(engine)
+    risk_store.metadata.create_all(engine)
+
+    sid = '11111111-1111-4111-8111-111111111111'
+    with engine.begin() as conn:
+        conn.execute(insert(qa_turn_store.faq_snapshots).values(etag='etag-test', items=[]))
+        conn.execute(insert(qa_turn_store.sessions).values(id=sid, position=1))
+        conn.execute(
+            insert(qa_turn_store.turns).values(
+                session_id=sid,
+                request_id='qa-req-1',
+                question='舱门双人制如何执行？',
+                position=1,
+                status='supported',
+                created_at=1700000100.0,
+                deadline=1700000200.0,
+                faq_etag='etag-test',
+                events=[
+                    ['progress', {'stage': 'document_search'}],
+                    [
+                        'done',
+                        {
+                            'request_id': 'qa-req-1',
+                            'status': 'supported',
+                            'answer': '两人面向舱门 1 米内执行检查复述。[1]',
+                            'sources': [{'type': 'document', 'document_id': 'd1', 'version': 'v1', 'title': '手册.pdf', 'quote': '两人面向舱门'}],
+                            'uncovered': [],
+                        },
+                    ],
+                ],
+            )
+        )
+        conn.execute(
+            insert(risk_store.risk_runs).values(
+                run_id='risk-run-01',
+                request_id='risk-req-01',
+                rule_id='rule-door',
+                rule_name='舱门协作',
+                flight_no='SYN3102',
+                flight_date='2026-12-07',
+                status='succeeded',
+                http_status=200,
+                knowledge_truncated=False,
+                processing_duration_ms=2100,
+                request_payload=get_risk_presets()[0]['payload'],
+                response_payload={
+                    'request_id': 'risk-req-01',
+                    'rule_id': 'rule-door',
+                    'flight_no': 'SYN3102',
+                    'flight_date': '2026-12-07',
+                    'data_as_of': None,
+                    'risk_summary': '双人协作摘要',
+                    'briefing_points': ['要点一'],
+                    'references': ['《手册》3.3.1.5'],
+                    'knowledge_truncated': False,
+                    'processing_duration_ms': 2100,
+                },
+                created_at=1700000300.0,
+            )
+        )
+    engine.dispose()
+
+    cfg = ConsoleConfig(
+        api_base_url='https://ingress:8443',
+        sop_token='tok',
+        database_url=f'sqlite:///{db_file.as_posix()}',
+        upload_dir=str(tmp_path / 'uploads'),
+        history_dir=tmp_path / 'history',
+    )
+    app = create_app(cfg, transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})))
+    with TestClient(app) as client:
+        # QA list from DB -> detail -> archive as benchmark -> dedup -> delete
+        qa_list = client.get('/api/qa/history').json()
+        assert qa_list['db_connected'] is True
+        assert qa_list['db_count'] == 1
+        assert qa_list['items'][0]['record_id'] == f'db:{sid}'
+
+        qa_detail = client.get(f'/api/qa/history/db:{sid}').json()
+        assert qa_detail['turns'][0]['answer'].startswith('两人面向舱门')
+
+        qa_arch = client.post(
+            '/api/qa/history/archive',
+            json={'from_db_session_id': sid, 'title': 'QA 标杆 1', 'pinned': True},
+        )
+        assert qa_arch.status_code == 200
+        qa_rid = qa_arch.json()['record_id']
+
+        qa_after = client.get('/api/qa/history').json()
+        assert qa_after['archived_count'] == 1
+        assert qa_after['db_count'] == 0  # deduped with archived benchmark
+
+        assert client.delete(f'/api/qa/history/db:{sid}').status_code == 400
+        assert client.delete(f'/api/qa/history/{qa_rid}').status_code == 200
+
+        # Risk list from DB -> detail -> archive as benchmark -> dedup -> delete
+        risk_list = client.get('/api/risk/history').json()
+        assert risk_list['db_connected'] is True
+        assert risk_list['db_count'] == 1
+        assert risk_list['items'][0]['record_id'] == 'db:risk-run-01'
+
+        risk_detail = client.get('/api/risk/history/db:risk-run-01').json()
+        assert risk_detail['response_payload']['risk_summary'] == '双人协作摘要'
+
+        risk_arch = client.post(
+            '/api/risk/history/archive',
+            json={'from_db_run_id': 'risk-run-01', 'title': 'Risk 标杆 1', 'pinned': True},
+        )
+        assert risk_arch.status_code == 200
+        risk_rid = risk_arch.json()['record_id']
+
+        risk_after = client.get('/api/risk/history').json()
+        assert risk_after['archived_count'] == 1
+        assert risk_after['db_count'] == 0
+
+        assert client.delete('/api/risk/history/db:risk-run-01').status_code == 400
+        assert client.delete(f'/api/risk/history/{risk_rid}').status_code == 200
+
+
 

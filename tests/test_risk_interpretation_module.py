@@ -730,3 +730,81 @@ def test_risk_api_enforces_request_max_bytes_and_lifespan_closes_owned_model(mon
         assert resp.json()['retryable'] is False
 
     assert closed[0] is True
+
+
+def test_risk_run_store_records_success_failure_and_ignores_write_errors(tmp_path):
+    from sqlalchemy import create_engine, select
+    from preflight_ai.platform.risk_store import RiskRunStore, risk_runs
+
+    db_file = tmp_path / 'risk_runs.sqlite'
+    engine = create_engine(f'sqlite:///{db_file.as_posix()}')
+    run_store = RiskRunStore(engine)
+    run_store.setup()
+
+    # 1) Records 200 success and 422 validation failure
+    app = create_risk_app(
+        _settings(risk_interpretation_record_history=True),
+        model=lambda *_a, **_kw: _valid_output(),
+        run_store=run_store,
+    )
+    with TestClient(app) as client:
+        r_ok = client.post(
+            '/interpret',
+            json=_sample_request_dict(),
+            headers={'Authorization': 'Bearer risk-secret-token'},
+        )
+        assert r_ok.status_code == 200
+
+        bad = _sample_request_dict()
+        bad['factors'] = []
+        r_bad = client.post(
+            '/interpret',
+            json=bad,
+            headers={'Authorization': 'Bearer risk-secret-token'},
+        )
+        assert r_bad.status_code == 422
+
+    with engine.connect() as conn:
+        rows = conn.execute(select(risk_runs).order_by(risk_runs.c.created_at.asc())).mappings().all()
+    assert len(rows) == 2
+    assert rows[0]['status'] == 'succeeded'
+    assert rows[0]['http_status'] == 200
+    assert rows[0]['response_payload']['rule_id'] == 'rule-door-collab'
+    assert rows[1]['status'] == 'failed'
+    assert rows[1]['http_status'] == 422
+    assert rows[1]['error_code'] == 'INVALID_REQUEST'
+
+    # 2) record_history=False skips persistence
+    app_off = create_risk_app(
+        _settings(risk_interpretation_record_history=False),
+        model=lambda *_a, **_kw: _valid_output(),
+        run_store=run_store,
+    )
+    with TestClient(app_off) as client:
+        assert client.post(
+            '/interpret',
+            json=_sample_request_dict(),
+            headers={'Authorization': 'Bearer risk-secret-token'},
+        ).status_code == 200
+    with engine.connect() as conn:
+        assert len(conn.execute(select(risk_runs.c.run_id)).all()) == 2
+
+    # 3) DB write failure NEVER blocks 200 OK
+    class BrokenStore:
+        def record_run(self, **_kw):
+            raise RuntimeError('simulated db outage')
+
+    app_broken = create_risk_app(
+        _settings(risk_interpretation_record_history=True),
+        model=lambda *_a, **_kw: _valid_output(),
+        run_store=BrokenStore(),
+    )
+    with TestClient(app_broken) as client:
+        r_still_ok = client.post(
+            '/interpret',
+            json=_sample_request_dict(),
+            headers={'Authorization': 'Bearer risk-secret-token'},
+        )
+        assert r_still_ok.status_code == 200
+
+    engine.dispose()

@@ -54,7 +54,7 @@ function formatSourceShort(src, idx) {
   return `[${idx + 1}] ${parts.join(' · ')}`;
 }
 
-export function initQaModule(root, { showToast }) {
+export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
   const firstSession = createSession('默认会话 1');
 
   const state = {
@@ -990,12 +990,17 @@ export function initQaModule(root, { showToast }) {
         <div class="card qa-chat-main">
           <div class="card-header">
             <div>
-              <h3 class="card-title">${escapeHtml(sess.title)}</h3>
+              <h3 class="card-title">
+                ${sess.isHistory ? '<span class="badge badge-pinned">历史回放</span> ' : ''}${escapeHtml(sess.title)}
+              </h3>
               <p class="card-subtitle mono">session_id: ${escapeHtml(sess.sessionId)}</p>
             </div>
             <div class="toolbar-group">
+              ${sess.turns.length > 0 && !sess.turns.some((t) => t.streaming)
+                ? '<button type="button" class="btn btn-secondary btn-sm" data-qa-action="archive-session">存为标杆</button>'
+                : ''}
               <button type="button" class="btn btn-ghost btn-sm" data-qa-action="copy-session-id">复制 Session ID</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-qa-action="clear-session-turns">清空当前消息</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-qa-action="clear-session-turns">${sess.isHistory ? '退出回放' : '清空当前消息'}</button>
             </div>
           </div>
 
@@ -1638,10 +1643,51 @@ export function initQaModule(root, { showToast }) {
           showToast('当前环境不支持自动剪贴板', 'warning');
         }
         break;
-      case 'clear-session-turns':
-        activeSession().turns = [];
-        render();
+      case 'archive-session': {
+        const sess = activeSession();
+        if (!sess.turns.length) {
+          showToast('当前会话暂无问答记录可归档', 'warning');
+          break;
+        }
+        const turnsPayload = sess.turns.map((t) => ({
+          request_id: t.requestId || generateId('req'),
+          question: t.question || '',
+          status: t.done?.status || (t.error ? 'failed' : 'supported'),
+          answer: t.done?.answer ?? t.answerText ?? '',
+          sources: Array.isArray(t.done?.sources) ? t.done.sources : [],
+          uncovered: Array.isArray(t.done?.uncovered) ? t.done.uncovered : [],
+          error: t.done?.error || (t.error ? { code: 'ERROR', message: t.error } : null),
+          latency_ms: t.latencyMs ?? null,
+        }));
+        const res = await api.archiveQaHistory({
+          snapshot: {
+            schema_version: 1,
+            module: 'qa',
+            session_id: sess.sessionId,
+            title: sess.title,
+            turns: turnsPayload,
+          },
+          title: sess.title,
+          pinned: true,
+        });
+        if (!res.ok) {
+          showToast(`存为 QA 标杆失败：${res.error || res.statusCode}`, 'danger');
+        } else {
+          showToast('已将当前 QA 会话存为置顶标杆', 'success');
+          onHistoryChanged?.();
+        }
         break;
+      }
+      case 'clear-session-turns': {
+        const sess = activeSession();
+        if (sess.isHistory) {
+          exitHistoricalRecord();
+        } else {
+          sess.turns = [];
+          render();
+        }
+        break;
+      }
       case 'send-ask':
         await sendQuestion();
         break;
@@ -1820,6 +1866,63 @@ export function initQaModule(root, { showToast }) {
     if (file) selectUploadFile(file);
   });
 
+  function loadHistoricalRecord(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    const sid = String(snapshot.session_id || generateUuidV4());
+    const rawTurns = Array.isArray(snapshot.turns) ? snapshot.turns : [];
+    const mappedTurns = rawTurns.map((item, idx) => ({
+      id: generateId(`hist-${idx + 1}`),
+      requestId: item.request_id || `hist-req-${idx + 1}`,
+      question: String(item.question || ''),
+      streaming: false,
+      stages: ['done'],
+      stageTimes: {},
+      activeStage: '',
+      answerText: String(item.answer || ''),
+      done: {
+        request_id: item.request_id || `hist-req-${idx + 1}`,
+        status: item.status || 'supported',
+        answer: String(item.answer || ''),
+        sources: Array.isArray(item.sources) ? item.sources : [],
+        uncovered: Array.isArray(item.uncovered) ? item.uncovered : [],
+        error: item.error || null,
+      },
+      frames: [],
+      error: item.status === 'failed' ? item.error?.message || '处理失败' : '',
+      latencyMs: item.latency_ms ?? null,
+      selectedSourceIdx: -1,
+    }));
+    const existingIdx = state.sessions.findIndex((s) => s.sessionId === sid && s.isHistory);
+    const histSession = {
+      sessionId: sid,
+      title: String(snapshot.title || mappedTurns[0]?.question || sid).slice(0, 40),
+      createdAt: snapshot.created_at || new Date().toISOString(),
+      turns: mappedTurns,
+      isHistory: true,
+      historyRecordId: snapshot.record_id || '',
+    };
+    if (existingIdx >= 0) {
+      state.sessions[existingIdx] = histSession;
+    } else {
+      state.sessions.unshift(histSession);
+    }
+    state.activeTab = 'chat';
+    state.activeSessionId = histSession.sessionId;
+    render();
+  }
+
+  function exitHistoricalRecord() {
+    const idx = state.sessions.findIndex((s) => s.sessionId === state.activeSessionId && s.isHistory);
+    if (idx >= 0) {
+      state.sessions.splice(idx, 1);
+    }
+    if (!state.sessions.length) {
+      state.sessions.push(createSession('默认会话 1'));
+    }
+    state.activeSessionId = state.sessions[0].sessionId;
+    render();
+  }
+
   render();
-  return { loadInitialData, onActivate };
+  return { loadInitialData, onActivate, loadHistoricalRecord, exitHistoricalRecord };
 }

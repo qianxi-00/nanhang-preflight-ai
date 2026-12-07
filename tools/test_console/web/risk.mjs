@@ -259,7 +259,7 @@ export function summarizeBatchResults(entries, totalWallMs = 0) {
 
 // ==================== Module UI Controller ====================
 
-export function initRiskModule(root, { showToast }) {
+export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
   const state = {
     presets: [],
     selectedPresetId: '',
@@ -268,7 +268,7 @@ export function initRiskModule(root, { showToast }) {
     jsonError: '',
     submitting: false,
     batchRunning: false,
-    activeRun: null, // { id, label, logicLabel, status, requestBody, responseBody, error, statusCode, latencyMs, presetId }
+    activeRun: null, // { id, label, logicLabel, status, requestBody, responseBody, error, statusCode, latencyMs, presetId, historyRecordId }
     batch: null, // { startedAt, totalWallMs, items: [...], selectedIndex: 0 }
     viewMode: 'single', // 'single' | 'batch'
   };
@@ -703,7 +703,7 @@ export function initRiskModule(root, { showToast }) {
           </div>
           ${
             err.code === 'UNAUTHENTICATED' || err.statusCode === 401
-              ? '<div class="text-xs muted-text mt-8">提示：AI 风险解读使用独立 Risk Token（不回退 SOP Token），请检查服务端 CONSOLE_RISK_TOKEN 或右上角环境设置中的 Risk 服务 Token。</div>'
+              ? '<div class="text-xs muted-text mt-8">提示：鉴权失败，请检查服务端 CONSOLE_RISK_TOKEN / CONSOLE_SOP_TOKEN 或右上角环境设置中的服务 Token。</div>'
               : ''
           }
         </div>
@@ -723,8 +723,12 @@ export function initRiskModule(root, { showToast }) {
             <h3 class="risk-ipad-title">${escapeHtml(ruleName)}</h3>
           </div>
           <div class="toolbar-group">
+            ${run.historyRecordId ? '<span class="badge badge-pinned">历史回放</span>' : ''}
             <span class="badge badge-navy">${escapeHtml(logic)}</span>
             <span class="badge ${st.badgeClass}">${escapeHtml(st.label)}</span>
+            ${run.status !== 'running'
+              ? '<button type="button" id="risk-archive-btn" class="btn btn-secondary btn-sm">存为标杆</button>'
+              : ''}
           </div>
         </div>
         <div class="risk-ipad-body">${bodyHtml}</div>
@@ -734,7 +738,55 @@ export function initRiskModule(root, { showToast }) {
     const retryBtn = els.previewHost.querySelector('#risk-retry-btn');
     retryBtn?.addEventListener('click', () => retryRun(run));
 
+    const archiveBtn = els.previewHost.querySelector('#risk-archive-btn');
+    archiveBtn?.addEventListener('click', () => archiveCurrentRun(run, archiveBtn));
+
     renderRawJson(run);
+  }
+
+  async function archiveCurrentRun(run, btn) {
+    if (!run || !run.requestBody) {
+      showToast('当前记录缺少请求体，无法归档', 'warning');
+      return;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      const reqFlight = run.requestBody.flight || {};
+      const reqRule = run.requestBody.rule || {};
+      const ok = run.status === 'success';
+      const title = `${reqFlight.flight_no || ''} · ${reqRule.rule_name || run.label || 'AI 风险解读'}`.replace(/^ · /, '');
+      const res = await api.archiveRiskHistory({
+        snapshot: {
+          schema_version: 1,
+          module: 'risk',
+          run_id: run.historyRunId || run.requestBody.request_id || generateRiskRequestId('risk'),
+          request_id: run.requestBody.request_id || '',
+          rule_id: reqRule.rule_id || '-',
+          rule_name: reqRule.rule_name || '',
+          flight_no: reqFlight.flight_no || '',
+          flight_date: reqFlight.flight_date || '',
+          status: ok ? 'succeeded' : 'failed',
+          http_status: run.statusCode || (ok ? 200 : 500),
+          error_code: ok ? null : run.error?.code || run.responseBody?.code || null,
+          retryable: ok ? null : Boolean(run.error?.retryable ?? run.responseBody?.retryable),
+          knowledge_truncated: Boolean(run.responseBody?.knowledge_truncated),
+          processing_duration_ms: run.responseBody?.processing_duration_ms ?? null,
+          request_payload: run.requestBody,
+          response_payload: run.responseBody || null,
+          title,
+        },
+        title,
+        pinned: true,
+      });
+      if (!res.ok) {
+        showToast(`存为标杆失败：${res.error || res.statusCode}`, 'danger');
+      } else {
+        showToast('已将当前 AI 风险解读记录存为置顶标杆', 'success');
+        onHistoryChanged?.();
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   function renderRawJson(run) {
@@ -1117,5 +1169,59 @@ export function initRiskModule(root, { showToast }) {
     }
   }
 
-  return { loadInitialData, onActivate };
+  function loadHistoricalRecord(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    const reqBody = snapshot.request_payload && typeof snapshot.request_payload === 'object'
+      ? cloneJson(snapshot.request_payload)
+      : null;
+    if (reqBody) {
+      state.selectedPresetId = '';
+      state.payload = reqBody;
+      state.jsonError = '';
+      syncFormInputsFromPayload();
+      syncJsonTextareaFromPayload();
+      renderPresets();
+      renderValidationStatus();
+    }
+    const ok = snapshot.status === 'succeeded';
+    const respBody = snapshot.response_payload && typeof snapshot.response_payload === 'object'
+      ? cloneJson(snapshot.response_payload)
+      : null;
+    state.batch = null;
+    state.activeRun = {
+      id: generateRiskRequestId('hist'),
+      label: snapshot.title || snapshot.rule_name || snapshot.rule_id || '历史风险解读',
+      logicLabel: reqBody?.rule?.combination_logic || 'SINGLE',
+      status: ok ? 'success' : 'error',
+      requestBody: reqBody || {},
+      responseBody: respBody,
+      rawResponse: { ok, statusCode: snapshot.http_status || (ok ? 200 : 500), body: respBody },
+      error: ok
+        ? null
+        : {
+            code: snapshot.error_code || respBody?.code || `HTTP_${snapshot.http_status || 500}`,
+            message: respBody?.message || '历史调用失败，点击「重试」可重新发起请求。',
+            requestId: snapshot.request_id || respBody?.request_id || '',
+            retryable: snapshot.retryable !== false,
+            statusCode: snapshot.http_status || 500,
+          },
+      statusCode: snapshot.http_status || (ok ? 200 : 500),
+      latencyMs: snapshot.processing_duration_ms ?? null,
+      presetId: '',
+      historyRecordId: snapshot.record_id || '',
+      historyRunId: snapshot.run_id || '',
+    };
+    renderBatchPanel();
+    renderPreview();
+    updateActionButtons();
+  }
+
+  function exitHistoricalRecord() {
+    if (state.activeRun?.historyRecordId) {
+      state.activeRun = null;
+      renderPreview();
+    }
+  }
+
+  return { loadInitialData, onActivate, loadHistoricalRecord, exitHistoricalRecord };
 }
