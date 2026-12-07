@@ -160,16 +160,34 @@ def test_validator_catches_all_four_levels():
     req = RiskInterpretRequest.model_validate(_sample_request_dict(with_knowledge=True))
     budgeted = assemble_budgeted_context(req)
 
-    # Level 1: empty summary / empty points / >8 points + dedupe cleaning
+    # Level 1: empty summary / empty points / >5 points + dedupe cleaning
     r1 = validate_risk_output(RiskModelOutput(risk_summary='  ', briefing_points=[]), req, budgeted)
     assert not r1.ok and len(r1.violations) >= 2
 
     r1_too_many = validate_risk_output(
-        RiskModelOutput(risk_summary='AT3 与 AT4 复核 L4、R4。', briefing_points=[f'要点{i}' for i in range(9)]),
+        RiskModelOutput(risk_summary='AT3 与 AT4 复核 L4、R4。', briefing_points=[f'要点{i}' for i in range(6)]),
         req,
         budgeted,
     )
-    assert not r1_too_many.ok and any('最多 8 条' in v for v in r1_too_many.violations)
+    assert not r1_too_many.ok and any('5 条' in v for v in r1_too_many.violations)
+
+    r1_five_ok = validate_risk_output(
+        RiskModelOutput(risk_summary='AT3 与 AT4 复核 L4、R4。', briefing_points=[f'核对项 {i}' for i in range(1, 6)]),
+        req,
+        budgeted,
+    )
+    assert r1_five_ok.ok
+
+    # Level 2b: rule-engine jargon ("命中...规则" / "命中...风险" / "触发...因子") must be rejected
+    r2_jargon = validate_risk_output(
+        RiskModelOutput(
+            risk_summary='本班命中双人舱门操作协作规则，AT3 与 AT4 需复核 L4、R4。',
+            briefing_points=['核对 L4 与 R4 状态。'],
+        ),
+        req,
+        budgeted,
+    )
+    assert not r2_jargon.ok and any('规则引擎术语' in v for v in r2_jargon.violations)
 
     # Deduplication & whitespace cleanup on valid output
     dup_out = RiskModelOutput(

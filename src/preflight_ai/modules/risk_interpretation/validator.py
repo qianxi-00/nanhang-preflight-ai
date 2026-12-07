@@ -8,6 +8,8 @@ from preflight_ai.modules.risk_interpretation.budget import BudgetedContext
 
 
 _TEMPLATE_PLACEHOLDER_RE = re.compile(r'\{\{.*?\}\}', re.S)
+_RULE_JARGON_RE = re.compile(r'(?:命中|触发)[^\n，。；、：:]{0,24}(?:规则|风险|条件|因子)')
+_MAX_BRIEFING_POINTS = 5
 _BOILERPLATE_LABELS = (
     '风险解读要求：',
     '风险解读要求:',
@@ -201,15 +203,25 @@ def validate_risk_output(
         violations.append('结构错误：risk_summary 不能为空。')
     if not briefing_points:
         violations.append('结构错误：briefing_points 至少需要 1 条非空建议宣讲要点。')
-    elif len(briefing_points) > 8:
-        violations.append(f'结构错误：briefing_points 最多 8 条，当前返回 {len(briefing_points)} 条。')
+    elif len(briefing_points) > _MAX_BRIEFING_POINTS:
+        violations.append(
+            f'结构错误：briefing_points 须控制在 1 至 {_MAX_BRIEFING_POINTS} 条精炼要点，'
+            f'当前返回 {len(briefing_points)} 条，请合并重复或空泛条目。'
+        )
 
     body_text = '\n'.join([risk_summary, *briefing_points])
     all_text = '\n'.join([body_text, *references])
 
-    # Level 2: anti-template / placeholder / prompt echo
+    # Level 2: anti-template / placeholder / prompt echo / rule-engine jargon
     if _TEMPLATE_PLACEHOLDER_RE.search(all_text):
         violations.append('模板泄露：输出包含未渲染的 {{...}} 模板占位符。')
+
+    jargon_match = _RULE_JARGON_RE.search(body_text)
+    if jargon_match:
+        violations.append(
+            f'表述不自然：正文包含规则引擎术语「{jargon_match.group(0)}」，'
+            '请去掉“命中/触发…规则/风险”等机器腔，直接陈述航班实际运行或服务风险。'
+        )
 
     for label in _BOILERPLATE_LABELS:
         if label in body_text:

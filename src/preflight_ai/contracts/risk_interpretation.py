@@ -83,11 +83,11 @@ class RiskModelOutput(BaseModel):
 
     risk_summary: str = Field(
         ...,
-        description='面向前台展示的 AI 风险解读正文，包含实际命中事实、关键指标与业务关注影响，非空。',
+        description='面向前台卡片的极简 AI 风险解读（1 至 2 句、约 30–90 字，只陈述核心确认事实与关键影响，不含规则术语或冗长航班括号）。',
     )
     briefing_points: list[str] = Field(
         ...,
-        description='建议宣讲要点列表（1 至 8 条非空字符串），面向乘务组岗位分工与会中宣讲。',
+        description='建议宣讲要点列表（单因子 2 至 3 条，多因子最多不超过 5 条），每条 1 句实操动作，避免重复或空泛套话。',
     )
     references: list[str] = Field(
         default_factory=list,
