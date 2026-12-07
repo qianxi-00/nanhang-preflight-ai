@@ -42,11 +42,15 @@ services:
         format: raw
       - path: ${SOP_V07_RUNTIME_DIR:-../.runtime}/api.env
         format: raw
+      - path: ${SOP_V07_RUNTIME_DIR:-../.runtime}/model.env
+        format: raw
+        required: false
     command: [uvicorn, 'preflight_ai.app.v07_api:create_app', --factory, --host, 0.0.0.0, --port, '8443', --no-access-log, --ssl-keyfile, /run/tls/server.key, --ssl-certfile, /run/tls/server.crt]
     ports:
       - '${SOP_V07_BIND:-127.0.0.1}:${SOP_V07_PORT:-18117}:8443'
     volumes:
       - '${SOP_V07_RUNTIME_DIR:-../.runtime}/tls:/run/tls:ro'
+      - '${SOP_V07_RUNTIME_DIR:-../.runtime}/model-route:/run/model-route:ro'
       - '${SOP_V07_RUNTIME_DIR:-../.runtime}/config:/run/config:ro'
     depends_on:
       migrate:

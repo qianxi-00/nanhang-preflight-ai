@@ -66,6 +66,11 @@ model:
       model_name: ""
       workflow_id: ""
       profile_id: ""
+    risk_interpretation:
+      thinking: disabled
+      model_name: ""
+      workflow_id: ""
+      profile_id: ""
 
 sop:
   group_max_points: 6
@@ -113,3 +118,15 @@ qa:
     base_url: ""
     name: ""
     timeout_seconds: 10
+
+risk_interpretation:
+  enabled: false                # 默认关闭；须显式开启并在 .env 配置独立 RISK_SERVICE_TOKEN
+  timeout_seconds: 30
+  context_budget_bytes: 48000   # 32k 窗口 UTF-8 保守总输入预算
+  fact_max_bytes: 44000         # 必选事实保留区上限（超限直返 422 INPUT_TOO_LARGE）
+  knowledge_max_bytes: 24000    # 关联知识单字段软上限（超限按段/句边界裁剪）
+  output_tokens: 2048
+  max_concurrency: 10
+  queue_wait_seconds: 3
+  validation_retries: 1
+  request_max_bytes: 262144

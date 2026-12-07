@@ -1,7 +1,11 @@
-# Lightweight overlay attaching main-stack workers to the standalone hiagent-mock network.
+# Lightweight overlay attaching main-stack API and workers to the standalone hiagent-mock network.
 # Apply with compose.v07.yaml + compose.qa.yaml (+ compose.primary.yaml) so
-# http://hiagent-mock:18095 resolves from worker and qa-worker.
+# http://hiagent-mock:18095 resolves from api, worker and qa-worker.
 services:
+  api:
+    networks:
+      - default
+      - hiagent_net
   worker:
     networks:
       - default

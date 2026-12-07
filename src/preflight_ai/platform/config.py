@@ -17,6 +17,7 @@ _CAPABILITY_PREFIX = {
     'minutes': 'minutes',
     'qa': 'qa',
     'qa_answer': 'qa',
+    'risk_interpretation': 'risk_interpretation',
 }
 
 _HIAGENT_CAPABILITY_PREFIX = {
@@ -27,6 +28,7 @@ _HIAGENT_CAPABILITY_PREFIX = {
     'minutes': 'minutes_compose',
     'qa': 'qa',
     'qa_answer': 'qa',
+    'risk_interpretation': 'risk_interpretation',
 }
 
 _NULLABLE_YAML_FIELDS = frozenset({
@@ -36,6 +38,7 @@ _NULLABLE_YAML_FIELDS = frozenset({
     'sop_final_review_thinking',
     'minutes_thinking',
     'qa_thinking',
+    'risk_interpretation_thinking',
     'qa_embedding_dimensions',
 })
 
@@ -95,6 +98,18 @@ _YAML_SECTION_MAP: dict[str, dict[str, str]] = {
         'sync_max_bytes': 'qa_sync_max_bytes',
         'share_sop_ingress_token': 'qa_share_sop_ingress_token',
     },
+    'risk_interpretation': {
+        'enabled': 'risk_interpretation_enabled',
+        'timeout_seconds': 'risk_interpretation_timeout_seconds',
+        'context_budget_bytes': 'risk_interpretation_context_budget_bytes',
+        'fact_max_bytes': 'risk_interpretation_fact_max_bytes',
+        'knowledge_max_bytes': 'risk_interpretation_knowledge_max_bytes',
+        'output_tokens': 'risk_interpretation_output_tokens',
+        'max_concurrency': 'risk_interpretation_max_concurrency',
+        'queue_wait_seconds': 'risk_interpretation_queue_wait_seconds',
+        'validation_retries': 'risk_interpretation_validation_retries',
+        'request_max_bytes': 'risk_interpretation_request_max_bytes',
+    },
 }
 
 _YAML_NESTED_MAP: dict[tuple[str, str], dict[str, str]] = {
@@ -138,6 +153,7 @@ _YAML_CAPABILITY_PREFIX: dict[str, str] = {
     'sop_final_review': 'sop_final_review',
     'minutes_compose': 'minutes',
     'qa': 'qa',
+    'risk_interpretation': 'risk_interpretation',
 }
 
 _YAML_CAPABILITY_FIELDS = ('thinking', 'model_name', 'workflow_id', 'profile_id')
@@ -362,6 +378,7 @@ class Settings(BaseSettings):
     hiagent_sop_final_review_api_key: SecretStr = SecretStr('')
     hiagent_minutes_compose_api_key: SecretStr = SecretStr('')
     hiagent_qa_api_key: SecretStr = SecretStr('')
+    hiagent_risk_interpretation_api_key: SecretStr = SecretStr('')
 
     # Per-capability routing overrides (fall back to default dify_* / model_name when unset).
     sop_live_review_workflow_id: str = ''
@@ -393,6 +410,25 @@ class Settings(BaseSettings):
     qa_profile_id: str = ''
     qa_model_name: str = ''
     qa_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
+
+    risk_interpretation_model_backend: Literal['openai', 'dify_workflow', 'hiagent_workflow'] | None = None
+    risk_interpretation_workflow_id: str = ''
+    risk_interpretation_api_key: SecretStr = SecretStr('')
+    risk_interpretation_profile_id: str = ''
+    risk_interpretation_model_name: str = ''
+    risk_interpretation_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
+
+    risk_service_token: SecretStr = SecretStr('')
+    risk_interpretation_enabled: bool = False
+    risk_interpretation_timeout_seconds: float = Field(30, gt=0, le=300)
+    risk_interpretation_context_budget_bytes: int = Field(48_000, ge=1024, le=200_000)
+    risk_interpretation_fact_max_bytes: int = Field(44_000, ge=512, le=200_000)
+    risk_interpretation_knowledge_max_bytes: int = Field(24_000, ge=0, le=100_000)
+    risk_interpretation_output_tokens: int = Field(2048, ge=256, le=16_384)
+    risk_interpretation_max_concurrency: int = Field(10, ge=1, le=64)
+    risk_interpretation_queue_wait_seconds: float = Field(3, ge=0, le=60)
+    risk_interpretation_validation_retries: int = Field(1, ge=0, le=3)
+    risk_interpretation_request_max_bytes: int = Field(262_144, ge=1024, le=4_194_304)
 
     qa_enabled: bool = False
     qa_chunk_max_chars: int = Field(1000, ge=200, le=4000)
@@ -480,19 +516,21 @@ class Settings(BaseSettings):
 
         model_name = self._first_str(prefixes, 'model_name', self.model_name)
         thinking = cap_thinking if cap_thinking is not None else self.v07_model_thinking
+        backend = (getattr(self, f'{prefix}_model_backend', None) if prefix else None) or self.model_backend
+        timeout_seconds = self.risk_interpretation_timeout_seconds if prefix == 'risk_interpretation' else None
 
-        if self.model_backend == 'hiagent_workflow':
+        if backend == 'hiagent_workflow':
             api_key = self._first_secret(hiagent_prefixes, 'api_key', self.hiagent_api_key)
             return CapabilityRoute(
                 capability=capability,
-                backend=self.model_backend,
+                backend=backend,
                 model_name=model_name,
                 thinking=thinking,
                 workflow_id='',
                 api_key=api_key,
                 profile_id='',
                 transport_mode=self.hiagent_transport_mode,
-                timeout_seconds=None,
+                timeout_seconds=timeout_seconds,
             )
 
         workflow_id = self._first_str(prefixes, 'workflow_id', self.dify_workflow_id)
@@ -500,13 +538,14 @@ class Settings(BaseSettings):
         profile_id = self._first_str(prefixes, 'profile_id', self.dify_profile_id)
         return CapabilityRoute(
             capability=capability,
-            backend=self.model_backend,
+            backend=backend,
             model_name=model_name,
             thinking=thinking,
             workflow_id=workflow_id,
             api_key=api_key,
             profile_id=profile_id,
             transport_mode=self.dify_transport_mode,
+            timeout_seconds=timeout_seconds,
         )
 
     def configured_workflow_routes(self) -> dict[str, dict[str, str]]:
@@ -517,6 +556,7 @@ class Settings(BaseSettings):
             ('sop_final_review', ('sop_final_review',)),
             ('minutes_compose', ('minutes',)),
             ('qa', ('qa',)),
+            ('risk_interpretation', ('risk_interpretation',)),
         ):
             workflow_id = self._first_str(prefixes, 'workflow_id', '')
             profile_id = self._first_str(prefixes, 'profile_id', '')

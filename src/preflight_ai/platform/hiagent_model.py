@@ -682,6 +682,7 @@ def binding(settings) -> dict:
         ('sop_final_review', 'hiagent_sop_final_review'),
         ('minutes_compose', 'hiagent_minutes_compose'),
         ('qa', 'hiagent_qa'),
+        ('risk_interpretation', 'hiagent_risk_interpretation'),
     ):
         has_key = bool(getattr(settings, f'{prefix}_api_key').get_secret_value())
         if has_key:

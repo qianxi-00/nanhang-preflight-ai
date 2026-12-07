@@ -1,0 +1,717 @@
+import asyncio
+import json
+import logging
+from pathlib import Path
+import time
+
+from fastapi.testclient import TestClient
+import pytest
+
+from preflight_ai.app.risk_api import create_risk_app
+from preflight_ai.app.v07_api import create_app as create_v07_app
+from preflight_ai.contracts.risk_interpretation import RiskInterpretRequest, RiskModelOutput
+from preflight_ai.modules.risk_interpretation import (
+    InputTooLargeError,
+    RiskInterpretationService,
+    RiskServiceError,
+    assemble_budgeted_context,
+    truncate_knowledge,
+    validate_risk_output,
+)
+from preflight_ai.platform.config import Settings
+from preflight_ai.platform.sop_v07_model import ExecutionError, TransportError
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OPENAPI_PATH = REPO_ROOT / 'docs' / 'modules' / 'risk_interpretation' / 'openapi.json'
+
+
+def _sample_request_dict(*, with_knowledge: bool = True) -> dict:
+    rule = {
+        'rule_id': 'rule-door-collab',
+        'rule_name': '舱门操作双人协作提醒',
+        'combination_logic': 'AND',
+        'ai_prompt': '写明涉事号位、舱门编号与间隔天数，并给出航前双人复核与操作要点。',
+    }
+    if with_knowledge:
+        rule['knowledge_content'] = (
+            '依据《客舱乘务员手册》3.3.1.5 舱门正常打开与关闭：'
+            '距上次操作当前舱门超过60天时，航前须安排双人交叉核对舱门预位与解除预位状态；起飞前15分钟完成号位复核。'
+        )
+    return {
+        'request_id': 'risk-test-01',
+        'flight': {
+            'flight_no': 'SYN1203',
+            'flight_date': '2026-12-07',
+            'flight_id': 'FLT-SYN1203-01',
+            'departure': '广州白云',
+            'arrival': '东京成田',
+            'aircraft_type': 'A330-300',
+            'data_as_of': '2026-12-07T04:00:00Z',
+        },
+        'rule': rule,
+        'factors': [
+            {
+                'factor_code': 'door_recency',
+                'factor_name': '上次操作当前舱门时间',
+                'matched_conditions': ['操作间隔 > 60天'],
+                'source_data': [
+                    {'号位': 'AT3', '负责舱门': 'L4', '间隔天数': 95, '姓名': '合成乘务员甲'},
+                    {'号位': 'AT4', '负责舱门': 'R4', '间隔天数': 70, '姓名': '合成乘务员乙'},
+                ],
+            }
+        ],
+    }
+
+
+def _valid_output(*, with_knowledge: bool = True) -> RiskModelOutput:
+    return RiskModelOutput(
+        risk_summary='本班 AT3（负责 L4 门，间隔 95 天）与 AT4（负责 R4 门，间隔 70 天）均超过 60 天未操作当前舱门，存在双人协作复核风险。',
+        briefing_points=[
+            '航前协作会重点提醒 AT3 与 AT4 复核 L4、R4 舱门正常开启、关闭与滑梯预位操作流程。',
+            '起飞前 15 分钟完成双人交叉检查，确保门区预位与解除预位指令一致。'
+            if with_knowledge
+            else '航前明确双人交叉核对机制，操作舱门前相互复诵确认状态。',
+        ],
+        references=['《客舱乘务员手册》3.3.1.5 舱门正常打开与关闭'] if with_knowledge else [],
+    )
+
+
+def _settings(**overrides) -> Settings:
+    base = {
+        '_env_file': None,
+        'database_url': 'sqlite:///:memory:',
+        'service_token': 'sop-secret-token',
+        'qa_service_token': 'qa-secret-token',
+        'risk_service_token': 'risk-secret-token',
+        'risk_interpretation_enabled': True,
+        'risk_interpretation_timeout_seconds': 20,
+        'risk_interpretation_max_concurrency': 4,
+        'risk_interpretation_queue_wait_seconds': 0.2,
+        'risk_interpretation_validation_retries': 1,
+    }
+    return Settings(**(base | overrides))
+
+
+# --- Budget tests ---
+
+
+def test_budget_rejects_oversized_fact_payload():
+    payload = _sample_request_dict(with_knowledge=False)
+    payload['factors'][0]['source_data'] = [{'明细': 'A' * 3000}]
+    req = RiskInterpretRequest.model_validate(payload)
+    with pytest.raises(InputTooLargeError):
+        assemble_budgeted_context(req, context_budget_bytes=4000, fact_max_bytes=2000, knowledge_max_bytes=1000)
+
+
+def test_budget_truncates_knowledge_at_paragraph_and_sentence_boundaries():
+    para_text = '第一段客舱安全须知完整内容。\n第二段防滑清理要求完整内容。\n第三段较长附加说明将会超出预算。'
+    # Limit allows paragraphs 1+2 but not paragraph 3
+    p12_bytes = len('第一段客舱安全须知完整内容。\n第二段防滑清理要求完整内容。'.encode('utf-8'))
+    truncated, flag = truncate_knowledge(para_text, p12_bytes + 6)
+    assert flag is True
+    assert truncated == '第一段客舱安全须知完整内容。\n第二段防滑清理要求完整内容。'
+    assert len(truncated.encode('utf-8')) <= p12_bytes + 6
+
+    single_para = '第一句要求门区保持干燥。第二句要求旅客通行时做好口头提示；第三句超出预算会被安全截断。'
+    s12_bytes = len('第一句要求门区保持干燥。第二句要求旅客通行时做好口头提示；'.encode('utf-8'))
+    truncated_sent, flag_sent = truncate_knowledge(single_para, s12_bytes + 6)
+    assert flag_sent is True
+    assert truncated_sent == '第一句要求门区保持干燥。第二句要求旅客通行时做好口头提示；'
+    assert len(truncated_sent.encode('utf-8')) <= s12_bytes + 6
+
+    # Context remaining budget caps knowledge even below knowledge_max_bytes
+    req_dict = _sample_request_dict(with_knowledge=True)
+    req_dict['rule']['knowledge_content'] = '第一段内容。\n' + ('补充说明句子。' * 100)
+    req = RiskInterpretRequest.model_validate(req_dict)
+    budgeted = assemble_budgeted_context(
+        req,
+        context_budget_bytes=1200,
+        fact_max_bytes=1100,
+        knowledge_max_bytes=2000,
+    )
+    assert budgeted.knowledge_truncated is True
+    assert budgeted.total_bytes <= 1200
+
+
+# --- 4-Level Validator tests ---
+
+
+def test_validator_passes_all_openapi_example_pairs():
+    spec = json.loads(OPENAPI_PATH.read_text(encoding='utf-8'))
+    post_op = spec['paths']['/api/v1/risk/interpret']['post']
+    req_examples = post_op['requestBody']['content']['application/json']['examples']
+    resp_examples = post_op['responses']['200']['content']['application/json']['examples']
+
+    for key in ('singleNumericFactor', 'compositeAndRule', 'withoutKnowledge'):
+        req = RiskInterpretRequest.model_validate(req_examples[key]['value'])
+        budgeted = assemble_budgeted_context(req)
+        resp_val = resp_examples[key]['value']
+        model_out = RiskModelOutput(
+            risk_summary=resp_val['risk_summary'],
+            briefing_points=resp_val['briefing_points'],
+            references=resp_val['references'],
+        )
+        res = validate_risk_output(model_out, req, budgeted)
+        assert res.ok, f'example {key} failed validation: {res.violations}'
+
+
+def test_validator_catches_all_four_levels():
+    req = RiskInterpretRequest.model_validate(_sample_request_dict(with_knowledge=True))
+    budgeted = assemble_budgeted_context(req)
+
+    # Level 1: empty summary / empty points / >8 points + dedupe cleaning
+    r1 = validate_risk_output(RiskModelOutput(risk_summary='  ', briefing_points=[]), req, budgeted)
+    assert not r1.ok and len(r1.violations) >= 2
+
+    r1_too_many = validate_risk_output(
+        RiskModelOutput(risk_summary='AT3 与 AT4 复核 L4、R4。', briefing_points=[f'要点{i}' for i in range(9)]),
+        req,
+        budgeted,
+    )
+    assert not r1_too_many.ok and any('最多 8 条' in v for v in r1_too_many.violations)
+
+    # Deduplication & whitespace cleanup on valid output
+    dup_out = RiskModelOutput(
+        risk_summary='  AT3 负责 L4 门间隔 95 天。 ',
+        briefing_points=['  核对 L4 门状态。 ', '核对 L4 门状态。'],
+        references=['《客舱乘务员手册》3.3.1.5', '《客舱乘务员手册》3.3.1.5'],
+    )
+    r1_clean = validate_risk_output(dup_out, req, budgeted)
+    assert r1_clean.ok and r1_clean.cleaned is not None
+    assert r1_clean.cleaned.briefing_points == ['核对 L4 门状态。']
+    assert r1_clean.cleaned.references == ['《客舱乘务员手册》3.3.1.5']
+
+    # Level 2: template placeholder / boilerplate / prompt echo
+    r2_tpl = validate_risk_output(
+        RiskModelOutput(risk_summary='本班 {{flight_no}} 存在风险。', briefing_points=['核对 L4 门。']),
+        req,
+        budgeted,
+    )
+    assert not r2_tpl.ok and any('模板占位符' in v for v in r2_tpl.violations)
+
+    r2_echo = validate_risk_output(
+        RiskModelOutput(
+            risk_summary='写明涉事号位、舱门编号与间隔天数，并给出航前双人复核与操作要点。',
+            briefing_points=['核对 L4 门。'],
+        ),
+        req,
+        budgeted,
+    )
+    assert not r2_echo.ok and any('提示词回声' in v for v in r2_echo.violations)
+
+    # Level 3: empty knowledge forbids references and fabricated clauses
+    req_no_know = RiskInterpretRequest.model_validate(_sample_request_dict(with_knowledge=False))
+    budgeted_no_know = assemble_budgeted_context(req_no_know)
+    r3_empty = validate_risk_output(
+        RiskModelOutput(
+            risk_summary='依据 3.3.1.5 条款，AT3 需关注 L4 门（95天）。',
+            briefing_points=['核对 L4 门状态。'],
+            references=['《客舱乘务员手册》3.3.1.5'],
+        ),
+        req_no_know,
+        budgeted_no_know,
+    )
+    assert not r3_empty.ok
+    assert any('references 必须为空数组' in v for v in r3_empty.violations)
+    assert any('3.3.1.5' in v for v in r3_empty.violations)
+
+    # Level 3: non-empty knowledge catches untraceable clause
+    r3_bad_ref = validate_risk_output(
+        RiskModelOutput(
+            risk_summary='AT3 关注 L4 门（95天）。',
+            briefing_points=['参考 7.8.9.1 执行复核。'],
+            references=['《客舱乘务员手册》7.8.9.1'],
+        ),
+        req,
+        budgeted,
+    )
+    assert not r3_bad_ref.ok and any('7.8.9.1' in v for v in r3_bad_ref.violations)
+
+    # Level 4: hallucinated seat, door, crew position, unit number
+    r4_bad = validate_risk_output(
+        RiskModelOutput(
+            risk_summary='AT9 负责 R2 门且 51A 旅客周边降雨量达 12.5 mm。',
+            briefing_points=['核对 R2 门。'],
+            references=[],
+        ),
+        req,
+        budgeted,
+    )
+    assert not r4_bad.ok
+    joined = ' '.join(r4_bad.violations)
+    assert '51A' in joined
+    assert 'R2' in joined
+    assert 'AT9' in joined
+    assert '12.5mm' in joined
+
+
+# --- Service tests ---
+
+
+def test_service_repair_retry_and_exhaustion(caplog):
+    req = RiskInterpretRequest.model_validate(_sample_request_dict(with_knowledge=True))
+    calls: list[dict] = []
+
+    def flaky_model(key, prompt, payload, schema, *, timeout, output_tokens, capability=None, cancel_event=None):
+        calls.append({'key': key, 'capability': capability, 'output_tokens': output_tokens, 'payload': payload})
+        if len(calls) == 1:
+            return RiskModelOutput(
+                risk_summary='AT9 负责 R2 门（95天）。',
+                briefing_points=['核对 R2 门。'],
+                references=[],
+            )
+        return _valid_output(with_knowledge=True)
+
+    service = RiskInterpretationService(_settings(), model=flaky_model)
+    with caplog.at_level(logging.INFO, logger='preflight.risk'):
+        resp = asyncio.run(service.interpret(req))
+
+    assert len(calls) == 2
+    assert calls[0]['capability'] == 'risk_interpretation'
+    assert calls[0]['output_tokens'] == 2048
+    assert 'previous_output' in calls[1]['payload']
+    assert 'violations' in calls[1]['payload']
+    assert resp.request_id == 'risk-test-01'
+    assert resp.rule_id == 'rule-door-collab'
+    assert resp.knowledge_truncated is False
+
+    # Desensitized logging: must NOT leak crew names, source_data, knowledge_content, or summary
+    log_text = '\n'.join(caplog.messages)
+    assert 'request_id=risk-test-01' in log_text
+    assert 'outcome=ok' in log_text
+    assert '合成乘务员甲' not in log_text
+    assert '《客舱乘务员手册》' not in log_text
+
+    # Always-invalid output exhausts retry -> 502 VALIDATION_FAILED
+    def bad_model(*_args, **_kwargs):
+        return RiskModelOutput(risk_summary='编造 51A 座位。', briefing_points=['核对。'], references=[])
+
+    bad_service = RiskInterpretationService(_settings(risk_interpretation_validation_retries=1), model=bad_model)
+    with pytest.raises(RiskServiceError) as exc_info:
+        asyncio.run(bad_service.interpret(req))
+    assert exc_info.value.status == 502
+    assert exc_info.value.code == 'VALIDATION_FAILED'
+    assert exc_info.value.retryable is True
+
+    # Remaining time < 5s skips repair retry
+    retry_calls = [0]
+
+    def bad_fast_model(*_args, **_kwargs):
+        retry_calls[0] += 1
+        return RiskModelOutput(risk_summary='编造 51A 座位。', briefing_points=['核对。'], references=[])
+
+    short_service = RiskInterpretationService(
+        _settings(risk_interpretation_timeout_seconds=3.0, risk_interpretation_validation_retries=1),
+        model=bad_fast_model,
+    )
+    with pytest.raises(RiskServiceError) as short_exc:
+        asyncio.run(short_service.interpret(req))
+    assert short_exc.value.code == 'VALIDATION_FAILED'
+    assert retry_calls[0] == 1
+
+
+def test_service_concurrency_limit_and_timeout_cancellation():
+    req = RiskInterpretRequest.model_validate(_sample_request_dict(with_knowledge=False))
+    observed_cancel_events = []
+
+    def slow_model(*_args, cancel_event=None, **_kwargs):
+        observed_cancel_events.append(cancel_event)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return _valid_output(with_knowledge=False)
+            time.sleep(0.02)
+        return _valid_output(with_knowledge=False)
+
+    # 1. Timeout sets cancel_event and maps to 504 MODEL_TIMEOUT
+    timeout_svc = RiskInterpretationService(
+        _settings(risk_interpretation_timeout_seconds=0.15, risk_interpretation_queue_wait_seconds=0.1),
+        model=slow_model,
+    )
+    with pytest.raises(RiskServiceError) as timeout_exc:
+        asyncio.run(timeout_svc.interpret(req))
+    assert timeout_exc.value.status == 504
+    assert timeout_exc.value.code == 'MODEL_TIMEOUT'
+    assert timeout_exc.value.retryable is True
+    assert observed_cancel_events and observed_cancel_events[-1].is_set()
+
+    # 2. Semaphore saturation -> 429 RATE_LIMITED
+    def blocking_model(*_args, **_kwargs):
+        time.sleep(0.35)
+        return _valid_output(with_knowledge=False)
+
+    conc_svc = RiskInterpretationService(
+        _settings(
+            risk_interpretation_max_concurrency=1,
+            risk_interpretation_queue_wait_seconds=0.05,
+            risk_interpretation_timeout_seconds=5.0,
+        ),
+        model=blocking_model,
+    )
+
+    async def _run_two():
+        return await asyncio.gather(conc_svc.interpret(req), conc_svc.interpret(req), return_exceptions=True)
+
+    results = asyncio.run(_run_two())
+    errors = [r for r in results if isinstance(r, RiskServiceError)]
+    successes = [r for r in results if not isinstance(r, Exception)]
+    assert len(successes) == 1
+    assert len(errors) == 1
+    assert errors[0].status == 429
+    assert errors[0].code == 'RATE_LIMITED'
+    assert errors[0].retryable is True
+
+
+def test_service_error_mappings():
+    req = RiskInterpretRequest.model_validate(_sample_request_dict(with_knowledge=False))
+
+    def not_configured(*_a, **_kw):
+        raise ExecutionError('MODEL_NOT_CONFIGURED')
+
+    def upstream_down(*_a, **_kw):
+        raise TransportError('MODEL_UNAVAILABLE', status=503)
+
+    def upstream_timeout(*_a, **_kw):
+        raise TransportError('MODEL_TIMEOUT')
+
+    with pytest.raises(RiskServiceError) as e503:
+        asyncio.run(RiskInterpretationService(_settings(), model=not_configured).interpret(req))
+    assert (e503.value.status, e503.value.code, e503.value.retryable) == (503, 'SERVICE_UNAVAILABLE', True)
+
+    with pytest.raises(RiskServiceError) as e502:
+        asyncio.run(RiskInterpretationService(_settings(), model=upstream_down).interpret(req))
+    assert (e502.value.status, e502.value.code, e502.value.retryable) == (502, 'MODEL_CALL_FAILED', True)
+
+    with pytest.raises(RiskServiceError) as e504:
+        asyncio.run(RiskInterpretationService(_settings(), model=upstream_timeout).interpret(req))
+    assert (e504.value.status, e504.value.code, e504.value.retryable) == (504, 'MODEL_TIMEOUT', True)
+
+
+# --- FastAPI & Mounting tests ---
+
+
+def test_v07_api_mount_flag_and_independent_token_auth():
+    # Disabled by default -> 404
+    disabled_app = create_v07_app(_settings(risk_interpretation_enabled=False))
+    with TestClient(disabled_app) as client:
+        resp = client.post('/api/v1/risk/interpret', json=_sample_request_dict())
+        assert resp.status_code == 404
+
+    # Enabled with fake model
+    closed = [False]
+
+    class FakeModel:
+        def __call__(self, *_a, **_kw):
+            return _valid_output(with_knowledge=True)
+
+        def close(self):
+            closed[0] = True
+
+    enabled_app = create_v07_app(_settings(risk_interpretation_enabled=True), risk_model=FakeModel())
+    with TestClient(enabled_app) as client:
+        # 401 when missing or invalid token
+        r401_missing = client.post('/api/v1/risk/interpret', json=_sample_request_dict())
+        assert r401_missing.status_code == 401
+        assert r401_missing.json()['code'] == 'UNAUTHENTICATED'
+        assert r401_missing.json()['retryable'] is False
+        assert r401_missing.headers.get('www-authenticate') == 'Bearer'
+
+        r401_wrong = client.post(
+            '/api/v1/risk/interpret',
+            json=_sample_request_dict(),
+            headers={'Authorization': 'Bearer wrong-token'},
+        )
+        assert r401_wrong.status_code == 401
+        assert r401_wrong.json()['code'] == 'UNAUTHENTICATED'
+
+        # 403 when using SOP or QA token
+        for other_token in ('sop-secret-token', 'qa-secret-token'):
+            r403 = client.post(
+                '/api/v1/risk/interpret',
+                json=_sample_request_dict(),
+                headers={'Authorization': f'Bearer {other_token}'},
+            )
+            assert r403.status_code == 403
+            assert r403.json()['code'] == 'FORBIDDEN'
+            assert r403.json()['retryable'] is False
+
+        # 200 with independent RISK_SERVICE_TOKEN
+        r200 = client.post(
+            '/api/v1/risk/interpret',
+            json=_sample_request_dict(),
+            headers={'Authorization': 'Bearer risk-secret-token'},
+        )
+        assert r200.status_code == 200
+        body = r200.json()
+        assert body['request_id'] == 'risk-test-01'
+        assert body['rule_id'] == 'rule-door-collab'
+        assert body['flight_no'] == 'SYN1203'
+        assert body['knowledge_truncated'] is False
+
+        # Auto-generated request_id when omitted
+        no_id_payload = _sample_request_dict()
+        no_id_payload.pop('request_id')
+        r200_auto = client.post(
+            '/api/v1/risk/interpret',
+            json=no_id_payload,
+            headers={'Authorization': 'Bearer risk-secret-token'},
+        )
+        assert r200_auto.status_code == 200
+        assert r200_auto.json()['request_id'].startswith('req-')
+
+        # 422 INVALID_REQUEST echoes client request_id
+        bad_req = _sample_request_dict()
+        bad_req['factors'] = []
+        r422 = client.post(
+            '/api/v1/risk/interpret',
+            json=bad_req,
+            headers={'Authorization': 'Bearer risk-secret-token'},
+        )
+        assert r422.status_code == 422
+        assert r422.json()['code'] == 'INVALID_REQUEST'
+        assert r422.json()['request_id'] == 'risk-test-01'
+        assert r422.json()['retryable'] is False
+
+    # Injected model is NOT owned by service so it must not be closed by lifespan
+    assert closed[0] is False
+
+
+def test_validator_allows_realistic_chinese_outputs_without_false_positives():
+    # Case 1: operational phrasing, dotted date, non-seat codes, book title without 《》 in knowledge
+    req_dict = _sample_request_dict(with_knowledge=True)
+    req_dict['rule']['knowledge_content'] = (
+        '依据客舱乘务员手册 3.3.1.5 舱门正常打开与关闭：'
+        'PS1 与 L1 号位督导检查，距上次操作超过60天须双人复核。'
+    )
+    req_dict['factors'].append(
+        {
+            'factor_name': '锂电池与旅客座位提示',
+            'source_data': [
+                {'座位号': '58A-58C', '说明': '担架旅客占用 58A-58C', '携带物品': '2节锂电池'},
+                {'出发地温度': '23℃', '备注': '提前1小时核实'},
+            ],
+        }
+    )
+    req = RiskInterpretRequest.model_validate(req_dict)
+    budgeted = assemble_budgeted_context(req)
+
+    realistic = RiskModelOutput(
+        risk_summary=(
+            '2026.12.07 本班 33C机型 AT3（L4 门 95 天）与 AT4（R4 门 70 天）超 60 天未操作，'
+            '58A、58B、58C 担架区及 2节锂电池（5G网络设备/2A电流充电宝）需重点关注，出发地约 23C。'
+        ),
+        briefing_points=[
+            'PS1 与 L1 号位提前15分钟收餐并提前1小时核实，起飞前30分钟复核双人预位流程。',
+            '每20分钟通报门区状况，距门1米内保持畅通，100%落实双人复核，第1节交接单须签字。',
+            '提前2H准备担架与急救用品，确认 58B 周边通道无阻挡。',
+        ],
+        references=['《客舱乘务员手册》3.3.1.5'],
+    )
+    res = validate_risk_output(realistic, req, budgeted)
+    assert res.ok, f'realistic Chinese output unexpectedly rejected: {res.violations}'
+
+    # Real hallucinations in the same context must still be blocked
+    hallucinated_rate = RiskModelOutput(
+        risk_summary='本班订座率 100%，59A 旅客且侧风 35 kt。',
+        briefing_points=['核对 L4 门。'],
+        references=[],
+    )
+    bad_res = validate_risk_output(hallucinated_rate, req, budgeted)
+    assert not bad_res.ok
+    joined = ' '.join(bad_res.violations)
+    assert '100%' in joined
+    assert '59A' in joined
+    assert '35kt' in joined
+
+    # Case 2: weather/turbulence (OR) with wind kt/节, visibility m/米, operational minutes
+    wx_req = RiskInterpretRequest.model_validate(
+        {
+            'request_id': 'risk-wx-check',
+            'flight': {'flight_no': 'SYN6805', 'flight_date': '2026-12-07', 'aircraft_type': 'B737-800'},
+            'rule': {
+                'rule_id': 'rule-wx',
+                'rule_name': '航路复杂天气与备降风险',
+                'combination_logic': 'OR',
+                'ai_prompt': '说明目的地雷雨强侧风与颠簸风险并给出处置要点。',
+                'knowledge_content': '《客舱乘务员手册》4.2.3 颠簸等级识别；4.2.4 颠簸防护程序。',
+            },
+            'factors': [
+                {
+                    'factor_code': 'dest_wx',
+                    'factor_name': '目的地雷雨与强侧风预警',
+                    'matched_conditions': ['侧风 28 kt >= 25 kt', '能见度 1200 m <= 1600 m'],
+                    'source_data': {'侧风_kt': 28, '能见度_m': 1200, '预计时段': '起飞后55分钟至落地前35分钟'},
+                }
+            ],
+        }
+    )
+    wx_budget = assemble_budgeted_context(wx_req)
+    wx_ok = validate_risk_output(
+        RiskModelOutput(
+            risk_summary='目的地侧风 28 节、能见度 1200 米，预计起飞后55分钟至落地前35分钟存在中重度颠簸风险。',
+            briefing_points=[
+                '提前15分钟收餐，将热饮改为常温饮品，起飞前30分钟与驾驶舱复核备降口令。',
+                '颠簸时距门1米内保持通道畅通，100%落实旅客安全带检查。',
+            ],
+            references=['《客舱乘务员手册》4.2.3', '《客舱乘务员手册》4.2.4'],
+        ),
+        wx_req,
+        wx_budget,
+    )
+    assert wx_ok.ok, f'weather realistic output rejected: {wx_ok.violations}'
+
+    wx_bad = validate_risk_output(
+        RiskModelOutput(
+            risk_summary='目的地侧风 40 节、能见度 500 米。',
+            briefing_points=['参考 9.9.9 处置。'],
+            references=['《客舱乘务员手册》9.9.9'],
+        ),
+        wx_req,
+        wx_budget,
+    )
+    assert not wx_bad.ok
+    wx_joined = ' '.join(wx_bad.violations)
+    assert '40节' in wx_joined and '500米' in wx_joined and '9.9.9' in wx_joined
+
+
+def test_service_zero_queue_wait_allows_idle_and_rejects_saturated():
+    req = RiskInterpretRequest.model_validate(_sample_request_dict(with_knowledge=False))
+
+    # Idle semaphore with queue_wait_seconds=0 must succeed (no spurious 429)
+    idle_svc = RiskInterpretationService(
+        _settings(risk_interpretation_max_concurrency=1, risk_interpretation_queue_wait_seconds=0),
+        model=lambda *_a, **_kw: _valid_output(with_knowledge=False),
+    )
+    resp = asyncio.run(idle_svc.interpret(req))
+    assert resp.request_id == 'risk-test-01'
+
+    # Saturated semaphore with queue_wait_seconds=0 must immediately return 429
+    def slow(*_a, **_kw):
+        time.sleep(0.25)
+        return _valid_output(with_knowledge=False)
+
+    busy_svc = RiskInterpretationService(
+        _settings(risk_interpretation_max_concurrency=1, risk_interpretation_queue_wait_seconds=0),
+        model=slow,
+    )
+
+    async def _run_pair():
+        return await asyncio.gather(busy_svc.interpret(req), busy_svc.interpret(req), return_exceptions=True)
+
+    results = asyncio.run(_run_pair())
+    errors = [r for r in results if isinstance(r, RiskServiceError)]
+    successes = [r for r in results if not isinstance(r, Exception)]
+    assert len(successes) == 1
+    assert len(errors) == 1
+    assert (errors[0].status, errors[0].code, errors[0].retryable) == (429, 'RATE_LIMITED', True)
+
+
+def test_v07_parent_lifespan_closes_owned_risk_model_and_sop_primary_does_not_leak(monkeypatch, tmp_path):
+    created: list[object] = []
+
+    class TrackedModel:
+        def __init__(self):
+            self.closed = False
+
+        def __call__(self, *_a, **_kw):
+            return _valid_output(with_knowledge=False)
+
+        def close(self):
+            self.closed = True
+
+    def _factory(_settings):
+        m = TrackedModel()
+        created.append(m)
+        return m
+
+    monkeypatch.setattr(
+        'preflight_ai.modules.risk_interpretation.service.create_structured_model',
+        _factory,
+    )
+
+    # 1. Mounted on v07_api with risk_model=None -> parent lifespan exit closes owned model
+    app = create_v07_app(_settings(risk_interpretation_enabled=True))
+    assert len(created) == 1
+    assert created[0].closed is False
+    with TestClient(app) as client:
+        r = client.post(
+            '/api/v1/risk/interpret',
+            json=_sample_request_dict(with_knowledge=False),
+            headers={'Authorization': 'Bearer risk-secret-token'},
+        )
+        assert r.status_code == 200
+    assert created[0].closed is True
+
+    # 2. sop_primary.create_app must NOT build a leaked risk model on its legacy V0.7 sub-app
+    from preflight_ai.app.sop_primary import create_app as create_primary_app
+
+    db_path = tmp_path / 'primary.db'
+    primary_settings = _settings(
+        database_url=f'sqlite:///{db_path}',
+        qa_enabled=False,
+        risk_interpretation_enabled=True,
+    )
+    # Initialize SQLite tables first so sop_primary can query meetings table
+    from preflight_ai.platform.sop_v07_store import Store
+
+    Store(primary_settings.database_url).setup()
+    created.clear()
+    primary_app = create_primary_app(primary_settings)
+    assert len(created) == 1  # only the primary 0.8 app creates a risk model, NOT the legacy 0.7 app
+    with TestClient(primary_app):
+        pass
+    assert created[0].closed is True
+
+
+@pytest.mark.parametrize(
+    'token_overrides',
+    [
+        {'risk_service_token': ''},
+        {'risk_service_token': 'sop-secret-token'},
+        {'risk_service_token': 'qa-secret-token'},
+    ],
+)
+def test_risk_api_returns_503_when_token_missing_or_reused(token_overrides):
+    app = create_risk_app(_settings(**token_overrides), model=lambda *_a, **_kw: _valid_output())
+    with TestClient(app) as client:
+        resp = client.post(
+            '/interpret',
+            json=_sample_request_dict(),
+            headers={'Authorization': 'Bearer sop-secret-token'},
+        )
+        assert resp.status_code == 503
+        body = resp.json()
+        assert body['code'] == 'SERVICE_UNAVAILABLE'
+        assert body['retryable'] is True
+
+
+def test_risk_api_enforces_request_max_bytes_and_lifespan_closes_owned_model(monkeypatch):
+    closed = [False]
+
+    class OwnedFakeModel:
+        def __call__(self, *_a, **_kw):
+            return _valid_output(with_knowledge=False)
+
+        def close(self):
+            closed[0] = True
+
+    monkeypatch.setattr(
+        'preflight_ai.modules.risk_interpretation.service.create_structured_model',
+        lambda _settings: OwnedFakeModel(),
+    )
+
+    app = create_risk_app(_settings(risk_interpretation_request_max_bytes=1024))
+    with TestClient(app) as client:
+        big = _sample_request_dict(with_knowledge=False)
+        big['factors'][0]['source_data'] = {'大字段': 'X' * 2048}
+        resp = client.post(
+            '/interpret',
+            json=big,
+            headers={'Authorization': 'Bearer risk-secret-token'},
+        )
+        assert resp.status_code == 422
+        assert resp.json()['code'] == 'INPUT_TOO_LARGE'
+        assert resp.json()['retryable'] is False
+
+    assert closed[0] is True

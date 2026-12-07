@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import logging
 from secrets import compare_digest
 from time import monotonic
@@ -108,7 +109,7 @@ class Ingress:
         await self.app(scope, receive, send)
 
 
-def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None):
+def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None, risk_model=None):
     log.setLevel(logging.INFO)
     if not log.hasHandlers():
         handler = logging.StreamHandler()
@@ -119,7 +120,17 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
     if not store.postgres:
         store.setup()
     service = SopService(store, settings, protocol=protocol)
-    app = FastAPI(title=f'航前协作算法 {protocol or settings.sop_protocol}', openapi_url=None)
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        try:
+            yield
+        finally:
+            risk_service = getattr(application.state, 'risk_service', None)
+            if risk_service is not None:
+                risk_service.close()
+
+    app = FastAPI(title=f'航前协作算法 {protocol or settings.sop_protocol}', openapi_url=None, lifespan=lifespan)
     app.state.settings = settings
     app.state.service = service
     app.add_middleware(Ingress, settings=settings, legacy=legacy)
@@ -201,4 +212,10 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
 
             qa = api_services(settings)
         app.mount(QA_PREFIX, create_qa_app(settings, *qa))
+    if settings.risk_interpretation_enabled:
+        from preflight_ai.app.risk_api import PREFIX as RISK_PREFIX, create_risk_app
+
+        risk_app = create_risk_app(settings, model=risk_model)
+        app.state.risk_service = risk_app.state.risk_service
+        app.mount(RISK_PREFIX, risk_app)
     return app

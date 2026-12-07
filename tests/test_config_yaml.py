@@ -68,6 +68,17 @@ def test_config_example_yaml_loads_cleanly():
     assert settings.capability_route('sop_final_review').thinking == 'enabled'
     assert settings.capability_route('minutes_compose').thinking == 'enabled'
     assert settings.capability_route('qa').thinking == 'disabled'
+    assert settings.capability_route('risk_interpretation').thinking == 'disabled'
+    assert settings.risk_interpretation_enabled is False
+    assert settings.risk_interpretation_timeout_seconds == 30
+    assert settings.risk_interpretation_context_budget_bytes == 48_000
+    assert settings.risk_interpretation_fact_max_bytes == 44_000
+    assert settings.risk_interpretation_knowledge_max_bytes == 24_000
+    assert settings.risk_interpretation_output_tokens == 2048
+    assert settings.risk_interpretation_max_concurrency == 10
+    assert settings.risk_interpretation_queue_wait_seconds == 3
+    assert settings.risk_interpretation_validation_retries == 1
+    assert settings.risk_interpretation_request_max_bytes == 262_144
 
 
 def test_yaml_sections_map_all_structured_settings(tmp_path):
@@ -546,3 +557,95 @@ def test_latest_unified_non_thinking_hiagent_dsl_valid():
     assert end_inputs == [
         {'Name': 'output', 'NodeCode': llm_node['Code'], 'Path': 'raw_output', 'RefType': 'node_field'},
     ]
+
+
+def test_risk_interpretation_yaml_config_and_hiagent_routing(tmp_path):
+    from preflight_ai.platform.hiagent_model import binding as hiagent_binding
+
+    defaults = Settings(_env_file=None)
+    assert defaults.risk_interpretation_enabled is False
+    assert defaults.risk_interpretation_thinking == 'disabled'
+    assert defaults.risk_interpretation_timeout_seconds == 30
+    assert defaults.risk_interpretation_context_budget_bytes == 48_000
+    assert defaults.risk_interpretation_fact_max_bytes == 44_000
+    assert defaults.risk_interpretation_knowledge_max_bytes == 24_000
+    assert defaults.risk_interpretation_output_tokens == 2048
+    assert defaults.risk_interpretation_max_concurrency == 10
+    assert defaults.risk_interpretation_queue_wait_seconds == 3
+    assert defaults.risk_interpretation_validation_retries == 1
+    assert defaults.risk_interpretation_request_max_bytes == 262_144
+
+    cfg = tmp_path / 'risk.yaml'
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                'model': {
+                    'backend': 'hiagent_workflow',
+                    'hiagent': {'base_url': 'https://hiagent.example.test'},
+                    'capabilities': {
+                        'risk_interpretation': {
+                            'thinking': None,
+                            'model_name': 'risk-fast-model',
+                            'workflow_id': 'wf-risk',
+                            'profile_id': 'prof-risk',
+                        }
+                    },
+                },
+                'risk_interpretation': {
+                    'enabled': True,
+                    'timeout_seconds': 25,
+                    'context_budget_bytes': 40_000,
+                    'fact_max_bytes': 36_000,
+                    'knowledge_max_bytes': 16_000,
+                    'output_tokens': 1024,
+                    'max_concurrency': 6,
+                    'queue_wait_seconds': 2,
+                    'validation_retries': 2,
+                    'request_max_bytes': 131_072,
+                },
+            }
+        ),
+        encoding='utf-8',
+    )
+
+    s = Settings(
+        _env_file=None,
+        config_file=cfg,
+        hiagent_api_key='default-hi-key',
+        hiagent_risk_interpretation_api_key='risk-hi-key',
+    )
+    assert s.risk_interpretation_enabled is True
+    assert s.risk_interpretation_thinking is None
+    assert s.risk_interpretation_timeout_seconds == 25
+    assert s.risk_interpretation_context_budget_bytes == 40_000
+    assert s.risk_interpretation_fact_max_bytes == 36_000
+    assert s.risk_interpretation_knowledge_max_bytes == 16_000
+    assert s.risk_interpretation_output_tokens == 1024
+    assert s.risk_interpretation_max_concurrency == 6
+    assert s.risk_interpretation_queue_wait_seconds == 2
+    assert s.risk_interpretation_validation_retries == 2
+    assert s.risk_interpretation_request_max_bytes == 131_072
+
+    route = s.capability_route('risk_interpretation')
+    assert route.backend == 'hiagent_workflow'
+    assert route.model_name == 'risk-fast-model'
+    assert route.api_key == 'risk-hi-key'
+    assert route.timeout_seconds == 25
+
+    bound = hiagent_binding(s)
+    assert bound['routes']['risk_interpretation'] == {'configured': True}
+
+    # Backend override and default hiagent key fallback
+    s_fallback = Settings(
+        _env_file=None,
+        model_backend='hiagent_workflow',
+        hiagent_api_key='shared-hi-key',
+        risk_interpretation_model_backend='openai',
+    )
+    assert s_fallback.capability_route('risk_interpretation').backend == 'openai'
+    s_hi_fallback = Settings(
+        _env_file=None,
+        model_backend='hiagent_workflow',
+        hiagent_api_key='shared-hi-key',
+    )
+    assert s_hi_fallback.capability_route('risk_interpretation').api_key == 'shared-hi-key'

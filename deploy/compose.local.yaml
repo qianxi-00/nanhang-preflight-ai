@@ -91,8 +91,12 @@ services:
         format: raw
       - path: ${SOP_LOCAL_RUNTIME_DIR:-../.runtime/local-dev}/qa-api.env
         format: raw
+      - path: ${SOP_LOCAL_RUNTIME_DIR:-../.runtime/local-dev}/model.env
+        format: raw
+        required: false
     volumes:
       - '${SOP_LOCAL_RUNTIME_DIR:-../.runtime/local-dev}/tls:/run/tls:ro'
+      - '${SOP_LOCAL_RUNTIME_DIR:-../.runtime/local-dev}/model-route:/run/model-route:ro'
       - '${SOP_LOCAL_RUNTIME_DIR:-../.runtime/local-dev}/config:/run/config:ro'
     command: [uvicorn, 'preflight_ai.app.sop_primary:create_app', --factory, --host, 0.0.0.0, --port, '8080', --access-log]
     networks:
@@ -195,6 +199,7 @@ services:
       CONSOLE_UPLOAD_DIR: ${CONSOLE_UPLOAD_DIR:-/var/lib/test-console/uploads}
       CONSOLE_HISTORY_DIR: ${CONSOLE_HISTORY_DIR:-/var/lib/test-console/history}
       CONSOLE_STATIC_SOP_PATH: /app/docs/静态SOP.json
+      CONSOLE_RISK_TOKEN:
     volumes:
       - '../tools/test_console:/app/tools/test_console:ro'
       - '../docs/静态SOP.json:/app/docs/静态SOP.json:ro'

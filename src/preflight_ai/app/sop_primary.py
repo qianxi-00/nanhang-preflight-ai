@@ -32,7 +32,11 @@ class LegacyMeetings:
 def create_app(settings=None):
     settings = settings or Settings()
     store = Store(settings.database_url)
-    old = protocol_app(settings.model_copy(update={'qa_enabled': False}), store=store, protocol='0.7.0')
+    old = protocol_app(
+        settings.model_copy(update={'qa_enabled': False, 'risk_interpretation_enabled': False}),
+        store=store,
+        protocol='0.7.0',
+    )
     # After the legacy listener stops accepting writes this set can only shrink.
     protocol = meetings.c.state['protocol'].as_string()
     with store.engine.connect() as conn:
