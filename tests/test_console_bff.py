@@ -27,7 +27,7 @@ from tools.test_console.history_store import (
     validate_record_id,
 )
 from tools.test_console.parsers import parse_transcript
-from tools.test_console.presets import get_qa_presets, get_sop_presets
+from tools.test_console.presets import get_qa_presets, get_risk_presets, get_sop_presets
 from tools.test_console.server import ConsoleConfig, create_app
 
 
@@ -1438,5 +1438,236 @@ def test_sop_history_bff_endpoints_merge_sort_filter_archive_and_auth(tmp_path: 
         assert del_resp.status_code == 200
         assert del_resp.json() == {'ok': True, 'deleted': 'arch-imported-99'}
         assert client.get('/api/sop/history/arch-imported-99').status_code == 404
+
+
+# ── 6. AI Risk Interpretation Presets & Proxy ───────────────────────────────
+
+
+def test_risk_presets_are_synthetic_and_match_openapi_schema():
+    presets = get_risk_presets()
+    assert len(presets) == 4
+    assert len({p['id'] for p in presets}) == 4
+
+    allowed_top = {'request_id', 'flight', 'rule', 'factors'}
+    allowed_flight = {'flight_no', 'flight_date', 'flight_id', 'departure', 'arrival', 'aircraft_type', 'data_as_of'}
+    allowed_rule = {'rule_id', 'rule_name', 'combination_logic', 'ai_prompt', 'knowledge_content'}
+    allowed_factor = {'factor_code', 'factor_name', 'matched_conditions', 'source_data'}
+
+    for preset in presets:
+        payload = preset['payload']
+        assert set(payload.keys()) <= allowed_top
+        flight = payload['flight']
+        assert set(flight.keys()) <= allowed_flight
+        assert flight['flight_no'].startswith('SYN')
+        assert len(flight['flight_date']) == 10
+
+        rule = payload['rule']
+        assert set(rule.keys()) <= allowed_rule
+        assert rule['rule_id'].strip()
+        assert rule['rule_name'].strip()
+        assert rule['ai_prompt'].strip()
+        if 'combination_logic' in rule:
+            assert rule['combination_logic'] in ('AND', 'OR')
+
+        factors = payload['factors']
+        assert 1 <= len(factors) <= 20
+        for factor in factors:
+            assert set(factor.keys()) <= allowed_factor
+            assert factor['factor_name'].strip()
+            sd = factor['source_data']
+            assert isinstance(sd, (dict, list)) and len(sd) >= 1
+
+    # Preset 1: AND + nested object/array + AT3/L4 (95) + AT4/R4 (70) + manual
+    p1 = presets[0]['payload']
+    assert p1['rule']['combination_logic'] == 'AND'
+    assert isinstance(p1['factors'][0]['source_data'], dict)
+    assert isinstance(p1['factors'][0]['source_data']['组员明细'], list)
+    assert '客舱乘务员手册' in (p1['rule']['knowledge_content'] or '')
+    p1_raw = json.dumps(p1, ensure_ascii=False)
+    for token in ('AT3', 'L4', '95', 'AT4', 'R4', '70'):
+        assert token in p1_raw
+
+    # Preset 2: SINGLE (combination_logic omitted) + array source_data + knowledge_content None
+    p2 = presets[1]['payload']
+    assert 'combination_logic' not in p2['rule']
+    assert p2['rule']['knowledge_content'] is None
+    assert isinstance(p2['factors'][0]['source_data'], list)
+    p2_raw = json.dumps(p2, ensure_ascii=False)
+    for token in ('51A', '61C', '担架'):
+        assert token in p2_raw
+
+    # Preset 3: OR + multi-paragraph manual + 28 kt / 1200 m + turbulence
+    p3 = presets[2]['payload']
+    assert p3['rule']['combination_logic'] == 'OR'
+    assert '\n\n' in (p3['rule']['knowledge_content'] or '')
+    p3_raw = json.dumps(p3, ensure_ascii=False)
+    for token in ('28', '1200', '颠簸'):
+        assert token in p3_raw
+
+    # Preset 4: AND + omitted factor_code + SIM-DEF-01 / 32B / 2号烤箱
+    p4 = presets[3]['payload']
+    assert p4['rule']['combination_logic'] == 'AND'
+    assert all('factor_code' not in f for f in p4['factors'])
+    p4_raw = json.dumps(p4, ensure_ascii=False)
+    for token in ('SIM-DEF-01', '32B', '2号烤箱'):
+        assert token in p4_raw
+
+
+def test_risk_config_presets_and_interpret_proxy_strict_token_isolation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setenv('CONSOLE_RISK_TOKEN', 'env-risk-secret-123')
+    env_cfg = ConsoleConfig.from_env()
+    assert env_cfg.risk_token == 'env-risk-secret-123'
+
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(
+            {
+                'method': request.method,
+                'url': str(request.url),
+                'auth': request.headers.get('authorization'),
+            }
+        )
+        body = json.loads(request.content) if request.content else {}
+        if body.get('request_id') == 'trigger-timeout':
+            raise httpx.ReadTimeout('simulated upstream timeout')
+        if body.get('request_id') == 'trigger-connect-error':
+            raise httpx.ConnectError('simulated connect error')
+        if request.headers.get('authorization') is None:
+            return httpx.Response(
+                401,
+                json={
+                    'code': 'UNAUTHENTICATED',
+                    'message': '缺少 Risk 服务凭证。',
+                    'request_id': body.get('request_id', 'req-401'),
+                    'retryable': False,
+                },
+            )
+        if body.get('request_id') == 'trigger-422':
+            return httpx.Response(
+                422,
+                json={
+                    'code': 'INVALID_REQUEST',
+                    'message': 'factors 不能为空。',
+                    'request_id': 'trigger-422',
+                    'retryable': False,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                'request_id': body.get('request_id', 'req-ok'),
+                'rule_id': body['rule']['rule_id'],
+                'flight_no': body['flight']['flight_no'],
+                'flight_date': body['flight']['flight_date'],
+                'data_as_of': body['flight'].get('data_as_of'),
+                'risk_summary': '合成风险摘要。',
+                'briefing_points': ['合成宣讲要点一。'],
+                'references': [],
+                'knowledge_truncated': False,
+                'processing_duration_ms': 1850,
+            },
+        )
+
+    # Case A: risk_token configured in default env
+    cfg_with_risk = ConsoleConfig(
+        api_base_url='https://ingress:8443',
+        sop_token='sop-only-token',
+        qa_token='qa-only-token',
+        risk_token='risk-secret-token',
+        access_password='console-pass',
+        upload_dir=str(tmp_path / 'uploads_a'),
+    )
+    app_a = create_app(cfg_with_risk, transport=httpx.MockTransport(handler))
+    with TestClient(app_a) as client:
+        # /api/config exposes has_risk_token=True without leaking secret
+        cfg_resp = client.get('/api/config')
+        assert cfg_resp.status_code == 200
+        assert 'risk-secret-token' not in cfg_resp.text
+        assert cfg_resp.json()['default_env']['has_risk_token'] is True
+
+        # Passcode protection applies to /api/risk/*
+        assert client.get('/api/risk/presets').status_code == 401
+        assert client.post('/api/risk/interpret', json={}).status_code == 401
+
+        assert client.post('/api/auth/login', json={'passcode': 'console-pass'}).status_code == 200
+
+        presets_resp = client.get('/api/risk/presets')
+        assert presets_resp.status_code == 200
+        presets = presets_resp.json()['presets']
+        assert len(presets) == 4
+
+        # Default env uses cfg.risk_token and passes through 200 + JSON directly
+        sample_payload = presets[0]['payload']
+        ok_resp = client.post('/api/risk/interpret', json=sample_payload)
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()['risk_summary'] == '合成风险摘要。'
+        assert ok_resp.json()['processing_duration_ms'] == 1850
+        assert captured[-1]['url'] == 'https://ingress:8443/api/v1/risk/interpret'
+        assert captured[-1]['auth'] == 'Bearer risk-secret-token'
+
+        # Passes through upstream 422 status code & Problem JSON directly
+        err422 = client.post('/api/risk/interpret', json={**sample_payload, 'request_id': 'trigger-422'})
+        assert err422.status_code == 422
+        assert err422.json()['code'] == 'INVALID_REQUEST'
+        assert err422.json()['retryable'] is False
+
+        # Custom target env uses X-Target-Risk-Token ONLY (does NOT fall back to X-Target-Sop-Token or cfg.risk_token)
+        custom_ok = client.post(
+            '/api/risk/interpret',
+            json=sample_payload,
+            headers={
+                'X-Target-Url': 'http://192.168.16.69:18117',
+                'X-Target-Sop-Token': 'custom-sop-tok',
+                'X-Target-Risk-Token': 'custom-risk-tok',
+                'X-Target-Verify-Tls': 'false',
+            },
+        )
+        assert custom_ok.status_code == 200
+        assert captured[-1]['url'] == 'http://192.168.16.69:18117/api/v1/risk/interpret'
+        assert captured[-1]['auth'] == 'Bearer custom-risk-tok'
+
+        custom_no_risk = client.post(
+            '/api/risk/interpret',
+            json=sample_payload,
+            headers={
+                'X-Target-Url': 'http://192.168.16.69:18117',
+                'X-Target-Sop-Token': 'custom-sop-tok',
+            },
+        )
+        assert custom_no_risk.status_code == 401
+        assert custom_no_risk.json()['code'] == 'UNAUTHENTICATED'
+        assert captured[-1]['auth'] is None
+
+        # Upstream timeout -> 504 retryable; connect error -> 502 retryable; bad target/JSON -> 400
+        timeout_resp = client.post('/api/risk/interpret', json={**sample_payload, 'request_id': 'trigger-timeout'})
+        assert timeout_resp.status_code == 504
+        assert timeout_resp.json()['retryable'] is True
+
+        conn_resp = client.post('/api/risk/interpret', json={**sample_payload, 'request_id': 'trigger-connect-error'})
+        assert conn_resp.status_code == 502
+        assert conn_resp.json()['retryable'] is True
+
+        assert client.post('/api/risk/interpret', content=b'not-json', headers={'Content-Type': 'application/json'}).status_code == 400
+        assert client.post('/api/risk/interpret', json=sample_payload, headers={'X-Target-Url': 'ftp://bad'}).status_code == 400
+
+    # Case B: default env WITHOUT risk_token MUST NOT fall back to sop_token or qa_token
+    cfg_no_risk = ConsoleConfig(
+        api_base_url='https://ingress:8443',
+        sop_token='sop-only-token',
+        qa_token='qa-only-token',
+        risk_token='',
+        upload_dir=str(tmp_path / 'uploads_b'),
+    )
+    app_b = create_app(cfg_no_risk, transport=httpx.MockTransport(handler))
+    with TestClient(app_b) as client:
+        assert client.get('/api/config').json()['default_env']['has_risk_token'] is False
+        no_tok_resp = client.post('/api/risk/interpret', json=get_risk_presets()[0]['payload'])
+        assert no_tok_resp.status_code == 401
+        assert no_tok_resp.json()['code'] == 'UNAUTHENTICATED'
+        assert captured[-1]['auth'] is None
+
 
 

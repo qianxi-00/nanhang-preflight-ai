@@ -34,7 +34,7 @@ from .history_store import (
     summarize_snapshot,
 )
 from .parsers import parse_transcript
-from .presets import get_qa_presets, get_sop_presets
+from .presets import get_qa_presets, get_risk_presets, get_sop_presets
 from .storage import (
     DEFAULT_MAX_UPLOAD_BYTES,
     UploadError,
@@ -143,6 +143,7 @@ class ConsoleConfig:
     api_base_url: str = ''
     sop_token: str = ''
     qa_token: str = ''
+    risk_token: str = ''
     api_ca_file: str = ''
     api_verify_tls: bool = True
     database_url: str = ''
@@ -199,6 +200,7 @@ class ConsoleConfig:
             api_base_url=os.environ.get('CONSOLE_API_BASE_URL', '').strip(),
             sop_token=os.environ.get('CONSOLE_SOP_TOKEN', '').strip(),
             qa_token=os.environ.get('CONSOLE_QA_TOKEN', '').strip(),
+            risk_token=os.environ.get('CONSOLE_RISK_TOKEN', '').strip(),
             api_ca_file=os.environ.get('CONSOLE_API_CA_FILE', '').strip(),
             api_verify_tls=_parse_bool(os.environ.get('CONSOLE_API_VERIFY_TLS'), default=True),
             database_url=os.environ.get('CONSOLE_DATABASE_URL', '').strip(),
@@ -221,6 +223,7 @@ class TargetContext:
     qa_token: str
     verify_tls: bool
     is_default: bool
+    risk_token: str = ''
 
 
 class CallbackStore:
@@ -389,17 +392,20 @@ def create_app(
         override_url = request.headers.get('x-target-url', '').strip()
         override_sop = request.headers.get('x-target-sop-token', '').strip()
         override_qa = request.headers.get('x-target-qa-token', '').strip()
+        override_risk = request.headers.get('x-target-risk-token', '').strip()
         override_tls = request.headers.get('x-target-verify-tls')
 
         if override_url:
             base_url = normalize_origin(override_url)
             sop_tok = override_sop
             qa_tok = override_qa or override_sop
+            risk_tok = override_risk
             verify_tls = _parse_bool(override_tls, default=cfg.api_verify_tls)
             return TargetContext(
                 base_url=base_url,
                 sop_token=sop_tok,
                 qa_token=qa_tok,
+                risk_token=risk_tok,
                 verify_tls=verify_tls,
                 is_default=False,
             )
@@ -409,11 +415,13 @@ def create_app(
         base_url = normalize_origin(default_api_url)
         sop_tok = override_sop or cfg.sop_token
         qa_tok = override_qa or (override_sop if override_sop else cfg.effective_qa_token)
+        risk_tok = override_risk or cfg.risk_token
         verify_tls = _parse_bool(override_tls, default=cfg.api_verify_tls)
         return TargetContext(
             base_url=base_url,
             sop_token=sop_tok,
             qa_token=qa_tok,
+            risk_token=risk_tok,
             verify_tls=verify_tls,
             is_default=True,
         )
@@ -520,6 +528,7 @@ def create_app(
                 'api_base_url': default_api_url,
                 'has_sop_token': bool(cfg.sop_token),
                 'has_qa_token': bool(cfg.effective_qa_token),
+                'has_risk_token': bool(cfg.risk_token),
                 'has_db': db_reader is not None,
                 'has_file_host': bool(default_file_origin),
                 'file_host_origin': default_file_origin,
@@ -1283,5 +1292,77 @@ def create_app(
         if db_reader is None:
             return {'connected': False, 'items': [], 'total': 0, 'detail': db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）'}
         return await run_in_threadpool(db_reader.list_faqs)
+
+    # ── AI Risk Interpretation Presets & Sync Proxy ──────────────────────
+
+    @app.get('/api/risk/presets')
+    async def api_risk_presets() -> dict[str, Any]:
+        return {'presets': get_risk_presets()}
+
+    @app.post('/api/risk/interpret')
+    async def api_risk_interpret(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except ValueError:
+            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        try:
+            target = _resolve_target(request)
+        except ValueError as exc:
+            return _problem(400, 'INVALID_TARGET', str(exc))
+
+        headers: dict[str, str] = {
+            'Accept': 'application/json',
+            'Content-Type': 'application/json',
+        }
+        if target.risk_token:
+            headers['Authorization'] = f'Bearer {target.risk_token}'
+
+        client = _http_client(target.verify_tls)
+        try:
+            resp = await client.post(
+                target.base_url + '/api/v1/risk/interpret',
+                json=body,
+                headers=headers,
+                timeout=httpx.Timeout(60.0, connect=5.0),
+            )
+        except httpx.TimeoutException:
+            return JSONResponse(
+                {
+                    'code': 'MODEL_TIMEOUT',
+                    'message': '风险解读代理请求超时（60s），请稍后重试。',
+                    'retryable': True,
+                },
+                status_code=504,
+            )
+        except httpx.HTTPError as exc:
+            return JSONResponse(
+                {
+                    'code': 'UPSTREAM_UNREACHABLE',
+                    'message': f'无法连接风险解读服务：{type(exc).__name__}',
+                    'retryable': True,
+                },
+                status_code=502,
+            )
+
+        decoded = _decode_response_body(resp)
+        if decoded is None:
+            return JSONResponse(
+                {
+                    'code': 'UPSTREAM_EMPTY',
+                    'message': f'上游风险解读服务返回空响应（HTTP {resp.status_code}）。',
+                    'retryable': resp.status_code >= 500,
+                },
+                status_code=resp.status_code,
+            )
+        if not isinstance(decoded, (dict, list)):
+            return JSONResponse(
+                {
+                    'code': 'UPSTREAM_NON_JSON',
+                    'message': str(decoded)[:500],
+                    'retryable': resp.status_code >= 500,
+                },
+                status_code=resp.status_code,
+            )
+        return JSONResponse(decoded, status_code=resp.status_code)
 
     return app

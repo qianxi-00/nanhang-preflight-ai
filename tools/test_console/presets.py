@@ -267,3 +267,251 @@ def get_sop_presets() -> list[dict[str, Any]]:
 
 def get_qa_presets() -> dict[str, Any]:
     return deepcopy(_QA_PRESETS)
+
+
+_RISK_PRESETS: list[dict[str, Any]] = [
+    {
+        'id': 'risk-preset-door-coop',
+        'name': '双人舱门操作协作',
+        'logic_label': 'AND',
+        'tags': ['AND 组合', '嵌套对象/数组', '含手册条款'],
+        'description': 'AT3/L4（放单95天）+ AT4/R4（放单70天）双侧主舱门新放单协作，含 ai_prompt 与《客舱乘务员手册》章节条款。',
+        'payload': {
+            'request_id': 'risk-syn-door-01',
+            'flight': {
+                'flight_no': 'SYN3102',
+                'flight_date': '2026-12-07',
+                'flight_id': 'FLT-SYN3102-01',
+                'departure': '广州白云',
+                'arrival': '北京大兴',
+                'aircraft_type': 'A330-300',
+                'data_as_of': '2026-12-07T04:00:00Z',
+            },
+            'rule': {
+                'rule_id': 'rule-door-coop-new-crew',
+                'rule_name': '双人舱门操作协作风险',
+                'combination_logic': 'AND',
+                'ai_prompt': '写明本班命中的新放单乘务员号位、对应舱门及放单天数，说明后舱门区双人操作与防滑梯误放风险，并给出登机及关门前的协作宣讲要点。',
+                'knowledge_content': (
+                    '依据《客舱乘务员手册》2.3.3 机组协同准备会、3.3.1.5 舱门正常打开与关闭（10）-（12）及 '
+                    '3.3.2.1 滑梯预位与解除双人复核规定：放单不足100天的乘务员担任主舱门号位时，开关舱门与滑梯预位/'
+                    '解除须严格对照操作卡执行口令复核与双人交叉检查，排除外界催促干扰，严禁抢秒操作。'
+                ),
+            },
+            'factors': [
+                {
+                    'factor_code': 'crew_new_release_door',
+                    'factor_name': '新放单乘务员担任主舱门号位',
+                    'matched_conditions': ['主舱门号位存在放单天数 < 100 天组员（2人）'],
+                    'source_data': {
+                        '门区': '后舱4号门区（L4/R4）',
+                        '涉及人数': 2,
+                        '组员明细': [
+                            {
+                                '号位': 'AT3',
+                                '负责舱门': 'L4',
+                                '乘务员代号': 'SYN-CREW-03',
+                                '机型放单天数': 95,
+                                '资历标记': '新放单',
+                            },
+                            {
+                                '号位': 'AT4',
+                                '负责舱门': 'R4',
+                                '乘务员代号': 'SYN-CREW-04',
+                                '机型放单天数': 70,
+                                '资历标记': '新放单',
+                            },
+                        ],
+                    },
+                },
+                {
+                    'factor_code': 'door_cross_check_pairing',
+                    'factor_name': '同门区双侧均为新放单搭档',
+                    'matched_conditions': ['L4 与 R4 交叉检查搭档放单天数均 < 100 天'],
+                    'source_data': {
+                        '配对舱门': ['L4', 'R4'],
+                        '交叉检查搭档': {'左侧号位': 'AT3', '右侧号位': 'AT4'},
+                        '带教要求': '关门预位及落地解除前须由乘务长或资深号位重点督导复核',
+                    },
+                },
+            ],
+        },
+    },
+    {
+        'id': 'risk-preset-special-pax',
+        'name': '特殊旅客组合保障',
+        'logic_label': 'SINGLE',
+        'tags': ['单因子', '数组型源数据', '无手册依据'],
+        'description': '轮椅旅客 51A + 无人陪伴儿童 61C + 58A-58C 担架与特殊餐食，knowledge_content 为 null，验证不编造条款且精准锚定座位号。',
+        'payload': {
+            'request_id': 'risk-syn-pax-02',
+            'flight': {
+                'flight_no': 'SYN5208',
+                'flight_date': '2026-12-07',
+                'flight_id': 'FLT-SYN5208-01',
+                'departure': '深圳宝安',
+                'arrival': '上海虹桥',
+                'aircraft_type': 'A321neo',
+                'data_as_of': '2026-12-07T04:15:00Z',
+            },
+            'rule': {
+                'rule_id': 'rule-special-pax-combo',
+                'rule_name': '特殊旅客组合保障提示',
+                'ai_prompt': '按本班确认记录写明各类特殊旅客座位号、类别与交接/餐食保障要求，明确对应舱区号位分工与应急协助提醒，无手册内容时不得编造条款号。',
+                'knowledge_content': None,
+            },
+            'factors': [
+                {
+                    'factor_code': 'special_pax_bundle',
+                    'factor_name': '特殊旅客多类别叠加',
+                    'matched_conditions': [
+                        '存在轮椅旅客（51A）',
+                        '存在无人陪伴儿童（61C）',
+                        '存在担架旅客及特殊餐食保障',
+                    ],
+                    'source_data': [
+                        {
+                            '座位号': '51A',
+                            '类别': '轮椅旅客（WCHC）',
+                            '保障要求': '登离机需客舱窄型轮椅与地服协助，起飞前向对应号位明确撤离协助分工',
+                        },
+                        {
+                            '座位号': '61C',
+                            '类别': '无人陪伴儿童（UM）',
+                            '年龄': 8,
+                            '保障要求': '登机核验交接文件袋，落地后由地服陪同并与接机人核对证件完成交接',
+                        },
+                        {
+                            '座位号': '58A-58C',
+                            '类别': '担架旅客（STCR）与低糖特殊餐食（DBML）',
+                            '陪同人数': 1,
+                            '保障要求': '后舱担架已安装固定，发餐前复核 58A 专属 DBML 餐食标签并确认备用氧气瓶位置',
+                        },
+                    ],
+                }
+            ],
+        },
+    },
+    {
+        'id': 'risk-preset-weather-diversion',
+        'name': '航路复杂天气与备降风险',
+        'logic_label': 'OR',
+        'tags': ['OR 组合', '多段手册依据', '气象与颠簸'],
+        'description': '目的地雷雨强侧风（侧风 28 kt / 能见度 1200 m）或航路中重度颠簸预警，附多段落客舱颠簸及备降处置程序。',
+        'payload': {
+            'request_id': 'risk-syn-wx-03',
+            'flight': {
+                'flight_no': 'SYN6805',
+                'flight_date': '2026-12-07',
+                'flight_id': 'FLT-SYN6805-01',
+                'departure': '广州白云',
+                'arrival': '成都天府',
+                'aircraft_type': 'B737-800',
+                'data_as_of': '2026-12-07T04:30:00Z',
+            },
+            'rule': {
+                'rule_id': 'rule-enroute-weather-diversion',
+                'rule_name': '航路复杂天气与备降风险',
+                'combination_logic': 'OR',
+                'ai_prompt': '写明本班命中的目的地雷雨强侧风数值、能见度及航路中重度颠簸预警信息，结合手册颠簸处置与备降程序提出供餐调整、客舱防伤和备降沟通宣讲要点。',
+                'knowledge_content': (
+                    '《客舱乘务员手册》4.2.3 颠簸等级识别与航前服务调整：航路预报存在中度及以上颠簸时，乘务长须在航前协作会'
+                    '与飞行机组核实预计颠簸时段与高度层，提前优化餐饮派发节奏，必要时将热饮改为常温饮品并预留提前收餐缓冲时间。\n\n'
+                    '《客舱乘务员手册》4.2.4 颠簸发生时客舱防护程序：当安全带信号灯亮起或接到驾驶舱颠簸指令时，须立即停止客舱'
+                    '服务、固定餐车与厨房门锁，广播提醒并逐排检查旅客及婴儿安全带系紧情况，管控并锁闭洗手间，全体乘务员就近就座系好安全带。\n\n'
+                    '《客舱乘务员手册》5.4.2 复杂天气备降与复飞客舱协同：当目的地受雷雨、强侧风或低能见度影响可能出现盘旋等待或'
+                    '备降时，乘务组应提前完成落地前安全复核，清点机上饮用水与应急餐食余量，并与驾驶舱约定复飞或备降时的客舱广播沟通口令。'
+                ),
+            },
+            'factors': [
+                {
+                    'factor_code': 'dest_thunderstorm_crosswind',
+                    'factor_name': '目的地雷雨与强侧风预警',
+                    'matched_conditions': [
+                        '目的地侧风 28 kt >= 25 kt',
+                        '目的地能见度 1200 m <= 1600 m',
+                    ],
+                    'source_data': {
+                        '机场': '成都天府',
+                        '天气现象': '雷雨伴强阵风',
+                        '侧风_kt': 28,
+                        '能见度_m': 1200,
+                        '预计影响时段': '14:30-16:30（北京时间）',
+                        '备降风险提示': '落地窗口受限，存在盘旋等待或备降重庆江北可能',
+                    },
+                },
+                {
+                    'factor_code': 'enroute_severe_turbulence',
+                    'factor_name': '航路中重度颠簸预警',
+                    'matched_conditions': ['巡航中段预报中重度颠簸（EDR 0.48）'],
+                    'source_data': {
+                        '颠簸等级': '中重度颠簸',
+                        '预计高度层': 'FL310-FL350',
+                        '预计时段': '起飞后55分钟至落地前35分钟',
+                        'EDR峰值': 0.48,
+                    },
+                },
+            ],
+        },
+    },
+    {
+        'id': 'risk-preset-cabin-mel',
+        'name': '客舱设施保留故障 MEL',
+        'logic_label': 'AND',
+        'tags': ['AND 组合', '省略 factor_code', '设备/座位事实'],
+        'description': '前厨房 2 号烤箱故障 + 32B 座椅靠背锁定保留故障（SIM-DEF-01），全部因子省略 factor_code 验证通用兼容性。',
+        'payload': {
+            'request_id': 'risk-syn-mel-04',
+            'flight': {
+                'flight_no': 'SYN7412',
+                'flight_date': '2026-12-07',
+                'flight_id': 'FLT-SYN7412-01',
+                'departure': '上海浦东',
+                'arrival': '西安咸阳',
+                'aircraft_type': 'A320neo',
+                'data_as_of': '2026-12-07T04:45:00Z',
+            },
+            'rule': {
+                'rule_id': 'rule-cabin-mel-defects',
+                'rule_name': '客舱设施保留故障（MEL）联合影响',
+                'combination_logic': 'AND',
+                'ai_prompt': '说明本班前厨房设备与客舱座椅的已确认保留故障位置、编号及限制措施，提醒乘务组做好餐食加热调整、停用标识核对以及受影响座位旅客沟通。',
+                'knowledge_content': (
+                    '参考《客舱乘务员手册》6.8.3.2 厨房电器保留故障隔离与 6.8.5.1 座椅靠背锁定处置：'
+                    '停用烤箱须核对跳开关断开及停用标识完好，严禁通电或存放可燃物；靠背锁定座椅须在登机后主动向对应座位旅客说明并评估调座安排。'
+                ),
+            },
+            'factors': [
+                {
+                    'factor_name': '前厨房加热设备保留故障',
+                    'matched_conditions': ['前厨房存在未排除 MEL 保留故障（1项）'],
+                    'source_data': {
+                        '故障编码': 'SIM-MEL-OVEN-02',
+                        '区域': '前厨房',
+                        '设备名称': '2号烤箱',
+                        '故障状态': 'MEL保留停用',
+                        '使用限制': '已拔出跳开关并粘贴停用标签，本班热餐需改由后厨房烤箱分批加热',
+                    },
+                },
+                {
+                    'factor_name': '客舱座椅靠背保留故障',
+                    'matched_conditions': ['客舱座椅存在保留故障记录（SIM-DEF-01）'],
+                    'source_data': [
+                        {
+                            '故障编码': 'SIM-DEF-01',
+                            '座位号': '32B',
+                            '故障类型': '座椅靠背锁定',
+                            '故障描述': '32B 座椅靠背机械锁定在直立位无法调节后仰',
+                            '故障状态': '故障未排除（MEL保留）',
+                            '处理措施': '不影响起降安全，登机前核查 32B 旅客入座情况并做好沟通或空位调换预案',
+                        }
+                    ],
+                },
+            ],
+        },
+    },
+]
+
+
+def get_risk_presets() -> list[dict[str, Any]]:
+    return deepcopy(_RISK_PRESETS)

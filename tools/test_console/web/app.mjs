@@ -3,12 +3,14 @@ import * as api from './api.mjs';
 import { escapeHtml, formatDateTime, formatDurationMs } from './utils.mjs';
 import { downloadSnapshotJson, initMeetingModule } from './meeting.mjs';
 import { initQaModule } from './qa.mjs';
+import { initRiskModule } from './risk.mjs';
 
 const state = {
   config: null,
   activeModule: 'meeting',
   meetingApi: null,
   qaApi: null,
+  riskApi: null,
   hiagentTimer: null,
   envDraftMode: 'same',
   history: {
@@ -40,7 +42,7 @@ export function showToast(message, type = 'info', durationMs = 3400) {
 }
 
 function setActiveModule(moduleName) {
-  state.activeModule = moduleName === 'qa' ? 'qa' : 'meeting';
+  state.activeModule = moduleName === 'qa' || moduleName === 'risk' ? moduleName : 'meeting';
   document.querySelectorAll('.switcher-btn').forEach((btn) => {
     const active = btn.dataset.module === state.activeModule;
     btn.classList.toggle('active', active);
@@ -48,8 +50,11 @@ function setActiveModule(moduleName) {
   });
   document.getElementById('module-meeting')?.classList.toggle('active', state.activeModule === 'meeting');
   document.getElementById('module-qa')?.classList.toggle('active', state.activeModule === 'qa');
+  document.getElementById('risk-view')?.classList.toggle('active', state.activeModule === 'risk');
   if (state.activeModule === 'qa') {
     state.qaApi?.onActivate?.();
+  } else if (state.activeModule === 'risk') {
+    state.riskApi?.onActivate?.();
   }
 }
 
@@ -88,10 +93,12 @@ function openEnvModal() {
   const urlInput = document.getElementById('env-target-url');
   const sopInput = document.getElementById('env-sop-token');
   const qaInput = document.getElementById('env-qa-token');
+  const riskInput = document.getElementById('env-risk-token');
   const tlsCheckbox = document.getElementById('env-ignore-tls');
   if (urlInput) urlInput.value = cfg.targetUrl || '';
   if (sopInput) sopInput.value = cfg.sopToken || '';
   if (qaInput) qaInput.value = cfg.qaToken || '';
+  if (riskInput) riskInput.value = cfg.riskToken || '';
   if (tlsCheckbox) tlsCheckbox.checked = !cfg.verifyTls;
 
   const sameDetail = document.getElementById('env-same-detail');
@@ -99,6 +106,7 @@ function openEnvModal() {
     const def = state.config.default_env || {};
     const target = def.api_base_url || state.config.default_target_url || '未配置默认目标 API';
     const extras = [
+      def.has_risk_token ? 'Risk Token 已配置' : 'Risk Token 未配置',
       def.has_db ? '只读库已配置' : '只读库未配置',
       def.has_hiagent_mock ? 'HiAgent日志已配置' : 'HiAgent日志未配置',
       def.file_host_origin ? `文件源 ${def.file_host_origin}` : null,
@@ -118,6 +126,7 @@ function readDraftEnvFromForm() {
     targetUrl: document.getElementById('env-target-url')?.value?.trim() || '',
     sopToken: document.getElementById('env-sop-token')?.value?.trim() || '',
     qaToken: document.getElementById('env-qa-token')?.value?.trim() || '',
+    riskToken: document.getElementById('env-risk-token')?.value?.trim() || '',
     verifyTls: !(document.getElementById('env-ignore-tls')?.checked),
   };
 }
@@ -648,6 +657,7 @@ function showAuthOverlay(show) {
 async function bootstrapModules() {
   const meetingRoot = document.getElementById('module-meeting');
   const qaRoot = document.getElementById('module-qa');
+  const riskRoot = document.getElementById('risk-view');
   if (!state.meetingApi && meetingRoot) {
     try {
       state.meetingApi = initMeetingModule(meetingRoot, {
@@ -673,9 +683,18 @@ async function bootstrapModules() {
       console.error('initQaModule failed:', err);
     }
   }
+  if (!state.riskApi && riskRoot) {
+    try {
+      state.riskApi = initRiskModule(riskRoot, { showToast });
+    } catch (err) {
+      riskRoot.innerHTML = `<div class="card card-pad"><div class="alert alert-danger">AI 风险解读模块初始化失败：${escapeHtml(err?.message || String(err))}</div></div>`;
+      console.error('initRiskModule failed:', err);
+    }
+  }
   await Promise.allSettled([
     state.meetingApi?.loadInitialData?.(),
     state.qaApi?.loadInitialData?.(),
+    state.riskApi?.loadInitialData?.(),
     preloadHistoryCount(),
   ]);
 }

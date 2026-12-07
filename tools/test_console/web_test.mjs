@@ -17,9 +17,12 @@ import {
   buildTargetHeaders,
   clearTraces,
   deleteSopHistory,
+  getRiskPresets,
   getSopHistoryDetail,
   getTraces,
+  interpretRisk,
   listSopHistory,
+  onAuthRequired,
   saveEnvConfig,
 } from './web/api.mjs';
 import {
@@ -30,6 +33,15 @@ import {
   normalizeCoverageForStage,
   pickDefaultCoverageStage,
 } from './web/meeting.mjs';
+import {
+  applyFormPatchToPayload,
+  extractFormFieldsFromPayload,
+  formatRiskErrorInfo,
+  formatRiskStatus,
+  generateRiskRequestId,
+  summarizeBatchResults,
+  validateRiskPayload,
+} from './web/risk.mjs';
 
 test('splitWaveIntoBatches splits 50 segments into 20+20+10 with strict seq and is_final only on final batch', () => {
   const segs = Array.from({ length: 50 }, (_, i) => ({
@@ -431,4 +443,200 @@ test('formatHistorySnapshot & formatSegmentsAsText build compliant schema_versio
 
   const formattedText = formatSegmentsAsText(synthState.main.segments);
   assert.equal(formattedText, '[00:12] speaker-01: 大家好，开始航前协作。');
+});
+
+test('buildTargetHeaders emits X-Target-Risk-Token independently without falling back to sopToken', () => {
+  assert.equal(DEFAULT_ENV.riskToken, '');
+  assert.deepEqual(
+    buildTargetHeaders({
+      mode: 'custom',
+      targetUrl: 'https://192.168.16.69:18117',
+      sopToken: 'sop-only',
+      qaToken: '',
+      riskToken: '',
+      verifyTls: true,
+    }),
+    {
+      'X-Target-Url': 'https://192.168.16.69:18117',
+      'X-Target-Verify-Tls': 'true',
+      'X-Target-Sop-Token': 'sop-only',
+    }
+  );
+  assert.deepEqual(
+    buildTargetHeaders({
+      mode: 'custom',
+      targetUrl: 'https://192.168.16.69:18117',
+      sopToken: 'sop-only',
+      qaToken: '',
+      riskToken: 'risk-only',
+      verifyTls: false,
+    }),
+    {
+      'X-Target-Url': 'https://192.168.16.69:18117',
+      'X-Target-Verify-Tls': 'false',
+      'X-Target-Sop-Token': 'sop-only',
+      'X-Target-Risk-Token': 'risk-only',
+    }
+  );
+});
+
+test('getRiskPresets & interpretRisk send X-Target-Risk-Token, record risk traces, and ignore upstream 401 auth kickout', async (t) => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  let authRequiredCount = 0;
+  const unsubAuth = onAuthRequired(() => {
+    authRequiredCount += 1;
+  });
+
+  clearTraces('risk');
+  saveEnvConfig({
+    mode: 'custom',
+    targetUrl: 'https://192.168.16.69:18117',
+    sopToken: 'sop-tok',
+    qaToken: '',
+    riskToken: 'risk-secret-mock',
+    verifyTls: false,
+  });
+
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    if (url === '/api/risk/presets') {
+      return new Response(JSON.stringify({ presets: [{ id: 'p1' }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    const body = JSON.parse(init.body);
+    if (body.request_id === 'req-unauth') {
+      return new Response(
+        JSON.stringify({ code: 'UNAUTHENTICATED', message: '无效凭证', request_id: 'req-unauth', retryable: false }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        request_id: body.request_id,
+        rule_id: 'rule-1',
+        flight_no: 'SYN3102',
+        flight_date: '2026-12-07',
+        data_as_of: null,
+        risk_summary: '测试摘要',
+        briefing_points: ['要点1'],
+        references: [],
+        knowledge_truncated: false,
+        processing_duration_ms: 2150,
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  t.after(() => {
+    unsubAuth();
+    globalThis.fetch = origFetch;
+    saveEnvConfig(DEFAULT_ENV);
+    clearTraces('risk');
+  });
+
+  const presetsRes = await getRiskPresets();
+  assert.equal(presetsRes.ok, true);
+  assert.equal(presetsRes.body.presets.length, 1);
+
+  const okRes = await interpretRisk({ request_id: 'req-ok-1', flight: {}, rule: {}, factors: [] });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.statusCode, 200);
+  assert.equal(okRes.body.processing_duration_ms, 2150);
+  assert.equal(calls[1].init.headers['X-Target-Risk-Token'], 'risk-secret-mock');
+
+  const unauthRes = await interpretRisk({ request_id: 'req-unauth', flight: {}, rule: {}, factors: [] });
+  assert.equal(unauthRes.ok, false);
+  assert.equal(unauthRes.statusCode, 401);
+  assert.equal(unauthRes.body.code, 'UNAUTHENTICATED');
+  assert.equal(authRequiredCount, 0);
+
+  const riskTraces = getTraces('risk');
+  assert.equal(riskTraces.length, 2);
+  assert.equal(riskTraces[1].processing_duration_ms, 2150);
+  assert.equal(riskTraces[0].status, 401);
+});
+
+test('risk.mjs pure helpers validate payloads, sync form patches, format status, and summarize batch runs', () => {
+  const reqId = generateRiskRequestId('risk');
+  assert.ok(reqId.startsWith('risk-'));
+  assert.ok(reqId.length <= 128);
+
+  const validSingle = {
+    request_id: reqId,
+    flight: { flight_no: 'SYN5208', flight_date: '2026-12-07', aircraft_type: 'A321neo' },
+    rule: {
+      rule_id: 'rule-pax',
+      rule_name: '特殊旅客保障',
+      ai_prompt: '列出座位号与保障要求。',
+      knowledge_content: null,
+    },
+    factors: [{ factor_name: '特殊旅客', source_data: [{ 座位号: '51A', 类别: '轮椅旅客' }] }],
+  };
+  assert.deepEqual(validateRiskPayload(validSingle), { valid: true, errors: [] });
+
+  const invalidPayload = {
+    flight: { flight_no: ' ', flight_date: '2026/12/07' },
+    rule: { rule_id: '', rule_name: '规则', combination_logic: 'SINGLE', ai_prompt: '' },
+    factors: [{ factor_name: 'F1', source_data: {} }],
+  };
+  const check = validateRiskPayload(invalidPayload);
+  assert.equal(check.valid, false);
+  assert.ok(check.errors.length >= 5);
+
+  // Bidirectional form sync: setting AND then clearing combination_logic deletes key; blank knowledge -> null
+  const patchedAnd = applyFormPatchToPayload(validSingle, {
+    combination_logic: 'AND',
+    knowledge_content: '《客舱乘务员手册》3.3.1.5',
+    flight_no: 'SYN9001',
+  });
+  assert.equal(patchedAnd.rule.combination_logic, 'AND');
+  assert.equal(patchedAnd.rule.knowledge_content, '《客舱乘务员手册》3.3.1.5');
+  assert.equal(patchedAnd.flight.flight_no, 'SYN9001');
+
+  const extracted = extractFormFieldsFromPayload(patchedAnd);
+  assert.equal(extracted.combination_logic, 'AND');
+  assert.equal(extracted.flight_no, 'SYN9001');
+
+  const patchedSingle = applyFormPatchToPayload(patchedAnd, {
+    combination_logic: '',
+    knowledge_content: '   ',
+  });
+  assert.equal('combination_logic' in patchedSingle.rule, false);
+  assert.equal(patchedSingle.rule.knowledge_content, null);
+
+  // Status & error formatting
+  assert.equal(formatRiskStatus({ status: 'idle' }).label, '待触发');
+  assert.equal(formatRiskStatus({ status: 'running' }).label, '生成中…');
+  assert.equal(formatRiskStatus({ status: 'success' }).badgeClass, 'badge-success');
+
+  const errInfo = formatRiskErrorInfo({
+    statusCode: 502,
+    body: { code: 'VALIDATION_FAILED', message: '核验失败', request_id: 'r-1', retryable: true },
+  });
+  assert.equal(errInfo.code, 'VALIDATION_FAILED');
+  assert.equal(errInfo.retryable, true);
+  assert.equal(formatRiskStatus({ status: 'error', error: errInfo }).label, '502 VALIDATION_FAILED');
+  assert.equal(formatRiskStatus({ status: 'error', error: errInfo }).badgeClass, 'badge-warning');
+
+  // Batch summary
+  const summary = summarizeBatchResults(
+    [
+      { status: 'success', latencyMs: 2200, responseBody: { processing_duration_ms: 2000, knowledge_truncated: false } },
+      { status: 'success', latencyMs: 2800, responseBody: { processing_duration_ms: 2600, knowledge_truncated: true } },
+      { status: 'error', latencyMs: 1000, error: errInfo },
+      { status: 'running', latencyMs: null },
+    ],
+    3450
+  );
+  assert.equal(summary.total, 4);
+  assert.equal(summary.succeeded, 2);
+  assert.equal(summary.failed, 1);
+  assert.equal(summary.running, 1);
+  assert.equal(summary.totalWallMs, 3450);
+  assert.equal(summary.avgLatencyMs, 2000);
+  assert.equal(summary.avgProcessingMs, 2300);
+  assert.equal(summary.truncatedCount, 1);
 });

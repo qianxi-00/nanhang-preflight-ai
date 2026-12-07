@@ -21,7 +21,7 @@
           </span>
           <div class="brand-text">
             <span class="brand-title">航前协作 AI 测试控制台</span>
-            <span class="brand-sub">SOP 审查 · 自动纪要 · 智能问答溯源</span>
+            <span class="brand-sub">SOP 审查 · 自动纪要 · 智能问答 · 风险解读</span>
           </div>
         </div>
       </div>
@@ -34,6 +34,10 @@
         <button type="button" class="switcher-btn" data-module="qa" role="tab" aria-selected="false">
           <span class="switcher-dot"></span>
           智能问答（溯源 &amp; 知识库）
+        </button>
+        <button type="button" class="switcher-btn" data-module="risk" role="tab" aria-selected="false">
+          <span class="switcher-dot"></span>
+          AI 风险解读
         </button>
       </nav>
 
@@ -71,6 +75,7 @@
     <main class="workspace">
       <section id="module-meeting" class="module-view active" aria-label="会议流程模块"></section>
       <section id="module-qa" class="module-view" aria-label="智能问答模块"></section>
+      <section id="risk-view" class="module-view" aria-label="AI 风险解读模块"></section>
     </main>
 
     <!-- Environment Configuration Modal -->
@@ -110,6 +115,10 @@
                 <input type="password" id="env-qa-token" class="input" autocomplete="off" placeholder="留空则沿用服务端默认" />
               </label>
             </div>
+            <label class="field">
+              <span class="field-label">Risk 服务 Token（可选，独立凭证不回退 SOP）</span>
+              <input type="password" id="env-risk-token" class="input" autocomplete="off" placeholder="留空则不发送 X-Target-Risk-Token" />
+            </label>
             <label class="checkbox-row">
               <input type="checkbox" id="env-ignore-tls" />
               <span>忽略自签名 TLS 证书校验（内网自签 HTTPS 联调时勾选）</span>
@@ -165,6 +174,7 @@
                 <option value="sop_final_review">sop_final_review</option>
                 <option value="minutes_compose">minutes_compose</option>
                 <option value="qa">qa</option>
+                <option value="risk_interpretation">risk_interpretation</option>
               </select>
               <select id="hiagent-filter-status" class="select select-sm" aria-label="按状态筛选">
                 <option value="">全部状态</option>

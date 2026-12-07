@@ -9,6 +9,7 @@ export const DEFAULT_ENV = {
   targetUrl: '',
   sopToken: '',
   qaToken: '',
+  riskToken: '',
   verifyTls: true,
 };
 
@@ -28,6 +29,7 @@ export function loadEnvConfig() {
       targetUrl: String(parsed.targetUrl || '').trim(),
       sopToken: String(parsed.sopToken || ''),
       qaToken: String(parsed.qaToken || ''),
+      riskToken: String(parsed.riskToken || ''),
       verifyTls: parsed.verifyTls !== false,
     };
   } catch {
@@ -45,6 +47,7 @@ export function saveEnvConfig(next) {
     targetUrl: String(next.targetUrl || '').trim().replace(/\/+$/, ''),
     sopToken: String(next.sopToken || '').trim(),
     qaToken: String(next.qaToken || '').trim(),
+    riskToken: String(next.riskToken || '').trim(),
     verifyTls: next.verifyTls !== false,
   };
   try {
@@ -64,6 +67,7 @@ export function buildTargetHeaders(overrideEnv = null) {
   };
   if (cfg.sopToken) headers['X-Target-Sop-Token'] = cfg.sopToken;
   if (cfg.qaToken) headers['X-Target-Qa-Token'] = cfg.qaToken;
+  if (cfg.riskToken) headers['X-Target-Risk-Token'] = cfg.riskToken;
   return headers;
 }
 
@@ -152,7 +156,11 @@ async function requestJson(method, path, options = {}) {
       data = { raw: text };
     }
 
-    if (httpStatus === 401 && !path.startsWith('/api/auth/')) {
+    if (
+      httpStatus === 401 &&
+      !path.startsWith('/api/auth/') &&
+      (!data?.code || data.code === 'CONSOLE_AUTH_REQUIRED')
+    ) {
       notifyAuthRequired();
     }
     if (!res.ok) {
@@ -423,6 +431,21 @@ export function getLibraryFaqs() {
   return requestJson('GET', '/api/qa/library/faqs', {
     module: 'qa',
     record: false,
+  });
+}
+
+// --- AI Risk Interpretation ---
+
+export function getRiskPresets() {
+  return requestJson('GET', '/api/risk/presets', { record: false });
+}
+
+export function interpretRisk(payload, { signal } = {}) {
+  return requestJson('POST', '/api/risk/interpret', {
+    body: payload,
+    module: 'risk',
+    record: true,
+    signal,
   });
 }
 
