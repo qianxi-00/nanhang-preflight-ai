@@ -504,3 +504,45 @@ def test_hiagent_dsl_and_unified_workflow_blueprints_valid():
     assert end_inputs == [
         {'Name': 'output', 'NodeCode': 'node_var_aggregator', 'Path': 'raw_output', 'RefType': 'node_field'},
     ]
+
+
+def test_latest_unified_non_thinking_hiagent_dsl_valid():
+    dsl_path = REPO_ROOT / 'docs' / '生产HiAgentDSL' / '生产导入-航前协作统一非思考工作流.yaml'
+    assert dsl_path.is_file()
+    assert not (REPO_ROOT / 'docs' / '生产HiAgentDSL' / '生产导入-01-航前协作非思考工作流.yaml').exists()
+    assert not (REPO_ROOT / 'docs' / '生产HiAgentDSL' / '生产导入-02-航前协作深度思考工作流.yaml').exists()
+
+    doc = yaml.safe_load(dsl_path.read_text(encoding='utf-8'))
+    assert doc['DLVersion'] == 'v2'
+    assert doc['Depends']['ModelMap']['dbcpb1u47fn8ljdcthtg']['Name'] == 'DeepSeek-V4-1-Flash-1017-Non-Thinking'
+
+    nodes = {node['Type']: node for node in doc['Nodes']}
+    assert set(nodes) == {'Start', 'LLM', 'End'}
+
+    start_inputs = nodes['Start']['Configs']['Start']['InputSchema']
+    assert [item['Name'] for item in start_inputs] == ['system_prompt', 'user_content', 'capability', 'thinking']
+    assert all(item['Type'] == 0 for item in start_inputs)
+
+    llm_node = nodes['LLM']
+    llm_cfg = llm_node['Configs']['LLM']
+    assert llm_cfg['ModelID'] == 'dbcpb1u47fn8ljdcthtg'
+    assert llm_cfg['ModelName'] == 'DeepSeek-V4-1-Flash-1017-Non-Thinking'
+    assert llm_cfg['OutputFormat'] == 'text'
+    assert llm_cfg['OutputSchema'] == [{'Name': 'raw_output', 'Type': 0}]
+    assert llm_cfg['ReasoningMode'] is None
+    assert llm_cfg['MaxTokens'] == 32768
+    assert llm_cfg['Temperature'] == 0
+    assert llm_cfg['TopP'] == 0.8
+    assert llm_cfg['TimeoutSeconds'] == 180
+    assert llm_cfg['SystemPrompt'] == '{{system_prompt}}'
+    assert llm_cfg['Prompt'] == '{{user_content}}'
+    assert [var['Name'] for var in llm_cfg['InputVariables']] == ['system_prompt', 'user_content']
+    assert all(
+        var['NodeCode'] == nodes['Start']['Code'] and var['RefType'] == 'node_field'
+        for var in llm_cfg['InputVariables']
+    )
+
+    end_inputs = nodes['End']['Configs']['End']['InputVariables']
+    assert end_inputs == [
+        {'Name': 'output', 'NodeCode': llm_node['Code'], 'Path': 'raw_output', 'RefType': 'node_field'},
+    ]

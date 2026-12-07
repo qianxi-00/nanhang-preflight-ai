@@ -20,7 +20,7 @@
 ## 长期决策与正式契约
 
 - **长期决策记忆**：[已确认项目边界与决策](memory/sop-boundaries.md)
-- **生产 HiAgent 工作流**：[生产导入与测试用例指南](../生产HiAgentDSL/生产导入与测试用例指南.md)（含 01 非思考 / 02 深度思考两份可直接导入 YAML，以及可选单工作流试探模板 [hiagent-unified-workflow.yaml](plans/workflows/hiagent-unified-workflow.yaml)）
+- **生产 HiAgent 工作流**：[生产导入与测试用例指南](../生产HiAgentDSL/生产导入与测试用例指南.md) · [生产导入-航前协作统一非思考工作流.yaml](../生产HiAgentDSL/生产导入-航前协作统一非思考工作流.yaml)（全模块统一非思考模式，`DeepSeek-V4-1-Flash-1017-Non-Thinking` + `OutputFormat: text`，含 128k 基准与 32k 回退说明）
 - **SOP 审查与协作纪要契约**：[设计](../modules/sop_review/design.md) · [接口](../modules/sop_review/api.md) · [OpenAPI](../modules/sop_review/openapi.json) · [后端接收](../modules/sop_review/backend-result-receiver.md) · [验收表](../modules/sop_review/acceptance.md) · [运行手册](../modules/sop_review/demo-runbook.md)
 - **AI 智能问答契约**：[设计](../modules/qa/design.md) · [接口](../modules/qa/api.md) · [OpenAPI](../modules/qa/openapi.json) · [运行说明](../modules/qa/runbook.md) · [003 迁移](../modules/qa/migration-003.md)
 

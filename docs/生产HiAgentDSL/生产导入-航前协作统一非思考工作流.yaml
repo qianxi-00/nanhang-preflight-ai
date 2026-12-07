@@ -5,25 +5,25 @@ Depends:
   DatabaseMap: {}
   KnowledgeMap: {}
   ModelMap:
-    d1d5s2idh3tris10begg:
-      Desc: 深度思考模式（SOP独立终审与分歧复核）
-      ID: d1d5s2idh3tris10begg
+    dbcpb1u47fn8ljdcthtg:
+      Desc: 统一非思考模式（SOP审查/独立终审/纪要起草/智能问答）
+      ID: dbcpb1u47fn8ljdcthtg
       LogoPath: ""
-      Name: Qwen3-30B-A3B
+      Name: DeepSeek-V4-1-Flash-1017-Non-Thinking
   PluginMap: {}
   QADataSetMap: {}
   SkillMap: {}
   TermDatasetMap: {}
   ToolMap: {}
   WorkflowMap: {}
-Desc: 航前协作AI-深度思考终审工作流（专用于 sop_final_review 独立终审与分歧复核）
-DisplayName: 航前协作-深度思考终审
+Desc: 航前协作AI-统一非思考工作流（覆盖 sop_review / sop_final_review / minutes_compose / qa）
+DisplayName: 航前协作-统一非思考
 FlowType: Workflow
-ID: nhpf261203thnk000001
+ID: nhpf261206nt00000001
 LogoPath: ""
 MetaType: Workflow
 Nodes:
-- Code: nhst261203thnk000001
+- Code: nhst261206nt00000001
   Configs:
     Start:
       InputSchema:
@@ -35,11 +35,11 @@ Nodes:
         Name: user_content
         Required: true
         Type: 0
-      - Desc: 能力标识（sop_final_review）
+      - Desc: 能力标识（sop_review / sop_final_review / minutes_compose / qa）
         Name: capability
         Required: false
         Type: 0
-      - Desc: 思考开关（enabled）
+      - Desc: 思考开关（统一非思考版固定为 disabled，预留兼容字段）
         Name: thinking
         Required: false
         Type: 0
@@ -52,42 +52,42 @@ Nodes:
         Name: user_content
         Required: true
         Type: 0
-      - Desc: 能力标识（sop_final_review）
+      - Desc: 能力标识（sop_review / sop_final_review / minutes_compose / qa）
         Name: capability
         Required: false
         Type: 0
-      - Desc: 思考开关（enabled）
+      - Desc: 思考开关（统一非思考版固定为 disabled，预留兼容字段）
         Name: thinking
         Required: false
         Type: 0
   ErrorConfig:
     ErrorConfigType: None
-  ID: nhst261203thnk000002
+  ID: nhst261206nt00000002
   Layout:
     X: 185.0
     "Y": 0.0
   Name: Start
   Type: Start
-- Code: nhed261203thnk000001
+- Code: nhed261206nt00000001
   Configs:
     End:
       InputVariables:
       - Name: output
-        NodeCode: nhlm261203thnk000001
+        NodeCode: nhlm261206nt00000001
         Path: raw_output
         RefType: node_field
       OutputType: Variable
   Depends:
-  - NodeCode: nhlm261203thnk000001
+  - NodeCode: nhlm261206nt00000001
   ErrorConfig:
     ErrorConfigType: None
-  ID: nhed261203thnk000002
+  ID: nhed261206nt00000002
   Layout:
     X: 1000.0
     "Y": 0.0
   Name: End
   Type: End
-- Code: nhlm261203thnk000001
+- Code: nhlm261206nt00000001
   Configs:
     LLM:
       ApiProtocolType: chat
@@ -96,51 +96,47 @@ Nodes:
       ImageUnderstand: null
       InputVariables:
       - Name: system_prompt
-        NodeCode: nhst261203thnk000001
+        NodeCode: nhst261206nt00000001
         Path: system_prompt
         RefType: node_field
       - Name: user_content
-        NodeCode: nhst261203thnk000001
+        NodeCode: nhst261206nt00000001
         Path: user_content
         RefType: node_field
-      MaxTokens: 16384
+      MaxTokens: 32768
       ModelFeatureList:
-      - reasoning
-      ModelID: d1d5s2idh3tris10begg
+      - tool-call
+      - vision
+      ModelID: dbcpb1u47fn8ljdcthtg
       ModelInteractiveMode: direct
-      ModelName: Qwen3-30B-A3B
-      OutputFormat: json
+      ModelName: DeepSeek-V4-1-Flash-1017-Non-Thinking
+      OutputFormat: text
       OutputSchema:
       - Name: raw_output
         Type: 0
-      - Name: reasoning_content
-        Type: 0
-      Prompt: |-
-        {{system_prompt}}
-
-        ---
-        {{user_content}}
+      Prompt: '{{user_content}}'
       PromptConfig: null
       ReasoningEffortType: null
-      ReasoningMode: true
+      ReasoningMode: null
       ReasoningSwitch: null
       ReasoningSwitchType: null
       Retries: 0
+      SystemPrompt: '{{system_prompt}}'
       SystemPromptConfig: null
       Temperature: 0
       TimeoutSeconds: 180
       TopP: 0.8
   Depends:
-  - NodeCode: nhst261203thnk000001
+  - NodeCode: nhst261206nt00000001
   ErrorConfig:
     ErrorConfigType: None
-  ID: nhlm261203thnk000002
+  ID: nhlm261206nt00000002
   Layout:
     X: 590.0
     "Y": 0.0
-  Name: 大模型_深度思考
+  Name: 大模型_非思考
   Type: LLM
-UniqueName: nhpf261203thnk000001
+UniqueName: nhpf261206nt00000001
 UpdatedAt: 0
 VersionCode: '-'
 VersionName: '-'
