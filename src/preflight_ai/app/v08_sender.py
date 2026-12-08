@@ -132,14 +132,20 @@ class Sender:
         return True
 
     def _next_ready_delay(self, max_wait: float = DEFAULT_PG_LISTEN_FALLBACK_SECONDS) -> float:
+        earlier = outbox.alias('earlier')
         with self.store.engine.connect() as conn:
             now = self.store.now(conn)
             soonest = conn.scalar(select(func.min(outbox.c.ready_at)).where(
                 outbox.c.status.in_(('pending', 'sending')),
+                ~exists(select(earlier.c.id).where(
+                    earlier.c.meeting_id == outbox.c.meeting_id,
+                    earlier.c.event_seq < outbox.c.event_seq,
+                    earlier.c.status != 'confirmed',
+                )),
             ))
         if soonest is None:
             return max_wait
-        return max(0.05, min(max_wait, soonest - now))
+        return max(0.5, min(max_wait, soonest - now))
 
     def _sleep(self, seconds: float) -> None:
         if self.stop_event.is_set():

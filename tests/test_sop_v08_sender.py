@@ -59,3 +59,29 @@ def test_sender_rejects_unapproved_plaintext_receivers(url):
 
     with pytest.raises(ValueError, match='fixed'):
         Sender(None, None, url, 'outgoing-test')
+
+
+def test_sender_next_ready_delay_ignores_blocked_subsequent_events(tmp_path):
+    from sqlalchemy import insert
+    from preflight_ai.app.v08_sender import Sender
+
+    app = api(tmp_path, v08_final_reruns=0)
+    store = app.state.service.store
+    clock = [1000.0]
+    store.clock = lambda: clock[0]
+    with store.transaction() as conn:
+        # Head event_seq=1 is backed off until t=1025, while event_seq=2 has stale ready_at=500.
+        conn.execute(insert(outbox).values(
+            id='evt-1', meeting_id='m-blocked', task_id='t-1', event_seq=1,
+            status='pending', ready_at=1025.0, body={'event_id': 'evt-1'}, attempt_count=3,
+        ))
+        conn.execute(insert(outbox).values(
+            id='evt-2', meeting_id='m-blocked', task_id='t-2', event_seq=2,
+            status='pending', ready_at=500.0, body={'event_id': 'evt-2'}, attempt_count=0,
+        ))
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(204))) as http:
+        sender = Sender(store, http, 'https://receiver.test/results', 'outgoing-test')
+        assert sender.claim() is None
+        delay = sender._next_ready_delay(30.0)
+        assert 24.5 <= delay <= 25.5
+
