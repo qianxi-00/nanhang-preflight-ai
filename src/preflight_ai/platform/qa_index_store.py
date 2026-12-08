@@ -6,7 +6,6 @@ import math
 from math import log
 import re
 from threading import Lock
-from time import time
 from unicodedata import normalize
 from uuid import uuid4
 
@@ -17,16 +16,26 @@ except ImportError:
 
 _dot = getattr(math, 'sumprod', lambda a, b: sum(x * y for x, y in zip(a, b)))
 from sqlalchemy import (
-    JSON, Boolean, Column, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, MetaData,
-    String, Table, Text, bindparam, case, create_engine, event, extract, false, func, insert,
+    JSON, Boolean, Column, ForeignKey, ForeignKeyConstraint, Index, Integer, MetaData,
+    String, Table, Text, bindparam, case, create_engine, event, false, func, insert,
     inspect, or_, select, text, true, tuple_, update,
 )
-from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.pool import StaticPool
 
 from preflight_ai.platform import qa_sync_ledger
+from preflight_ai.platform.db_compat import (
+    EPOCH_FLOAT,
+    LONG_TEXT,
+    char_length_expr,
+    db_now,
+    dialect_flags,
+    ensure_index,
+    insert_ignore,
+    normalize_database_url,
+    schema_lock,
+    server_engine_kwargs,
+)
 from preflight_ai.platform.qa_sync_ledger import WORKER_WAKE_CHANNEL, pg_notify
 
 
@@ -52,10 +61,10 @@ versions = Table(
     Column('actual_format', String(8)),
     Column('status', String(16), nullable=False),
     Column('error', JSON),
-    Column('queued_at', Float, nullable=False),
+    Column('queued_at', EPOCH_FLOAT, nullable=False),
     Column('lease', String(32)),
-    Column('lease_until', Float),
-    Column('embedding_id', String),
+    Column('lease_until', EPOCH_FLOAT),
+    Column('embedding_id', String(512)),
     Column('dimensions', Integer),
 )
 Index('ix_qa_index_versions_queue', versions.c.status, versions.c.queued_at)
@@ -64,9 +73,9 @@ chunks = Table(
     Column('document_id', String(128), primary_key=True),
     Column('version', Integer, primary_key=True),
     Column('position', Integer, primary_key=True),
-    Column('quote', Text, nullable=False),
+    Column('quote', LONG_TEXT, nullable=False),
     Column('locator', JSON, nullable=False),
-    Column('terms', Text, nullable=False),
+    Column('terms', LONG_TEXT, nullable=False),
     Column('embedding', JSON),
     ForeignKeyConstraint(['document_id', 'version'], [versions.c.document_id, versions.c.version]),
 )
@@ -76,17 +85,19 @@ outbox = Table(
     Column('version', Integer, primary_key=True),
     Column('status', String(16), primary_key=True),
     Column('payload', JSON, nullable=False),
-    Column('ready_at', Float),
+    Column('ready_at', EPOCH_FLOAT),
     Column('attempts', Integer, nullable=False),
     Column('lease', String(32)),
-    Column('lease_until', Float),
+    Column('lease_until', EPOCH_FLOAT),
     ForeignKeyConstraint(['document_id', 'version'], [versions.c.document_id, versions.c.version]),
 )
 Index('ix_qa_index_outbox_ready', outbox.c.ready_at)
 
 
 def _formal_source():
-    return ~versions.c.body['file_url'].as_string().startswith(WORKBENCH_FILE_ORIGIN + '/', autoescape=True)
+    return ~func.coalesce(versions.c.body['file_url'].as_string(), '').startswith(
+        WORKBENCH_FILE_ORIGIN + '/', autoescape=True,
+    )
 
 
 def active_scope_query(*, include_workbench=False):
@@ -270,8 +281,9 @@ class IndexStore:
     max_outbox_attempts = _MAX_OUTBOX_ATTEMPTS
 
     def __init__(self, database_url, *, initialize=False):
-        url = make_url(database_url)
-        options = {'pool_pre_ping': True, 'hide_parameters': True, 'json_serializer': qa_sync_ledger.json_text}
+        normalized = normalize_database_url(database_url)
+        url = make_url(normalized)
+        options = server_engine_kwargs(normalized, json_serializer=qa_sync_ledger.json_text)
         self._connection_lock = nullcontext()
         self._in_memory_sqlite = url.get_backend_name() == 'sqlite' and url.database in (None, '', ':memory:')
         if self._in_memory_sqlite:
@@ -279,8 +291,9 @@ class IndexStore:
             self._connection_lock = Lock()
             options.update(poolclass=StaticPool, connect_args={'check_same_thread': False})
         self.engine = create_engine(url, **options)
-        self.postgres = self.engine.dialect.name == 'postgresql'
-        if not self.postgres and not self._in_memory_sqlite and self.engine.dialect.name == 'sqlite':
+        self.postgres, self.mysql, self.sqlite = dialect_flags(self.engine)
+        self.server_db = self.postgres or self.mysql
+        if self.sqlite and not self._in_memory_sqlite:
             event.listen(self.engine, 'connect', _set_sqlite_busy_timeout)
         self._init_runtime_state()
         if initialize:
@@ -298,91 +311,99 @@ class IndexStore:
             self._lex_cache_chunks = 0
 
     def initialize(self):
-        if not self.postgres and not self._in_memory_sqlite and self.engine.dialect.name == 'sqlite':
+        if self.sqlite and not self._in_memory_sqlite:
             with self.engine.connect() as conn:
                 conn.exec_driver_sql('PRAGMA journal_mode=WAL')
-        with self._connection_lock:
-            metadata.create_all(self.engine)
+        with self._transaction() as conn:
+            with schema_lock(conn, 'preflight_qa_index_schema', 1176505608):
+                metadata.create_all(conn)
         self.ensure_schema()
 
     def ensure_schema(self):
-        """Idempotently add stats columns, partial indexes, PG terms_tsv+GIN, and optional pgvector."""
+        """Idempotently add stats columns, hot indexes, PG terms_tsv+GIN, and optional pgvector."""
         with self._transaction() as conn:
-            if self.postgres:
-                conn.exec_driver_sql('SELECT pg_advisory_xact_lock(1176505608)')
-            # Hot partial indexes (supported by both PostgreSQL and SQLite >= 3.8).
-            conn.execute(text(
-                'CREATE INDEX IF NOT EXISTS ix_qa_index_versions_active_queue '
-                "ON qa_index_versions (queued_at, lease_until) WHERE status IN ('pending', 'processing')"
-            ))
-            conn.execute(text(
-                'CREATE INDEX IF NOT EXISTS ix_qa_index_outbox_pending '
-                'ON qa_index_outbox (ready_at, lease_until) WHERE ready_at IS NOT NULL'
-            ))
-            # Precomputed chunk_count & total_chars on qa_index_versions.
-            ver_cols = {c['name'] for c in inspect(conn).get_columns(versions.name)}
-            if 'chunk_count' not in ver_cols:
-                conn.execute(text('ALTER TABLE qa_index_versions ADD COLUMN chunk_count INTEGER'))
-            if 'total_chars' not in ver_cols:
-                conn.execute(text('ALTER TABLE qa_index_versions ADD COLUMN total_chars INTEGER'))
-            # Backfill stats for existing completed versions (idempotent).
-            if self.postgres:
-                conn.execute(text(
-                    'UPDATE qa_index_versions v '
-                    'SET chunk_count = COALESCE(s.cnt, 0), total_chars = COALESCE(s.chars, 0) '
-                    'FROM ('
-                    '  SELECT document_id, version, COUNT(*) AS cnt, COALESCE(SUM(LENGTH(quote)), 0) AS chars '
-                    '  FROM qa_index_chunks GROUP BY document_id, version'
-                    ') s '
-                    'WHERE v.document_id = s.document_id AND v.version = s.version '
-                    "AND v.status = 'completed' AND (v.chunk_count IS NULL OR v.total_chars IS NULL)"
-                ))
-            else:
-                missing_stats = conn.execute(text(
-                    'SELECT document_id, version FROM qa_index_versions '
-                    "WHERE status = 'completed' AND (chunk_count IS NULL OR total_chars IS NULL)"
-                )).all()
-                for doc_id, ver in missing_stats:
-                    row = conn.execute(text(
-                        'SELECT COUNT(*), COALESCE(SUM(LENGTH(quote)), 0) FROM qa_index_chunks '
-                        'WHERE document_id = :d AND version = :v'
-                    ), {'d': doc_id, 'v': ver}).one()
+            with schema_lock(conn, 'preflight_qa_index_schema', 1176505608):
+                ensure_index(
+                    conn,
+                    versions.name,
+                    'ix_qa_index_versions_active_queue',
+                    'queued_at, lease_until',
+                    where_sql="status IN ('pending', 'processing')",
+                    mysql_columns_sql='status, queued_at, lease_until',
+                )
+                ensure_index(
+                    conn,
+                    outbox.name,
+                    'ix_qa_index_outbox_pending',
+                    'ready_at, lease_until',
+                    where_sql='ready_at IS NOT NULL',
+                    mysql_columns_sql='ready_at, lease_until',
+                )
+                # Precomputed chunk_count & total_chars on qa_index_versions.
+                ver_cols = {c['name'] for c in inspect(conn).get_columns(versions.name)}
+                if 'chunk_count' not in ver_cols:
+                    conn.execute(text('ALTER TABLE qa_index_versions ADD COLUMN chunk_count INTEGER'))
+                if 'total_chars' not in ver_cols:
+                    conn.execute(text('ALTER TABLE qa_index_versions ADD COLUMN total_chars INTEGER'))
+                # Backfill stats for existing completed versions (idempotent).
+                if self.postgres:
                     conn.execute(text(
-                        'UPDATE qa_index_versions SET chunk_count = :c, total_chars = :t '
-                        'WHERE document_id = :d AND version = :v'
-                    ), {'c': int(row[0]), 't': int(row[1]), 'd': doc_id, 'v': ver})
+                        'UPDATE qa_index_versions v '
+                        'SET chunk_count = COALESCE(s.cnt, 0), total_chars = COALESCE(s.chars, 0) '
+                        'FROM ('
+                        '  SELECT document_id, version, COUNT(*) AS cnt, COALESCE(SUM(LENGTH(quote)), 0) AS chars '
+                        '  FROM qa_index_chunks GROUP BY document_id, version'
+                        ') s '
+                        'WHERE v.document_id = s.document_id AND v.version = s.version '
+                        "AND v.status = 'completed' AND (v.chunk_count IS NULL OR v.total_chars IS NULL)"
+                    ))
+                else:
+                    len_fn = 'CHAR_LENGTH' if self.mysql else 'LENGTH'
+                    missing_stats = conn.execute(text(
+                        'SELECT document_id, version FROM qa_index_versions '
+                        "WHERE status = 'completed' AND (chunk_count IS NULL OR total_chars IS NULL)"
+                    )).all()
+                    for doc_id, ver in missing_stats:
+                        row = conn.execute(text(
+                            f'SELECT COUNT(*), COALESCE(SUM({len_fn}(quote)), 0) FROM qa_index_chunks '
+                            'WHERE document_id = :d AND version = :v'
+                        ), {'d': doc_id, 'v': ver}).one()
+                        conn.execute(text(
+                            'UPDATE qa_index_versions SET chunk_count = :c, total_chars = :t '
+                            'WHERE document_id = :d AND version = :v'
+                        ), {'c': int(row[0]), 't': int(row[1]), 'd': doc_id, 'v': ver})
 
-            has_tsv = False
-            has_pgvector = False
-            if self.postgres:
-                chunk_cols = {c['name'] for c in inspect(conn).get_columns(chunks.name)}
-                if 'terms_tsv' not in chunk_cols:
-                    conn.execute(text('ALTER TABLE qa_index_chunks ADD COLUMN terms_tsv tsvector'))
-                conn.execute(text(
-                    'CREATE INDEX IF NOT EXISTS ix_qa_index_chunks_terms_tsv_gin '
-                    'ON qa_index_chunks USING gin (terms_tsv)'
-                ))
-                has_tsv = True
+                has_tsv = False
+                has_pgvector = False
+                if self.postgres:
+                    chunk_cols = {c['name'] for c in inspect(conn).get_columns(chunks.name)}
+                    if 'terms_tsv' not in chunk_cols:
+                        conn.execute(text('ALTER TABLE qa_index_chunks ADD COLUMN terms_tsv tsvector'))
+                    conn.execute(text(
+                        'CREATE INDEX IF NOT EXISTS ix_qa_index_chunks_terms_tsv_gin '
+                        'ON qa_index_chunks USING gin (terms_tsv)'
+                    ))
+                    has_tsv = True
 
-                # Check pgvector extension availability without ever failing if absent.
-                ext_installed = conn.scalar(text(
-                    "SELECT 1 FROM pg_extension WHERE extname = 'vector'"
-                )) is not None
-                if not ext_installed:
-                    ext_avail = conn.scalar(text(
-                        "SELECT 1 FROM pg_available_extensions WHERE name = 'vector'"
+                    # Check pgvector extension availability without ever failing if absent.
+                    ext_installed = conn.scalar(text(
+                        "SELECT 1 FROM pg_extension WHERE extname = 'vector'"
                     )) is not None
-                    if ext_avail:
-                        try:
-                            with conn.begin_nested():
-                                conn.execute(text('CREATE EXTENSION IF NOT EXISTS vector'))
-                            ext_installed = True
-                        except Exception:
-                            ext_installed = False
-                if ext_installed:
-                    if 'embedding_vec' not in chunk_cols:
-                        conn.execute(text('ALTER TABLE qa_index_chunks ADD COLUMN embedding_vec vector'))
-                    has_pgvector = True
+                    if not ext_installed:
+                        ext_avail = conn.scalar(text(
+                            "SELECT 1 FROM pg_available_extensions WHERE name = 'vector'"
+                        )) is not None
+                        if ext_avail:
+                            try:
+                                with conn.begin_nested():
+                                    conn.execute(text('CREATE EXTENSION IF NOT EXISTS vector'))
+                                ext_installed = True
+                            except Exception:
+                                ext_installed = False
+                    if ext_installed:
+                        if 'embedding_vec' not in chunk_cols:
+                            conn.execute(text('ALTER TABLE qa_index_chunks ADD COLUMN embedding_vec vector'))
+                        has_pgvector = True
 
         # Incremental batched backfill of terms_tsv on PG outside the schema advisory lock.
         if self.postgres and has_tsv:
@@ -448,22 +469,23 @@ class IndexStore:
                 self._lex_cache_chunks -= lex['count']
 
     def _now(self, conn):
-        if self.postgres:
-            return float(conn.scalar(select(extract('epoch', func.clock_timestamp()))))
-        return time()
+        return db_now(conn)
 
     @contextmanager
     def _transaction(self):
         with self._connection_lock, self.engine.begin() as conn:
-            if not self.postgres:
+            if self.sqlite:
                 conn.exec_driver_sql('BEGIN IMMEDIATE')
             yield conn
 
     def _document(self, conn, document_id, *, create=False):
         if create:
-            statement = (postgres_insert if self.postgres else sqlite_insert)(documents)
-            conn.execute(statement.values(document_id=document_id, latest_version=0, disabled_through=0)
-                         .on_conflict_do_nothing(index_elements=[documents.c.document_id]))
+            conn.execute(insert_ignore(
+                conn,
+                documents,
+                {'document_id': document_id, 'latest_version': 0, 'disabled_through': 0},
+                index_elements=[documents.c.document_id],
+            ))
         return conn.execute(select(documents).where(documents.c.document_id == document_id)
                             .with_for_update()).mappings().one()
 
@@ -624,9 +646,18 @@ class IndexStore:
         payload = {'document_id': doc, 'version': f'v{version}', 'status': status}
         if error:
             payload['error'] = error
-        statement = (postgres_insert if self.postgres else sqlite_insert)(outbox)
-        conn.execute(statement.values(document_id=doc, version=version, status=status, payload=payload,
-                                      ready_at=now, attempts=0).on_conflict_do_nothing())
+        conn.execute(insert_ignore(
+            conn,
+            outbox,
+            {
+                'document_id': doc,
+                'version': version,
+                'status': status,
+                'payload': payload,
+                'ready_at': now,
+                'attempts': 0,
+            },
+        ))
         pg_notify(conn, WORKER_WAKE_CHANNEL, 'callback')
 
     def _stage_chunks(self, claim, document_id, version, records):
@@ -924,7 +955,7 @@ class IndexStore:
             matches = [chunks.c.terms.contains(f' {word} ', autoescape=True) for word in words]
             stats_columns = [
                 func.count().label('doc_count'),
-                func.coalesce(func.sum(func.length(chunks.c.quote)), 0).label('total_chars'),
+                func.coalesce(func.sum(char_length_expr(conn.dialect.name, chunks.c.quote)), 0).label('total_chars'),
                 *(func.coalesce(func.sum(case((match, 1), else_=0)), 0).label(f'df_{idx}')
                   for idx, match in enumerate(matches)),
             ]

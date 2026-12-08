@@ -8,15 +8,23 @@ from time import time
 from uuid import uuid4
 
 from sqlalchemy import (
-    JSON, Boolean, Column, Float, ForeignKey, Index, Integer, MetaData, String, Table,
-    create_engine, event, exists, extract, func, inspect, or_, select, text, true, update,
+    JSON, Boolean, Column, ForeignKey, Index, Integer, MetaData, String, Table,
+    create_engine, event, exists, extract, func, inspect, literal_column, or_, select, true, update,
 )
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
 from preflight_ai.platform import qa_sync_ledger
+from preflight_ai.platform.db_compat import (
+    EPOCH_FLOAT,
+    db_now,
+    dialect_flags,
+    ensure_index,
+    insert_ignore,
+    normalize_database_url,
+    schema_lock,
+    server_engine_kwargs,
+)
 from preflight_ai.platform.qa_sync_ledger import TURN_EVENTS_CHANNEL, WORKER_WAKE_CHANNEL, pg_notify
 
 
@@ -28,11 +36,11 @@ metadata = MetaData()
 qa_sync_ledger.prepare(metadata)
 faq_snapshots = Table(
     'qa_faq_snapshots', metadata,
-    Column('etag', String, primary_key=True), Column('items', JSON, nullable=False),
+    Column('etag', String(128), primary_key=True), Column('items', JSON, nullable=False),
 )
 faq_head = Table(
     'qa_faq_head', metadata,
-    Column('id', Integer, primary_key=True), Column('etag', String),
+    Column('id', Integer, primary_key=True), Column('etag', String(128)),
     Column('revision', Integer, nullable=False),
 )
 
@@ -56,8 +64,7 @@ def begin_faq_sync(conn):
 
 
 def _ensure_push_head(conn):
-    insert = pg_insert if conn.dialect.name == 'postgresql' else sqlite_insert
-    conn.execute(insert(faq_head).values(id=_PUSH_HEAD, revision=0).on_conflict_do_nothing())
+    conn.execute(insert_ignore(conn, faq_head, {'id': _PUSH_HEAD, 'revision': 0}))
 
 
 def _lock_push_head(conn):
@@ -71,8 +78,7 @@ def _publish_faq(conn, previous_etag):
     # Unquoted internal keys cannot collide with the provider's strong ETags.
     etag = 'push:' + sha256(data).hexdigest()
     if etag != previous_etag:
-        insert = pg_insert if conn.dialect.name == 'postgresql' else sqlite_insert
-        conn.execute(insert(faq_snapshots).values(etag=etag, items=items).on_conflict_do_nothing())
+        conn.execute(insert_ignore(conn, faq_snapshots, {'etag': etag, 'items': items}))
         conn.execute(update(faq_head).where(faq_head.c.id == _PUSH_HEAD).values(etag=etag, revision=faq_head.c.revision + 1))
         _collect_snapshots(conn, etag, previous_etag)
 
@@ -105,8 +111,8 @@ def _apply_faq(conn, item, previous_item, *, publish=True):
         if operation == 'create':
             conn.execute(faq_current.insert().values(faq_id=faq_id, content=content, enabled=False))
             return
-        enabled = conn.execute(faq_current.update().where(faq_current.c.faq_id == faq_id)
-                               .values(content=content).returning(faq_current.c.enabled)).scalar_one()
+        conn.execute(faq_current.update().where(faq_current.c.faq_id == faq_id).values(content=content))
+        enabled = conn.execute(select(faq_current.c.enabled).where(faq_current.c.faq_id == faq_id)).scalar_one()
         if not enabled:
             return
     else:
@@ -143,8 +149,8 @@ turns = Table(
     Column('session_id', ForeignKey(sessions.c.id), primary_key=True),
     Column('request_id', String(128), primary_key=True),
     Column('question', JSON, nullable=False), Column('position', Integer, nullable=False),
-    Column('status', String(24)), Column('created_at', Float, nullable=False),
-    Column('deadline', Float, nullable=False), Column('lease', String(32)), Column('lease_until', Float),
+    Column('status', String(24)), Column('created_at', EPOCH_FLOAT, nullable=False),
+    Column('deadline', EPOCH_FLOAT, nullable=False), Column('lease', String(32)), Column('lease_until', EPOCH_FLOAT),
     Column('faq_etag', ForeignKey(faq_snapshots.c.etag)), Column('inputs', JSON),
     Column('events', JSON, nullable=False),
 )
@@ -163,58 +169,66 @@ def _set_sqlite_busy_timeout(dbapi_conn, _record):
 
 class TurnStore:
     def __init__(self, database_url, *, initialize=False):
-        self.engine = create_engine(database_url, pool_pre_ping=True, hide_parameters=True,
-                                    json_serializer=qa_sync_ledger.json_text)
-        self.postgres = self.engine.dialect.name == 'postgresql'
+        normalized = normalize_database_url(database_url)
+        self.engine = create_engine(
+            normalized,
+            **server_engine_kwargs(normalized, json_serializer=qa_sync_ledger.json_text),
+        )
+        self.postgres, self.mysql, self.sqlite = dialect_flags(self.engine)
+        self.server_db = self.postgres or self.mysql
         self._memory_lock = nullcontext()
         self._faq_cache = None
         self._snapshot_cache: OrderedDict[str, object] = OrderedDict()
         self._snapshot_cache_lock = Lock()
         self._has_index_snapshots: bool | None = None
         self._in_memory_sqlite = (
-            self.engine.dialect.name == 'sqlite' and self.engine.url.database in (None, '', ':memory:')
+            self.sqlite and self.engine.url.database in (None, '', ':memory:')
         )
         if self._in_memory_sqlite:
             self.engine.dispose()
-            self.engine = create_engine(database_url, poolclass=StaticPool, hide_parameters=True,
+            self.engine = create_engine(normalized, poolclass=StaticPool, hide_parameters=True,
                                         json_serializer=qa_sync_ledger.json_text,
                                         connect_args={'check_same_thread': False})
             self._memory_lock = RLock()
-        elif not self.postgres and self.engine.dialect.name == 'sqlite':
+        elif self.sqlite:
             event.listen(self.engine, 'connect', _set_sqlite_busy_timeout)
         if initialize:
             self.initialize()
 
     def initialize(self):
-        if not self.postgres and not self._in_memory_sqlite and self.engine.dialect.name == 'sqlite':
+        if self.sqlite and not self._in_memory_sqlite:
             with self.engine.connect() as conn:
                 conn.exec_driver_sql('PRAGMA journal_mode=WAL')
         with self._transaction() as conn:
-            if self.postgres:
-                conn.exec_driver_sql('SELECT pg_advisory_xact_lock(1176505607)')
-            metadata.create_all(conn)
-            conn.exec_driver_sql('INSERT INTO qa_faq_head (id, revision) VALUES (1, 0) ON CONFLICT DO NOTHING')
-            self._ensure_schema_in_tx(conn)
+            with schema_lock(conn, 'preflight_qa_turn_schema', 1176505607):
+                metadata.create_all(conn)
+                self._ensure_schema_in_tx(conn)
+                conn.execute(insert_ignore(conn, faq_head, {'id': 1, 'revision': 0}))
         self._has_index_snapshots = True
 
     def ensure_schema(self):
-        """Idempotently create qa_index_snapshots and hot partial indexes on existing initialized DBs."""
+        """Idempotently create qa_index_snapshots and hot indexes on existing initialized DBs."""
         with self._transaction() as conn:
-            if self.postgres:
-                conn.exec_driver_sql('SELECT pg_advisory_xact_lock(1176505607)')
-            index_snapshots.create(conn, checkfirst=True)
-            self._ensure_schema_in_tx(conn)
+            with schema_lock(conn, 'preflight_qa_turn_schema', 1176505607):
+                index_snapshots.create(conn, checkfirst=True)
+                self._ensure_schema_in_tx(conn)
         self._has_index_snapshots = True
 
     def _ensure_schema_in_tx(self, conn):
-        conn.execute(text(
-            'CREATE INDEX IF NOT EXISTS ix_qa_turns_active_queue '
-            'ON qa_turns (deadline, lease_until, created_at) WHERE status IS NULL'
-        ))
-        conn.execute(text(
-            'CREATE INDEX IF NOT EXISTS ix_qa_turns_created_session '
-            'ON qa_turns (created_at, session_id)'
-        ))
+        ensure_index(
+            conn,
+            turns.name,
+            'ix_qa_turns_active_queue',
+            'deadline, lease_until, created_at',
+            where_sql='status IS NULL',
+            mysql_columns_sql='status, deadline, lease_until, created_at',
+        )
+        ensure_index(
+            conn,
+            turns.name,
+            'ix_qa_turns_created_session',
+            'created_at, session_id',
+        )
 
     def _supports_index_snapshots(self, conn) -> bool:
         if self._has_index_snapshots is None:
@@ -234,8 +248,7 @@ class TurnStore:
             return inputs
         scope = inputs['scope']
         snapshot_id = sha256(qa_sync_ledger.json_text(scope).encode('utf-8')).hexdigest()
-        insert_fn = pg_insert if self.postgres else sqlite_insert
-        conn.execute(insert_fn(index_snapshots).values(snapshot_id=snapshot_id, scope=scope).on_conflict_do_nothing())
+        conn.execute(insert_ignore(conn, index_snapshots, {'snapshot_id': snapshot_id, 'scope': scope}))
         self._cache_snapshot(snapshot_id, scope)
         extra = {k: v for k, v in inputs.items() if k != 'scope'}
         return extra | {'snapshot_id': snapshot_id}
@@ -259,7 +272,7 @@ class TurnStore:
     @contextmanager
     def _transaction(self):
         with self._memory_lock, self.engine.begin() as conn:
-            if not self.postgres:
+            if self.sqlite:
                 conn.exec_driver_sql('BEGIN IMMEDIATE')
             yield conn
 
@@ -300,18 +313,17 @@ class TurnStore:
         ``begin_faq_sync()`` isolation semantics remain untouched.
         """
         with self._transaction() as conn:
-            if self.postgres:
-                conn.exec_driver_sql('SELECT pg_advisory_xact_lock(1176505607)')
-            if not inspect(conn).has_table(faq_current.name):
-                return False
-            has_snapshot = conn.scalar(select(faq_snapshots.c.etag).limit(1)) is not None
-            has_head_etag = conn.scalar(
-                select(faq_head.c.etag).where(faq_head.c.etag.is_not(None)).limit(1)
-            ) is not None
-            if has_snapshot or has_head_etag:
-                return False
-            complete_faq_sync(conn)
-            return True
+            with schema_lock(conn, 'preflight_qa_turn_schema', 1176505607):
+                if not inspect(conn).has_table(faq_current.name):
+                    return False
+                has_snapshot = conn.scalar(select(faq_snapshots.c.etag).limit(1)) is not None
+                has_head_etag = conn.scalar(
+                    select(faq_head.c.etag).where(faq_head.c.etag.is_not(None)).limit(1)
+                ) is not None
+                if has_snapshot or has_head_etag:
+                    return False
+                complete_faq_sync(conn)
+                return True
 
     def faq_head(self):
         with self._memory_lock, self.engine.connect() as conn:
@@ -349,8 +361,8 @@ class TurnStore:
         return items
 
     def _now(self, conn):
-        if self.postgres:
-            return float(conn.scalar(select(extract('epoch', func.clock_timestamp()))))
+        if self.server_db:
+            return db_now(conn)
         return time()
 
     @staticmethod
@@ -363,8 +375,7 @@ class TurnStore:
 
     def submit(self, session_id, request_id, question, inputs, timeout_seconds, timeout_frame, *, scope_query=None):
         with self._transaction() as conn:
-            insert = pg_insert if self.postgres else sqlite_insert
-            conn.execute(insert(sessions).values(id=session_id, position=0).on_conflict_do_nothing())
+            conn.execute(insert_ignore(conn, sessions, {'id': session_id, 'position': 0}))
             session = sessions.c.id == session_id
             position = conn.scalar(select(sessions.c.position).where(session).with_for_update())
             existing = conn.scalar(select(turns.c.question).where(self._key(session_id, request_id)))
@@ -388,8 +399,15 @@ class TurnStore:
                                         .select_from(head.outerjoin(scope, true())).order_by(scope.c.document_id)).all()
                     etag = rows[0].etag
                     inputs = {'scope': [list(row[1:]) for row in rows if row.document_id is not None] or None}
-                if etag is None or conn.scalar(select(faq_snapshots.c.etag).where(
-                    faq_snapshots.c.etag == etag).with_for_update(read=True, key_share=True)) is not None:
+                if etag is None:
+                    break
+                pin_stmt = select(faq_snapshots.c.etag).where(faq_snapshots.c.etag == etag)
+                pin_stmt = (
+                    pin_stmt.with_for_update(read=True, key_share=True)
+                    if self.postgres
+                    else pin_stmt.with_for_update(read=True)
+                )
+                if conn.scalar(pin_stmt) is not None:
                     break
             else:
                 raise SQLAlchemyError('FAQ snapshot is unavailable while accepting the turn')
@@ -479,13 +497,18 @@ class TurnStore:
                 turns.c.status, turns.c.deadline, turns.c.events,
                 extract('epoch', func.clock_timestamp()).label('now'),
             ).where(key)
+        elif self.mysql:
+            narrow = select(
+                turns.c.status, turns.c.deadline, turns.c.events,
+                literal_column('UNIX_TIMESTAMP(NOW(6))').label('now'),
+            ).where(key)
         else:
             narrow = select(turns.c.status, turns.c.deadline, turns.c.events).where(key)
         with self._memory_lock, self.engine.connect() as conn:
             row = conn.execute(narrow).mappings().one_or_none()
             if row is None:
                 return []
-            now = float(row['now']) if self.postgres else self._now(conn)
+            now = float(row['now']) if self.server_db else self._now(conn)
             expired = row['status'] is None and row['deadline'] <= now
         if expired:
             with self._transaction() as conn:

@@ -6,8 +6,8 @@ from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
 from sqlalchemy import JSON, Column, Integer, MetaData, String, Table, func, select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+from preflight_ai.platform.db_compat import insert_ignore
 
 
 log = logging.getLogger(__name__)
@@ -58,9 +58,8 @@ def apply_item(conn, item, kind, apply, *, validate_new=None):
     identity = {id_key: resource_id, 'version': item['version']}
     key = {'kind': kind, 'resource_id': resource_id}
     # With a unique head even the first concurrent create has a row to lock.
-    insert = pg_insert if conn.dialect.name == 'postgresql' else sqlite_insert
     if version == 1 and operation == 'create':
-        conn.execute(insert(heads).values(**key, version=0).on_conflict_do_nothing())
+        conn.execute(insert_ignore(conn, heads, {**key, 'version': 0}))
     head = conn.execute(select(heads).filter_by(**key).with_for_update()).mappings().one_or_none()
     current = head['version'] if head else 0
     if version <= current:

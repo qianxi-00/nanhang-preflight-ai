@@ -16,6 +16,7 @@ from langsmith import tracing_context
 from preflight_ai.modules.qa.knowledge import Knowledge
 from preflight_ai.modules.qa.turns import PROMPTS, Turns, remaining_seconds
 from preflight_ai.platform.config import Settings
+from preflight_ai.platform.db_compat import is_server_dialect
 from preflight_ai.platform.logging_setup import configure_logging
 from preflight_ai.platform.qa_docreader import DocReader
 from preflight_ai.platform.qa_index_store import IndexStore
@@ -144,7 +145,12 @@ def _reranker(settings):
     return Reranker(settings.qa_rerank_base_url, settings.qa_rerank_name, key, timeout=settings.qa_rerank_timeout_seconds)
 
 
-def _resolved_index_threads(index_threads=None, *, is_postgres: bool = False) -> int:
+def _resolved_index_threads(
+    index_threads=None,
+    *,
+    is_server_db: bool = False,
+    is_postgres: bool = False,
+) -> int:
     if index_threads is not None:
         return max(1, min(_MAX_INDEX_THREADS, int(index_threads)))
     raw = os.environ.get('QA_INDEX_CONCURRENCY', '').strip()
@@ -153,7 +159,7 @@ def _resolved_index_threads(index_threads=None, *, is_postgres: bool = False) ->
             return max(1, min(_MAX_INDEX_THREADS, int(raw)))
         except ValueError:
             pass
-    return _DEFAULT_INDEX_THREADS if is_postgres else 1
+    return _DEFAULT_INDEX_THREADS if (is_server_db or is_postgres) else 1
 
 
 def _loop(stop, interval, step, name, *, wake=None, fallback_interval=_PG_FALLBACK_POLL_SECONDS):
@@ -179,11 +185,11 @@ def _loop(stop, interval, step, name, *, wake=None, fallback_interval=_PG_FALLBA
 
 def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads=None):
     # A turn mostly waits on the model. The loops share the queue through SKIP LOCKED claims and leases.
-    pg_dsn = (
-        postgres_dsn(getattr(getattr(turns, 'store', None), 'engine', None))
-        or postgres_dsn(getattr(getattr(knowledge, 'store', None), 'engine', None))
-    )
-    idx_workers = _resolved_index_threads(index_threads, is_postgres=pg_dsn is not None)
+    turns_engine = getattr(getattr(turns, 'store', None), 'engine', None)
+    knowledge_engine = getattr(getattr(knowledge, 'store', None), 'engine', None)
+    pg_dsn = postgres_dsn(turns_engine) or postgres_dsn(knowledge_engine)
+    server_db = is_server_dialect(turns_engine) or is_server_dialect(knowledge_engine)
+    idx_workers = _resolved_index_threads(index_threads, is_server_db=server_db)
     hub = PgListenHub(pg_dsn, (WORKER_WAKE_CHANNEL,)) if pg_dsn is not None else None
     wakes = {
         'turn': hub.signal(WORKER_WAKE_CHANNEL, 'turn') if hub is not None else None,
