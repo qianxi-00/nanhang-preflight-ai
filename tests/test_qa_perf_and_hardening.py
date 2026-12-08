@@ -711,3 +711,14 @@ def test_speculative_search_propagates_deadline_and_cleans_up_pool_on_error(tmp_
     finally:
         store.close()
 
+
+def test_pgvector_sql_guards_against_json_null_embeddings():
+    import inspect as py_inspect
+
+    for fn in (IndexStore.ensure_schema, IndexStore._stage_chunks, IndexStore.set_embeddings):
+        src = py_inspect.getsource(fn)
+        assert 'embedding_vec = (embedding::text)::vector' in src
+        assert "json_typeof(embedding::json) = 'array'" in src
+        assert 'json_array_length(embedding::json) > 0' in src
+
+
