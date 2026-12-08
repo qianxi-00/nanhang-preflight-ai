@@ -57,6 +57,67 @@
 
 ---
 
-## 五、69 测试环境全量部署与真实 HiAgent 标杆实测（待回填）
+## 五、69 测试环境全量部署、上线排查修复与真实 HiAgent 标杆实测
 
-> 本节将在 `dev` 推送、69 数据库备份、镜像全量重建（`api`/`worker`/`qa-worker`/`sender`/`test-console`）、数据库热升级验证、全部 10 个前端标杆真实 HiAgent 实测与空载遥测复测完成后回填完整实测证据与前后对比表。
+### 1. 安全备份与全量部署
+- **PG 变更前备份**：`/data/caoke/.nanhang-sop-v07/backups/preflight-before-100x-20261208.sql.gz`（`6.6M`，`gzip -t` 校验通过）。
+- **上线过程暴露并当场闭环修复的 3 处真实生产隐患**：
+  1. **`.dockerignore` 白名单缺失**（提交 `d6b1c7f`）：`.dockerignore` 未放行 `tools/prune_test_history.py` 导致 `docker build` 失败 → 补充 `!tools/prune_test_history.py` 修复。
+  2. **PG 16 + `pgvector 0.8.2` JSON `'null'` 强转报错与查询优化器求值顺序**（提交 `81aa919`、`fc5527f`）：SQLAlchemy `JSON` 列写入 `None` 在 PG 存为 JSON 字面量 `'null'`（69 存量 3,245 条切片全部 `json_typeof(embedding) = 'null'`、`sql_null = 0`），且 PG `WHERE A AND B` 不保证短路求值 → `qa_index_store.py` 全部 3 处改用 `CASE WHEN embedding IS NOT NULL AND json_typeof(embedding::json) = 'array' THEN json_array_length(embedding::json) ELSE 0 END > 0` 并补单测（`295 passed, 6 skipped`）。
+  3. **`v08_sender` 阻塞后续事件导致空载忙等轮询**（提交 `6add1f5`）：`_next_ready_delay()` 未过滤被前序未确认事件阻塞的 `event_seq > 1` 过期行，致 `sender` 空载 17% CPU / PG 63 xact/s → 补充与 `claim()` 一致的 `~exists(earlier ...)` 过滤并提高下限至 `0.5s`（`42 passed`），`sender` CPU 立即降至 **`0.11–0.18%`**、PG 空载降至 **`2.90 xact/s`**。
+- **最终上线版本**：`dev` @ `6add1f56aa9f18838fa2ceff440d7686cdfde544`（`nanhang-sop-primary:6add1f5`），`api`、`worker`、`qa-worker`、`sender`、`test-console` 全部统一至 `6add1f5`，`ingress` 平滑升级 `nginx -t` 通过且 HTTP/HTTPS `18117` 双健康（`200 {"status":"ok"}`），69 `sender-release.env` 显式配置 `SOP_RESULT_ALLOW_HTTP_URLS`；全部 6 容器部署至今 `Traceback/Exception/CRITICAL/FATAL` 均为 **`0`**。
+
+### 2. 数据库热升级与存量数据零丢失核验
+- **幂等热升级全部生效**：`ix_sop_v07_task_active_head`、`ix_sop_v08_outbox_unconfirmed`、`ix_risk_runs_rule_created`、`qa_index_snapshots`、`qa_index_chunks.terms_tsv`（**3,245 / 3,245 全部回填非空**）+ `ix_qa_index_chunks_terms_tsv_gin`、`ix_qa_turns_active_queue`、`ix_qa_index_versions_active_queue`、`ix_qa_index_outbox_pending`；PG 已装 `pgvector 0.8.2`（`embedding_vec` 列已就绪，因 69 未配 embedding 端点当前 0 条向量，词法检索走进程内不可变倒排 LRU 缓存 + PG GIN）。
+- **存量数据零丢失**：17 篇知识文档（3 启用）、3,245 条 chunks、9 条 FAQ、21 场存量 SOP 会议、3 个存量 QA 会话、4 条存量 Risk 记录及控制台 10 份归档标杆（3 SOP + 3 QA + 4 Risk）全部完好无损。
+
+### 3. SOP 审查 + 会议纪要（3 场真实标杆对比）
+
+> 所有记录以 `bench100x-` 前缀留存于 69 库中，可在测试控制台 `http://192.168.16.69:18118` 直接回看；真实经 `hiagent-mock -> https://api.deepseek.com/v1`（`deepseek-flash`）执行。
+
+| 标杆 | Meeting ID | `main_final` | `supplement` | `minutes_route` (mode) | `minutes_generate`（基线 → 新版） | 加速比 | 总 LLM 调用 / Token | 终审覆盖（基线 → 新版） | 13 条规则逐项一致 | 纪要正文与证据 |
+| --- | --- | ---: | ---: | --- | --- | ---: | --- | --- | --- | --- |
+| `0919-23` | `bench100x-01-0919-23-700965` | `8.29s` | `2.34s` | `6.11s` (`sync`) | `154.3s` → **`62.03s`**（-59.8%） | **2.49x** | `43` / `321,071` | `12/13` → **`12/13`** | **13/13 完全一致**（仅 `sop-base-12` 未覆盖） | 6 主节(10题)+1 补录节(3题)，`66/66` 非空证据 |
+| `0919-15` | `bench100x-02-0919-15-700965` | `13.17s` | `2.04s` | `2.97s` (`sync`) | `164.7s` → **`78.42s`**（-52.4%） | **2.10x** | `51` / `420,270` | `11/13` → **`11/13`** | **13/13 完全一致**（仅 `03/04` 未覆盖） | 6 主节(11题)+1 补录节(1题)，`64/64` 非空证据 |
+| `0919-33` | `bench100x-03-0919-33-700965` | `3.57s` | `2.13s` | `3.05s` (`sync`) | `162.5s` → **`47.73s`**（-70.6%） | **3.40x** | `53` / `362,347` | `11/13` → **`11/13`** | **13/13 完全一致**（仅 `03/04` 未覆盖） | 6 主节(8题)+2 补录节(4题)，`56/56` 非空证据 |
+
+- **质量结论**：3 场共 **39 / 39 条规则终审结论与基线 100% 逐项一致**，全部 `186/186` 条覆盖证据具备非空原话引用，抽检纪要正文与基线字数/结构完全对齐，零质量退化。
+
+### 4. AI 智能问答（3 个标杆 + 1 轮隐式多轮追问，真实 SSE `/api/v1/qa/ask`）
+
+| 用例 | `request_id` | 状态 | `faq_match` | `document_search` | `answer_generation` | 总耗时 | 引用条数 & `sources[].quote` 字符数 | `uncovered` / 核验结论 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| QA-01（证件与箱包托运） | `bench100x-qa01-t1-700831` | `supported` | `1531.6ms` | `626.5ms`（首冷建词法缓存） | `2281.2ms` | **`4.70s`** | `3` 条（`[654, 558, 878]` 完整原片） | `[]`，准确无幻觉 |
+| QA-02（舱门防控与冲突优先级） | `bench100x-qa02-t1-700831` | `partially_supported` | `1301.9ms` | **`16.7ms`**（温缓存） | `1776.8ms` | **`3.14s`** | `2` 条（`[338, 190]` 完整原片） | 精准指出机型手册与乘务员手册互冲突优先级未明 |
+| QA-03（六类核心风险+驻外餐补） | `bench100x-qa03-t1-700831` | `partially_supported` | `1295.2ms` | **`14.4ms`**（温缓存） | `2543.0ms` | **`3.90s`** | `1` 条（`[190]` 完整原片） | 精准列出 `['国际航线客舱机组驻外期间的每日餐补美元标准']` 零编造 |
+| QA-02 隐式多轮追问（“那具体处置步骤和交叉检查要求是什么？”） | `bench100x-qa02-t2-700831` | `partially_supported` | `781.3ms`（融合改写） | **`65.9ms`** | `3799.6ms` | **`4.76s`** | `3` 条（`[852, 839, 644]` 完整原片） | 成功消解指代命中《3.3.1.2 舱门双人制》与开关门步骤 |
+
+- **存储瘦身验证**：`qa_index_snapshots` 复用 1 份快照，4 条 `qa_turns` 的 `inputs` 体积全部收敛至 **`82 字节`**（`uses_snapshot_id = t`）。
+
+### 5. AI 风险解读（4 个标杆冷/温/并发突刺 + 异步审计落库）
+
+| 用例 / 场景 | 规则 ID | HTTP | 基线耗时 | 实测耗时（`sync` 直连） | 提速 | 宣讲要点（`<=5`） | 禁用规则话术 | `references` 准确度 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| Risk-01 冷启动 | `rule-door-coop-new-crew` | `200` | `2,767 ms` | `2,636 ms`（复测 `2,446 ms`） | -4.7% ~ -11.6% | `3`（复测 `4`） | 0 命中 | 3 条手册条款精确命中 |
+| Risk-02 冷启动 | `rule-special-pax-combo` | `200` | `2,420 ms` | **`1,509 ms`** | **-37.6%** | `4` | 0 命中 | `[]`（无透传知识，零编造） |
+| Risk-03 冷启动 | `rule-enroute-weather-diversion` | `200` | `2,415 ms` | **`1,372 ms`** | **-43.2%** | `3` | 0 命中 | 3 条手册条款精确命中 |
+| Risk-04 冷启动 | `rule-cabin-mel-defects` | `200` | `2,406 ms` | **`1,173 ms`** | **-51.2%** | `3` | 0 命中 | 2 条手册条款精确命中 |
+| LRU 温命中 | `rule-door-coop-new-crew` | `200` | `2,767 ms` | **`5.98 ms` wall / `0 ms` server** | **462x** | `3` | 0 命中 | 完整复用 |
+| 4 路同入参并发突刺 | `rule-door-coop-new-crew` (`CZ9999`) | `4×200` | — | **`1,631–1,634 ms`**（总墙钟 `1,642.5ms`） | Singleflight 4 合 1 | `4×3`（正文逐字一致） | 0 命中 | 0 报错，异步落库 `11/11` 条完整写入 `risk_interpretation_runs` |
+
+### 6. 测试控制台 BFF 烟雾与安全验证
+- `GET /api/history/counts`：`200 OK`（`sop=21, qa=3, risk=15, db_connected=true`）。
+- `GET /api/sop/history?limit=20` / `GET /api/qa/history?limit=20` / `GET /api/risk/history?limit=20`：在 PG 16 下 SQL 窗口函数与 JSON 窄列投影下推全部 `200 OK` 零报错（QA `35.8ms`、Risk `38.3ms`）。
+- 未鉴权 `/api/config` 脱敏 `api_base_url=None`、`file_host_origin=None`；SSRF 探针（`X-Target-Url: http://169.254.169.254`）命中安全策略拦截；跨域 `Origin: https://evil.example.com` 触发 `HTTP 403 CSRF_REJECTED`。
+
+### 7. 部署后空载系统遥测前后对比（静置 15s + 10s 窗口）
+
+| 观测项 | 优化前基线（`2ddcdf3`/`bfc173d`） | 优化后实测（`6add1f5`） | 改善幅度 |
+| --- | --- | --- | --- |
+| `qa-worker` 空载 CPU | **13.13% / 14.36%** | **`0.33% / 0.29%`** | **~45x 降低** |
+| `worker` 空载 CPU | **3.82% / 4.02%** | **`0.18%`（均值）** | **~22x 降低** |
+| `sender` 空载 CPU | `0.84% / 0.98%`（修复前忙等 `17.38%`） | **`0.18% / 0.11%`** | **~6x 降低**（较忙等降 **100x+**） |
+| `ingress` 空载 CPU | `0.00%` | **`0.00%`** | 持平（并发容量 4x 提升） |
+| PG 空载事务速率（10s 窗口） | 高频空轮询（3 天 3,159 万 commits / 515 万 rollbacks，~140+ xact/s；修 sender 前 63.4 xact/s） | **`2.90 xact/s`**（commits `2.74/s`，rollbacks `0.16/s`，`tup_returned 89.8/s`） | **~50x 降低** |
+| PG 连接数与异常日志 | 17 连接（含旧死信重试刷屏） | **17 连接**（`16 idle + 1 active`，0 `idle in transaction`，6 容器 `0` Traceback/Critical） | 零泄漏、零报错 |
+
