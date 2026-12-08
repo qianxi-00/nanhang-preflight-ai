@@ -4,5 +4,6 @@
 !uv.lock
 !src/
 !src/**
+!tools/prune_test_history.py
 **/__pycache__/
 **/*.pyc
