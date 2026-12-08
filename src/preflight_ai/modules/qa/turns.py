@@ -21,6 +21,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from preflight_ai.platform.qa_provider import ProviderError, http_url
 from preflight_ai.platform.qa_turn_store import LeaseLost
+from preflight_ai.platform.retry import RetryPolicy, compute_backoff, run_with_retry, sleep_with_cancel
+from preflight_ai.platform.sop_v07_model import ExecutionError
 
 
 log = logging.getLogger(__name__)
@@ -100,6 +102,18 @@ _FAQ_CANDIDATES = 8
 _FAQ_SHORT_CIRCUIT_LEX = 0.12
 _FAQ_SHORT_CIRCUIT_VEC = 0.55
 _MAX_COMBINED_EVIDENCE = 16
+_SOURCE_REPAIR_MAX_RETRIES = 2
+_SOURCE_REPAIR_MIN_REMAINING_SECONDS = 4.0
+_SOURCE_VALIDATION_FEEDBACK = {
+    'chunk_missing_or_empty': '上一次回答引用了不存在的 chunk_id 或空 quote。请仅引用 evidence 中实际存在的 chunk_id，并从该块原文精确连续截取 10~25 字作为 quote。',
+    'paragraph_missing_citations': '上一次回答存在缺少 citations 的段落。每段正文都必须提供至少 1 条来自 evidence 的有效引用；若无依据请返回空 paragraphs。',
+    'quote_too_short': '上一次回答的引用 quote 过短。请从对应 chunk_id 原文中精确连续截取 10~25 字的关键锚点子串。',
+    'quote_tokens_too_few': '上一次回答的引用 quote 有效词过少。请从对应 chunk_id 原文中精确连续截取 10~25 字的关键锚点子串。',
+    'quote_ungrounded': '上一次回答的引用 quote 未能在对应 chunk_id 原文中核对到或与原文数字/否定词不一致。请严格从该块原文精确连续复制 10~25 字，不得改写或编造。',
+}
+_DEFAULT_SOURCE_VALIDATION_FEEDBACK = (
+    '上一次回答出处校验未通过。请确保每段均引用 evidence 中真实存在的 chunk_id，并从该块原文精确连续截取 10~25 字作为 quote。'
+)
 
 
 def _is_followup_question(question: str, history: list) -> bool:
@@ -336,6 +350,19 @@ def _validation_error_summary(exc: ValidationError) -> str:
     return summary[:200]
 
 
+def _is_invalid_output_error(exc: Exception) -> bool:
+    if isinstance(exc, ValidationError):
+        return True
+    return isinstance(exc, ExecutionError) and getattr(exc, 'code', None) == 'MODEL_INVALID_OUTPUT'
+
+
+def _invalid_output_detail(exc: Exception) -> str:
+    if isinstance(exc, ValidationError):
+        return f'schema_validate:{_validation_error_summary(exc)}'
+    err_code = getattr(exc, 'code', None)
+    return f'{type(exc).__name__}:{err_code}' if err_code else type(exc).__name__
+
+
 def _trim_history_answer(answer: str, budget: int) -> str:
     if len(answer) <= budget:
         return answer
@@ -545,15 +572,18 @@ def _document_answer(request_id, result, chunks):
 
 class Turns:
     def __init__(self, store, *, knowledge, model, lease_seconds=30, turn_timeout_seconds=120,
-                 check_new_work=None):
+                 check_new_work=None, model_retries: int = 3):
         if not all(isfinite(value) and value > 0 for value in (lease_seconds, turn_timeout_seconds)):
             raise ValueError('lease and turn timeouts must be positive and finite')
+        if isinstance(model_retries, bool) or not isinstance(model_retries, int) or model_retries < 0:
+            raise ValueError('model_retries must be a non-negative integer')
         self.store = store
         self.knowledge = knowledge
         self.model = model
         self.check_new_work = check_new_work
         self.lease_seconds = lease_seconds
         self.turn_timeout_seconds = turn_timeout_seconds
+        self.model_retries = model_retries
         self._faq_vec_lock = Lock()
         self._faq_vec_cache: tuple[str, str, bool, object, tuple[str, ...]] | None = None
 
@@ -703,11 +733,33 @@ class Turns:
             thread.join(timeout=min(1.0, self.lease_seconds / 3))
 
     def _call(self, operation, payload, schema, error):
-        try:
+        policy = RetryPolicy(
+            max_retries=self.model_retries,
+            base_delay=0.3,
+            max_delay=2.0,
+            min_remaining_seconds=2.0,
+        )
+
+        def _once():
             value = self.model(operation, payload, schema)
             if isinstance(value, BaseModel):
                 value = value.model_dump()
             return schema.model_validate(value)
+
+        def _on_retry(attempt: int, delay: float, exc: Exception) -> None:
+            log.warning(
+                'qa_model_invalid_output_retry operation=%s attempt=%d delay=%.2f detail=%s',
+                operation, attempt, delay, _invalid_output_detail(exc),
+            )
+
+        try:
+            return run_with_retry(
+                _once,
+                policy=policy,
+                is_retryable=_is_invalid_output_error,
+                remaining_fn=remaining_seconds,
+                on_retry=_on_retry,
+            )
         except ValidationError as exc:
             raise _TurnFailure(error, f'{operation}:schema_validate:{_validation_error_summary(exc)}') from None
         except Exception as exc:
@@ -888,10 +940,46 @@ class Turns:
         except Exception as exc:
             raise _TurnFailure('RETRIEVAL_FAILED', f'search:{type(exc).__name__}') from None
 
-    def _draft(self, context, evidence):
+    def _draft(self, context, evidence, *, validation_feedback: str | None = None):
         # The source registry owns URLs and locators. The model only needs quotable text and IDs.
         sources = [{key: chunk[key] for key in ('chunk_id', 'quote')} for chunk in evidence]
-        return self._call('answer', dict(context, evidence=sources), _Answer, 'GENERATION_FAILED')
+        payload = dict(context, evidence=sources)
+        if validation_feedback:
+            payload['validation_feedback'] = validation_feedback
+        return self._call('answer', payload, _Answer, 'GENERATION_FAILED')
+
+    def _finalize_document_answer(self, claim, context, evidence, chunks, result):
+        request_id = claim['request_id']
+        max_repairs = min(_SOURCE_REPAIR_MAX_RETRIES, self.model_retries)
+        policy = RetryPolicy(
+            max_retries=max_repairs,
+            base_delay=0.3,
+            max_delay=1.2,
+            min_remaining_seconds=_SOURCE_REPAIR_MIN_REMAINING_SECONDS,
+        )
+        attempt = 0
+        while True:
+            try:
+                return _document_answer(request_id, result, chunks)
+            except _TurnFailure as failure:
+                if failure.code != 'SOURCE_VALIDATION_FAILED' or attempt >= max_repairs:
+                    raise
+                left = remaining_seconds()
+                if left is not None and left < _SOURCE_REPAIR_MIN_REMAINING_SECONDS:
+                    raise
+                delay = compute_backoff(attempt, policy=policy, remaining=left)
+                attempt += 1
+                log.warning(
+                    'qa_source_validation_retry request_id=%s attempt=%d delay=%.2f detail=%s',
+                    request_id, attempt, delay, failure.detail or '-',
+                )
+                sleep_with_cancel(delay)
+                left_after = remaining_seconds()
+                if left_after is not None and left_after <= 1.5:
+                    raise
+                self.store.progress(claim)
+                feedback = _SOURCE_VALIDATION_FEEDBACK.get(failure.detail, _DEFAULT_SOURCE_VALIDATION_FEEDBACK)
+                result = self._draft(context, evidence, validation_feedback=feedback)
 
     def _answer(self, claim, scope, context, *, fused_query=None, prefetched=None):
         question = context['question']
@@ -942,11 +1030,11 @@ class Turns:
                     combined_chunks = {chunk['chunk_id']: chunk for chunk in combined}
                     self.store.progress(claim)
                     second_result = self._draft(context, combined)
-                    return _document_answer(claim['request_id'], second_result, combined_chunks)
+                    return self._finalize_document_answer(claim, context, combined, combined_chunks, second_result)
             except _TurnFailure:
                 if round1_frames is not None:
                     return round1_frames
                 raise
             if round1_frames is not None:
                 return round1_frames
-        return _document_answer(claim['request_id'], result, chunks)
+        return self._finalize_document_answer(claim, context, evidence, chunks, result)

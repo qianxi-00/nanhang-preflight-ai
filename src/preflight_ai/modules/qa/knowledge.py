@@ -71,6 +71,7 @@ _MAX_QUOTE = 4000
 _MAX_RESULTS = 10
 _RERANK_CANDIDATES = 24
 _EMBED_BATCH = 32
+_EMBED_BACKFILL_COOLDOWN_SECONDS = 300.0
 # Waits before the second, third and fourth attempt after a download or parser outage.
 _RETRY_DELAYS = (30, 60, 120)
 
@@ -337,6 +338,7 @@ class Knowledge:
         self.embedding_id = embedding_id
         self.lease_seconds = lease_seconds
         self.retrieval_top_k = retrieval_top_k
+        self._embed_backfill_cooldowns: dict[tuple[str, int], float] = {}
 
     def _vectors(self, texts, keep=None):
         """Unit vectors for one version or query, with bounded concurrent embedding batches."""
@@ -592,6 +594,59 @@ class Knowledge:
             raise ValueError('invalid rerank scores')
         order = sorted(range(len(pool)), key=lambda i: (-scores[i], i))
         return [pool[i] for i in order[:self.retrieval_top_k]]
+
+    def backfill_one_embedding(self) -> bool:
+        """Backfill vectors for at most one searchable completed version; intended for idle background execution."""
+        if self.embed is None:
+            return False
+        now = monotonic()
+        expired = [key for key, until in self._embed_backfill_cooldowns.items() if until <= now]
+        for key in expired:
+            self._embed_backfill_cooldowns.pop(key, None)
+
+        target = None
+        for document_id, version, previous in self.store.embedding_backlog(self.embedding_id):
+            if self._embed_backfill_cooldowns.get((document_id, version), 0.0) <= now:
+                target = (document_id, version, previous)
+                break
+        if target is None:
+            return False
+
+        document_id, version, previous = target
+        try:
+            chunks = self.store.chunk_quotes(document_id, version)
+            if not chunks:
+                self._embed_backfill_cooldowns[(document_id, version)] = monotonic() + _EMBED_BACKFILL_COOLDOWN_SECONDS
+                log.warning(
+                    'qa_embedding_backfill_empty document_id=%s version=v%s cooldown_s=%.0f',
+                    document_id, version, _EMBED_BACKFILL_COOLDOWN_SECONDS,
+                )
+                return False
+            vectors = self._vectors([quote for _, quote in chunks])
+            stored = bool(vectors) and self.store.set_embeddings(
+                document_id, version, previous, self.embedding_id,
+                [(position, vector) for (position, _), vector in zip(chunks, vectors)],
+            )
+        except Exception as exc:
+            self._embed_backfill_cooldowns[(document_id, version)] = monotonic() + _EMBED_BACKFILL_COOLDOWN_SECONDS
+            log.warning(
+                'qa_embedding_backfill_failed document_id=%s version=v%s error=%s cooldown_s=%.0f',
+                document_id, version, type(exc).__name__, _EMBED_BACKFILL_COOLDOWN_SECONDS,
+            )
+            return False
+
+        if stored:
+            self._embed_backfill_cooldowns.pop((document_id, version), None)
+            log.info(
+                'qa_embedding_backfill_done document_id=%s version=v%s chunks=%d',
+                document_id, version, len(chunks),
+            )
+            return True
+        log.info(
+            'qa_embedding_backfill_skipped document_id=%s version=v%s reason=cas_conflict',
+            document_id, version,
+        )
+        return False
 
     def backfill_embeddings(self):
         """Add vectors to searchable versions indexed without the configured embedding model."""

@@ -2,8 +2,10 @@ import argparse
 import inspect
 import json
 import logging
+from math import isfinite
 import os
 import signal
+import ssl
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from threading import Event
@@ -12,6 +14,7 @@ from time import monotonic
 import httpx
 from langchain_openai import OpenAIEmbeddings
 from langsmith import tracing_context
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 from preflight_ai.modules.qa.knowledge import Knowledge
 from preflight_ai.modules.qa.turns import PROMPTS, Turns, remaining_seconds
@@ -25,12 +28,19 @@ from preflight_ai.platform.qa_provider import QaProvider, http_origin, http_orig
 from preflight_ai.platform.qa_rerank import Reranker
 from preflight_ai.platform.qa_sync_ledger import PgListenHub, WORKER_WAKE_CHANNEL, postgres_dsn
 from preflight_ai.platform.qa_turn_store import TurnStore
+from preflight_ai.platform.retry import (
+    RetryPolicy,
+    is_retryable_http_status,
+    is_retryable_model_error,
+    run_with_retry,
+)
 from preflight_ai.platform.sop_v07_model import ExecutionError, create_structured_model, fit_input
 
 
 log = logging.getLogger(__name__)
 _SCHEMA_RECHECK_SECONDS = 10
 _PG_FALLBACK_POLL_SECONDS = 30.0
+_EMBED_BACKFILL_INTERVAL_SECONDS = 30.0
 _DEFAULT_INDEX_THREADS = 2
 _MAX_INDEX_THREADS = 4
 
@@ -74,22 +84,72 @@ def _supports_capability(model) -> bool:
 
 def _model_adapter(model, settings):
     pass_capability = _supports_capability(model)
+    max_retries = max(0, int(getattr(settings, 'qa_model_retries', 3)))
 
     def invoke(operation, payload, schema):
         prompt = PROMPTS[operation]
         if fit_input(prompt, payload, schema) > settings.v07_model_context_tokens:
             raise ExecutionError('INPUT_BUDGET_EXCEEDED')
-        # A reply after the turn deadline is discarded, so stop waiting there and free the turn loop.
-        left = remaining_seconds()
-        if left is not None and left <= 0:
-            raise ExecutionError('MODEL_TIMEOUT')
-        timeout = settings.model_timeout_seconds if left is None else min(settings.model_timeout_seconds, left)
-        kwargs = {'timeout': timeout, 'output_tokens': settings.v07_model_output_tokens}
-        if pass_capability:
-            kwargs['capability'] = 'qa'
-        return model('qa:' + operation, prompt, payload, schema, **kwargs)
+        policy = RetryPolicy(
+            max_retries=max_retries,
+            base_delay=0.4,
+            max_delay=4.0,
+            min_remaining_seconds=1.5,
+        )
+
+        def _once():
+            # A reply after the turn deadline is discarded, so stop waiting there and free the turn loop.
+            left = remaining_seconds()
+            if left is not None and left <= 0:
+                raise ExecutionError('MODEL_TIMEOUT')
+            timeout = settings.model_timeout_seconds if left is None else min(settings.model_timeout_seconds, left)
+            kwargs = {'timeout': timeout, 'output_tokens': settings.v07_model_output_tokens}
+            if pass_capability:
+                kwargs['capability'] = 'qa'
+            return model('qa:' + operation, prompt, payload, schema, **kwargs)
+
+        def _on_retry(attempt: int, delay: float, exc: Exception) -> None:
+            log.warning(
+                'qa_model_transport_retry operation=%s attempt=%d delay=%.2f error=%s code=%s',
+                operation, attempt, delay, type(exc).__name__, getattr(exc, 'code', '-'),
+            )
+
+        # MODEL_INVALID_OUTPUT is intentionally handled in Turns._call so retries never multiply across layers.
+        return run_with_retry(
+            _once,
+            policy=policy,
+            is_retryable=lambda exc: is_retryable_model_error(
+                exc, include_invalid_output=False, include_output_limit=False,
+            ),
+            remaining_fn=remaining_seconds,
+            on_retry=_on_retry,
+        )
 
     return invoke
+
+
+def _embedding_retry_after(exc: Exception) -> float | None:
+    response = getattr(exc, 'response', None)
+    headers = getattr(response, 'headers', None)
+    if headers is None:
+        return None
+    raw = headers.get('retry-after')
+    if not raw:
+        return None
+    try:
+        seconds = float(str(raw).strip())
+    except ValueError:
+        return None
+    return seconds if isfinite(seconds) and seconds >= 0 else None
+
+
+def _is_retryable_embedding_error(exc: Exception) -> bool:
+    if isinstance(exc, (APITimeoutError, APIConnectionError, httpx.TimeoutException, httpx.TransportError)):
+        return True
+    if isinstance(exc, APIStatusError):
+        status = getattr(exc, 'status_code', None)
+        return isinstance(status, int) and is_retryable_http_status(status)
+    return False
 
 
 def _service_key(label, url, name, key):
@@ -111,16 +171,41 @@ def _embeddings(settings):
         return None, 'lexical'
     url = http_url(settings.qa_embedding_base_url)
     dimensions = settings.qa_embedding_dimensions
+    ca_file = (getattr(settings, 'qa_embedding_ca_file', '') or getattr(settings, 'qa_provider_ca_file', '') or '').strip()
+    verify = ssl.create_default_context(cafile=ca_file) if ca_file else True
     # Connect directly: proxy variables in the environment are ignored and redirects are not followed.
-    http_client = httpx.Client(trust_env=False)
+    http_client = httpx.Client(trust_env=False, verify=verify)
     client = OpenAIEmbeddings(model=settings.qa_embedding_name, base_url=str(url), api_key=key,
                               dimensions=dimensions, http_client=http_client,
                               max_retries=0, request_timeout=settings.qa_embedding_timeout_seconds,
                               check_embedding_ctx_length=False)
+    policy = RetryPolicy(
+        max_retries=max(0, int(getattr(settings, 'qa_embedding_retries', 3))),
+        base_delay=0.5,
+        max_delay=4.0,
+        min_remaining_seconds=0.5,
+    )
+
+    def _on_retry(attempt: int, delay: float, exc: Exception) -> None:
+        status = getattr(exc, 'status_code', None)
+        log.warning(
+            'qa_embedding_retry attempt=%d delay=%.2f error=%s status=%s',
+            attempt, delay, type(exc).__name__, status if status is not None else '-',
+        )
 
     def embed(texts):
-        with tracing_context(enabled=False):
-            vectors = client.embed_documents(texts)
+        def _once():
+            with tracing_context(enabled=False):
+                return client.embed_documents(texts)
+
+        vectors = run_with_retry(
+            _once,
+            policy=policy,
+            is_retryable=_is_retryable_embedding_error,
+            get_retry_after=_embedding_retry_after,
+            remaining_fn=remaining_seconds,
+            on_retry=_on_retry,
+        )
         if dimensions is not None and any(len(vector) != dimensions for vector in vectors):
             raise ValueError('embedding size differs from QA_EMBEDDING_DIMENSIONS')
         return vectors
@@ -142,7 +227,16 @@ def _reranker(settings):
     key = _service_key('RERANK', settings.qa_rerank_base_url, settings.qa_rerank_name, settings.qa_rerank_api_key)
     if key is None:
         return None
-    return Reranker(settings.qa_rerank_base_url, settings.qa_rerank_name, key, timeout=settings.qa_rerank_timeout_seconds)
+    ca_file = (getattr(settings, 'qa_rerank_ca_file', '') or getattr(settings, 'qa_provider_ca_file', '') or '').strip()
+    max_retries = max(0, int(getattr(settings, 'qa_rerank_retries', 3)))
+    return Reranker(
+        settings.qa_rerank_base_url,
+        settings.qa_rerank_name,
+        key,
+        timeout=settings.qa_rerank_timeout_seconds,
+        ca_file=ca_file,
+        max_retries=max_retries,
+    )
 
 
 def _resolved_index_threads(
@@ -203,21 +297,38 @@ def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads
             log.info('qa_index_step_done duration_ms=%.1f', (monotonic() - started) * 1000)
         return busy
 
+    def _backfill_step():
+        started = monotonic()
+        busy = knowledge.backfill_one_embedding()
+        if busy:
+            log.info('qa_embedding_backfill_step duration_ms=%.1f', (monotonic() - started) * 1000)
+        return busy
+
     jobs = (
         [(turns.once, 'turn')] * turn_threads
         + [(_index_step, 'index')] * idx_workers
         + [(knowledge.notify_once, 'callback')]
     )
+    if getattr(knowledge, 'embed', None) is not None and callable(getattr(knowledge, 'backfill_one_embedding', None)):
+        jobs.append((_backfill_step, 'embed_backfill'))
+
+    def _job_interval(name: str) -> float:
+        if name == 'embed_backfill':
+            return _EMBED_BACKFILL_INTERVAL_SECONDS
+        if wakes.get(name) is None and name in ('index', 'callback'):
+            return max(poll_seconds, 1.0)
+        return poll_seconds
+
     try:
         with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix='qa') as pool:
             futures = [
                 pool.submit(
                     _loop,
                     stop,
-                    max(poll_seconds, 1.0) if wakes[name] is None and name in ('index', 'callback') else poll_seconds,
+                    _job_interval(name),
                     step,
                     name,
-                    wake=wakes[name],
+                    wake=wakes.get(name),
                 )
                 for step, name in jobs
             ]
@@ -296,7 +407,8 @@ def main():
                                       lease_seconds=settings.qa_lease_seconds, embedding_id=embedding_id,
                                       retrieval_top_k=settings.qa_retrieval_top_k)
                 turns = Turns(turn_store, knowledge=knowledge, model=_model_adapter(model, settings),
-                              lease_seconds=settings.qa_lease_seconds, turn_timeout_seconds=settings.qa_turn_timeout_seconds)
+                              lease_seconds=settings.qa_lease_seconds, turn_timeout_seconds=settings.qa_turn_timeout_seconds,
+                              model_retries=settings.qa_model_retries)
                 stop = Event()
                 for signum in (signal.SIGINT, signal.SIGTERM):
                     signal.signal(signum, lambda *_: stop.set())

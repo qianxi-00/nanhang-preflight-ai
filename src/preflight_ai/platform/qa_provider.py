@@ -1,5 +1,7 @@
 import ipaddress
 import json
+import logging
+from math import isfinite
 import re
 import ssl
 from hashlib import sha256
@@ -7,6 +9,12 @@ from time import monotonic
 from urllib.parse import unquote
 
 import httpx
+
+from preflight_ai.platform.retry import RetryPolicy, is_retryable_http_status, run_with_retry
+
+
+log = logging.getLogger(__name__)
+_FILE_FETCH_MAX_RETRIES = 2
 
 
 _STRONG_ETAG = re.compile(r'"[!\x23-\x7e]+"')
@@ -108,6 +116,17 @@ def file_url(value: str, allowed_origin: str) -> httpx.URL:
     return url
 
 
+def _retry_after_seconds(response: httpx.Response) -> float | None:
+    raw = response.headers.get('retry-after')
+    if not raw:
+        return None
+    try:
+        seconds = float(raw.strip())
+    except ValueError:
+        return None
+    return seconds if isfinite(seconds) and seconds >= 0 else None
+
+
 def _body(response, maximum, deadline):
     data = bytearray()
     for chunk in response.iter_bytes():
@@ -181,22 +200,57 @@ class QaProvider:
         headers = {'Authorization': 'Bearer ' + token} if token and _origin_key(url) == _origin_key(origins[0]) else {}
         timeout = self.settings.qa_file_timeout_seconds
         deadline = monotonic() + timeout
-        try:
-            with self.client.stream('GET', url, headers=headers, timeout=timeout, follow_redirects=False) as response:
-                if _origin_key(response.url) != _origin_key(url):
-                    raise ProviderError('原件不在配置的文件服务范围内。')
-                if response.status_code != 200:
-                    temporary = response.status_code in _TEMPORARY_STATUS
-                    raise (ProviderUnavailable if temporary else ProviderError)('文档原件暂不可用。')
-                data = _body(response, self.settings.qa_file_max_bytes, deadline)
-                if not data:
-                    raise ProviderError('文档原件为空。')
-                if digest is not None and sha256(data).hexdigest() != digest:
-                    raise ProviderError('文档原件摘要不一致。')
-                return data
-        except ProviderError:
-            raise
-        except httpx.TransportError:
-            raise ProviderUnavailable('文档原件暂不可用。') from None
-        except httpx.HTTPError:
-            raise ProviderError('文档原件暂不可用。') from None
+        policy = RetryPolicy(
+            max_retries=_FILE_FETCH_MAX_RETRIES,
+            base_delay=0.5,
+            max_delay=2.0,
+            min_remaining_seconds=0.5,
+        )
+        attempt_num = 0
+
+        def _once():
+            nonlocal attempt_num
+            if attempt_num == 0:
+                req_timeout = timeout
+            else:
+                left = deadline - monotonic()
+                if left <= 0:
+                    raise ProviderUnavailable('文档原件暂不可用。')
+                req_timeout = min(timeout, left)
+            attempt_num += 1
+            try:
+                with self.client.stream('GET', url, headers=headers, timeout=req_timeout, follow_redirects=False) as response:
+                    if _origin_key(response.url) != _origin_key(url):
+                        raise ProviderError('原件不在配置的文件服务范围内。')
+                    if response.status_code != 200:
+                        if response.status_code in _TEMPORARY_STATUS or is_retryable_http_status(response.status_code):
+                            exc = ProviderUnavailable('文档原件暂不可用。')
+                            exc.retry_after = _retry_after_seconds(response)
+                            raise exc
+                        raise ProviderError('文档原件暂不可用。')
+                    data = _body(response, self.settings.qa_file_max_bytes, deadline)
+                    if not data:
+                        raise ProviderError('文档原件为空。')
+                    if digest is not None and sha256(data).hexdigest() != digest:
+                        raise ProviderError('文档原件摘要不一致。')
+                    return data
+            except ProviderError:
+                raise
+            except (httpx.TransportError, httpx.TimeoutException):
+                raise ProviderUnavailable('文档原件暂不可用。') from None
+            except httpx.HTTPError:
+                raise ProviderError('文档原件暂不可用。') from None
+
+        def _on_retry(attempt: int, delay: float, exc: Exception) -> None:
+            log.warning(
+                'qa_file_fetch_retry attempt=%d delay=%.2f host=%s error=%s',
+                attempt, delay, url.host, type(exc).__name__,
+            )
+
+        return run_with_retry(
+            _once,
+            policy=policy,
+            is_retryable=lambda exc: isinstance(exc, ProviderUnavailable),
+            remaining_fn=lambda: max(0.0, deadline - monotonic()),
+            on_retry=_on_retry,
+        )
