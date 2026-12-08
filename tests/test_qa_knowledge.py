@@ -337,7 +337,7 @@ def test_query_embedding_failure_falls_back_to_lexical_hits(index):
 def test_reranker_orders_a_wider_pool_and_failures_keep_the_fused_ranks(index):
     provider = Provider()
     published = make_knowledge(index, provider)
-    published.submit('guide', 'v1', provider.publish('\n'.join(f'checklist item {i}' for i in range(30))))
+    published.submit('guide', 'v1', provider.publish('\n'.join(f'checklist item {i}' for i in range(42))))
     assert published.once()
     scope = published.snapshot()
     baseline = published.search(scope, 'checklist')
@@ -351,8 +351,8 @@ def test_reranker_orders_a_wider_pool_and_failures_keep_the_fused_ranks(index):
     qa = make_knowledge(index, provider, initialize=False, rerank=rerank)
     hits = qa.search(scope, 'checklist')
     (query, documents), = calls
-    assert query == 'checklist' and documents == [f'checklist item {i}' for i in range(24)]
-    assert [hit['quote'] for hit in hits] == [f'checklist item {i}' for i in range(23, 23 - _MAX_RESULTS, -1)]
+    assert query == 'checklist' and documents == [f'[文档: guide.txt]\nchecklist item {i}' for i in range(36)]
+    assert [hit['quote'] for hit in hits] == [f'checklist item {i}' for i in range(35, 35 - _MAX_RESULTS, -1)]
     assert qa.search(scope, 'unrelated') == [] and len(calls) == 1
     for broken in (lambda query, documents: 1 / 0, lambda query, documents: [1.0],
                    lambda query, documents: [float('nan')] * len(documents)):
@@ -385,7 +385,7 @@ def test_backfill_embeds_searchable_versions_once_without_new_work(index):
     assert qa.store.embedding_backlog_count('model-a') == 1
     assert [hit['quote'] for hit in qa.search(qa.snapshot(), 'shared')] == ['shared line'] and batches == []
     assert qa.backfill_embeddings() == {'embedded': 1, 'skipped': 0, 'failed': []}
-    assert batches == [['guide checklist', 'shared line']]
+    assert batches == [['[文档: guide.txt]\nguide checklist', '[文档: guide.txt]\nshared line']]
     assert qa.backfill_embeddings() == {'embedded': 0, 'skipped': 0, 'failed': []}
     assert qa.store.embedding_backlog_count('model-a') == 0
     assert qa.store.embedding_backlog_count('model-b') == 1
@@ -410,7 +410,7 @@ def test_hybrid_search_merges_and_bounds_hits_without_cross_model_scoring(index)
     provider = Provider()
 
     def vectors(texts):
-        return [[1.0, 0.0] if text == 'mask' or text.startswith('oxygen') else [0.0, 1.0] for text in texts]
+        return [[1.0, 0.0] if text == 'mask' or 'oxygen' in text else [0.0, 1.0] for text in texts]
 
     qa = make_knowledge(index, provider, embed=vectors, embedding_id='model-a')
     text = '\n'.join(['mask label'] * 20 + ['oxygen equipment'])
@@ -606,44 +606,27 @@ def test_index_lease_is_renewed_while_one_parser_call_is_still_running(index):
         qa.store.close()
 
 
-@pytest.mark.parametrize('operation', ['snapshot', 'retrieval', 'backfill'])
-def test_formal_retrieval_and_backfill_exclude_workbench_originals(index, operation):
-    from contextlib import nullcontext
+def test_active_scope_and_retrieval_have_no_legacy_workbench_filter(index):
     from preflight_ai.modules.qa.knowledge import _record
-    from preflight_ai.platform.qa_index_store import WORKBENCH_FILE_ORIGIN, IndexStore, chunks
-
-    class _LocalIndex(IndexStore):
-        include_workbench = True
-
-        def __init__(self, engine):
-            self.engine = engine
-            self._connection_lock = nullcontext()
-            self.postgres = engine.dialect.name == 'postgresql'
+    from preflight_ai.platform.qa_index_store import chunks
 
     qa = make_knowledge(index, Provider())
     try:
         with qa.store.engine.begin() as conn:
-            for document_id, origin in [('formal', 'https://files.test'), ('local', WORKBENCH_FILE_ORIGIN)]:
+            for document_id, origin in [('formal', 'https://files.test'), ('other', 'https://other.test')]:
                 conn.execute(documents.insert().values(document_id=document_id, latest_version=1,
                     disabled_through=0, active_version=1, enabled=True))
                 conn.execute(versions.insert().values(document_id=document_id, version=1, status='completed',
                     queued_at=0, body={'file_name': 'synthetic.txt', 'file_url': origin + '/synthetic.txt'}))
                 record = _record({'quote': document_id + ' checklist',
-                                  'locator': {'format': 'txt', 'start_line': 1, 'end_line': 1}}, 'txt')
+                                  'locator': {'format': 'txt', 'start_line': 1, 'end_line': 1}}, 'txt',
+                                 file_name='synthetic.txt')
                 conn.execute(chunks.insert().values(document_id=document_id, version=1, position=0, **record))
 
-        local = Knowledge(_LocalIndex(qa.store.engine), provider=None, parser=None)
-        assert {row[0] for row in local.snapshot()} == {'formal', 'local'}
-        if operation == 'snapshot':
-            assert [row[0] for row in qa.snapshot()] == ['formal']
-            with qa.store.engine.connect() as conn:
-                assert list(conn.scalars(qa.snapshot_query())) == ['formal']
-        elif operation == 'retrieval':
-            hits = qa.search([['formal', 1], ['local', 1]], 'checklist')
-            assert [row['document_id'] for row in hits] == ['formal']
-            assert len(local.search(local.snapshot(), 'checklist')) == 2
-        else:
-            assert qa.store.embedding_backlog_count('synthetic-model') == 1
+        assert {row[0] for row in qa.snapshot()} == {'formal', 'other'}
+        hits = qa.search([['formal', 1], ['other', 1]], 'checklist')
+        assert {row['document_id'] for row in hits} == {'formal', 'other'}
+        assert qa.store.embedding_backlog_count('synthetic-model') == 2
     finally:
         qa.store.close()
 
@@ -797,7 +780,7 @@ def test_parse_error_propagates_specific_chinese_reason_to_callback(index, exc_m
 def test_configurable_retrieval_top_k_controls_result_count_with_and_without_reranker(index):
     provider = Provider()
     published = make_knowledge(index, provider)
-    published.submit('guide', 'v1', provider.publish('\n'.join(f'checklist item {i}' for i in range(32))))
+    published.submit('guide', 'v1', provider.publish('\n'.join(f'checklist item {i}' for i in range(44))))
     assert published.once()
     scope = published.snapshot()
 
@@ -811,7 +794,7 @@ def test_configurable_retrieval_top_k_controls_result_count_with_and_without_rer
             qa.store.close()
 
     # With reranker enabled: both smaller top_k and top_k > _RERANK_CANDIDATES return exact top_k.
-    for top_k, expected_pool in ((4, 24), (26, 26)):
+    for top_k, expected_pool in ((4, 36), (38, 38)):
         seen_pools = []
 
         def rerank(query, documents):
@@ -838,6 +821,7 @@ def test_configurable_retrieval_top_k_controls_result_count_with_and_without_rer
 def test_exceeding_max_chunks_fails_with_clear_chinese_parse_error(index):
     from preflight_ai.modules.qa.knowledge import _MAX_CHUNKS
 
+    assert _MAX_CHUNKS == 16384
     provider = Provider()
 
     def too_many_chunks(name, data):
@@ -855,7 +839,7 @@ def test_exceeding_max_chunks_fails_with_clear_chinese_parse_error(index):
         assert notice['status'] == 'failed'
         assert notice['error'] == {
             'code': 'PARSE_FAILED',
-            'message': '文档切片数超过上限（4096），请拆分文档后上传。',
+            'message': '文档切片数超过上限（16384），请拆分文档后上传。',
         }
     finally:
         qa.store.close()

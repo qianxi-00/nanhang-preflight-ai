@@ -289,16 +289,26 @@ def test_l2_postings_cold_search_matches_l1_exact_ranking_and_avoids_full_scan(t
             assert l2_hits == l1_hits, f'L1/L2 mismatch for query {query!r}'
             # L2 must have queried qa_index_postings.
             assert any('from qa_index_postings' in sql for sql in sql_log)
-            # L2 must ONLY fetch candidate chunks by primary key (including position), never full-version scan.
             chunk_sqls = [sql for sql in sql_log if 'from qa_index_chunks' in sql]
             if l2_hits:
                 assert len(chunk_sqls) >= 1
-                assert all('qa_index_chunks.position' in sql for sql in chunk_sqls)
+                # Cold L2 hit must immediately pre-warm L1 _lex_cache so the 2nd query makes 0 chunk/posting queries!
+                assert ('manual-a', 1) in store._lex_cache and ('manual-b', 1) in store._lex_cache
+                warm_sql = []
+
+                def capture_warm(conn, cursor, statement, parameters, context, executemany):
+                    warm_sql.append(statement.lower())
+
+                event.listen(store.engine, 'before_cursor_execute', capture_warm)
+                try:
+                    warm_hits = store.lexical(scope, words, 10, query_text=query)
+                finally:
+                    event.remove(store.engine, 'before_cursor_execute', capture_warm)
+                assert warm_hits == l2_hits
+                assert all('qa_index_chunks' not in s and 'qa_index_postings' not in s for s in warm_sql)
             else:
                 assert chunk_sqls == []
-
-            # Re-warm L1 via _get_lexical_versions for the next query comparison.
-            store._get_lexical_versions(scope)
+                store._get_lexical_versions(scope)
 
         # Clause 3.3.1.5 exact hit must outrank child 3.3.1.5.1.
         clause_hits = store.lexical(scope, ['3.3.1.5', '锂电池'], 5, query_text='3.3.1.5 锂电池')

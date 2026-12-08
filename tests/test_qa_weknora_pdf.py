@@ -1,20 +1,6 @@
-from os import getenv
-
 import pytest
 
 from preflight_ai.platform.qa_docreader import DocReader
-
-
-@pytest.fixture
-def odl():
-    address = getenv('QA_TEST_DOCREADER_ADDRESS')
-    if not address:
-        pytest.skip('QA_TEST_DOCREADER_ADDRESS is required for the real parser test')
-    reader = DocReader(address, engine='opendataloader', timeout=20)
-    try:
-        yield reader
-    finally:
-        reader.close()
 
 
 def make_pdf(page_two):
@@ -50,8 +36,12 @@ def make_pdf(page_two):
     (('Literal notation', '- • printed as literal punctuation.', '• item with a visible bullet.',
       'Literal inline - • and 5 - 2.'), '- • printed as literal punctuation.'),
 ])
-def test_weknora_pdf_keeps_visible_text_on_its_physical_page(odl, lines, visible):
-    first, second = odl('synthetic.pdf', make_pdf(lines))
-    assert first['locator'] == {'format': 'pdf', 'page': 1}
-    assert second['locator'] == {'format': 'pdf', 'page': 2}
-    assert visible in ' '.join(second['quote'].split())
+def test_local_pdf_parser_keeps_visible_text_on_its_physical_page(lines, visible):
+    reader = DocReader('')
+    try:
+        first, second = reader('synthetic.pdf', make_pdf(lines))
+        assert first['locator'] == {'format': 'pdf', 'page': 1}
+        assert second['locator'] == {'format': 'pdf', 'page': 2}
+        assert visible in ' '.join(second['quote'].split())
+    finally:
+        reader.close()

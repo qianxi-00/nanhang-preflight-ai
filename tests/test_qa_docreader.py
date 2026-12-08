@@ -8,7 +8,9 @@ def test_text_source_lines_and_markdown_headings():
     assert parser('manual.txt', b'first\r\nsecond\r\n') == [
         {'quote': 'first\r\nsecond', 'locator': {'format': 'txt', 'start_line': 1, 'end_line': 2}}]
     sections = parser('manual.md', '# 第一节\n第一段\n\n## 第二节\n第二段'.encode())
-    assert [(s['locator']['section'], s['locator']['start_line']) for s in sections] == [('第一节', 1), ('第二节', 4)]
+    assert [(s['locator']['section'], s['locator']['start_line']) for s in sections] == [
+        ('第一节', 1), ('第一节 / 第二节', 4),
+    ]
     with pytest.raises(ParseError):
         parser('manual.txt', b'bad\0bytes')
 
@@ -26,7 +28,7 @@ def test_markdown_code_fences_do_not_create_sections():
 
 
 def test_long_chunks_overlap_at_sentence_boundaries_and_preserve_lines():
-    parser = DocReader('')
+    parser = DocReader('', chunk_max_chars=1000, chunk_overlap_chars=100)
     first = '甲' * 850 + '。' + '乙' * 850
     second = '丙' * 850 + '。' + '丁' * 850
     text = first + '\n' + second
@@ -44,6 +46,12 @@ def test_long_chunks_overlap_at_sentence_boundaries_and_preserve_lines():
     assert [(chunk['locator']['start_line'], chunk['locator']['end_line']) for chunk in chunks] == [
         (1, 1), (1, 1), (1, 2), (2, 2),
     ]
+
+    # Default DocReader enforces v2.0.0 600-char / 80-char overlap bounds.
+    default_parser = DocReader('')
+    assert (default_parser.chunk_max_chars, default_parser.chunk_overlap_chars) == (600, 80)
+    default_chunks = default_parser('manual.txt', text.encode())
+    assert all(len(chunk['quote']) <= 600 for chunk in default_chunks)
 
 
 def test_text_chunks_enforce_custom_chunk_max_chars_and_sentence_overlap():

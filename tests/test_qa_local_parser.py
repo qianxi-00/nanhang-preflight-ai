@@ -112,11 +112,11 @@ def test_local_pdf_extracts_page_section_clause_filters_headers_and_fixes_cjk_wr
     assert chunks[0]['locator']['clause'] == '3.1'
     assert '开展系统分析，为客舱机组' in chunks[0]['quote']
 
-    assert chunks[1]['locator']['section'] == '3.2 舱门风险 / 3.2.1 操作规范'
+    assert chunks[1]['locator']['section'] == '3 主要风险管控 / 3.2 舱门风险 / 3.2.1 操作规范'
     assert chunks[1]['locator']['clause'] == '3.2.1'
     assert '防止滑梯误放和人员跌落受伤。' in chunks[1]['quote']
 
-    assert chunks[2]['locator']['section'] == '3.2 舱门风险 / 3.2.2 应急处置'
+    assert chunks[2]['locator']['section'] == '3 主要风险管控 / 3.2 舱门风险 / 3.2.2 应急处置'
     assert chunks[2]['locator']['clause'] == '3.2.2'
 
 
@@ -162,7 +162,7 @@ def test_local_docx_preserves_tables_repairs_wraps_ignores_media_and_extracts_cl
     assert '| --- | --- |' in combined
     assert '| 主任乘务长 | 核查乘务组人数配备与证照有效性 |' in combined
     assert chunks[0]['locator']['section'] == '2 工作标准和职责 / 2.1 客舱乘务员管理'
-    assert chunks[0]['locator']['clause'] == '2.1.1.3-2.1.1.4'
+    assert chunks[0]['locator']['clause'] == '2.1.1.3,2.1.1.4'
 
 
 def test_local_docx_splits_oversized_clause_with_sentence_boundary_and_overlap():

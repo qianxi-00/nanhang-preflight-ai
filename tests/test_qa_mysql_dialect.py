@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from decimal import Decimal
+import importlib.util
 import re
 from threading import Event
 from types import SimpleNamespace
@@ -13,11 +14,13 @@ import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.dialects import mysql as mysql_dialect
 from sqlalchemy.dialects import postgresql as pg_dialect
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from preflight_ai.app import qa_worker
 from preflight_ai.platform import qa_index_store, qa_sync_ledger, qa_turn_store
+from preflight_ai.platform.db_compat import dialect_flags, normalize_database_url
 from preflight_ai.platform.qa_index_store import IndexStore, active_scope_query, chunks
 from preflight_ai.platform.qa_turn_store import (
     TurnStore,
@@ -87,30 +90,40 @@ def test_all_qa_tables_compile_valid_mysql_ddl():
     assert 'term VARCHAR(64) COLLATE utf8mb4_bin NOT NULL' in ddls['qa_index_postings']
     assert 'ready_at DOUBLE' in ddls['qa_index_outbox']
     assert 'lease_until DOUBLE' in ddls['qa_index_outbox']
+    # Redundant prefix indexes removed in v2.0.0.
+    assert 'ix_qa_index_versions_queue' not in {idx.name for idx in qa_index_store.versions.indexes}
+    assert 'ix_qa_index_outbox_ready' not in {idx.name for idx in qa_index_store.outbox.indexes}
 
 
 def test_store_url_normalization_and_dialect_flags():
     ob_url = 'mysql://user%40tenant%23cluster:p%40ss@127.0.0.1:2881/preflight'
     pg_url = 'postgres://user:pass@127.0.0.1:5432/preflight'
     sq_url = 'sqlite:///:memory:'
+    has_psycopg = importlib.util.find_spec('psycopg') is not None
 
     for cls in (TurnStore, IndexStore):
         my_store = cls(ob_url)
-        pg_store = cls(pg_url)
         sq_store = cls(sq_url)
+        pg_store = cls(pg_url) if has_psycopg else None
         try:
             assert (my_store.postgres, my_store.mysql, my_store.sqlite, my_store.server_db) == (False, True, False, True)
             assert my_store.engine.url.drivername == 'mysql+pymysql'
             assert my_store.engine.url.username == 'user@tenant#cluster'
             assert my_store.engine.url.query['charset'] == 'utf8mb4'
 
-            assert (pg_store.postgres, pg_store.mysql, pg_store.sqlite, pg_store.server_db) == (True, False, False, True)
-            assert pg_store.engine.url.drivername == 'postgresql+psycopg'
+            if pg_store is not None:
+                assert (pg_store.postgres, pg_store.mysql, pg_store.sqlite, pg_store.server_db) == (True, False, False, True)
+                assert pg_store.engine.url.drivername == 'postgresql+psycopg'
+            else:
+                norm_pg = make_url(normalize_database_url(pg_url))
+                assert norm_pg.drivername == 'postgresql+psycopg'
+                assert dialect_flags(norm_pg) == (True, False, False)
 
             assert (sq_store.postgres, sq_store.mysql, sq_store.sqlite, sq_store.server_db) == (False, False, True, False)
         finally:
             my_store.close()
-            pg_store.close()
+            if pg_store is not None:
+                pg_store.close()
             sq_store.close()
 
 
@@ -363,11 +376,12 @@ def test_turn_store_mysql_sql_helpers_submit_initialize_and_events():
 
 
 def test_index_store_mysql_sql_compilation_ensure_schema_and_char_length():
-    # _formal_source and active_scope_query compile cleanly on MySQL with COALESCE and JSON_EXTRACT
+    # active_scope_query compiles cleanly on MySQL with COALESCE and without legacy _formal_source NOT LIKE filter.
     scope_sql = _compile_mysql(active_scope_query())
     assert 'coalesce(' in scope_sql.lower()
     assert 'JSON_EXTRACT' in scope_sql
-    assert 'NOT LIKE' in scope_sql
+    assert 'NOT LIKE' not in scope_sql
+    assert 'qa-workbench-originals.invalid' not in scope_sql
 
     store = IndexStore('mysql://u:p@127.0.0.1:3306/preflight')
     try:
@@ -473,7 +487,7 @@ def test_index_store_mysql_sql_compilation_ensure_schema_and_char_length():
         assert all('IF NOT EXISTS' not in s for s in sql_texts)
         assert all('terms_tsv' not in s and 'pg_extension' not in s for s in sql_texts)
 
-        # lexical() fallback SQL path uses CHAR_LENGTH(qa_index_chunks.quote) on MySQL
+        # lexical() resolves eligible versions cleanly on MySQL without legacy SQL LIKE / _formal_source scans.
         lex_sql = []
 
         class LexConn:
@@ -481,18 +495,18 @@ def test_index_store_mysql_sql_compilation_ensure_schema_and_char_length():
 
             def execute(self, stmt, *a, **kw):
                 lex_sql.append(_compile_mysql(stmt))
-                return SimpleNamespace(mappings=lambda: SimpleNamespace(one=lambda: {'doc_count': 0, 'total_chars': 0, 'df_0': 0}))
+                return SimpleNamespace(all=lambda: [])
 
         @contextmanager
         def fake_connect():
             yield LexConn()
 
-        store._schema_caps = {'stats': True, 'tsv': False, 'pgvector': False}
+        store._schema_caps = {'stats': True, 'pgvector': False, 'postings': True, 'embedding_blob': True}
         store.engine = SimpleNamespace(connect=fake_connect, dispose=lambda: None, dialect=mysql_dialect.dialect())
-        # Whitespace inside a term forces the SQL fallback path
         assert store.lexical([['d1', 1]], ['foo bar'], 5) == []
         assert len(lex_sql) == 1
-        assert 'char_length(qa_index_chunks.quote)' in lex_sql[0].lower()
+        assert 'NOT LIKE' not in lex_sql[0]
+        assert 'qa_index_versions' in lex_sql[0]
     finally:
         store.close()
 
@@ -583,7 +597,7 @@ def test_qa_worker_index_threads_for_mysql_pg_and_sqlite(monkeypatch):
 
     # Verify serve() starts 2 index threads for a MySQL store without spawning PgListenHub
     mysql_engine = create_engine('mysql+pymysql://u:p@127.0.0.1:3306/preflight?charset=utf8mb4')
-    pg_engine = create_engine('postgresql+psycopg://u:p@127.0.0.1:5432/preflight')
+    pg_target = SimpleNamespace(dialect=pg_dialect.dialect())
     sq_engine = create_engine('sqlite:///:memory:')
     try:
         recorded_jobs = []
@@ -625,11 +639,10 @@ def test_qa_worker_index_threads_for_mysql_pg_and_sqlite(monkeypatch):
         assert intervals_by_name == {'turn': [0.25], 'index': [1.0, 1.0], 'callback': [1.0]}
 
         # Sanity check PG dialect still spawns 2 index threads and SQLite spawns 1
-        assert qa_worker._resolved_index_threads(is_server_db=qa_worker.is_server_dialect(pg_engine)) == 2
+        assert qa_worker._resolved_index_threads(is_server_db=qa_worker.is_server_dialect(pg_target)) == 2
         assert qa_worker._resolved_index_threads(is_server_db=qa_worker.is_server_dialect(sq_engine)) == 1
     finally:
         mysql_engine.dispose()
-        pg_engine.dispose()
         sq_engine.dispose()
 
 

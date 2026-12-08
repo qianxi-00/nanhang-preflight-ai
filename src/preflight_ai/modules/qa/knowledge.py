@@ -1,7 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
+from contextvars import copy_context
 from hashlib import sha256
 from heapq import nsmallest
+import inspect
 from io import BytesIO
 import logging
 from math import hypot, isfinite
@@ -28,22 +30,36 @@ _DOCUMENT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}')
 _VERSION = re.compile(r'v[1-9][0-9]{0,8}')
 _DIGEST = re.compile(r'[a-f0-9]{64}')
 _TERMS = re.compile(r'[\u3400-\u9fff]+|[a-z0-9]+(?:[.-][a-z0-9]+)*')
+_ALNUM_BOUNDARY = re.compile(r'[a-z]+|\d+')
 _CLAUSE_REF = re.compile(r'(?<![a-z0-9.])\d+(?:\.\d+)+(?![a-z0-9]|\.[0-9])')
 _CJK_RE = re.compile(r'[\u3400-\u9fff]')
+_FILE_EXT_RE = re.compile(r'\.(?:pdf|docx|doc|md|txt)$', re.IGNORECASE)
+_SUBQUERY_QMARK_SPLIT = re.compile(r'[？?]+')
+_SUBQUERY_CLAUSE_SPLIT = re.compile(
+    r'[；;\n]+'
+    r'|[，,。]\s*(?=(?:另外|此外|除此之外|同时|并且)\s*[\u3400-\u9fffA-Za-z0-9])'
+    r'|[，,。]\s*(?=以及.{2,40}(?:哪些|什么|如何|怎么|是否|能否|优先级|原则|规定|要求))'
+    r'|[，,。]\s*(?=当.{2,45}时(?:应|需|须|如何|怎么|按))'
+)
 _AVIATION_TERMS = (
-    '客舱乘务员', '乘务长', '客舱机组', '客舱安全', '安全员', '航空安全员', '空勤人员',
+    '客舱乘务员', '客舱乘务员手册', '客舱机组操作手册', '机型手册', '飞行手册', '运行手册',
+    '乘务长', '主任乘务长', '客舱机组', '客舱安全', '安全员', '航空安全员', '空勤人员',
     '体检合格证', '体检证', '训练合格证', '训练证', '空勤登机证', '登机证', '合格证',
-    '锂电池', '备用锂电池', '锂离子电池', '锂金属电池', '充电宝', '额定能量', '额定瓦特小时',
+    '锂电池', '备用锂电池', '锂离子电池', '锂金属电池', '充电宝', '移动电源', '热失控',
+    '额定能量', '额定瓦特小时', '瓦特小时', '备用电池',
     '应急撤离', '灭火瓶', '手提式灭火瓶', '海伦灭火瓶', '水灭火瓶', '防烟面罩', '防烟呼吸器',
-    '舱门预位', '滑梯预位', '解除预位', '滑梯解除预位', '交叉检查', '客舱门', '驾驶舱门', '驾驶舱',
+    '舱门预位', '滑梯预位', '解除预位', '滑梯解除预位', '交叉检查', '交叉核对', '口述复诵',
+    '双人制', '防误放', '滑梯误放', '舱门风险', '客舱门', '驾驶舱门', '驾驶舱',
+    '风险防控', '防控策略', '核心策略', '优先级', '从严原则', '就严原则', '适用顺序',
     '释压', '客舱释压', '座舱释压', '快速释压', '缓慢释压', '颠簸', '中度颠簸', '严重颠簸', '重度颠簸',
     '安全管理', '安全管理体系', '危险源', '风险评估', '风险控制', '安全隐患', '安全信息',
     '强制报告', '自愿报告', '不安全事件', '差错管理', '安全绩效', '安全文化', '法定自查', '应急响应',
     '危险品', '危险品运输', '应急设备', '应急出口', '应急滑梯', '应急照明', '应急定位发射机',
     '氧气面罩', '便携式氧气瓶', '救生衣', '救生船', '急救箱', '应急医疗箱', '除颤仪', '卫生防疫包',
-    '防冲击姿势', '水上迫降', '陆地迫降', '便携式电子设备', '烟雾报警', '洗手间', '失火', '冒烟',
+    '防冲击姿势', '水上迫降', '陆地迫降', '便携式电子设备', '电子设备', '烟雾报警', '洗手间', '失火', '冒烟', '客舱失火',
     '特殊旅客', '轮椅旅客', '无陪儿童', '无人陪伴儿童', '担架旅客', '孕妇旅客', '婴儿摇篮', '导盲犬',
-    '机长', '飞行机组', '航前协作', '航前准备', '航前协同', '航后讲评', '安全演示', '安全检查', '清舱',
+    '机长', '飞行机组', '航前协作', '航前协作会', '航前准备', '航前准备会', '航前协同', '航后讲评',
+    '安全演示', '安全检查', '客舱安全检查', '证照检查', '应急演练', '清舱',
     '执勤期', '值勤期', '飞行时间', '休息期', '排班', '备份', '复训', '差异训练', '转机型训练',
     '最低设备清单', '最低数量配备', '运行规范', '手册修订', '有效版本', '飞行关键阶段',
     '非法干扰', '扰乱行为', '机上安保', '安全带', '清点人数', '突发事件', '民航局', '局方',
@@ -56,6 +72,10 @@ _STOPWORDS = frozenset({
     '一个', '一种', '可以吗', '行吗', '能吗', '怎么处理', '怎么办', '是什么', '在哪里',
     '我们', '你们', '他们', '自己', '这里', '那里', '这个', '那个', '这些', '那些',
     '如果', '要是', '的话', '时候', '一般', '通常', '关于', '有关', '相关', '进行', '能',
+    # Civil-aviation generic query boilerplate stopwords.
+    '规定', '要求', '流程', '标准', '办法', '条件', '情形', '具体', '应该', '应当', '需要',
+    '必须', '包括', '方面', '情况', '属于', '按照', '根据', '依据', '执行', '以及', '或者',
+    '并且', '同时', '另外', '此外', '当', '时', '应按', '有哪些', '有什么', '可以', '应', '需',
     'a', 'an', 'the', 'is', 'are', 'was', 'were', 'be', 'to', 'of', 'in', 'on', 'at',
     'for', 'with', 'by', 'from', 'as', 'and', 'or', 'if', 'it', 'this', 'that',
 })
@@ -66,10 +86,13 @@ _ERROR_MESSAGES = {
     'PARSE_FAILED': '未能从文件读取可用正文。',
     'INDEX_FAILED': '未能建立文档索引。',
 }
-_MAX_CHUNKS = 4096
+_MAX_CHUNKS = 16384
 _MAX_QUOTE = 4000
 _MAX_RESULTS = 10
-_RERANK_CANDIDATES = 24
+_MAX_QUERY_TERMS = 96
+_MAX_SUB_QUERIES = 3
+_RERANK_CANDIDATES = 36
+_RERANK_NOISE_FLOOR = 0.01
 _EMBED_BATCH = 32
 _EMBED_BACKFILL_COOLDOWN_SECONDS = 300.0
 # Waits before the second, third and fourth attempt after a download or parser outage.
@@ -92,6 +115,29 @@ class _BackfillStopped(Exception):
     """Idle embedding backfill was interrupted by worker shutdown."""
 
 
+def contextual_text(
+    quote: str,
+    *,
+    file_name: str = '',
+    section: str | None = None,
+    clause: str | None = None,
+) -> str:
+    """Attach `[文档: ... | 章节: ... | 条款: ...]` header for Contextual Retrieval while leaving `quote` pure."""
+    parts: list[str] = []
+    fn = (file_name or '').strip()
+    if fn:
+        parts.append(f'文档: {fn}')
+    sec = (section or '').strip()
+    if sec:
+        parts.append(f'章节: {sec}')
+    cls = (clause or '').strip()
+    if cls:
+        parts.append(f'条款: {cls}')
+    if not parts:
+        return quote
+    return f'[{" | ".join(parts)}]\n{quote}'
+
+
 def _invalid():
     return KnowledgeError(422, 'INVALID_REQUEST', '文档标识、版本或原件信息有误。')
 
@@ -106,6 +152,12 @@ def _version(document_id, version):
 def _format(file_name):
     _, separator, suffix = file_name.rpartition('.')
     return suffix.lower() if separator else ''
+
+
+def _file_stem(file_name: str | None) -> str:
+    if not file_name:
+        return ''
+    return _FILE_EXT_RE.sub('', str(file_name).strip())
 
 
 def _checked_format(name, data):
@@ -191,56 +243,163 @@ def _clause_refs(text):
     return tuple(dict.fromkeys(_CLAUSE_REF.findall(normalized)))
 
 
+def _expand_non_cjk(span: str, *, query: bool = False) -> list[str]:
+    """Expand alphanumeric/hyphen/dotted tokens and multi-level clause parent prefixes."""
+    out: list[str] = [span]
+    if _CLAUSE_REF.fullmatch(span):
+        if not query:
+            parts = span.split('.')
+            for end in range(len(parts) - 1, 1, -1):
+                out.append('.'.join(parts[:end]))
+        return out
+
+    if '-' in span or '.' in span:
+        parts = [p for p in re.split(r'[-.]', span) if p]
+        for idx, part in enumerate(parts):
+            out.append(part)
+            if idx + 1 < len(parts) and part.isalpha() and parts[idx + 1].isdigit():
+                out.append(part + parts[idx + 1])
+            sub_pieces = _ALNUM_BOUNDARY.findall(part)
+            if len(sub_pieces) >= 2:
+                for piece in sub_pieces:
+                    if len(piece) >= 2 or piece.isdigit():
+                        out.append(piece)
+        return out
+
+    sub_pieces = _ALNUM_BOUNDARY.findall(span)
+    if len(sub_pieces) >= 2:
+        for piece in sub_pieces:
+            if len(piece) >= 2 or piece.isdigit():
+                out.append(piece)
+    return out
+
+
+def _emit_cjk_exact_tokens(span: str, tokenizer, *, include_long_subwords: bool) -> tuple[list[str], list[str], list[tuple[str, str]]]:
+    """Segment a CJK span using exact HMM=True mode; return (primary_terms, fallback_all, long_subwords)."""
+    primary: list[str] = []
+    fallback: list[str] = []
+    long_subwords: list[tuple[str, str]] = []
+    singles: list[tuple[str, int, int]] = []
+
+    for word, start, end in tokenizer.tokenize(span, mode='default', HMM=True):
+        fallback.append(word)
+        if word in _STOPWORDS:
+            continue
+        if len(word) >= 2:
+            primary.append(word)
+            if include_long_subwords and len(word) >= 4:
+                for sub in tokenizer.cut_for_search(word):
+                    if sub != word and len(sub) >= 2 and sub not in _STOPWORDS:
+                        long_subwords.append((sub, word))
+        else:
+            singles.append((word, start, end))
+
+    paired: set[int] = set()
+    for idx in range(len(singles) - 1):
+        w1, _, e1 = singles[idx]
+        w2, s2, _ = singles[idx + 1]
+        if e1 == s2:
+            gram = w1 + w2
+            if gram not in _STOPWORDS:
+                primary.append(gram)
+            paired.add(idx)
+            paired.add(idx + 1)
+    for idx, (word, _, _) in enumerate(singles):
+        if idx not in paired:
+            primary.append(word)
+
+    return primary, fallback, long_subwords
+
+
 def _terms(text, *, query=False):
+    """Tokenize text cleanly with jieba HMM=True exact segmentation (zero garbage cross-word 2-grams or 5x subwords)."""
     normalized = normalize('NFKC', text).casefold()
     tokenizer = _tokenizer()
-    emitted = []
-    fallback = []
+    emitted: list[str] = []
+    fallback: list[str] = []
     for span in _TERMS.findall(normalized):
         if not '\u3400' <= span[0] <= '\u9fff':
-            fallback.append(span)
-            if span not in _STOPWORDS:
-                emitted.append(span)
-            if '-' in span:
-                for part in span.split('-'):
-                    if part:
-                        fallback.append(part)
-                        if part not in _STOPWORDS:
-                            emitted.append(part)
+            for tok in _expand_non_cjk(span, query=query):
+                fallback.append(tok)
+                if tok not in _STOPWORDS:
+                    emitted.append(tok)
             continue
+        primary, fb, long_subs = _emit_cjk_exact_tokens(span, tokenizer, include_long_subwords=(not query))
+        fallback.extend(fb)
+        emitted.extend(primary)
         if not query:
-            for word in tokenizer.cut_for_search(span):
-                fallback.append(word)
-                if word not in _STOPWORDS:
-                    emitted.append(word)
-            for i in range(len(span) - 1):
-                gram = span[i:i + 2]
-                if gram not in _STOPWORDS:
-                    emitted.append(gram)
-            continue
-        singles = []
-        for word, start, end in tokenizer.tokenize(span, mode='search'):
-            fallback.append(word)
-            if word in _STOPWORDS:
-                continue
-            if len(word) >= 2:
-                emitted.append(word)
-            else:
-                singles.append((word, start, end))
-        paired = set()
-        for idx in range(len(singles) - 1):
-            w1, _, e1 = singles[idx]
-            w2, s2, _ = singles[idx + 1]
-            if e1 == s2:
-                gram = w1 + w2
-                if gram not in _STOPWORDS:
-                    emitted.append(gram)
-                paired.add(idx)
-                paired.add(idx + 1)
-        for idx, (word, _, _) in enumerate(singles):
-            if idx not in paired:
-                emitted.append(word)
+            for sub, _ in long_subs:
+                emitted.append(sub)
     yield from (emitted if emitted else fallback)
+
+
+def query_terms_with_weights(query: str, *, max_terms: int = _MAX_QUERY_TERMS) -> tuple[list[str], dict[str, float], dict[str, str]]:
+    """Extract primary query concept terms (weight=1.0) plus deduplicated OOV/long-word fallback subwords (weight=0.25)."""
+    normalized = normalize('NFKC', query).casefold()
+    tokenizer = _tokenizer()
+    primary: list[str] = []
+    fallback_all: list[str] = []
+    sub_candidates: list[tuple[str, str]] = []
+
+    for span in _TERMS.findall(normalized):
+        if not '\u3400' <= span[0] <= '\u9fff':
+            for tok in _expand_non_cjk(span, query=True):
+                fallback_all.append(tok)
+                if tok not in _STOPWORDS:
+                    primary.append(tok)
+            continue
+        prim, fb, long_subs = _emit_cjk_exact_tokens(span, tokenizer, include_long_subwords=True)
+        fallback_all.extend(fb)
+        primary.extend(prim)
+        sub_candidates.extend(long_subs)
+
+    if not primary:
+        primary = fallback_all
+
+    ordered_primary = list(dict.fromkeys(primary))[:max_terms]
+    primary_set = set(ordered_primary)
+    term_weights: dict[str, float] = {w: 1.0 for w in ordered_primary}
+    fallback_parents: dict[str, str] = {}
+    words = list(ordered_primary)
+
+    for sub, parent in sub_candidates:
+        if len(words) >= max_terms:
+            break
+        if sub in primary_set or sub in fallback_parents:
+            continue
+        words.append(sub)
+        term_weights[sub] = 0.25
+        fallback_parents[sub] = parent
+
+    return words, term_weights, fallback_parents
+
+
+def _split_sub_queries(query: str) -> list[str]:
+    """Split multi-part compound questions into `[original, sub1, sub2, ...]` (at most 3 sub-queries)."""
+    cleaned = ' '.join((query or '').split()).strip()
+    if len(cleaned) < 12:
+        return [cleaned] if cleaned else []
+
+    raw_parts = [p.strip(' \t\r\n，,；;。？?') for p in _SUBQUERY_QMARK_SPLIT.split(cleaned) if p.strip(' \t\r\n，,；;。？?')]
+    if len(raw_parts) < 2:
+        raw_parts = [p.strip(' \t\r\n，,；;。？?') for p in _SUBQUERY_CLAUSE_SPLIT.split(cleaned) if p.strip(' \t\r\n，,；;。？?')]
+
+    valid_subs: list[str] = []
+    seen_norm: set[str] = set()
+    for part in raw_parts:
+        if len(part) < 5:
+            continue
+        meaningful = list(dict.fromkeys(_terms(part, query=True)))
+        if len(meaningful) < 2 and not _clause_refs(part):
+            continue
+        key = normalize('NFKC', part).casefold()
+        if key not in seen_norm:
+            seen_norm.add(key)
+            valid_subs.append(part)
+
+    if len(valid_subs) < 2:
+        return [cleaned]
+    return [cleaned, *valid_subs[:_MAX_SUB_QUERIES]]
 
 
 def _parse_error_message(exc):
@@ -256,7 +415,7 @@ def _positive_int(value):
     return type(value) is int and value > 0
 
 
-def _record(parsed, fmt):
+def _record(parsed, fmt, *, file_name: str = ''):
     quote, locator = parsed['quote'], parsed['locator']
     if (not isinstance(quote, str) or not quote.strip() or '\0' in quote or len(quote) > _MAX_QUOTE
             or not isinstance(locator, dict) or locator.get('format', fmt) != fmt):
@@ -273,7 +432,12 @@ def _record(parsed, fmt):
             if not isinstance(value, str) or not value.strip() or '\0' in value:
                 raise ValueError('invalid section or clause')
             coordinates[field] = value
-    searchable = ' '.join([quote, coordinates.get('section', ''), coordinates.get('clause', '')])
+    searchable = contextual_text(
+        quote,
+        file_name=_file_stem(file_name),
+        section=coordinates.get('section'),
+        clause=coordinates.get('clause'),
+    )
     terms = ' '.join(dict.fromkeys(_terms(searchable)))
     return {'quote': quote, 'locator': coordinates, 'terms': f' {terms} ', 'embedding': None}
 
@@ -298,14 +462,50 @@ def _chunk_key(row):
     return row['document_id'], row['version'], row['position']
 
 
-def _fused(lists, depth):
-    """Reciprocal rank fusion of each route's first hits. Ranks need no common score scale."""
-    scores = {}
-    for results in lists:
+def _fused(lists, depth, *, weights=None, floor_per_list: int = 0):
+    """Weighted Reciprocal Rank Fusion without alphabetical `document_id` tie-breaking."""
+    scores: dict = {}
+    best_rank: dict = {}
+    first_seen: dict = {}
+    seq = 0
+    route_weights = weights if weights is not None else [1.0] * len(lists)
+    for r_idx, (results, weight) in enumerate(zip(lists, route_weights)):
         for rank, row in enumerate(results[:depth], 1):
             key = _chunk_key(row)
-            scores[key] = scores.get(key, 0) + 1 / (60 + rank)
-    return sorted(scores, key=lambda key: (-scores[key], key))[:depth]
+            scores[key] = scores.get(key, 0.0) + float(weight) / (60 + rank)
+            rt = (rank, r_idx)
+            if key not in best_rank or rt < best_rank[key]:
+                best_rank[key] = rt
+            if key not in first_seen:
+                first_seen[key] = seq
+                seq += 1
+
+    ranked = sorted(scores, key=lambda k: (-scores[k], best_rank[k], first_seen[k]))
+    if floor_per_list > 0 and len(lists) > 1 and len(ranked) > depth:
+        selected = list(ranked[:depth])
+        selected_set = set(selected)
+        pinned: set = set()
+        for results in lists:
+            taken = 0
+            for row in results[:depth]:
+                key = _chunk_key(row)
+                if key in selected_set:
+                    pinned.add(key)
+                    taken += 1
+                else:
+                    for idx in range(len(selected) - 1, -1, -1):
+                        if selected[idx] not in pinned:
+                            selected_set.remove(selected[idx])
+                            selected[idx] = key
+                            selected_set.add(key)
+                            pinned.add(key)
+                            taken += 1
+                            break
+                if taken >= floor_per_list:
+                    break
+        selected.sort(key=lambda k: (-scores[k], best_rank[k], first_seen[k]))
+        return selected[:depth]
+    return ranked[:depth]
 
 
 def _evidence(row, titles):
@@ -319,6 +519,14 @@ def _evidence(row, titles):
         'quote': row['quote'],
         'locator': row['locator'],
     }
+
+
+def _supports_kwarg(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 class Knowledge:
@@ -344,25 +552,52 @@ class Knowledge:
         self.retrieval_top_k = retrieval_top_k
         self._embed_backfill_cooldowns: dict[tuple[str, int], float] = {}
 
-    def _vectors(self, texts, keep=None):
-        """Unit vectors for one version or query, with bounded concurrent embedding batches."""
+    def _vectors(self, texts, keep=None, *, allow_partial: bool = False):
+        """Unit vectors for one version or query, with contextvar propagation and resilient batch degradation."""
         batches = [texts[offset:offset + _EMBED_BATCH] for offset in range(0, len(texts), _EMBED_BATCH)]
         if not batches:
             return []
+        can_partial = allow_partial and len(batches) > 1
         # Single batch or short test leases run sequentially so per-batch lease renewal hooks behave predictably.
         if len(batches) == 1 or (keep is not None and self.lease_seconds < 30):
             vectors = []
+            first_dims = None
+            first_error = None
+            any_success = False
             for idx, batch in enumerate(batches):
                 if keep is not None and idx:
                     keep()
-                vectors += _unit_vectors(self.embed(batch), len(batch))
-                if len(vectors[-1]) != len(vectors[0]):
+                try:
+                    unit = _unit_vectors(self.embed(batch), len(batch))
+                except (_JobTaken, _BackfillStopped, ValueError):
+                    raise
+                except Exception as exc:
+                    status = getattr(exc, 'status_code', None)
+                    log.warning(
+                        'qa_embed_batch_failed batch=%d/%d error=%s status=%s',
+                        idx + 1, len(batches), type(exc).__name__, status if status is not None else '-',
+                    )
+                    if not can_partial:
+                        raise
+                    if first_error is None:
+                        first_error = exc
+                    vectors.extend([None] * len(batch))
+                    continue
+                if first_dims is None:
+                    first_dims = len(unit[0])
+                elif len(unit[0]) != first_dims:
                     raise ValueError('embedding dimensions changed between batches')
+                vectors.extend(unit)
+                any_success = True
+            if not any_success and first_error is not None:
+                raise first_error
             return vectors
 
-        results: list[list[list[float]] | None] = [None] * len(batches)
+        results: list[list[list[float] | None] | None] = [None] * len(batches)
         max_workers = min(4, len(batches))
         aborted = Event()
+        first_error = None
+        any_success = False
 
         def _run_batch(batch):
             if aborted.is_set():
@@ -370,15 +605,33 @@ class Knowledge:
             return self.embed(batch)
 
         with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='qa-embed') as pool:
-            future_to_idx = {pool.submit(_run_batch, batch): idx for idx, batch in enumerate(batches)}
+            future_to_idx = {
+                pool.submit(copy_context().run, _run_batch, batch): idx
+                for idx, batch in enumerate(batches)
+            }
             completed = 0
             try:
                 for future in as_completed(future_to_idx):
                     idx = future_to_idx[future]
-                    raw = future.result()
-                    if raw is None:
-                        continue
-                    results[idx] = _unit_vectors(raw, len(batches[idx]))
+                    try:
+                        raw = future.result()
+                        if raw is None:
+                            continue
+                        results[idx] = _unit_vectors(raw, len(batches[idx]))
+                        any_success = True
+                    except (_JobTaken, _BackfillStopped, ValueError):
+                        raise
+                    except Exception as exc:
+                        status = getattr(exc, 'status_code', None)
+                        log.warning(
+                            'qa_embed_batch_failed batch=%d/%d error=%s status=%s',
+                            idx + 1, len(batches), type(exc).__name__, status if status is not None else '-',
+                        )
+                        if not can_partial:
+                            raise
+                        if first_error is None:
+                            first_error = exc
+                        results[idx] = [None] * len(batches[idx])
                     completed += 1
                     if keep is not None and completed < len(batches):
                         keep()
@@ -387,12 +640,36 @@ class Knowledge:
                 for fut in future_to_idx:
                     fut.cancel()
                 raise
+
+        if not any_success and first_error is not None:
+            raise first_error
+
         vectors = []
-        for chunk_vecs in results:
-            vectors.extend(chunk_vecs)
-            if len(vectors[-1]) != len(vectors[0]):
-                raise ValueError('embedding dimensions changed between batches')
+        first_dims = None
+        for idx, chunk_vecs in enumerate(results):
+            if chunk_vecs is None:
+                chunk_vecs = [None] * len(batches[idx])
+            for vec in chunk_vecs:
+                if vec is not None:
+                    if first_dims is None:
+                        first_dims = len(vec)
+                    elif len(vec) != first_dims:
+                        raise ValueError('embedding dimensions changed between batches')
+                vectors.append(vec)
         return vectors
+
+    def _embed_query_vector(self, query: str) -> list[float]:
+        """Compute normalized query vector using `embed_query(..., remaining_fn=...)` when available."""
+        embed_query_fn = getattr(self.embed, 'embed_query', None)
+        if callable(embed_query_fn):
+            from preflight_ai.modules.qa.turns import remaining_seconds
+
+            if _supports_kwarg(embed_query_fn, 'remaining_fn'):
+                raw = embed_query_fn(query, remaining_fn=remaining_seconds)
+            else:
+                raw = embed_query_fn(query)
+            return _unit_vectors([raw], 1)[0]
+        return self._vectors([query])[0]
 
     def sync_item(self, item, *, validate_new=None):
         return self.store.sync_item(item, validate_new=validate_new)
@@ -426,7 +703,6 @@ class Knowledge:
         if not isinstance(exc, TemporaryError) or attempts > len(_RETRY_DELAYS):
             message = _parse_error_message(exc) if code == 'PARSE_FAILED' else None
             return self._fail(claim, code, fmt, message=message)
-        # An outage of the file service or parser is not a property of the file. Keep the version processing.
         delay = _RETRY_DELAYS[attempts - 1]
         error = {'code': code, 'message': _ERROR_MESSAGES[code], 'attempts': attempts}
         if self.store.release(claim, delay=delay, error=error):
@@ -434,7 +710,6 @@ class Knowledge:
         return True
 
     def _keep(self, claim):
-        # Renew between steps. A lapsed lease lets another worker repeat the job and discards this result.
         if not self.store.renew(claim, self.lease_seconds):
             raise _JobTaken
 
@@ -488,7 +763,8 @@ class Knowledge:
         body = claim['body']
         doc_id = claim.get('document_id', '-')
         ver = claim.get('version', '-')
-        log.debug('qa_index_start document_id=%s version=v%s file_name=%r', doc_id, ver, body.get('file_name', '-'))
+        file_name = body.get('file_name', '')
+        log.debug('qa_index_start document_id=%s version=v%s file_name=%r', doc_id, ver, file_name or '-')
         try:
             data = self.provider.file(body['file_url'])
             if not isinstance(data, bytes) or not data:
@@ -502,32 +778,45 @@ class Knowledge:
         self._keep(claim)
         fmt = None
         try:
-            fmt = _checked_format(body['file_name'], data)
-            parsed = self.parser(body['file_name'], data)
+            fmt = _checked_format(file_name, data)
+            parsed = self.parser(file_name, data)
             if not parsed:
                 raise ValueError('invalid number of parsed chunks')
             if len(parsed) > _MAX_CHUNKS:
-                raise ParseError('文档切片数超过上限（4096），请拆分文档后上传。')
-            records = [_record(chunk, fmt) for chunk in parsed]
+                raise ParseError(f'文档切片数超过上限（{_MAX_CHUNKS}），请拆分文档后上传。')
+            records = [_record(chunk, fmt, file_name=file_name) for chunk in parsed]
         except Exception as exc:
             return self._failed(claim, 'PARSE_FAILED', exc, fmt)
         finally:
-            # Release raw file bytes before embedding and DB writes to cut peak RSS.
             data = None
         self._keep(claim)
         dimensions = None
         if self.embed is not None:
             try:
-                vectors = self._vectors([row['quote'] for row in records], keep=lambda: self._keep(claim))
+                embed_texts = [
+                    contextual_text(
+                        row['quote'],
+                        file_name=file_name,
+                        section=row['locator'].get('section'),
+                        clause=row['locator'].get('clause'),
+                    )
+                    for row in records
+                ]
+                vectors = self._vectors(embed_texts, keep=lambda: self._keep(claim), allow_partial=True)
             except _JobTaken:
                 raise
-            except Exception:
-                # Vectors are optional. Publish the lexical index; --backfill-embeddings can add them later.
-                log.warning('qa_index embedding unavailable; version indexed without vectors')
+            except Exception as exc:
+                status = getattr(exc, 'status_code', None)
+                log.warning(
+                    'qa_index embedding unavailable error=%s status=%s; version indexed without vectors',
+                    type(exc).__name__, status if status is not None else '-',
+                )
             else:
                 for row, vector in zip(records, vectors):
                     row['embedding'] = vector
-                dimensions = len(vectors[0])
+                first_vec = next((v for v in vectors if v is not None), None)
+                if first_vec is not None:
+                    dimensions = len(first_vec)
         try:
             self.store.finish(claim, records=records, dimensions=dimensions, actual_format=fmt,
                               embedding_id=self.embedding_id if dimensions is not None else None)
@@ -566,54 +855,139 @@ class Knowledge:
     def snapshot(self):
         return self.store.snapshot()
 
+    def _lexical_one(self, scope, sub_query: str, depth: int, *, supports_weights: bool):
+        words, term_weights, fallback_parents = query_terms_with_weights(sub_query)
+        clause_refs = _clause_refs(sub_query)
+        if supports_weights:
+            return self.store.lexical(
+                scope,
+                words,
+                depth,
+                query_text=sub_query,
+                clause_refs=clause_refs,
+                term_weights=term_weights,
+                fallback_parents=fallback_parents,
+            )
+        return self.store.lexical(scope, words, depth, query_text=sub_query, clause_refs=clause_refs)
+
+    def _lexical_search(self, scope, query: str, depth: int) -> list[dict]:
+        sub_queries = _split_sub_queries(query)
+        supports_weights = _supports_kwarg(self.store.lexical, 'term_weights')
+        if len(sub_queries) <= 1:
+            return self._lexical_one(scope, query, depth, supports_weights=supports_weights)
+
+        sub_lists: list[list[dict]] = []
+        sub_weights: list[float] = []
+        for idx, sub_q in enumerate(sub_queries):
+            hits = self._lexical_one(scope, sub_q, depth, supports_weights=supports_weights)
+            if hits:
+                sub_lists.append(hits)
+                sub_weights.append(1.2 if idx == 0 else 1.0)
+        if not sub_lists:
+            return []
+        if len(sub_lists) == 1:
+            return sub_lists[0][:depth]
+
+        by_key = {_chunk_key(row): row for hits in sub_lists for row in hits}
+        floor = min(3, max(2, depth // len(sub_lists)))
+        merged_keys = _fused(sub_lists, depth, weights=sub_weights, floor_per_list=floor)
+        return [by_key[k] for k in merged_keys]
+
     def search(self, scope, query):
         if not scope or not query.strip():
             return []
         query = query[:2000]
-        words = list(dict.fromkeys(_terms(query, query=True)))[:48]
-        clause_refs = _clause_refs(query)
         # 0.7 scopes contained just the content key; their titles come from the immutable original.
         titles = {(row[0], row[1]): row[2] for row in scope if len(row) == 3}
         scope = [row[:2] for row in scope]
-        # A reranker gets a wider candidate pool. Without one, each route keeps the final result size.
         top_k = self.retrieval_top_k
         rerank_pool = max(_RERANK_CANDIDATES, top_k)
         depth = top_k if self.rerank is None else rerank_pool
-        lists = [self.store.lexical(scope, words, depth, query_text=query, clause_refs=clause_refs)]
-        if self.embed is not None and self.store.has_vectors(scope, self.embedding_id):
-            try:
-                vector, = self._vectors([query])
-            except Exception:
-                log.warning('qa_search embedding unavailable; using lexical results')
-            else:
+
+        use_vec = self.embed is not None and self.store.has_vectors(scope, self.embedding_id)
+        lists: list[list[dict]] = []
+        if use_vec:
+            # Overlap query embedding HTTP RTT with local/DB lexical retrieval.
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix='qa-qemb') as qpool:
+                vec_future = qpool.submit(copy_context().run, self._embed_query_vector, query)
+                lists.append(self._lexical_search(scope, query, depth))
+                try:
+                    vector = vec_future.result()
+                except Exception as exc:
+                    status = getattr(exc, 'status_code', None)
+                    log.warning(
+                        'qa_search embedding unavailable error=%s status=%s; using lexical results',
+                        type(exc).__name__, status if status is not None else '-',
+                    )
+                    vector = None
+            if vector is not None:
                 if hasattr(self.store, 'vector_search'):
                     lists.append(self.store.vector_search(scope, self.embedding_id, vector, depth))
                 else:
-                    # Fallback exact scan over compatible vectors for lightweight stub stores.
                     with self.store.vectors(scope, self.embedding_id, len(vector)) as rows:
                         scores = ((sum(a * b for a, b in zip(vector, row['embedding'])), row) for row in rows)
                         hits = nsmallest(depth, ((score, row) for score, row in scores if score > 0),
                                          key=lambda hit: (-hit[0], _chunk_key(hit[1])))
                     lists.append([row for _, row in hits])
+        else:
+            lists.append(self._lexical_search(scope, query, depth))
+
         found = {_chunk_key(row): row for results in lists for row in results}
-        # Prefixes of each route equal the unreranked lists, so a reranker failure changes nothing.
         keys = _fused(lists, top_k)
         if self.rerank is not None:
             pool = _fused(lists, rerank_pool)
             if len(pool) > 1:
                 try:
-                    keys = self._reranked(query, pool, found)
-                except Exception:
-                    log.warning('qa_search reranker unavailable; using fused ranks')
+                    keys = self._reranked(query, pool, found, titles)
+                except Exception as exc:
+                    status = getattr(exc, 'status_code', None)
+                    log.warning(
+                        'qa_search reranker unavailable error=%s status=%s; using fused ranks',
+                        type(exc).__name__, status if status is not None else '-',
+                    )
         return [_evidence(found[key], titles) for key in keys]
 
-    def _reranked(self, query, pool, found):
-        scores = self.rerank(query, [found[key]['quote'] for key in pool])
+    def _reranked(self, query, pool, found, titles=None):
+        titles_map = titles or {}
+        docs = []
+        for key in pool:
+            row = found[key]
+            file_name = titles_map.get((key[0], key[1]), (row.get('body') or {}).get('file_name', ''))
+            locator = row.get('locator') or {}
+            docs.append(contextual_text(
+                row['quote'],
+                file_name=file_name,
+                section=locator.get('section'),
+                clause=locator.get('clause'),
+            ))
+        scores = self.rerank(query, docs)
         if len(scores) != len(pool) or any(type(score) not in (int, float) or not isfinite(score)
                                            for score in scores):
             raise ValueError('invalid rerank scores')
         order = sorted(range(len(pool)), key=lambda i: (-scores[i], i))
+        # Protective noise filtering for [0, 1] relevance probability scores without ever dropping the #1 hit.
+        if all(0.0 <= s <= 1.0 for s in scores) and max(scores) >= _RERANK_NOISE_FLOOR:
+            filtered = [i for i in order if scores[i] >= _RERANK_NOISE_FLOOR]
+            if filtered:
+                order = filtered
         return [pool[i] for i in order[:self.retrieval_top_k]]
+
+    def _load_backfill_inputs(self, document_id, version) -> tuple[list[int], list[str]]:
+        if hasattr(self.store, 'chunk_contexts'):
+            ctx_rows = self.store.chunk_contexts(document_id, version)
+            positions = [pos for pos, _, _, _ in ctx_rows]
+            texts = [
+                contextual_text(
+                    quote,
+                    file_name=file_name,
+                    section=(locator or {}).get('section'),
+                    clause=(locator or {}).get('clause'),
+                )
+                for _, quote, locator, file_name in ctx_rows
+            ]
+            return positions, texts
+        quote_rows = self.store.chunk_quotes(document_id, version)
+        return [pos for pos, _ in quote_rows], [quote for _, quote in quote_rows]
 
     def backfill_one_embedding(self, *, stop=None) -> bool:
         """Backfill vectors for at most one searchable completed version; intended for idle background execution."""
@@ -639,8 +1013,8 @@ class Knowledge:
         document_id, version, previous = target
         try:
             _check_stop()
-            chunks = self.store.chunk_quotes(document_id, version)
-            if not chunks:
+            positions, embed_texts = self._load_backfill_inputs(document_id, version)
+            if not positions:
                 self._embed_backfill_cooldowns[(document_id, version)] = monotonic() + _EMBED_BACKFILL_COOLDOWN_SECONDS
                 log.warning(
                     'qa_embedding_backfill_empty document_id=%s version=v%s cooldown_s=%.0f',
@@ -649,13 +1023,14 @@ class Knowledge:
                 return False
             _check_stop()
             vectors = self._vectors(
-                [quote for _, quote in chunks],
+                embed_texts,
                 keep=_check_stop if stop is not None else None,
+                allow_partial=True,
             )
             _check_stop()
-            stored = bool(vectors) and self.store.set_embeddings(
-                document_id, version, previous, self.embedding_id,
-                [(position, vector) for (position, _), vector in zip(chunks, vectors)],
+            pairs = [(pos, vec) for pos, vec in zip(positions, vectors) if vec is not None]
+            stored = bool(pairs) and self.store.set_embeddings(
+                document_id, version, previous, self.embedding_id, pairs,
             )
         except _BackfillStopped:
             log.info(
@@ -665,9 +1040,11 @@ class Knowledge:
             return False
         except Exception as exc:
             self._embed_backfill_cooldowns[(document_id, version)] = monotonic() + _EMBED_BACKFILL_COOLDOWN_SECONDS
+            status = getattr(exc, 'status_code', None)
             log.warning(
-                'qa_embedding_backfill_failed document_id=%s version=v%s error=%s cooldown_s=%.0f',
-                document_id, version, type(exc).__name__, _EMBED_BACKFILL_COOLDOWN_SECONDS,
+                'qa_embedding_backfill_failed document_id=%s version=v%s error=%s status=%s cooldown_s=%.0f',
+                document_id, version, type(exc).__name__, status if status is not None else '-',
+                _EMBED_BACKFILL_COOLDOWN_SECONDS,
             )
             return False
 
@@ -675,7 +1052,7 @@ class Knowledge:
             self._embed_backfill_cooldowns.pop((document_id, version), None)
             log.info(
                 'qa_embedding_backfill_done document_id=%s version=v%s chunks=%d',
-                document_id, version, len(chunks),
+                document_id, version, len(pairs),
             )
             return True
         log.info(
@@ -690,14 +1067,20 @@ class Knowledge:
             raise ValueError('embeddings are not configured')
         result = {'embedded': 0, 'skipped': 0, 'failed': []}
         for document_id, version, previous in self.store.embedding_backlog(self.embedding_id):
-            chunks = self.store.chunk_quotes(document_id, version)
+            positions, embed_texts = self._load_backfill_inputs(document_id, version)
             try:
-                vectors = self._vectors([quote for _, quote in chunks])
-            except Exception:
+                vectors = self._vectors(embed_texts, allow_partial=True)
+            except Exception as exc:
+                status = getattr(exc, 'status_code', None)
+                log.warning(
+                    'qa_embedding_backfill_failed document_id=%s version=v%s error=%s status=%s',
+                    document_id, version, type(exc).__name__, status if status is not None else '-',
+                )
                 result['failed'].append(f'{document_id}/v{version}')
                 continue
-            stored = bool(vectors) and self.store.set_embeddings(
-                document_id, version, previous, self.embedding_id,
-                [(position, vector) for (position, _), vector in zip(chunks, vectors)])
+            pairs = [(pos, vec) for pos, vec in zip(positions, vectors) if vec is not None]
+            stored = bool(pairs) and self.store.set_embeddings(
+                document_id, version, previous, self.embedding_id, pairs,
+            )
             result['embedded' if stored else 'skipped'] += 1
         return result
