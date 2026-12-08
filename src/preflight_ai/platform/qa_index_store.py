@@ -401,8 +401,9 @@ class IndexStore:
                         "UPDATE qa_index_chunks SET embedding_vec = (embedding::text)::vector "
                         'WHERE ctid IN ('
                         '  SELECT ctid FROM qa_index_chunks '
-                        "  WHERE embedding IS NOT NULL AND json_typeof(embedding::json) = 'array' "
-                        '  AND json_array_length(embedding::json) > 0 AND embedding_vec IS NULL LIMIT 1000'
+                        "  WHERE (CASE WHEN embedding IS NOT NULL AND json_typeof(embedding::json) = 'array' "
+                        '         THEN json_array_length(embedding::json) ELSE 0 END) > 0 '
+                        '  AND embedding_vec IS NULL LIMIT 1000'
                         ')'
                     ))
                     if not res.rowcount:
@@ -651,8 +652,8 @@ class IndexStore:
                 conn.execute(text(
                     'UPDATE qa_index_chunks SET embedding_vec = (embedding::text)::vector '
                     'WHERE document_id = :d AND version = :v '
-                    "AND embedding IS NOT NULL AND json_typeof(embedding::json) = 'array' "
-                    'AND json_array_length(embedding::json) > 0'
+                    "AND (CASE WHEN embedding IS NOT NULL AND json_typeof(embedding::json) = 'array' "
+                    '     THEN json_array_length(embedding::json) ELSE 0 END) > 0'
                 ), {'d': document_id, 'v': version})
             return True
 
@@ -1137,8 +1138,8 @@ class IndexStore:
                 conn.execute(text(
                     'UPDATE qa_index_chunks SET embedding_vec = (embedding::text)::vector '
                     'WHERE document_id = :d AND version = :v '
-                    "AND embedding IS NOT NULL AND json_typeof(embedding::json) = 'array' "
-                    'AND json_array_length(embedding::json) > 0'
+                    "AND (CASE WHEN embedding IS NOT NULL AND json_typeof(embedding::json) = 'array' "
+                    '     THEN json_array_length(embedding::json) ELSE 0 END) > 0'
                 ), {'d': document_id, 'v': version})
             conn.execute(update(versions).where(*_key(versions, document_id, version)).values(
                 embedding_id=embedding_id, dimensions=len(vectors[0][1])))

@@ -718,7 +718,7 @@ def test_pgvector_sql_guards_against_json_null_embeddings():
     for fn in (IndexStore.ensure_schema, IndexStore._stage_chunks, IndexStore.set_embeddings):
         src = py_inspect.getsource(fn)
         assert 'embedding_vec = (embedding::text)::vector' in src
-        assert "json_typeof(embedding::json) = 'array'" in src
-        assert 'json_array_length(embedding::json) > 0' in src
+        assert "CASE WHEN embedding IS NOT NULL AND json_typeof(embedding::json) = 'array'" in src
+        assert 'THEN json_array_length(embedding::json) ELSE 0 END) > 0' in src
 
 
