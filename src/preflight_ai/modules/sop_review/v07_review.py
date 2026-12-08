@@ -3,6 +3,7 @@ from hashlib import sha256
 import inspect
 import json
 import logging
+from math import isclose, isfinite
 import re
 from threading import Lock
 from typing import Literal
@@ -359,7 +360,9 @@ def _read_baseline(result: dict, rules: list[dict], index: dict, *, scope: str, 
         if phase_seal and not result['phase_final']:
             require('coverage_rate' not in result)
         else:
-            require(type(result['coverage_rate']) in (int, float) and result['coverage_rate'] == covered_count / len(rules))
+            rate = result['coverage_rate']
+            require(type(rate) in (int, float) and isfinite(rate)
+                    and isclose(rate, covered_count / len(rules), rel_tol=1e-9, abs_tol=1e-12))
         return findings
     except (AttributeError, KeyError, TypeError, ValueError):
         raise _invalid_input('Invalid previously published coverage baseline') from None

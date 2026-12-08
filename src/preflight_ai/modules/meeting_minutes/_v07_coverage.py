@@ -1,3 +1,5 @@
+from math import isclose, isfinite
+
 from ._v07_content import MinutesError, address, normalize_evidence, quote_key
 
 
@@ -106,9 +108,12 @@ def _check_coverage(rules: list[dict], sources: dict, last_seq: int, scope: str,
         support[rule['id']] = list(refs.values())
 
     covered_count = len(rules) - len(omitted)
+    rate = result['coverage_rate']
     _require(result['omitted_rule_ids'] == omitted and result['total_rule_count'] == len(rules)
              and result['covered_rule_count'] == covered_count
-             and result['coverage_rate'] == covered_count / len(rules), 'Coverage totals or omissions disagree')
+             and type(rate) in (int, float) and isfinite(rate)
+             and isclose(rate, covered_count / len(rules), rel_tol=1e-9, abs_tol=1e-12),
+             'Coverage totals or omissions disagree')
     return support
 
 

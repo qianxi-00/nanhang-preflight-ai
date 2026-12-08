@@ -570,3 +570,80 @@ def test_worker_non_pg_storage_backoff_skips_next_wakeup_delay(tmp_path, monkeyp
         assert abs(waits[2] - 2.0) < 1e-6
     finally:
         store.close()
+
+
+def test_coverage_rate_tolerates_mysql_json_ulp_drift_and_rejects_bad_rates():
+    import pytest
+    from preflight_ai.modules.meeting_minutes._v07_content import MinutesError
+    from preflight_ai.modules.meeting_minutes._v07_coverage import _check_coverage, locked_sources
+    from preflight_ai.modules.sop_review.v07_review import ReviewError, _locked_segments, _read_baseline, _snapshot
+
+    rules = [
+        {
+            'id': f'sop-base-{i:02d}',
+            'name': f'规则{i:02d}',
+            'sopStage': '协作确认',
+            'riskLevel': '中',
+            'coverageMode': 'any',
+            'recognitionPoints': [{'name': f'要点{i:02d}', 'description': f'描述{i:02d}'}],
+        }
+        for i in range(1, 14)
+    ]
+    segments = [
+        {'phase': 'main', 'segment_id': 'main-0001', 'seq': 1, 'speaker_id': 'S1', 'text': '已完成航前准备核对。'}
+    ]
+    ev = {'phase': 'main', 'segment_id': 'main-0001', 'seq': 1, 'quote': '已完成航前准备核对。'}
+
+    def build_result(covered_count: int, rate: object, *, scope: str = 'main') -> dict:
+        rows = []
+        omitted = []
+        for idx, rule in enumerate(rules):
+            cov = idx < covered_count
+            pt = rule['recognitionPoints'][0]
+            if cov:
+                rows.append({
+                    'rule_id': rule['id'], 'rule_name': rule['name'], 'sop_stage': rule['sopStage'],
+                    'risk_level': rule['riskLevel'], 'coverage_mode': rule['coverageMode'],
+                    'status': 'covered', 'covered_by': 'main', 'explanation': '已覆盖。',
+                    'point_results': [{
+                        'point_name': pt['name'], 'point_description': pt['description'],
+                        'status': 'covered', 'evidence_segment_ids': ['main-0001'],
+                    }],
+                    'missing_points': [], 'evidence': [dict(ev)],
+                })
+            else:
+                omitted.append(rule['id'])
+                rows.append({
+                    'rule_id': rule['id'], 'rule_name': rule['name'], 'sop_stage': rule['sopStage'],
+                    'risk_level': rule['riskLevel'], 'coverage_mode': rule['coverageMode'],
+                    'status': 'uncovered', 'covered_by': None, 'explanation': '未覆盖。',
+                    'point_results': [{
+                        'point_name': pt['name'], 'point_description': pt['description'],
+                        'status': 'uncovered', 'evidence_segment_ids': [],
+                    }],
+                    'missing_points': [pt['name']], 'evidence': [],
+                })
+        return {
+            'phase_scope': scope, 'through_seq': 1, 'phase_final': True,
+            'covered_rule_count': covered_count, 'total_rule_count': len(rules),
+            'coverage_rate': rate, 'rules': rows, 'omitted_rule_ids': omitted,
+        }
+
+    snap = _snapshot(rules)
+    index, _ = _locked_segments(segments)
+    sources, _ = locked_sources(segments, supplement_used=False)
+
+    # Exact MySQL 8.0 JSON my_gcvt() 1-ULP round-trip drifts observed on 12/13 and 2/13:
+    for covered_count, drifted_rate in ((12, 0.9230769230769232), (2, 0.15384615384615383)):
+        assert drifted_rate != covered_count / 13
+        res = build_result(covered_count, drifted_rate)
+        assert _read_baseline(res, snap, index, scope='main', through_seq=1)
+        assert _check_coverage(rules, sources, 1, 'main', {'main'}, res)
+
+    # Real mismatches, non-finite floats, and bools must still be rejected by both validators:
+    for bad_rate in (11 / 13, float('nan'), float('inf'), float('-inf'), True):
+        res = build_result(12, bad_rate)
+        with pytest.raises(ReviewError):
+            _read_baseline(res, snap, index, scope='main', through_seq=1)
+        with pytest.raises(MinutesError):
+            _check_coverage(rules, sources, 1, 'main', {'main'}, res)
