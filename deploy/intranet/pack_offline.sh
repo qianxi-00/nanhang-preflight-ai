@@ -125,6 +125,11 @@ MYSQL_TAR_NAME="mysql-${MYSQL_TAG}.tar"
 
 mkdir -p "$OUT_DIR"
 
+dotenv_quote() {
+  local val="${1:-}"
+  printf "'%s'" "${val//\'/\'\\\'\'}"
+}
+
 export_mysql_image() {
   local dest_tar="$1"
   echo "=== 导出私有内置 MySQL 镜像 (${MYSQL_IMAGE}) -> $(basename "$dest_tar") ==="
@@ -263,6 +268,9 @@ if [[ "$APP_ONLY" -eq 0 ]]; then
     DEFAULT_DB_MODE="external"
   fi
   DEFAULT_DATABASE_URL="${DATABASE_URL_OVERRIDE:-mysql+pymysql://preflight:NH_Mysql_Internal_2026@mysql:3306/preflight?charset=utf8mb4}"
+  QUOTED_DATABASE_URL="$(dotenv_quote "$DEFAULT_DATABASE_URL")"
+  QUOTED_SERVICE_TOKEN="$(dotenv_quote "$SERVICE_TOKEN")"
+  QUOTED_HIAGENT_API_KEY="$(dotenv_quote "$KEY_VALUE")"
 
   cat > "${STAGE_DIR}/.env" <<EOF
 # =============================================================================
@@ -281,7 +289,7 @@ DB_MODE=${DEFAULT_DB_MODE}
 #      DATABASE_URL='mysql+pymysql://user%40tenant%23cluster:YOUR_PASSWORD@10.x.x.x:2881/preflight?charset=utf8mb4'
 #   3) 外接标准 MySQL 8.0 示例：
 #      DATABASE_URL='mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:3306/preflight?charset=utf8mb4'
-DATABASE_URL=${DEFAULT_DATABASE_URL}
+DATABASE_URL=${QUOTED_DATABASE_URL}
 
 # -------------------- 二、对外暴露端口（按内网规范自由修改） --------------------
 # 测试控制台 Web 页面对外暴露的 HTTP 端口（默认 18118）
@@ -305,13 +313,13 @@ BACKUP_DIR=${BACKUP_DIR}
 # 是否关闭接口鉴权（false 开启鉴权[推荐] / true 关闭鉴权）
 AUTH_DISABLED=false
 # 三模块统一的 Bearer Token，业务后端调用 SOP、QA、风险解读接口均共用此值
-SERVICE_TOKEN=${SERVICE_TOKEN}
+SERVICE_TOKEN=${QUOTED_SERVICE_TOKEN}
 
 # -------------------- 五、HiAgent 工作流接入（默认已配置，换网关时再改） --------
 # HiAgent 工作流代理网关地址
 HIAGENT_BASE_URL=${HIAGENT_BASE_URL}
 # HiAgent 工作流访问密钥
-HIAGENT_API_KEY=${KEY_VALUE}
+HIAGENT_API_KEY=${QUOTED_HIAGENT_API_KEY}
 # HiAgent 调用方用户标识
 HIAGENT_USER_ID=${HIAGENT_USER_ID}
 # [可选] HiAgent 自签证书 CA / 同步优先能力 / 按能力拆分 API Key（默认无需修改）

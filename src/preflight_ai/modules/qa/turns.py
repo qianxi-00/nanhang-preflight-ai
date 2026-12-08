@@ -122,10 +122,10 @@ _FAQ_BOUNDARY_RE = re.compile(
     r'可以吗|行吗|能吗|可以|需要|应该|应当|必须|请问|一下|一些|一个|一种|'
     r'规定|要求|标准|流程|办法|问题|情况|内容|方面|相关|有关|关于|以及|或者|还是|'
     r'如果|要是|时候|的话|进行|属于|包括|主要|具体|一般|通常|'
-    r'[的了吗呢吧啊呀哦嘛么从把向之等])'
+    r'(?<!目)的|[了吗呢吧啊呀哦嘛么])'
 )
-_FAQ_EDGE_STRIP = '的了和与及或在是把被从由向到这那其该吗呢吧啊呀哦嘛么'
-_FAQ_SINGLE_STOPWORDS = frozenset(_FAQ_EDGE_STRIP + '有为于以对将中上下内能要可会就都也很最更才再又还只并且而但却谁')
+_FAQ_EDGE_STRIP = '了和与及或在是被由到这那其该吗呢吧啊呀哦嘛么'
+_FAQ_SINGLE_STOPWORDS = frozenset(_FAQ_EDGE_STRIP + '的把从向有为于以对将中上下内能要可会就都也很最更才再又还只并且而但却谁')
 _FAQ_ASCII_STOPWORDS = frozenset({
     'a', 'an', 'the', 'is', 'are', 'was', 'were', 'be', 'to', 'of', 'in', 'on', 'at',
     'for', 'with', 'by', 'from', 'as', 'and', 'or', 'if', 'it', 'this', 'that', 'what', 'how',
@@ -169,6 +169,8 @@ def _is_followup_question(question: str, history: list) -> bool:
 def _cn_to_int(text: str) -> int | None:
     if not text:
         return None
+    if len(text) >= 2 and all(ch in _CN_DIGITS for ch in text):
+        return int(''.join(str(_CN_DIGITS[ch]) for ch in text))
     total = 0
     current = 0
     has_digit = False
@@ -255,16 +257,16 @@ def _extract_numbers(text: str) -> set[str]:
 def _extract_negations(text: str) -> set[str]:
     cleaned = text
     for compound in _BENIGN_NEGATION_COMPOUNDS:
-        cleaned = cleaned.replace(compound, '')
+        cleaned = cleaned.replace(compound, ' ')
     found = set()
     for term in _PROHIBITION_TERMS:
         if term in cleaned:
             found.add('PROHIBIT')
-            cleaned = cleaned.replace(term, '')
+            cleaned = cleaned.replace(term, ' ')
     for term in _ABSENCE_TERMS:
         if term in cleaned:
             found.add('ABSENT')
-            cleaned = cleaned.replace(term, '')
+            cleaned = cleaned.replace(term, ' ')
     for term in _OTHER_NEGATION_TERMS:
         if term in cleaned:
             found.add(term)
@@ -579,7 +581,7 @@ def _match_unit_anchor(original: str, cited_norm: str) -> str | None:
     num_raw, unit_raw = match.group(1), match.group(2)
     unit_escaped = re.escape(unit_raw)
     tail_guard = r'(?![a-z0-9])' if unit_raw[-1].isascii() and unit_raw[-1].isalnum() else ''
-    pattern = re.compile(rf'(?<!\d){re.escape(num_raw)}\s*{unit_escaped}{tail_guard}', re.I)
+    pattern = re.compile(rf'(?<![\d.]){re.escape(num_raw)}\s*{unit_escaped}{tail_guard}', re.I)
     orig_norm = normalize('NFKC', original)
     found = pattern.search(orig_norm)
     if found is None:
@@ -629,7 +631,7 @@ def _match_ellipsis_segments(
             while orig_end < len(original) and original[orig_end] in _TRAILING_CLOSERS:
                 orig_end += 1
             span_len = orig_end - orig_start
-            if span_len <= 800 and (best_span is None or span_len < (best_span[1] - best_span[0])):
+            if span_len <= 300 and (best_span is None or span_len < (best_span[1] - best_span[0])):
                 best_span = (orig_start, orig_end)
         search_start = first_pos + 1
 
@@ -639,7 +641,10 @@ def _match_ellipsis_segments(
     cand_norm = normalize('NFKC', candidate)
     if cited_numbers and not cited_numbers.issubset(_extract_numbers(cand_norm)):
         return None
-    if cited_negations and not cited_negations.issubset(_extract_negations(cand_norm)):
+    cand_negations = _extract_negations(cand_norm)
+    if cited_negations and not cited_negations.issubset(cand_negations):
+        return None
+    if 'PROHIBIT' in cand_negations and 'PROHIBIT' not in cited_negations:
         return None
     return candidate
 
@@ -683,17 +688,31 @@ def _ground_quote(original, cited):
     if start >= 0:
         return original[positions[start]:positions[start + len(excerpt) - 1] + 1]
 
-    if len(cited_alnum) >= min_alnum_eff:
-        alnum_start = orig_alnum.find(cited_alnum)
-        if alnum_start >= 0:
-            orig_start = alnum_positions[alnum_start]
-            orig_end = alnum_positions[alnum_start + len(cited_alnum) - 1] + 1
-            while orig_end < len(original) and original[orig_end] in _TRAILING_CLOSERS:
-                orig_end += 1
-            return original[orig_start:orig_end].strip()
-
     cited_numbers = _extract_numbers(cited_norm)
     cited_negations = _extract_negations(cited_norm)
+
+    if len(cited_alnum) >= min_alnum_eff:
+        cited_has_sent_break = bool(re.search(r'[。！？!?\n]', cited_norm))
+        search_start = 0
+        while True:
+            alnum_start = orig_alnum.find(cited_alnum, search_start)
+            if alnum_start < 0:
+                break
+            orig_start = alnum_positions[alnum_start]
+            core_end = alnum_positions[alnum_start + len(cited_alnum) - 1] + 1
+            orig_end = core_end
+            while orig_end < len(original) and original[orig_end] in _TRAILING_CLOSERS:
+                orig_end += 1
+            candidate = original[orig_start:orig_end].strip()
+            cand_norm = normalize('NFKC', candidate)
+            inner_cand = original[orig_start:core_end]
+            bridged_sent = (not cited_has_sent_break) and bool(re.search(r'[。！？!?\n]', inner_cand))
+            nums_ok = (not cited_numbers) or cited_numbers.issubset(_extract_numbers(cand_norm))
+            cand_negs = _extract_negations(cand_norm)
+            negs_ok = (not cited_negations) or cited_negations.issubset(cand_negs)
+            if not bridged_sent and nums_ok and negs_ok:
+                return candidate
+            search_start = alnum_start + 1
 
     ellipsis_hit = _match_ellipsis_segments(
         original, orig_alnum, alnum_positions, cited, cited_numbers, cited_negations, min_alnum_eff,
@@ -708,6 +727,7 @@ def _ground_quote(original, cited):
     candidates = [original[win_start:win_end].strip() for win_start, win_end in _sentence_windows(original)]
     candidates.extend(_table_row_candidates(original))
 
+    min_recall = 0.75 if len(cited_tokens) <= 8 else 0.45
     best = None
     best_text = None
     for candidate in candidates:
@@ -716,7 +736,10 @@ def _ground_quote(original, cited):
         cand_norm = normalize('NFKC', candidate)
         if cited_numbers and not cited_numbers.issubset(_extract_numbers(cand_norm)):
             continue
-        if cited_negations and not cited_negations.issubset(_extract_negations(cand_norm)):
+        cand_negations = _extract_negations(cand_norm)
+        if cited_negations and not cited_negations.issubset(cand_negations):
+            continue
+        if 'PROHIBIT' in cand_negations and 'PROHIBIT' not in cited_negations:
             continue
         cand_tokens = _quote_tokens(candidate)
         if not cand_tokens:
@@ -725,7 +748,7 @@ def _ground_quote(original, cited):
         if overlap < 2:
             continue
         recall = overlap / len(cited_tokens)
-        if recall < 0.45:
+        if recall < min_recall:
             continue
         precision = overlap / len(cand_tokens)
         f1 = (2.0 * precision * recall) / (precision + recall)
@@ -1186,7 +1209,11 @@ class Turns:
         try:
             mat = None
             ids: tuple[str, ...] = ()
+            attempts = 0
             while mat is None:
+                attempts += 1
+                if attempts > 3:
+                    return None
                 wait_ev = None
                 owner_ev = None
                 with self._faq_vec_lock:
@@ -1200,13 +1227,20 @@ class Turns:
                         self._faq_vec_inflight[cache_key] = owner_ev
                 if wait_ev is not None:
                     left = remaining_seconds()
-                    wait_ev.wait(timeout=min(15.0, left) if left is not None else 15.0)
+                    if left is not None and left <= 0.0:
+                        return None
+                    signaled = wait_ev.wait(timeout=min(15.0, left) if left is not None else 15.0)
                     with self._faq_vec_lock:
                         cached = self._faq_vec_cache
                         if cached is not None and cached[:3] == cache_key:
                             mat, ids = cached[3], cached[4]
                             break
-                    # Leader failed or timed out; loop once more to retry or become leader.
+                    if not signaled:
+                        return None
+                    left_after = remaining_seconds()
+                    if left_after is not None and left_after <= 0.0:
+                        return None
+                    # Leader finished without populating cache (failed); loop once more to retry or become leader.
                     continue
                 try:
                     faq_texts = [item['question'] for item in faqs]
@@ -1512,7 +1546,7 @@ class Turns:
                     else:
                         keep_first = [c for c in evidence if c['chunk_id'] in cited_ids]
                         rest_first = [c for c in evidence if c['chunk_id'] not in cited_ids]
-                        combined = [*keep_first, *rest_first, *new][:cap]
+                        combined = [*keep_first, *new, *rest_first][:cap]
                     combined_chunks = {chunk['chunk_id']: chunk for chunk in combined}
                     self._check_lease_active()
                     second_result = self._draft(context, combined)

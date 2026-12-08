@@ -144,6 +144,10 @@ dc() {
   fi
 }
 
+dc_all() {
+  "${COMPOSE_BIN[@]}" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" --profile embedded-mysql "$@"
+}
+
 required_dirs() {
   if [[ "$DB_MODE" == "embedded" ]]; then
     printf '%s\n' "${DATA_DIR}/mysql" "${DATA_DIR}/console" "${LOG_DIR}" "${BACKUP_DIR}"
@@ -171,11 +175,15 @@ ensure_dirs() {
   for d in "${dirs[@]}"; do
     mkdir -p "$d"
   done
-  # 应用容器以 UID/GID 10001 运行，确保 console 与 logs 目录对其可写（绝不动 mysql 目录归属）
+  # 应用容器以 UID/GID 10001 运行，确保 console 与 logs 目录对其可写（绝不动 mysql 目录归属，避免 777）
   if [[ "$(id -u)" -eq 0 ]]; then
     chown -R 10001:10001 "${DATA_DIR}/console" "${LOG_DIR}"
+    chmod 0750 "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
+  elif command -v setfacl >/dev/null 2>&1 && setfacl -m u:10001:rwx "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null; then
+    chmod 0750 "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
   else
-    chmod u+rwx,go+rwx "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
+    chmod 0770 "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
+    echo "[WARN] 非 root 执行且未启用 setfacl，已将 ${DATA_DIR}/console 与 ${LOG_DIR} 权限设为 0770；若容器 UID 10001 无写权限，请由管理员执行 chown -R 10001:10001 或使用 --no-mkdir 预配置。" >&2
   fi
 }
 
@@ -371,6 +379,13 @@ cmd_up() {
   if [[ "$DB_MODE" == "embedded" ]]; then
     echo "[INFO] 启动双容器（mysql + app，DB_MODE=embedded，附加 --remove-orphans 清理已停用孤立容器，绝不删除宿主机数据目录）..."
   else
+    local old_mysql_cid
+    old_mysql_cid="$(dc_all ps -a -q mysql 2>/dev/null || true)"
+    if [[ -n "$old_mysql_cid" ]]; then
+      echo "[INFO] 检测到切换为 external 模式前遗留的内置 mysql 容器，正在停止并移除（绝不删除 ${DATA_DIR}/mysql 数据目录）..."
+      dc_all stop mysql >/dev/null 2>&1 || true
+      dc_all rm -f mysql >/dev/null 2>&1 || true
+    fi
     echo "[INFO] 启动应用容器（app，DB_MODE=external，附加 --remove-orphans 清理已停用孤立容器，绝不删除宿主机数据目录）..."
   fi
   dc up -d --remove-orphans
@@ -581,6 +596,6 @@ case "$CMD" in
   status)   cmd_status ;;
   logs)     cmd_logs "$@" ;;
   restart)  dc up -d --no-deps --force-recreate app && wait_healthy 120 ;;
-  down)     echo "[INFO] 停止并移除容器（宿主机数据目录 ${DATA_DIR} 保持完整不删）..."; dc down ;;
+  down)     echo "[INFO] 停止并移除容器（宿主机数据目录 ${DATA_DIR} 保持完整不删）..."; dc_all down --remove-orphans ;;
   *)        echo "[ERROR] 未知命令: $CMD" >&2; usage; exit 1 ;;
 esac

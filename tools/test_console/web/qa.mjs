@@ -394,8 +394,13 @@ export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars 
       clearPendingStreamRender();
       turn.streaming = false;
       state.abortController = null;
-      render();
-      scrollMessagesToBottom();
+      if (state.activeTab === 'chat' && activeSession().sessionId === sess.sessionId) {
+        updateTurnCardDom(turn);
+        updateChatControlsDom(sess);
+        scrollMessagesToBottom();
+      } else {
+        render();
+      }
     }
   }
 
@@ -462,6 +467,22 @@ export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars 
         scrollMessagesToBottom();
       }
     }, 40);
+  }
+
+  function updateChatControlsDom(sess) {
+    const actionSlot = root.querySelector('[data-qa-composer-action]');
+    if (actionSlot) {
+      actionSlot.innerHTML = state.abortController
+        ? '<button type="button" class="btn btn-danger-outline" data-qa-action="abort-ask" style="height:48px;">停止</button>'
+        : '<button type="button" class="btn btn-primary" data-qa-action="send-ask" style="height:48px;padding:0 22px;">发送</button>';
+    }
+    const archiveSlot = root.querySelector('[data-qa-archive-slot]');
+    if (archiveSlot) {
+      archiveSlot.innerHTML =
+        sess && sess.turns.length > 0 && !sess.turns.some((t) => t.streaming)
+          ? '<button type="button" class="btn btn-secondary btn-sm" data-qa-action="archive-session">存为标杆</button>'
+          : '';
+    }
   }
 
   function updateTurnCardDom(turn) {
@@ -541,7 +562,9 @@ export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars 
             state.chunkMaxChars = Number(docsRes.body.chunk_max_chars);
           }
           state.documents = normalizeArrayPayload(docsRes.body, ['documents', 'items']);
-          const match = state.documents.find((d) => d.document_id === docId);
+          const match = state.documents.find(
+            (d) => d.document_id === docId && (!version || d.version === version)
+          );
           if (match && (match.status === 'completed' || match.status === 'failed')) {
             terminal = true;
             state.trackingStatus = {
@@ -1117,9 +1140,11 @@ export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars 
               <p class="card-subtitle mono">session_id: ${escapeHtml(sess.sessionId)}</p>
             </div>
             <div class="toolbar-group">
-              ${sess.turns.length > 0 && !sess.turns.some((t) => t.streaming)
-                ? '<button type="button" class="btn btn-secondary btn-sm" data-qa-action="archive-session">存为标杆</button>'
-                : ''}
+              <span data-qa-archive-slot style="display:inline-flex;">
+                ${sess.turns.length > 0 && !sess.turns.some((t) => t.streaming)
+                  ? '<button type="button" class="btn btn-secondary btn-sm" data-qa-action="archive-session">存为标杆</button>'
+                  : ''}
+              </span>
               <button type="button" class="btn btn-ghost btn-sm" data-qa-action="copy-session-id">复制 Session ID</button>
               <button type="button" class="btn btn-secondary btn-sm" data-qa-action="clear-session-turns">${sess.isHistory ? '退出回放' : '清空当前消息'}</button>
             </div>
@@ -1149,9 +1174,11 @@ export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars 
             <div id="qa-suggestions-box" class="suggestions-dropdown hidden"></div>
             <div class="composer-row">
               <textarea id="qa-question-input" class="textarea" rows="2" style="min-height:48px;max-height:130px;flex:1;" placeholder="输入运行手册、应急处置或标准 QA 问题（Enter 发送，Shift+Enter 换行）...">${escapeHtml(state.draftQuestion)}</textarea>
-              ${state.abortController
-                ? '<button type="button" class="btn btn-danger-outline" data-qa-action="abort-ask" style="height:48px;">停止</button>'
-                : '<button type="button" class="btn btn-primary" data-qa-action="send-ask" style="height:48px;padding:0 22px;">发送</button>'}
+              <span data-qa-composer-action style="display:inline-flex;">
+                ${state.abortController
+                  ? '<button type="button" class="btn btn-danger-outline" data-qa-action="abort-ask" style="height:48px;">停止</button>'
+                  : '<button type="button" class="btn btn-primary" data-qa-action="send-ask" style="height:48px;padding:0 22px;">发送</button>'}
+              </span>
             </div>
           </div>
         </div>

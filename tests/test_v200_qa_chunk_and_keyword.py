@@ -532,10 +532,13 @@ def test_l1_cold_start_warmup_l2_clause_force_include_and_batch_set_embeddings(t
             store._lex_cache_chunks = 0
         assert ('big', 1) not in store._lex_cache
 
-        # Query #1 hits L2 postings AND warms L1 _lex_cache immediately!
+        # Query #1 hits L2 postings and schedules async background L1 warm-up (non-blocking on request path).
         hits1 = store.lexical(scope, ['特殊条款', '3.9.8'], 5, query_text='3.9.8 特殊条款', clause_refs=('3.9.8',))
         assert hits1 and hits1[0]['position'] == 259
+        assert store.wait_lexical_warmup(timeout=5.0) is True
         assert ('big', 1) in store._lex_cache
+        # P0-4: L1 cache entries must NOT retain bulky _cjk_positions dictionaries.
+        assert all('_cjk_positions' not in row for row in store._lex_cache[('big', 1)]['rows'])
 
         # Query #2 hits warm L1 with ZERO SQL queries against qa_index_chunks or qa_index_postings!
         warm_sql: list[str] = []

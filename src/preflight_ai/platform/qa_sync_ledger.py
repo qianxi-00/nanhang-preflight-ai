@@ -132,6 +132,7 @@ class PgListenHub:
         self._connected = False
         self._sync_waiters: dict[tuple[str, str], WakeSignal] = {}
         self._async_waiters: dict[tuple[str, str], set[tuple[object, object]]] = {}
+        self._callbacks: dict[tuple[str, str], set[object]] = {}
         self._thread = Thread(target=self._run, name='qa-pg-listen', daemon=True)
         self._thread.start()
 
@@ -162,15 +163,36 @@ class PgListenHub:
                 if not bucket:
                     self._async_waiters.pop(key, None)
 
+    def register_callback(self, channel: str, payload: str, callback) -> None:
+        key = (channel, payload)
+        with self._lock:
+            self._callbacks.setdefault(key, set()).add(callback)
+
+    def unregister_callback(self, channel: str, payload: str, callback) -> None:
+        key = (channel, payload)
+        with self._lock:
+            bucket = self._callbacks.get(key)
+            if bucket is not None:
+                bucket.discard(callback)
+                if not bucket:
+                    self._callbacks.pop(key, None)
+
     def _dispatch(self, channel: str, payload: str) -> None:
         with self._lock:
             sigs = [sig for key, sig in self._sync_waiters.items()
                     if key == (channel, payload) or key == (channel, '')]
             async_targets = list(self._async_waiters.get((channel, payload), ()))
+            callbacks = list(self._callbacks.get((channel, payload), ()))
             if payload:
                 async_targets.extend(self._async_waiters.get((channel, ''), ()))
+                callbacks.extend(self._callbacks.get((channel, ''), ()))
         for sig in sigs:
             sig.notify()
+        for cb in callbacks:
+            try:
+                cb(payload)
+            except Exception:
+                pass
         for loop, event in async_targets:
             try:
                 loop.call_soon_threadsafe(event.set)
@@ -181,8 +203,14 @@ class PgListenHub:
         with self._lock:
             sigs = list(self._sync_waiters.values())
             async_targets = [target for bucket in self._async_waiters.values() for target in bucket]
+            callbacks = [cb for bucket in self._callbacks.values() for cb in bucket]
         for sig in sigs:
             sig.notify()
+        for cb in callbacks:
+            try:
+                cb('')
+            except Exception:
+                pass
         for loop, event in async_targets:
             try:
                 loop.call_soon_threadsafe(event.set)

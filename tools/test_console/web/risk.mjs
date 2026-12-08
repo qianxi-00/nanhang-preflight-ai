@@ -540,9 +540,34 @@ export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
     els.sendBtn.textContent = state.submitting ? '生成中…' : '发送请求';
   }
 
+  let fieldDebounceTimer = null;
+  let pendingFieldPatch = null;
+  let jsonDebounceTimer = null;
+
+  function cancelPendingFieldPatch() {
+    if (fieldDebounceTimer) {
+      window.clearTimeout(fieldDebounceTimer);
+      fieldDebounceTimer = null;
+    }
+    pendingFieldPatch = null;
+  }
+
+  function cancelPendingJsonEdit() {
+    if (jsonDebounceTimer) {
+      window.clearTimeout(jsonDebounceTimer);
+      jsonDebounceTimer = null;
+    }
+  }
+
+  function cancelPendingEdits() {
+    cancelPendingFieldPatch();
+    cancelPendingJsonEdit();
+  }
+
   function selectPreset(presetId, { silent = false } = {}) {
     const preset = state.presets.find((p) => p.id === presetId) || state.presets[0];
     if (!preset) return;
+    cancelPendingEdits();
     state.selectedPresetId = preset.id;
     const cloned = deepClone(preset.payload);
     cloned.request_id = generateRiskRequestId('risk');
@@ -1133,10 +1158,6 @@ export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
     renderPreview();
   });
 
-  let fieldDebounceTimer = null;
-  let pendingFieldPatch = null;
-  let jsonDebounceTimer = null;
-
   function applyPendingFieldPatch() {
     if (fieldDebounceTimer) {
       window.clearTimeout(fieldDebounceTimer);
@@ -1183,6 +1204,7 @@ export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
 
   const bindField = (el, key, evtName = 'input') => {
     el.addEventListener(evtName, () => {
+      cancelPendingJsonEdit();
       if (evtName === 'change') {
         applyPendingFieldPatch();
         state.payload = applyFormPatchToPayload(state.payload, { [key]: el.value });
@@ -1212,6 +1234,7 @@ export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
   });
 
   els.jsonEditor.addEventListener('input', () => {
+    cancelPendingFieldPatch();
     state.jsonText = els.jsonEditor.value;
     if (jsonDebounceTimer) window.clearTimeout(jsonDebounceTimer);
     jsonDebounceTimer = window.setTimeout(applyJsonEditorText, 180);
@@ -1268,6 +1291,7 @@ export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
   function loadHistoricalRecord(snapshot) {
     const run = buildHistoricalRiskRun(snapshot);
     if (!run) return;
+    cancelPendingEdits();
     if (run.requestBody && Object.keys(run.requestBody).length > 0) {
       state.selectedPresetId = '';
       state.payload = deepClone(run.requestBody);

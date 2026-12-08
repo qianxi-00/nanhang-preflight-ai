@@ -89,9 +89,9 @@ services:
       HIAGENT_QA_API_KEY: ${HIAGENT_QA_API_KEY:-}
       HIAGENT_RISK_INTERPRETATION_API_KEY: ${HIAGENT_RISK_INTERPRETATION_API_KEY:-}
 
-      # QA 切片与内部文件回执（默认 600 字切片 / 80 字重叠，文件托管指向同容器测试控制台）
-      QA_CHUNK_MAX_CHARS: ${QA_CHUNK_MAX_CHARS:-600}
-      QA_CHUNK_OVERLAP_CHARS: ${QA_CHUNK_OVERLAP_CHARS:-80}
+      # QA 切片与内部文件回执（留空透传以尊重 config.prod.yaml 中 600/80 默认值或运维手动修改；.env 显式设置时仍优先覆盖）
+      QA_CHUNK_MAX_CHARS: ${QA_CHUNK_MAX_CHARS:-}
+      QA_CHUNK_OVERLAP_CHARS: ${QA_CHUNK_OVERLAP_CHARS:-}
       QA_PROVIDER_BASE_URL: ${QA_PROVIDER_BASE_URL:-http://127.0.0.1:18118}
       QA_PROVIDER_TOKEN: ${QA_PROVIDER_TOKEN:-NH-Preflight-AI-2026-provider}
       QA_FILE_ORIGIN: ${QA_FILE_ORIGIN:-http://127.0.0.1:18118}

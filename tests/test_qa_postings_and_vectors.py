@@ -292,7 +292,8 @@ def test_l2_postings_cold_search_matches_l1_exact_ranking_and_avoids_full_scan(t
             chunk_sqls = [sql for sql in sql_log if 'from qa_index_chunks' in sql]
             if l2_hits:
                 assert len(chunk_sqls) >= 1
-                # Cold L2 hit must immediately pre-warm L1 _lex_cache so the 2nd query makes 0 chunk/posting queries!
+                # Cold L2 hit schedules async background L1 warm-up so subsequent queries make 0 chunk/posting queries.
+                assert store.wait_lexical_warmup(timeout=5.0) is True
                 assert ('manual-a', 1) in store._lex_cache and ('manual-b', 1) in store._lex_cache
                 warm_sql = []
 

@@ -1,6 +1,7 @@
 from collections import Counter
 from io import BytesIO
 import re
+from threading import Lock
 from time import monotonic
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
@@ -8,6 +9,9 @@ from zipfile import BadZipFile, ZipFile
 import pymupdf
 
 from preflight_ai.platform.qa_provider import TemporaryError
+
+# MuPDF's underlying C fz_context is not thread-safe across concurrent worker threads.
+_PYMUPDF_LOCK = Lock()
 
 
 class ParseError(ValueError):
@@ -58,7 +62,17 @@ _BARE_PAGE_NUM = re.compile(
     r')(?:\s*[-—–·•])?$'
 )
 _BARE_NUM_PREFIX = re.compile(r'^(?:\d{1,3}(?:\.\d{1,3}){0,4}|[（(]\d{1,2}[）)])$')
-_CHAPTER_HEADING = re.compile(r'^(第\s*[0-9一二三四五六七八九十百千]+\s*[章节篇部])(?:[\s、.．:：]+(.+))?$')
+_CHAPTER_HEADING = re.compile(
+    r'^(第\s*[0-9一二三四五六七八九十百千]+\s*[章节篇部])(?:([\s、.．:：]+)(.+)|([\u3400-\u9fff（(【《].+))?$'
+)
+_CONTINUATION_TABLE_LABEL_RE = re.compile(
+    r'^(?:续\s*[上前]?\s*表[\s\dA-Za-z.\-—–:：]*'
+    r'|(?:表\s*[\dA-Za-z.\-]+\s*)?[（(]\s*续(?:\s*表|\s*\d+)?\s*[）)]'
+    r'|.{0,28}[（(]\s*续\s*[）)]\s*[:：]?'
+    r'|(?:table\s*[\dA-Za-z.\-]+\s*)?\(?\s*cont(?:inued|\.)\s*\)?)$',
+    re.IGNORECASE,
+)
+_DATA_NUM_VALUE_RE = re.compile(r'(?:^|[\s≤≥<>±~～(（])\d+(?:\.\d+)?')
 _APPENDIX_HEADING = re.compile(r'^(附\s*[录件]\s*[A-Za-z0-9一二三四五六七八九十]+)(?:[\s、.．:：]+(.+))?$')
 _NUMBERED_HEADING = re.compile(
     r'^(\d{1,3}(?:\.\d{1,3}){0,3})(?!\.\d)(?:(\s+|[、.．]\s*)|(?=[\u3400-\u9fff（(【《]))(\S.*)$'
@@ -166,7 +180,12 @@ def _is_heading_line(
 
     if m := _CHAPTER_HEADING.match(s):
         label = re.sub(r'\s+', '', m[1])
-        rest = m[2].strip() if m[2] and m[2].strip() else ''
+        has_sep = bool(m[2])
+        rest = (m[3] if has_sep else m[4]) or ''
+        rest = rest.strip()
+        if rest and not has_sep and style_level is None:
+            if len(rest) > 20 or rest[0] in '的中内所为已将对是由按及与和或并' or _PROSE_OBLIGATION_RE.search(rest):
+                return False, None, None, None
         title = f'{label} {rest}' if rest else label
         level = 1 if ('章' in label or '篇' in label or '部' in label) else 2
         if style_level is not None:
@@ -195,9 +214,16 @@ def _is_heading_line(
                     if len(rest_body) > 22 or _PROSE_OBLIGATION_RE.search(rest_body):
                         return False, None, None, None
                 if not has_dot and style_level is None:
-                    # Never let an unstyled bare single-number line clear an existing section_stack.
+                    # Never let an unstyled bare single-number line clear an existing section_stack,
+                    # except when advancing sequentially to the next top-level chapter (e.g. "1 总则" -> "2 客舱职责").
                     if has_section_stack or current_top_chapter is not None:
-                        return False, None, None, None
+                        is_next_chapter = (
+                            current_top_chapter is not None
+                            and int(num) == current_top_chapter + 1
+                            and not sep.startswith('、')
+                        )
+                        if not is_next_chapter:
+                            return False, None, None, None
                     if _FIGURE_CALLOUT_RE.search(rest_body):
                         return False, None, None, None
                     if len(rest_body) > 28 and _PROSE_OBLIGATION_RE.search(rest_body):
@@ -411,8 +437,37 @@ def _text_chunks(data, fmt, *, max_chars=_DEFAULT_CHUNK_MAX_CHARS, overlap=_DEFA
                 else:
                     sections.append((line, sec_path, h_clause))
 
+    # Coalesce consecutive heading-only sections in MD/TXT so nested headings never emit orphan heading-only chunks.
+    coalesced: list[tuple[int, int, str | None, str | None]] = []
+    pending_start: int | None = None
+    pending_chars = 0
+    pending_clause: str | None = None
+    for idx_sec, ((line, section, heading_clause), (end_line, _, _)) in enumerate(
+        zip(sections, sections[1:] + [(len(lines), None, None)])
+    ):
+        section_lines = lines[line:end_line]
+        non_empty = [ln for ln in section_lines if ln.strip()]
+        is_heading_only = section is not None and len(non_empty) == 1
+        has_next = idx_sec + 1 < len(sections)
+        if is_heading_only and has_next and (pending_chars + len(non_empty[0]) <= max_chars // 2):
+            if pending_start is None:
+                pending_start = line
+            pending_chars += sum(len(ln) for ln in section_lines)
+            if heading_clause:
+                pending_clause = heading_clause
+            continue
+        start_idx = pending_start if pending_start is not None else line
+        eff_clause = heading_clause or pending_clause
+        coalesced.append((start_idx, end_line, section, eff_clause))
+        pending_start = None
+        pending_chars = 0
+        pending_clause = None
+    if pending_start is not None:
+        _, last_sec, last_cl = sections[-1]
+        coalesced.append((pending_start, len(lines), last_sec, last_cl or pending_clause))
+
     chunks = []
-    for (line, section, heading_clause), (end_line, _, _) in zip(sections, sections[1:] + [(len(lines), None, None)]):
+    for line, end_line, section, heading_clause in coalesced:
         section_lines = lines[line:end_line]
         block = ''.join(section_lines).rstrip('\r\n')
         if fmt != 'md' or len(block) <= max_chars:
@@ -436,9 +491,9 @@ def _text_chunks(data, fmt, *, max_chars=_DEFAULT_CHUNK_MAX_CHARS, overlap=_DEFA
             if not is_table:
                 prose_block = ''.join(section_lines[seg_start:seg_end]).rstrip('\r\n')
                 prose_stripped = prose_block.strip()
-                # Merge a leading section heading into the first table chunk when it fits max_chars.
+                # Merge leading section heading(s) into the first table chunk when they fit max_chars.
                 if (seg_start == 0 and section is not None and prose_stripped
-                        and '\n' not in prose_stripped and _HEADING.match(prose_stripped)
+                        and all(_HEADING.match(ln) for ln in prose_stripped.splitlines() if ln.strip())
                         and idx + 1 < len(segments) and segments[idx + 1][2]):
                     t_start, t_end, _ = segments[idx + 1]
                     t_block = ''.join(section_lines[t_start:t_end]).rstrip('\r\n')
@@ -629,7 +684,7 @@ def _format_md_row(cells: list[str]) -> str:
 
 
 def _split_oversized_table_row(row: str, col_count: int, budget: int, overlap: int) -> list[str]:
-    """Split an oversized Markdown pipe row cleanly by cell boundaries so every piece has balanced pipes."""
+    """Split an oversized Markdown pipe row cleanly by cell boundaries without dropping non-empty cells or exceeding budget."""
     cells = _parse_md_row_cells(row)
     if not cells or col_count < 1:
         return _semantic_split(row, max_chars=budget, overlap=overlap, target=budget)
@@ -639,50 +694,95 @@ def _split_oversized_table_row(row: str, col_count: int, budget: int, overlap: i
     elif len(cells) > col_count:
         cells = cells[:col_count - 1] + [' '.join(cells[col_count - 1:])]
 
+    formatted_full = _format_md_row(cells)
+    if len(formatted_full) <= budget:
+        return [formatted_full]
+
     # Minimum overhead for '| ' + ' | '.join(['']*col_count) + ' |' = 3 * col_count + 1.
     pipe_overhead = 3 * col_count + 1
-    if budget <= pipe_overhead + 8:
+    avail_total = budget - pipe_overhead
+    if avail_total <= 8:
         return _semantic_split(row, max_chars=budget, overlap=overlap, target=budget)
 
+    # Fast path: only one column is verbose and all other columns fit comfortably alongside it.
     longest_idx = max(range(col_count), key=lambda i: len(cells[i]))
-    # Keep short label cells (especially column 0) on every split continuation row.
     other_cells = [
         (c if i != longest_idx else '')
         for i, c in enumerate(cells)
     ]
-    # Trim any non-longest cells that are themselves excessively long so the target cell retains space.
     other_len = sum(len(c) for c in other_cells)
-    if pipe_overhead + other_len >= budget - 24:
-        # Preserve col 0 (capped) if it's not the longest cell, and blank other verbose columns on continuations.
-        max_label = max(8, min(32, (budget - pipe_overhead) // 3))
-        other_cells = [
-            (cells[0][:max_label] if i == 0 and longest_idx != 0 else '')
-            for i in range(col_count)
-        ]
-        other_len = sum(len(c) for c in other_cells)
+    single_cell_budget = avail_total - other_len
+    min_single_budget = max(8, min(24, avail_total // 2))
+    if single_cell_budget >= min_single_budget and single_cell_budget >= avail_total // 2:
+        cell_overlap = min(overlap, max(0, single_cell_budget // 4))
+        sub_texts = _semantic_split(
+            cells[longest_idx], max_chars=single_cell_budget, overlap=cell_overlap, target=single_cell_budget,
+        ) or ['']
+        out_rows: list[str] = []
+        for sub in sub_texts:
+            row_cells = list(other_cells)
+            row_cells[longest_idx] = sub
+            out_rows.append(_format_md_row(row_cells))
+        return out_rows
 
-    cell_budget = max(12, budget - pipe_overhead - other_len)
-    cell_overlap = min(overlap, max(0, cell_budget // 4))
-    sub_texts = _semantic_split(
-        cells[longest_idx], max_chars=cell_budget, overlap=cell_overlap, target=cell_budget,
-    )
-    if not sub_texts:
-        sub_texts = ['']
+    # Multi-column path: preserve col 0 as a compact anchor label and emit EVERY non-empty column without loss.
+    max_label = min(len(cells[0]), 32, max(0, min(avail_total // 3, avail_total - 8))) if col_count >= 2 else 0
+    base_label = cells[0][:max_label] if (col_count >= 2 and cells[0] and max_label > 0) else ''
+    has_other_non_empty = any(bool(cells[j]) for j in range(1, col_count))
+    col0_covered_by_anchor = bool(base_label) and base_label == cells[0] and has_other_non_empty
 
-    out_rows: list[str] = []
-    for sub_idx, sub in enumerate(sub_texts):
-        row_cells = list(other_cells)
-        row_cells[longest_idx] = sub
-        # On piece 0, restore original non-longest cells if they all fit within budget.
-        if sub_idx == 0:
-            full_first = list(cells)
-            full_first[longest_idx] = sub
-            cand = _format_md_row(full_first)
-            if len(cand) <= budget:
-                out_rows.append(cand)
+    out_rows = []
+    pending_row = [base_label] + [''] * (col_count - 1) if col_count >= 2 else ['']
+    pending_has_content = False
+
+    def flush_pending() -> None:
+        nonlocal pending_row, pending_has_content
+        if pending_has_content:
+            out_rows.append(_format_md_row(pending_row))
+            pending_row = [base_label] + [''] * (col_count - 1) if col_count >= 2 else ['']
+            pending_has_content = False
+
+    for i in range(col_count):
+        val = cells[i]
+        if not val:
+            continue
+        if i == 0:
+            if col0_covered_by_anchor:
                 continue
-        out_rows.append(_format_md_row(row_cells))
-    return out_rows
+            cell_budget = avail_total
+            cell_overlap = min(overlap, max(0, cell_budget // 4))
+            sub_texts = _semantic_split(val, max_chars=cell_budget, overlap=cell_overlap, target=cell_budget) or ['']
+            for sub in sub_texts:
+                row_cells = [''] * col_count
+                row_cells[0] = sub
+                out_rows.append(_format_md_row(row_cells))
+            continue
+
+        cand = list(pending_row)
+        cand[i] = val
+        if len(_format_md_row(cand)) <= budget:
+            pending_row = cand
+            pending_has_content = True
+            continue
+
+        flush_pending()
+        solo = [base_label] + [''] * (col_count - 1)
+        solo[i] = val
+        if len(_format_md_row(solo)) <= budget:
+            pending_row = solo
+            pending_has_content = True
+            continue
+
+        cell_budget = avail_total - len(base_label)
+        cell_overlap = min(overlap, max(0, cell_budget // 4))
+        sub_texts = _semantic_split(val, max_chars=cell_budget, overlap=cell_overlap, target=cell_budget) or ['']
+        for sub in sub_texts:
+            row_cells = [base_label] + [''] * (col_count - 1)
+            row_cells[i] = sub
+            out_rows.append(_format_md_row(row_cells))
+
+    flush_pending()
+    return out_rows or [_format_md_row([''] * col_count)]
 
 
 def _split_markdown_table_spans(table_text: str, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
@@ -835,7 +935,11 @@ _ANCHOR_TITLE_MAX_LEN = 75
 
 
 def _unit_text(unit: dict) -> str:
-    parts = [b['text'] for b in unit.get('leading_blocks', [])] + [b['text'] for b in unit['blocks']]
+    parts = (
+        [b['text'] for b in unit.get('leading_blocks', [])]
+        + [b['text'] for b in unit['blocks']]
+        + [b['text'] for b in unit.get('trailing_blocks', [])]
+    )
     return '\n'.join(p for p in parts if p).strip()
 
 
@@ -851,15 +955,20 @@ def _unit_clause(unit: dict) -> str | None:
 def _merge_two_units(target_unit: dict, extra_unit: dict, *, prepend: bool) -> dict:
     """Merge an adjacent short/heading unit into target_unit without altering section semantics."""
     if target_unit['is_table']:
+        extra_all = (
+            extra_unit.get('leading_blocks', [])
+            + extra_unit['blocks']
+            + extra_unit.get('trailing_blocks', [])
+        )
         combined_leading = (
-            extra_unit.get('leading_blocks', []) + extra_unit['blocks'] + target_unit.get('leading_blocks', [])
+            extra_all + target_unit.get('leading_blocks', [])
             if prepend
             else target_unit.get('leading_blocks', [])
         )
         trailing = (
             target_unit.get('trailing_blocks', [])
             if prepend
-            else target_unit.get('trailing_blocks', []) + extra_unit.get('leading_blocks', []) + extra_unit['blocks']
+            else target_unit.get('trailing_blocks', []) + extra_all
         )
         return {
             **target_unit,
@@ -1381,7 +1490,7 @@ def _chunk_blocks(blocks: list[dict], fmt: str, *,
 
         if u_len > max_chars:
             if unit['is_table'] and buf_units and not buf_has_body:
-                for bu in buf_units:
+                for bu in reversed(buf_units):
                     unit = _merge_two_units(unit, bu, prepend=True)
                 buf_units, buf_len, buf_page, buf_section, buf_major_section, buf_anchor_heading, buf_has_body = (
                     [], 0, None, None, None, None, False
@@ -1493,9 +1602,14 @@ def _looks_like_data_row(row: list[str], prev_header: list[str]) -> bool:
         return True
     if any(any(ch in c for ch in '。；！？，,') for c in norm_row):
         return True
-    if any(re.search(r'\d', c) for c in norm_row) and not any(re.search(r'\d', h) for h in norm_hdr):
+    if any(_DATA_NUM_VALUE_RE.search(c) for c in norm_row) and not any(_DATA_NUM_VALUE_RE.search(h) for h in norm_hdr):
         return True
     return False
+
+
+def _is_continuation_table_label(text: str) -> bool:
+    s = _clean_line(text)
+    return bool(s and len(s) <= 40 and '\n' not in text.strip() and _CONTINUATION_TABLE_LABEL_RE.match(s))
 
 
 def _page_may_have_table(page) -> bool:
@@ -1595,11 +1709,11 @@ def _block_covered_by_tables(x0: float, y0: float, x1: float, y1: float,
 
 
 def _order_pdf_items_reading_order(
-    items: list[tuple[float, float, float, float, str, bool]],
+    items: list[tuple[float, float, float, float, str, bool, int]],
     *,
     page_width: float,
     page_height: float,
-) -> list[tuple[float, float, float, float, str, bool]]:
+) -> list[tuple[float, float, float, float, str, bool, int]]:
     """Order page items top-to-bottom, detecting basic two-column layouts cleanly."""
     if len(items) < 4 or page_width <= 0:
         return sorted(items, key=lambda it: (round(it[1], 1), round(it[0], 1)))
@@ -1619,9 +1733,25 @@ def _order_pdf_items_reading_order(
     if overlap_y < max(40.0, page_height * 0.12):
         return sorted(items, key=lambda it: (round(it[1], 1), round(it[0], 1)))
 
+    # Avoid splitting borderless 2-column key-value tables (short y-aligned left labels paired with right values).
+    y_paired = sum(
+        1 for li in left_items
+        if any(abs(li[1] - ri[1]) <= 8.0 for ri in right_items)
+    )
+    if y_paired / len(left_items) >= 0.7:
+        avg_left_len = sum(len(li[4].strip()) for li in left_items) / len(left_items)
+        all_left_short_labels = all(
+            '\n' not in li[4].strip()
+            and len(li[4].strip()) <= 14
+            and not li[4].rstrip().endswith(('。', '！', '？', '.', '!', '?'))
+            for li in left_items
+        )
+        if avg_left_len <= 12 and all_left_short_labels:
+            return sorted(items, key=lambda it: (round(it[1], 1), round(it[0], 1)))
+
     # Partition by full-width barriers (items crossing the center gutter).
-    def classify(it: tuple[float, float, float, float, str, bool]) -> str:
-        x0, _, x1, _, _, is_tbl = it
+    def classify(it: tuple[float, float, float, float, str, bool, int]) -> str:
+        x0, _, x1, _, _, is_tbl, _ = it
         if is_tbl and x0 < mid - band_pad and x1 > mid + band_pad:
             return 'full'
         if x1 <= mid + band_pad:
@@ -1631,9 +1761,9 @@ def _order_pdf_items_reading_order(
         return 'full'
 
     ordered_by_y = sorted(items, key=lambda it: (round(it[1], 1), round(it[0], 1)))
-    result: list[tuple[float, float, float, float, str, bool]] = []
-    cur_left: list[tuple[float, float, float, float, str, bool]] = []
-    cur_right: list[tuple[float, float, float, float, str, bool]] = []
+    result: list[tuple[float, float, float, float, str, bool, int]] = []
+    cur_left: list[tuple[float, float, float, float, str, bool, int]] = []
+    cur_right: list[tuple[float, float, float, float, str, bool, int]] = []
 
     def flush_columns() -> None:
         if cur_left:
@@ -1659,18 +1789,21 @@ def _order_pdf_items_reading_order(
 
 
 def _merge_wrapped_pdf_prose(
-    items: list[tuple[float, float, float, float, str, bool]],
-) -> list[tuple[float, float, float, float, str, bool]]:
+    items: list[tuple[float, float, float, float, str, bool, int]],
+) -> list[tuple[float, float, float, float, str, bool, int]]:
     """Stitch wrapped prose blocks using true vertical gap (y0 - prev_y1) <= line_gap."""
-    merged: list[tuple[float, float, float, float, str, bool]] = []
-    for x0, y0, x1, y1, text, is_tbl in items:
+    merged: list[tuple[float, float, float, float, str, bool, int]] = []
+    for x0, y0, x1, y1, text, is_tbl, raw_lines in items:
         if merged and not is_tbl:
-            prev_x0, prev_y0, prev_x1, prev_y1, prev_text, prev_tbl = merged[-1]
+            prev_x0, prev_y0, prev_x1, prev_y1, prev_text, prev_tbl, prev_raw_lines = merged[-1]
             if not prev_tbl:
                 prev_lines = prev_text.splitlines()
                 cur_lines = text.splitlines()
                 prev_h = max(0.0, prev_y1 - prev_y0)
-                est_line_h = max(8.0, min(28.0, prev_h / max(len(prev_lines), 1))) if prev_h > 0 else 14.0
+                est_line_h = (
+                    max(8.0, min(28.0, prev_h / max(prev_raw_lines, len(prev_lines), 1)))
+                    if prev_h > 0 else 14.0
+                )
                 line_gap = max(18.0, est_line_h * 1.8)
                 v_gap = y0 - prev_y1
                 if (prev_lines and cur_lines
@@ -1680,10 +1813,11 @@ def _merge_wrapped_pdf_prose(
                     stitched = _join_wrapped(prev_lines[-1], cur_lines[0])
                     new_lines = prev_lines[:-1] + [stitched] + cur_lines[1:]
                     merged[-1] = (
-                        prev_x0, prev_y0, max(prev_x1, x1), max(prev_y1, y1), '\n'.join(new_lines), False,
+                        prev_x0, prev_y0, max(prev_x1, x1), max(prev_y1, y1),
+                        '\n'.join(new_lines), False, prev_raw_lines + max(raw_lines, 1),
                     )
                     continue
-        merged.append((x0, y0, x1, y1, text, is_tbl))
+        merged.append((x0, y0, x1, y1, text, is_tbl, max(raw_lines, 1)))
     return merged
 
 
@@ -1691,41 +1825,42 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                      overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS,
                      max_pages: int = _PDF_MAX_PAGES,
                      timeout_seconds: float | None = _PDF_DEFAULT_TIMEOUT) -> list[dict]:
-    try:
-        doc = pymupdf.open(stream=data, filetype='pdf')
-    except Exception:
-        raise ParseError('PDF 文件损坏或无法读取。') from None
-
     raw_pages: list[tuple[
         int, float, float,
         list[tuple[float, float, float, float, str]],
         list[tuple[float, float, float, float, list[list[str]]]],
     ]] = []
     total_non_ws = 0
-    deadline = (monotonic() + timeout_seconds) if (timeout_seconds is not None and timeout_seconds > 0) else None
-    try:
-        if len(doc) > max_pages:
-            raise ParseError(f'PDF 页数超过上限（{max_pages} 页），请拆分文档后上传。')
-        for idx, page in enumerate(doc):
-            if deadline is not None and monotonic() > deadline:
-                raise ParseError('PDF 解析超时，请拆分文档后上传。')
-            width = float(page.rect.width) if page.rect and page.rect.width else 595.0
-            height = float(page.rect.height) if page.rect and page.rect.height else 1.0
-            table_items = _extract_pdf_tables(page)
-            page_blocks = []
-            for blk in page.get_text('blocks', sort=False):
-                if len(blk) >= 7 and blk[6] != 0:
-                    continue
-                x0, y0, x1, y1, text = float(blk[0]), float(blk[1]), float(blk[2]), float(blk[3]), str(blk[4])
-                cleaned = text.replace('\0', '')
-                non_ws = sum(1 for ch in cleaned if not ch.isspace())
-                if non_ws == 0:
-                    continue
-                total_non_ws += non_ws
-                page_blocks.append((x0, y0, x1, y1, cleaned))
-            raw_pages.append((idx + 1, width, height, page_blocks, table_items))
-    finally:
-        doc.close()
+    with _PYMUPDF_LOCK:
+        try:
+            doc = pymupdf.open(stream=data, filetype='pdf')
+        except Exception:
+            raise ParseError('PDF 文件损坏或无法读取。') from None
+
+        deadline = (monotonic() + timeout_seconds) if (timeout_seconds is not None and timeout_seconds > 0) else None
+        try:
+            if len(doc) > max_pages:
+                raise ParseError(f'PDF 页数超过上限（{max_pages} 页），请拆分文档后上传。')
+            for idx, page in enumerate(doc):
+                if deadline is not None and monotonic() > deadline:
+                    raise ParseError('PDF 解析超时，请拆分文档后上传。')
+                width = float(page.rect.width) if page.rect and page.rect.width else 595.0
+                height = float(page.rect.height) if page.rect and page.rect.height else 1.0
+                table_items = _extract_pdf_tables(page)
+                page_blocks = []
+                for blk in page.get_text('blocks', sort=False):
+                    if len(blk) >= 7 and blk[6] != 0:
+                        continue
+                    x0, y0, x1, y1, text = float(blk[0]), float(blk[1]), float(blk[2]), float(blk[3]), str(blk[4])
+                    cleaned = text.replace('\0', '')
+                    non_ws = sum(1 for ch in cleaned if not ch.isspace())
+                    if non_ws == 0:
+                        continue
+                    total_non_ws += non_ws
+                    page_blocks.append((x0, y0, x1, y1, cleaned))
+                raw_pages.append((idx + 1, width, height, page_blocks, table_items))
+        finally:
+            doc.close()
 
     if total_non_ws < _MIN_PDF_TEXT_CHARS:
         raise ParseError(_SCANNED_PDF_ERROR)
@@ -1774,6 +1909,7 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
     structural_blocks: list[dict] = []
     remaining_non_ws = 0
     prev_page_trailing_header: list[str] | None = None
+    prev_page_table_near_bottom = False
 
     for page_num, width, height, page_blocks, table_items in raw_pages:
         # Keep all_table_boxes for coverage filtering so dropped bordered header tables never leak back as prose.
@@ -1784,7 +1920,7 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                 continue
             kept_tables.append((tx0, ty0, tx1, ty1, rows))
 
-        cleaned_prose: list[tuple[float, float, float, float, str, bool]] = []
+        cleaned_prose: list[tuple[float, float, float, float, str, bool, int]] = []
         for x0, y0, x1, y1, text in page_blocks:
             if _block_covered_by_tables(x0, y0, x1, y1, table_items):
                 continue
@@ -1810,22 +1946,18 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
             else:
                 block_text = _repair_inline_wraps('\n'.join(kept))
             if block_text:
-                cleaned_prose.append((x0, y0, x1, y1, block_text, False))
+                cleaned_prose.append((x0, y0, x1, y1, block_text, False, len(kept)))
 
         # Combine prose + raw table placeholders to establish reading order & detect cross-page continuation tables.
-        # Tag tables by index so we can inspect/inherit header before rendering Markdown.
-        raw_page_entries: list[tuple[float, float, float, float, str, bool, list[list[str]] | None]] = [
-            (x0, y0, x1, y1, text, False, None) for x0, y0, x1, y1, text, _ in cleaned_prose
-        ]
-        # Temporarily represent tables in ordering pass using placeholder strings.
+        raw_page_entries: list[tuple[float, float, float, float, str, bool, int]] = list(cleaned_prose)
         table_placeholder_map: dict[str, list[list[str]]] = {}
         for t_idx, (tx0, ty0, tx1, ty1, rows) in enumerate(kept_tables):
             key = f'__TBL_{t_idx}__'
             table_placeholder_map[key] = rows
-            raw_page_entries.append((tx0, ty0, tx1, ty1, key, True, rows))
+            raw_page_entries.append((tx0, ty0, tx1, ty1, key, True, 1))
 
         ordered_items = _order_pdf_items_reading_order(
-            [(x0, y0, x1, y1, txt, is_tbl) for x0, y0, x1, y1, txt, is_tbl, _ in raw_page_entries],
+            raw_page_entries,
             page_width=width,
             page_height=height,
         )
@@ -1839,32 +1971,54 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                 ordered_items.pop()
 
         # Render tables (inheriting header from previous page's trailing table when a headerless continuation starts page).
-        rendered_items: list[tuple[str, bool, list[str] | None]] = []
-        for idx_on_page, (_, _, _, _, text, is_tbl) in enumerate(ordered_items):
+        rendered_items: list[tuple[str, bool, list[str] | None, float]] = []
+        for idx_on_page, (_, ty0, _, ty1, text, is_tbl, _) in enumerate(ordered_items):
             if not is_tbl:
-                rendered_items.append((text, False, None))
+                rendered_items.append((text, False, None, ty1))
                 continue
             rows = table_placeholder_map[text]
-            is_continuation = (
-                idx_on_page == 0
-                and prev_page_trailing_header is not None
-                and len(rows[0]) == len(prev_page_trailing_header)
-                and _looks_like_data_row(rows[0], prev_page_trailing_header)
+            has_cont_label = (
+                idx_on_page == 1
+                and not ordered_items[0][5]
+                and _is_continuation_table_label(ordered_items[0][4])
             )
+            is_continuation = False
+            if prev_page_trailing_header is not None and len(rows[0]) == len(prev_page_trailing_header):
+                if has_cont_label:
+                    norm_first = [_clean_line(c) for c in rows[0]]
+                    norm_prev_hdr = [_clean_line(c) for c in prev_page_trailing_header]
+                    is_continuation = norm_first != norm_prev_hdr
+                elif (
+                    idx_on_page == 0
+                    and prev_page_table_near_bottom
+                    and ty0 <= height * 0.35
+                    and _looks_like_data_row(rows[0], prev_page_trailing_header)
+                ):
+                    is_continuation = True
             if is_continuation:
                 rows = [list(prev_page_trailing_header), *rows]
             elif len(rows) < 2:
-                # Standalone 1-row box is not a data table; skip unless it continued a previous table.
+                # Standalone 1-row box is not a data table; fall back to plain prose so callout boxes are never lost.
+                box_text = ' '.join(cell for row in rows for cell in row if cell).strip()
+                if box_text:
+                    rendered_items.append((box_text, False, None, ty1))
                 continue
             md_tbl = _format_table_rows_markdown(rows)
             if md_tbl and md_tbl.count('\n') >= 2:
-                rendered_items.append((md_tbl, True, list(rows[0])))
+                rendered_items.append((md_tbl, True, list(rows[0]), ty1))
+            else:
+                box_text = ' '.join(cell for row in rows for cell in row if cell).strip()
+                if box_text:
+                    rendered_items.append((box_text, False, None, ty1))
 
-        prev_page_trailing_header = (
-            rendered_items[-1][2] if (rendered_items and rendered_items[-1][1]) else None
-        )
+        if rendered_items and rendered_items[-1][1]:
+            prev_page_trailing_header = rendered_items[-1][2]
+            prev_page_table_near_bottom = rendered_items[-1][3] >= height * 0.60
+        else:
+            prev_page_trailing_header = None
+            prev_page_table_near_bottom = False
 
-        for text, is_tbl, _ in rendered_items:
+        for text, is_tbl, _, _ in rendered_items:
             remaining_non_ws += sum(1 for ch in text if not ch.isspace())
             if is_tbl:
                 structural_blocks.append({
@@ -2078,7 +2232,7 @@ def _parse_docx_styles(zf: ZipFile) -> tuple[dict[str, int], dict[str, tuple[str
         return {}, {}
 
     direct_levels: dict[str, int] = {}
-    direct_num_pr: dict[str, tuple[str, int]] = {}
+    direct_num_pr: dict[str, tuple[str | None, int | None]] = {}
     based_on: dict[str, str] = {}
 
     for st in root.findall(f'{_W_TAG}style'):
@@ -2107,9 +2261,10 @@ def _parse_docx_styles(zf: ZipFile) -> tuple[dict[str, int], dict[str, tuple[str
                 num_id_el = num_pr.find(f'{_W_TAG}numId')
                 ilvl_el = num_pr.find(f'{_W_TAG}ilvl')
                 num_id = (num_id_el.attrib.get(f'{_W_TAG}val') or '').strip() if num_id_el is not None else ''
-                ilvl_raw = (ilvl_el.attrib.get(f'{_W_TAG}val') or '0').strip() if ilvl_el is not None else '0'
-                if num_id:
-                    direct_num_pr[style_id] = (num_id, int(ilvl_raw) if ilvl_raw.isdigit() else 0)
+                ilvl_raw = (ilvl_el.attrib.get(f'{_W_TAG}val') or '').strip() if ilvl_el is not None else ''
+                ilvl_val = int(ilvl_raw) if ilvl_raw.isdigit() else None
+                if num_id or ilvl_val is not None:
+                    direct_num_pr[style_id] = (num_id or None, ilvl_val)
 
         if lvl is None:
             name_el = st.find(f'{_W_TAG}name')
@@ -2135,12 +2290,22 @@ def _parse_docx_styles(zf: ZipFile) -> tuple[dict[str, int], dict[str, tuple[str
     def resolve_num_pr(sid: str) -> tuple[str, int] | None:
         seen: set[str] = set()
         cur: str | None = sid
+        found_num_id: str | None = None
+        found_ilvl: int | None = None
         while cur and cur not in seen:
             seen.add(cur)
             if cur in direct_num_pr:
-                return direct_num_pr[cur]
+                nid, lv = direct_num_pr[cur]
+                if found_num_id is None and nid is not None:
+                    found_num_id = nid
+                if found_ilvl is None and lv is not None:
+                    found_ilvl = lv
+                if found_num_id is not None and found_ilvl is not None:
+                    break
             cur = based_on.get(cur)
-        return None
+        if found_num_id is None:
+            return None
+        return (found_num_id, found_ilvl if found_ilvl is not None else 0)
 
     all_ids = set(direct_levels) | set(direct_num_pr) | set(based_on)
     resolved_levels = {sid: lv for sid in all_ids if (lv := resolve_level(sid)) is not None}
@@ -2158,6 +2323,24 @@ def _parse_docx_numbering(zf: ZipFile) -> dict[str, dict[int, dict]]:
     except (ET.ParseError, KeyError, OSError):
         return {}
 
+    def _parse_lvl_el(lvl_el: ET.Element, ilvl: int) -> dict:
+        start_el = lvl_el.find(f'{_W_TAG}start')
+        start_raw = (start_el.attrib.get(f'{_W_TAG}val') or '1').strip() if start_el is not None else '1'
+        start_val = int(start_raw) if start_raw.lstrip('-').isdigit() else 1
+        fmt_el = lvl_el.find(f'{_W_TAG}numFmt')
+        num_fmt = (fmt_el.attrib.get(f'{_W_TAG}val') or 'decimal').strip() if fmt_el is not None else 'decimal'
+        txt_el = lvl_el.find(f'{_W_TAG}lvlText')
+        lvl_text = txt_el.attrib.get(f'{_W_TAG}val', f'%{ilvl + 1}.') if txt_el is not None else f'%{ilvl + 1}.'
+        restart_el = lvl_el.find(f'{_W_TAG}lvlRestart')
+        restart_raw = (restart_el.attrib.get(f'{_W_TAG}val') or '').strip() if restart_el is not None else ''
+        lvl_restart = int(restart_raw) if restart_raw.isdigit() else None
+        return {
+            'start': start_val,
+            'numFmt': num_fmt,
+            'lvlText': lvl_text,
+            'lvlRestart': lvl_restart,
+        }
+
     abstract_defs: dict[str, dict[int, dict]] = {}
     for abs_el in root.findall(f'{_W_TAG}abstractNum'):
         abs_id = (abs_el.attrib.get(f'{_W_TAG}abstractNumId') or '').strip()
@@ -2169,22 +2352,7 @@ def _parse_docx_numbering(zf: ZipFile) -> dict[str, dict[int, dict]]:
             if not ilvl_raw.isdigit():
                 continue
             ilvl = int(ilvl_raw)
-            start_el = lvl_el.find(f'{_W_TAG}start')
-            start_raw = (start_el.attrib.get(f'{_W_TAG}val') or '1').strip() if start_el is not None else '1'
-            start_val = int(start_raw) if start_raw.lstrip('-').isdigit() else 1
-            fmt_el = lvl_el.find(f'{_W_TAG}numFmt')
-            num_fmt = (fmt_el.attrib.get(f'{_W_TAG}val') or 'decimal').strip() if fmt_el is not None else 'decimal'
-            txt_el = lvl_el.find(f'{_W_TAG}lvlText')
-            lvl_text = txt_el.attrib.get(f'{_W_TAG}val', f'%{ilvl + 1}.') if txt_el is not None else f'%{ilvl + 1}.'
-            restart_el = lvl_el.find(f'{_W_TAG}lvlRestart')
-            restart_raw = (restart_el.attrib.get(f'{_W_TAG}val') or '').strip() if restart_el is not None else ''
-            lvl_restart = int(restart_raw) if restart_raw.isdigit() else None
-            levels[ilvl] = {
-                'start': start_val,
-                'numFmt': num_fmt,
-                'lvlText': lvl_text,
-                'lvlRestart': lvl_restart,
-            }
+            levels[ilvl] = _parse_lvl_el(lvl_el, ilvl)
         abstract_defs[abs_id] = levels
 
     num_defs: dict[str, dict[int, dict]] = {}
@@ -2203,6 +2371,9 @@ def _parse_docx_numbering(zf: ZipFile) -> dict[str, dict[int, dict]]:
             if not ilvl_raw.isdigit():
                 continue
             ilvl = int(ilvl_raw)
+            lvl_ov = ov_el.find(f'{_W_TAG}lvl')
+            if lvl_ov is not None:
+                merged_levels[ilvl] = _parse_lvl_el(lvl_ov, ilvl)
             start_ov = ov_el.find(f'{_W_TAG}startOverride')
             if start_ov is not None:
                 val_raw = (start_ov.attrib.get(f'{_W_TAG}val') or '').strip()
@@ -2301,9 +2472,13 @@ def _extract_docx_paragraph(
             num_id_el = num_pr.find(f'{_W_TAG}numId')
             ilvl_el = num_pr.find(f'{_W_TAG}ilvl')
             num_id = (num_id_el.attrib.get(f'{_W_TAG}val') or '').strip() if num_id_el is not None else ''
-            ilvl_raw = (ilvl_el.attrib.get(f'{_W_TAG}val') or '0').strip() if ilvl_el is not None else '0'
+            ilvl_raw = (ilvl_el.attrib.get(f'{_W_TAG}val') or '').strip() if ilvl_el is not None else ''
+            ilvl_val = int(ilvl_raw) if ilvl_raw.isdigit() else None
             if num_id:
-                num_ref = (num_id, int(ilvl_raw) if ilvl_raw.isdigit() else 0)
+                base_ilvl = num_ref[1] if num_ref is not None else 0
+                num_ref = (num_id, ilvl_val if ilvl_val is not None else base_ilvl)
+            elif ilvl_val is not None and num_ref is not None:
+                num_ref = (num_ref[0], ilvl_val)
 
     parts: list[str] = []
     skip_tags = (_MC_FALLBACK, f'{_W_TAG}del', f'{_W_TAG}drawing', f'{_W_TAG}pict', f'{_W_TAG}object', f'{_W_TAG}instrText')
@@ -2573,6 +2748,7 @@ def _parse_docx_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                                     # Merge split paragraphs from PDF-to-Word conversion, never merging list items.
                                     if (raw_elements and not raw_elements[-1]['is_table']
                                             and style_level is None and not is_list_item
+                                            and raw_elements[-1].get('style_level') is None
                                             and not raw_elements[-1].get('is_list_item')
                                             and _should_merge_wrapped(raw_elements[-1]['text'], text, min_prev_len=18)):
                                         raw_elements[-1]['text'] = _join_wrapped(raw_elements[-1]['text'], text)

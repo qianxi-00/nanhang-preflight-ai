@@ -796,3 +796,25 @@ test('downloadSnapshotJson is deduplicated in utils.mjs and recordExternalTrace 
   assert.equal(sopTraces[0].path, '/api/sop/tasks/task-terminal-1');
   assert.equal(sopTraces[0].processing_duration_ms, 4200);
 });
+
+test('P1-10 & P2-5: risk.mjs cancels pending debounced edits and qa.mjs checks version & patches locally', async () => {
+  const fs = await import('node:fs');
+  const riskSrc = fs.readFileSync(new URL('./web/risk.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const qaSrc = fs.readFileSync(new URL('./web/qa.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+
+  // P1-10: risk.mjs defines cancelPendingEdits and invokes it on preset switch, history load, and opposing edits.
+  assert.ok(riskSrc.includes('function cancelPendingEdits()'));
+  assert.ok(riskSrc.includes('selectPreset(presetId') && riskSrc.includes('cancelPendingEdits();\n    state.selectedPresetId'));
+  assert.ok(riskSrc.includes('loadHistoricalRecord(snapshot)') && riskSrc.includes('cancelPendingEdits();\n    if (run.requestBody'));
+  assert.ok(riskSrc.includes('cancelPendingFieldPatch();'));
+  assert.ok(riskSrc.includes('cancelPendingJsonEdit();'));
+
+  // P1-10: qa.mjs startIngestPolling checks both document_id and version.
+  assert.ok(qaSrc.includes('d.document_id === docId && (!version || d.version === version)'));
+
+  // P2-5: qa.mjs sendQuestion finally performs targeted DOM updates instead of unconditional full render().
+  assert.ok(qaSrc.includes('function updateChatControlsDom(sess)'));
+  assert.ok(qaSrc.includes('updateChatControlsDom(sess);'));
+  assert.ok(qaSrc.includes('data-qa-composer-action'));
+  assert.ok(qaSrc.includes('data-qa-archive-slot'));
+});

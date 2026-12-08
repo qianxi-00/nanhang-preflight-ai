@@ -484,6 +484,11 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
     assert 'DB_MODE:-embedded' in deploy_text
     assert '--remove-orphans' in deploy_text
     assert 'warn_legacy_postgres' in deploy_text
+    assert 'dc_all down' in deploy_text
+    assert 'go+rwx' not in deploy_text
+    assert 'chmod 777' not in deploy_text
+    assert 'dc_all stop mysql' in deploy_text
+    assert 'dotenv_quote' in pack_sh.read_text(encoding='utf-8')
     assert '--sync-config' in deploy_text
 
     pack_text = pack_sh.read_text(encoding='utf-8')
@@ -620,9 +625,9 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
     for key, expected in expected_interpolations.items():
         assert app_env.get(key) == expected, f'{key} mismatch: got {app_env.get(key)!r}'
 
-    # Verify v2.0.0 non-empty default interpolations in compose parse cleanly with Settings
-    assert app_env.get('QA_CHUNK_MAX_CHARS') == '${QA_CHUNK_MAX_CHARS:-600}'
-    assert app_env.get('QA_CHUNK_OVERLAP_CHARS') == '${QA_CHUNK_OVERLAP_CHARS:-80}'
+    # P1-11: QA_CHUNK_* must pass through blank so ops edits to config.prod.yaml are never masked by compose defaults.
+    assert app_env.get('QA_CHUNK_MAX_CHARS') == '${QA_CHUNK_MAX_CHARS:-}'
+    assert app_env.get('QA_CHUNK_OVERLAP_CHARS') == '${QA_CHUNK_OVERLAP_CHARS:-}'
     assert app_env.get('HIAGENT_TRANSPORT_MODE') == '${HIAGENT_TRANSPORT_MODE:-async}'
     assert app_env.get('HIAGENT_PREFER_SYNC_CAPABILITIES') == (
         '${HIAGENT_PREFER_SYNC_CAPABILITIES:-["risk_interpretation","minutes_route","qa","sop_live_review","sop_review"]}'
@@ -633,8 +638,8 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
     for key in expected_interpolations:
         if key != 'CONSOLE_SOP_PRESETS_FILE':
             monkeypatch.setenv(key, '')
-    monkeypatch.setenv('QA_CHUNK_MAX_CHARS', '600')
-    monkeypatch.setenv('QA_CHUNK_OVERLAP_CHARS', '80')
+    monkeypatch.setenv('QA_CHUNK_MAX_CHARS', '')
+    monkeypatch.setenv('QA_CHUNK_OVERLAP_CHARS', '')
     monkeypatch.setenv('HIAGENT_TRANSPORT_MODE', 'async')
     monkeypatch.setenv(
         'HIAGENT_PREFER_SYNC_CAPABILITIES',
@@ -668,12 +673,17 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
     assert settings.risk_interpretation_model_retries == 3
     assert settings.risk_interpretation_validation_retries == 3
 
-    # Ops edits to config.yaml stay effective when env vars are blank, and non-empty env still overrides YAML.
+    # Ops edits to config.yaml (including qa.chunk_max_chars / chunk_overlap_chars) stay effective when env vars are blank,
+    # and non-empty env still overrides YAML.
     custom_yaml = tmp_path / 'ops-config.yaml'
     custom_yaml.write_text(
         yaml.safe_dump({
             'model': {'retries': 2, 'context_tokens': 64000},
-            'qa': {'embedding': {'dimensions': 512, 'timeout_seconds': 25}},
+            'qa': {
+                'chunk_max_chars': 800,
+                'chunk_overlap_chars': 120,
+                'embedding': {'dimensions': 512, 'timeout_seconds': 25},
+            },
         }),
         encoding='utf-8',
     )
@@ -681,6 +691,8 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
     custom_settings = Settings(_env_file=None, config_file=str(custom_yaml))
     assert custom_settings.v07_model_retries == 2
     assert custom_settings.v07_model_context_tokens == 64000
+    assert custom_settings.qa_chunk_max_chars == 800
+    assert custom_settings.qa_chunk_overlap_chars == 120
     assert custom_settings.qa_embedding_timeout_seconds == 25
     assert custom_settings.qa_embedding_dimensions == 1024
 

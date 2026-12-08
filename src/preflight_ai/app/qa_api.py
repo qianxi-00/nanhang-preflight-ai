@@ -71,14 +71,42 @@ def _sse(name, data):
 
 
 class _StreamSlot:
-    __slots__ = ('key', 'event', 'events', 'error', 'done')
+    __slots__ = ('key', 'loop', 'event', 'events', 'error', 'done', 'closed')
 
-    def __init__(self, key: tuple[str, str]) -> None:
+    def __init__(self, key: tuple[str, str], loop: asyncio.AbstractEventLoop) -> None:
         self.key = key
+        self.loop = loop
         self.event = asyncio.Event()
         self.events: list[tuple[str, dict[str, Any]]] | None = None
         self.error: BaseException | None = None
         self.done = False
+        self.closed = False
+
+
+class _PgWakeProxy:
+    """Fallback adapter for stubs implementing only register_async so PG NOTIFY bumps _wake_seq and _last_wakeup_at."""
+
+    __slots__ = ('_hub', '_event')
+
+    def __init__(self, hub: 'TurnStreamHub', event: asyncio.Event) -> None:
+        self._hub = hub
+        self._event = event
+
+    def set(self) -> None:
+        self._hub._last_wakeup_at = monotonic()
+        self._hub._wake_seq += 1
+        self._event.set()
+
+
+def _wake_slot(slot: _StreamSlot, current_loop: asyncio.AbstractEventLoop | None = None) -> None:
+    if current_loop is not None and slot.loop is current_loop:
+        slot.event.set()
+        return
+    if not slot.loop.is_closed():
+        try:
+            slot.loop.call_soon_threadsafe(slot.event.set)
+        except RuntimeError:
+            pass
 
 
 class TurnStreamHub:
@@ -115,11 +143,16 @@ class TurnStreamHub:
         self._wake_seq = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake_event: asyncio.Event | None = None
+        self._pg_wake_proxy: _PgWakeProxy | None = None
         self._runner: asyncio.Task[None] | None = None
         self._subscribers: dict[tuple[str, str], set[_StreamSlot]] = {}
         self._force_poll = False
         self._current_delay = self._poll_cfg.initial
         self.batch_calls = 0
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
 
     @property
     def last_wakeup_at(self) -> float:
@@ -148,7 +181,10 @@ class TurnStreamHub:
             if self._udp_listener is None:
                 self._udp_listener = self._bus.listen(TOPIC_QA_TURN_EVENT, on_wakeup=self._on_external_wakeup)
             if self._pg_dsn is not None and self._pg_hub is None:
-                self._pg_hub = PgListenHub(self._pg_dsn, (TURN_EVENTS_CHANNEL,))
+                pg_hub = PgListenHub(self._pg_dsn, (TURN_EVENTS_CHANNEL,))
+                if hasattr(pg_hub, 'register_callback'):
+                    pg_hub.register_callback(TURN_EVENTS_CHANNEL, '', self._on_external_wakeup)
+                self._pg_hub = pg_hub
 
     def _on_external_wakeup(self, _payload: str = '') -> None:
         self._last_wakeup_at = monotonic()
@@ -166,21 +202,55 @@ class TurnStreamHub:
 
     def _ensure_runner(self, loop: asyncio.AbstractEventLoop) -> None:
         self.ensure_listeners_started()
+        if self._closed:
+            return
         if self._loop is loop and self._runner is not None and not self._runner.done():
             return
-        if self._pg_hub is not None and self._loop is not None and self._wake_event is not None:
-            self._pg_hub.unregister_async(TURN_EVENTS_CHANNEL, '', self._loop, self._wake_event)
+        old_loop = self._loop
+        old_runner = self._runner
+        old_wake_event = self._wake_event
+        if self._pg_hub is not None and old_loop is not None and self._pg_wake_proxy is not None:
+            self._pg_hub.unregister_async(TURN_EVENTS_CHANNEL, '', old_loop, self._pg_wake_proxy)
+            self._pg_wake_proxy = None
+        if old_runner is not None and not old_runner.done():
+            if old_loop is not None and not old_loop.is_closed():
+                if old_loop is loop:
+                    old_runner.cancel()
+                else:
+                    try:
+                        if old_wake_event is not None:
+                            old_loop.call_soon_threadsafe(old_wake_event.set)
+                        old_loop.call_soon_threadsafe(old_runner.cancel)
+                    except RuntimeError:
+                        pass
+            else:
+                try:
+                    old_runner.cancel()
+                except RuntimeError:
+                    pass
+        if old_loop is not None and old_loop is not loop:
+            stale_slots = [slot for bucket in self._subscribers.values() for slot in list(bucket)]
+            self._subscribers.clear()
+            for slot in stale_slots:
+                slot.error = _error(503, 'SERVICE_UNAVAILABLE')
+                _wake_slot(slot)
         self._loop = loop
         self._wake_event = asyncio.Event()
-        if self._pg_hub is not None:
-            self._pg_hub.register_async(TURN_EVENTS_CHANNEL, '', loop, self._wake_event)
-        self._runner = loop.create_task(self._run_loop(), name='qa-turn-stream-hub')
+        if self._pg_hub is not None and not hasattr(self._pg_hub, 'register_callback'):
+            self._pg_wake_proxy = _PgWakeProxy(self, self._wake_event)
+            self._pg_hub.register_async(TURN_EVENTS_CHANNEL, '', loop, self._pg_wake_proxy)
+        self._runner = loop.create_task(self._run_loop(loop, self._wake_event), name='qa-turn-stream-hub')
 
     def register(self, key: tuple[str, str], *, immediate: bool = False) -> _StreamSlot:
         loop = asyncio.get_running_loop()
+        slot = _StreamSlot(key, loop)
+        if self._closed:
+            slot.closed = True
+            slot.done = True
+            slot.event.set()
+            return slot
         self._ensure_runner(loop)
         was_empty = not self._subscribers
-        slot = _StreamSlot(key)
         self._subscribers.setdefault(key, set()).add(slot)
         if immediate:
             self._force_poll = True
@@ -217,7 +287,7 @@ class TurnStreamHub:
             sid, rid = key
             try:
                 ev = self._turns.events(sid, rid)
-            except (SQLAlchemyError, TurnError) as exc:
+            except Exception as exc:
                 errors[key] = exc
             else:
                 status = None
@@ -226,83 +296,96 @@ class TurnStreamHub:
                 data[key] = (status, ev)
         return data, errors
 
-    async def _run_loop(self) -> None:
-        wake_event = self._wake_event
-        assert wake_event is not None
+    async def _run_loop(self, my_loop: asyncio.AbstractEventLoop, wake_event: asyncio.Event) -> None:
         seen_seq = self._wake_seq
         self._current_delay = self._poll_cfg.initial
         try:
-            while not self._closed:
-                if not self._subscribers:
-                    wake_event.clear()
-                    if not self._subscribers and not self._closed:
-                        await wake_event.wait()
-                    self._current_delay = self._poll_cfg.initial
-                    continue
-
-                if self._force_poll or self._wake_seq != seen_seq:
-                    self._force_poll = False
-                    wake_event.clear()
-                else:
-                    wait_cap = _SSE_FALLBACK_POLL_SECONDS if self.pg_connected else self._current_delay
-                    wake_event.clear()
-                    if not self._force_poll and self._wake_seq == seen_seq and not self._closed:
-                        try:
-                            await asyncio.wait_for(wake_event.wait(), timeout=wait_cap)
-                        except asyncio.TimeoutError:
-                            pass
-                        else:
-                            self._current_delay = self._poll_cfg.initial
-                            self._force_poll = False
-
-                if self._closed or not self._subscribers:
-                    continue
-
-                seen_seq = self._wake_seq
-                keys = list(self._subscribers.keys())
+            while not self._closed and self._loop is my_loop:
                 try:
-                    batch_data, key_errors = await run_in_threadpool(self._fetch_batch, keys)
-                except (SQLAlchemyError, TurnError) as exc:
-                    for key in keys:
+                    if not self._subscribers:
+                        wake_event.clear()
+                        if not self._subscribers and not self._closed and self._loop is my_loop:
+                            await wake_event.wait()
+                        self._current_delay = self._poll_cfg.initial
+                        continue
+
+                    if self._force_poll or self._wake_seq != seen_seq:
+                        self._force_poll = False
+                        wake_event.clear()
+                    else:
+                        wait_cap = _SSE_FALLBACK_POLL_SECONDS if self.pg_connected else self._current_delay
+                        wake_event.clear()
+                        if not self._force_poll and self._wake_seq == seen_seq and not self._closed and self._loop is my_loop:
+                            try:
+                                await asyncio.wait_for(wake_event.wait(), timeout=wait_cap)
+                            except asyncio.TimeoutError:
+                                pass
+                            else:
+                                self._current_delay = self._poll_cfg.initial
+                                self._force_poll = False
+
+                    if self._closed or self._loop is not my_loop or not self._subscribers:
+                        continue
+
+                    seen_seq = self._wake_seq
+                    keys = list(self._subscribers.keys())
+                    try:
+                        batch_data, key_errors = await run_in_threadpool(self._fetch_batch, keys)
+                    except Exception as exc:
+                        log.warning('qa_turn_hub_fetch_error error=%s active=%d', type(exc).__name__, len(keys))
+                        for key in keys:
+                            for slot in list(self._subscribers.get(key, ())):
+                                slot.error = exc
+                                _wake_slot(slot, my_loop)
+                        self._current_delay = min(
+                            self._poll_cfg.max_interval,
+                            max(self._poll_cfg.initial, self._current_delay * self._poll_cfg.factor),
+                        )
+                        continue
+
+                    any_progress = False
+                    for key, exc in key_errors.items():
                         for slot in list(self._subscribers.get(key, ())):
                             slot.error = exc
-                            slot.event.set()
-                    self._current_delay = min(
-                        self._poll_cfg.max_interval,
-                        max(self._poll_cfg.initial, self._current_delay * self._poll_cfg.factor),
-                    )
-                    continue
-
-                any_progress = False
-                for key, exc in key_errors.items():
-                    for slot in list(self._subscribers.get(key, ())):
-                        slot.error = exc
-                        slot.event.set()
-                        any_progress = True
-
-                for key in keys:
-                    if key in key_errors:
-                        continue
-                    entry = batch_data.get(key)
-                    if entry is None:
-                        continue
-                    status, events = entry
-                    for slot in list(self._subscribers.get(key, ())):
-                        prev_len = -1 if slot.events is None else len(slot.events)
-                        if len(events) > prev_len or (status is not None and not slot.done):
-                            slot.events = events
-                            if status is not None:
-                                slot.done = True
-                            slot.event.set()
+                            _wake_slot(slot, my_loop)
                             any_progress = True
 
-                if any_progress:
-                    self._current_delay = self._poll_cfg.initial
-                else:
+                    for key in keys:
+                        if key in key_errors:
+                            continue
+                        entry = batch_data.get(key)
+                        if entry is None:
+                            continue
+                        status, events = entry
+                        for slot in list(self._subscribers.get(key, ())):
+                            prev_len = -1 if slot.events is None else len(slot.events)
+                            if len(events) > prev_len or (status is not None and not slot.done):
+                                slot.events = events
+                                if status is not None:
+                                    slot.done = True
+                                _wake_slot(slot, my_loop)
+                                any_progress = True
+
+                    if any_progress:
+                        self._current_delay = self._poll_cfg.initial
+                    else:
+                        self._current_delay = min(
+                            self._poll_cfg.max_interval,
+                            max(self._poll_cfg.initial, self._current_delay * self._poll_cfg.factor),
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.warning('qa_turn_hub_loop_error error=%s active=%d', type(exc).__name__, self.active_streams)
+                    for bucket in list(self._subscribers.values()):
+                        for slot in list(bucket):
+                            slot.error = exc
+                            _wake_slot(slot, my_loop)
                     self._current_delay = min(
                         self._poll_cfg.max_interval,
                         max(self._poll_cfg.initial, self._current_delay * self._poll_cfg.factor),
                     )
+                    await asyncio.sleep(self._current_delay)
         except asyncio.CancelledError:
             return
 
@@ -315,12 +398,22 @@ class TurnStreamHub:
             self._udp_listener = None
             pg_hub = self._pg_hub
             self._pg_hub = None
+            pg_proxy = self._pg_wake_proxy
+            self._pg_wake_proxy = None
             loop = self._loop
             runner = self._runner
             wake_event = self._wake_event
             self._runner = None
-        if pg_hub is not None and loop is not None and wake_event is not None:
-            pg_hub.unregister_async(TURN_EVENTS_CHANNEL, '', loop, wake_event)
+        active_slots = [slot for bucket in list(self._subscribers.values()) for slot in list(bucket)]
+        for slot in active_slots:
+            slot.closed = True
+            slot.done = True
+            _wake_slot(slot)
+        if pg_hub is not None:
+            if hasattr(pg_hub, 'unregister_callback'):
+                pg_hub.unregister_callback(TURN_EVENTS_CHANNEL, '', self._on_external_wakeup)
+            if loop is not None and pg_proxy is not None:
+                pg_hub.unregister_async(TURN_EVENTS_CHANNEL, '', loop, pg_proxy)
         if loop is not None and not loop.is_closed():
             if wake_event is not None:
                 try:
@@ -439,9 +532,15 @@ def create_qa_app(settings, turns, knowledge):
                 immediate = stream_hub.last_wakeup_at >= submitted_at
             else:
                 immediate = True
+            if stream_hub.closed:
+                return
             slot = stream_hub.register(turn_key, immediate=immediate)
             try:
                 while True:
+                    if stream_hub.closed or slot.closed:
+                        log.info('qa_sse_shutdown session_id=%s request_id=%s events=%d duration_ms=%.1f',
+                                 session_id, request_id, last, (monotonic() - stream_started) * 1000)
+                        return
                     if await request.is_disconnected():
                         log.info('qa_sse_disconnect session_id=%s request_id=%s events=%d duration_ms=%.1f',
                                  session_id, request_id, last, (monotonic() - stream_started) * 1000)
@@ -451,6 +550,10 @@ def create_qa_app(settings, turns, knowledge):
                         try:
                             await asyncio.wait_for(slot.event.wait(), timeout=next_hb)
                         except asyncio.TimeoutError:
+                            if stream_hub.closed or slot.closed:
+                                log.info('qa_sse_shutdown session_id=%s request_id=%s events=%d duration_ms=%.1f',
+                                         session_id, request_id, last, (monotonic() - stream_started) * 1000)
+                                return
                             if await request.is_disconnected():
                                 log.info('qa_sse_disconnect session_id=%s request_id=%s events=%d duration_ms=%.1f',
                                          session_id, request_id, last, (monotonic() - stream_started) * 1000)
@@ -461,6 +564,10 @@ def create_qa_app(settings, turns, knowledge):
                                 heartbeat = now
                             continue
                     slot.event.clear()
+                    if stream_hub.closed or slot.closed:
+                        log.info('qa_sse_shutdown session_id=%s request_id=%s events=%d duration_ms=%.1f',
+                                 session_id, request_id, last, (monotonic() - stream_started) * 1000)
+                        return
                     if slot.error is not None:
                         exc = slot.error
                         code = exc.code if isinstance(exc, TurnError) else 'SERVICE_UNAVAILABLE'

@@ -1,3 +1,4 @@
+import atexit
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from contextvars import copy_context
@@ -39,7 +40,7 @@ _SUBQUERY_CLAUSE_SPLIT = re.compile(
     r'[；;\n]+'
     r'|[，,。]\s*(?=(?:另外|此外|除此之外|同时|并且)\s*[\u3400-\u9fffA-Za-z0-9])'
     r'|[，,。]\s*(?=以及.{2,40}(?:哪些|什么|如何|怎么|是否|能否|优先级|原则|规定|要求))'
-    r'|[，,。]\s*(?=当.{2,45}时(?:应|需|须|如何|怎么|按))'
+    r'|。\s*(?=当.{2,45}时(?:应|需|须|如何|怎么|按))'
 )
 _AVIATION_TERMS = (
     '客舱乘务员', '客舱乘务员手册', '客舱机组操作手册', '机型手册', '飞行手册', '运行手册',
@@ -95,8 +96,38 @@ _RERANK_CANDIDATES = 36
 _RERANK_NOISE_FLOOR = 0.01
 _EMBED_BATCH = 32
 _EMBED_BACKFILL_COOLDOWN_SECONDS = 300.0
+_NON_RETRYABLE_EMBED_STATUSES = frozenset({401, 403, 404})
 # Waits before the second, third and fourth attempt after a download or parser outage.
 _RETRY_DELAYS = (30, 60, 120)
+_QUERY_EMBED_POOL_LOCK = Lock()
+_QUERY_EMBED_POOL: ThreadPoolExecutor | None = None
+
+
+def _get_query_embed_pool() -> ThreadPoolExecutor:
+    global _QUERY_EMBED_POOL
+    if _QUERY_EMBED_POOL is None:
+        with _QUERY_EMBED_POOL_LOCK:
+            if _QUERY_EMBED_POOL is None:
+                _QUERY_EMBED_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix='qa-qemb')
+                atexit.register(_shutdown_query_embed_pool)
+    return _QUERY_EMBED_POOL
+
+
+def _shutdown_query_embed_pool() -> None:
+    global _QUERY_EMBED_POOL
+    with _QUERY_EMBED_POOL_LOCK:
+        pool = _QUERY_EMBED_POOL
+        _QUERY_EMBED_POOL = None
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _error_status_code(exc: Exception) -> int | None:
+    status = getattr(exc, 'status_code', None)
+    if status is None:
+        resp = getattr(exc, 'response', None)
+        status = getattr(resp, 'status_code', None)
+    return status
 
 
 class KnowledgeError(Exception):
@@ -572,12 +603,12 @@ class Knowledge:
                 except (_JobTaken, _BackfillStopped, ValueError):
                     raise
                 except Exception as exc:
-                    status = getattr(exc, 'status_code', None)
+                    status = _error_status_code(exc)
                     log.warning(
                         'qa_embed_batch_failed batch=%d/%d error=%s status=%s',
                         idx + 1, len(batches), type(exc).__name__, status if status is not None else '-',
                     )
-                    if not can_partial:
+                    if not can_partial or status in _NON_RETRYABLE_EMBED_STATUSES:
                         raise
                     if first_error is None:
                         first_error = exc
@@ -602,7 +633,12 @@ class Knowledge:
         def _run_batch(batch):
             if aborted.is_set():
                 return None
-            return self.embed(batch)
+            try:
+                return self.embed(batch)
+            except Exception as exc:
+                if _error_status_code(exc) in _NON_RETRYABLE_EMBED_STATUSES:
+                    aborted.set()
+                raise
 
         with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='qa-embed') as pool:
             future_to_idx = {
@@ -622,12 +658,12 @@ class Knowledge:
                     except (_JobTaken, _BackfillStopped, ValueError):
                         raise
                     except Exception as exc:
-                        status = getattr(exc, 'status_code', None)
+                        status = _error_status_code(exc)
                         log.warning(
                             'qa_embed_batch_failed batch=%d/%d error=%s status=%s',
                             idx + 1, len(batches), type(exc).__name__, status if status is not None else '-',
                         )
-                        if not can_partial:
+                        if not can_partial or status in _NON_RETRYABLE_EMBED_STATUSES:
                             raise
                         if first_error is None:
                             first_error = exc
@@ -758,12 +794,28 @@ class Knowledge:
             done.set()
             thread.join(timeout=min(1.0, self.lease_seconds / 3))
 
-    def _index(self, claim):
+    def _index(self, claim, *, stop=None):
         started = monotonic()
         body = claim['body']
         doc_id = claim.get('document_id', '-')
         ver = claim.get('version', '-')
         file_name = body.get('file_name', '')
+
+        def _keep_or_stop() -> None:
+            if stop is not None and stop.is_set():
+                try:
+                    self.store.release(claim, delay=0, error=claim.get('error'))
+                except Exception:
+                    pass
+                raise _JobTaken
+            self._keep(claim)
+
+        if stop is not None and stop.is_set():
+            try:
+                self.store.release(claim, delay=0, error=claim.get('error'))
+            except Exception:
+                pass
+            raise _JobTaken
         log.debug('qa_index_start document_id=%s version=v%s file_name=%r', doc_id, ver, file_name or '-')
         try:
             data = self.provider.file(body['file_url'])
@@ -775,7 +827,7 @@ class Knowledge:
             log.warning('qa_index_fetch_failed document_id=%s version=v%s error=%s duration_ms=%.1f',
                         doc_id, ver, type(exc).__name__, (monotonic() - started) * 1000)
             return self._failed(claim, 'FILE_FETCH_FAILED', exc)
-        self._keep(claim)
+        _keep_or_stop()
         fmt = None
         try:
             fmt = _checked_format(file_name, data)
@@ -789,8 +841,9 @@ class Knowledge:
             return self._failed(claim, 'PARSE_FAILED', exc, fmt)
         finally:
             data = None
-        self._keep(claim)
+        _keep_or_stop()
         dimensions = None
+        all_embedded = False
         if self.embed is not None:
             try:
                 embed_texts = [
@@ -802,24 +855,30 @@ class Knowledge:
                     )
                     for row in records
                 ]
-                vectors = self._vectors(embed_texts, keep=lambda: self._keep(claim), allow_partial=True)
+                vectors = self._vectors(embed_texts, keep=_keep_or_stop, allow_partial=True)
             except _JobTaken:
                 raise
             except Exception as exc:
-                status = getattr(exc, 'status_code', None)
+                status = _error_status_code(exc)
                 log.warning(
                     'qa_index embedding unavailable error=%s status=%s; version indexed without vectors',
                     type(exc).__name__, status if status is not None else '-',
                 )
             else:
-                for row, vector in zip(records, vectors):
-                    row['embedding'] = vector
-                first_vec = next((v for v in vectors if v is not None), None)
-                if first_vec is not None:
-                    dimensions = len(first_vec)
+                all_embedded = bool(vectors) and len(vectors) == len(records) and all(v is not None for v in vectors)
+                if all_embedded:
+                    for row, vector in zip(records, vectors):
+                        row['embedding'] = vector
+                    dimensions = len(vectors[0])
+                else:
+                    embedded_cnt = sum(v is not None for v in vectors)
+                    log.warning(
+                        'qa_index partial embedding document_id=%s version=v%s embedded=%d/%d; leaving embedding_id unset for backfill',
+                        doc_id, ver, embedded_cnt, len(records),
+                    )
         try:
             self.store.finish(claim, records=records, dimensions=dimensions, actual_format=fmt,
-                              embedding_id=self.embedding_id if dimensions is not None else None)
+                              embedding_id=self.embedding_id if all_embedded else None)
             log.debug('qa_index_done document_id=%s version=v%s format=%s chunks=%d dims=%s duration_ms=%.1f',
                       doc_id, ver, fmt, len(records), dimensions if dimensions is not None else 'lexical',
                       (monotonic() - started) * 1000)
@@ -889,7 +948,7 @@ class Knowledge:
             return sub_lists[0][:depth]
 
         by_key = {_chunk_key(row): row for hits in sub_lists for row in hits}
-        floor = min(3, max(2, depth // len(sub_lists)))
+        floor = min(3, max(1, depth // len(sub_lists)))
         merged_keys = _fused(sub_lists, depth, weights=sub_weights, floor_per_list=floor)
         return [by_key[k] for k in merged_keys]
 
@@ -907,19 +966,22 @@ class Knowledge:
         use_vec = self.embed is not None and self.store.has_vectors(scope, self.embedding_id)
         lists: list[list[dict]] = []
         if use_vec:
-            # Overlap query embedding HTTP RTT with local/DB lexical retrieval.
-            with ThreadPoolExecutor(max_workers=1, thread_name_prefix='qa-qemb') as qpool:
-                vec_future = qpool.submit(copy_context().run, self._embed_query_vector, query)
+            # Overlap query embedding HTTP RTT with local/DB lexical retrieval using a persistent small thread pool.
+            vec_future = _get_query_embed_pool().submit(copy_context().run, self._embed_query_vector, query)
+            try:
                 lists.append(self._lexical_search(scope, query, depth))
-                try:
-                    vector = vec_future.result()
-                except Exception as exc:
-                    status = getattr(exc, 'status_code', None)
-                    log.warning(
-                        'qa_search embedding unavailable error=%s status=%s; using lexical results',
-                        type(exc).__name__, status if status is not None else '-',
-                    )
-                    vector = None
+            except BaseException:
+                vec_future.cancel()
+                raise
+            try:
+                vector = vec_future.result()
+            except Exception as exc:
+                status = _error_status_code(exc)
+                log.warning(
+                    'qa_search embedding unavailable error=%s status=%s; using lexical results',
+                    type(exc).__name__, status if status is not None else '-',
+                )
+                vector = None
             if vector is not None:
                 if hasattr(self.store, 'vector_search'):
                     lists.append(self.store.vector_search(scope, self.embedding_id, vector, depth))
@@ -1028,8 +1090,17 @@ class Knowledge:
                 allow_partial=True,
             )
             _check_stop()
-            pairs = [(pos, vec) for pos, vec in zip(positions, vectors) if vec is not None]
-            stored = bool(pairs) and self.store.set_embeddings(
+            all_embedded = bool(vectors) and len(vectors) == len(positions) and all(v is not None for v in vectors)
+            if not all_embedded:
+                self._embed_backfill_cooldowns[(document_id, version)] = monotonic() + _EMBED_BACKFILL_COOLDOWN_SECONDS
+                log.warning(
+                    'qa_embedding_backfill_partial document_id=%s version=v%s embedded=%d/%d cooldown_s=%.0f',
+                    document_id, version, sum(v is not None for v in vectors), len(positions),
+                    _EMBED_BACKFILL_COOLDOWN_SECONDS,
+                )
+                return False
+            pairs = list(zip(positions, vectors))
+            stored = self.store.set_embeddings(
                 document_id, version, previous, self.embedding_id, pairs,
             )
         except _BackfillStopped:
@@ -1078,8 +1149,16 @@ class Knowledge:
                 )
                 result['failed'].append(f'{document_id}/v{version}')
                 continue
-            pairs = [(pos, vec) for pos, vec in zip(positions, vectors) if vec is not None]
-            stored = bool(pairs) and self.store.set_embeddings(
+            all_embedded = bool(vectors) and len(vectors) == len(positions) and all(v is not None for v in vectors)
+            if not all_embedded:
+                log.warning(
+                    'qa_embedding_backfill_partial document_id=%s version=v%s embedded=%d/%d',
+                    document_id, version, sum(v is not None for v in vectors), len(positions),
+                )
+                result['failed'].append(f'{document_id}/v{version}')
+                continue
+            pairs = list(zip(positions, vectors))
+            stored = self.store.set_embeddings(
                 document_id, version, previous, self.embedding_id, pairs,
             )
             result['embedded' if stored else 'skipped'] += 1

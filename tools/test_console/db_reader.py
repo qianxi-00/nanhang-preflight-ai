@@ -781,40 +781,8 @@ class DatabaseReader:
                 if not (self._has_table(conn, qa_sessions.name) and self._has_table(conn, qa_turns.name)):
                     return {'connected': True, 'items': [], 'detail': 'QA 会话表尚未初始化'}
 
-                # Pick bounded candidate session IDs by recency before GROUP BY aggregation (avoid full-table GROUP BY).
-                candidate_sids: list[str] = []
-                seen_sids: set[str] = set()
-                recent_sids = conn.scalars(
-                    select(qa_turns.c.session_id)
-                    .order_by(qa_turns.c.created_at.desc())
-                    .limit(capped * 5)
-                ).all()
-                for raw_sid in recent_sids:
-                    sid = str(raw_sid)
-                    if sid not in seen_sids:
-                        seen_sids.add(sid)
-                        candidate_sids.append(sid)
-                        if len(candidate_sids) >= capped:
-                            break
-                if len(candidate_sids) < capped:
-                    first_turn_sids = conn.scalars(
-                        select(qa_turns.c.session_id)
-                        .where(qa_turns.c.position == 1)
-                        .order_by(qa_turns.c.created_at.desc())
-                        .limit(capped)
-                    ).all()
-                    for raw_sid in first_turn_sids:
-                        sid = str(raw_sid)
-                        if sid not in seen_sids:
-                            seen_sids.add(sid)
-                            candidate_sids.append(sid)
-                            if len(candidate_sids) >= capped:
-                                break
-
-                if not candidate_sids:
-                    return {'connected': True, 'items': []}
-
-                # SQL pushdown: aggregate candidate sessions without transferring `events`.
+                # SQL pushdown: aggregate sessions directly by recency without transferring `events`
+                # and without letting a single high-turn session crowd out other active sessions.
                 sess_rows = conn.execute(
                     select(
                         qa_turns.c.session_id,
@@ -822,7 +790,6 @@ class DatabaseReader:
                         func.min(qa_turns.c.created_at).label('min_ts'),
                         func.max(qa_turns.c.created_at).label('max_ts'),
                     )
-                    .where(qa_turns.c.session_id.in_(candidate_sids))
                     .group_by(qa_turns.c.session_id)
                     .order_by(func.max(qa_turns.c.created_at).desc(), qa_turns.c.session_id.asc())
                     .limit(capped)

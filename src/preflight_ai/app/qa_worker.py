@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import signal
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock, Semaphore, Thread
 from time import monotonic
 
@@ -248,8 +248,6 @@ def _dispatch_loop(
     workers = max(1, int(max_workers))
     slots = Semaphore(workers)
     slot_freed = Event()
-    inflight_lock = Lock()
-    inflight: set[Future] = set()
     failures = 0
 
     def _run_claim(claim) -> None:
@@ -303,18 +301,10 @@ def _dispatch_loop(
 
             poll.mark_busy()
             try:
-                fut = pool.submit(_run_claim, claim)
+                pool.submit(_run_claim, claim)
             except Exception:
                 slots.release()
                 raise
-            with inflight_lock:
-                inflight.add(fut)
-            fut.add_done_callback(lambda done_fut: _discard_future(inflight_lock, inflight, done_fut))
-
-
-def _discard_future(lock: Lock, inflight: set[Future], fut: Future) -> None:
-    with lock:
-        inflight.discard(fut)
 
 
 def _supports_direct_turn_dispatch(turns) -> bool:
@@ -333,11 +323,16 @@ def _supports_direct_index_dispatch(knowledge) -> bool:
     )
 
 
-def _process_index_claim(knowledge: Knowledge, claim) -> None:
+def _process_index_claim(knowledge: Knowledge, claim, *, stop: Event | None = None) -> None:
+    if stop is not None and stop.is_set():
+        return
     started = monotonic()
     try:
         with knowledge._heartbeat(claim):
-            knowledge._index(claim)
+            if _supports_kwarg(knowledge._index, 'stop'):
+                knowledge._index(claim, stop=stop)
+            else:
+                knowledge._index(claim)
     except _JobTaken:
         log.warning('qa_index job was taken over or superseded; result discarded')
     else:
@@ -446,7 +441,7 @@ def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads
                 name='index',
                 max_workers=idx_workers,
                 claim_fn=lambda: knowledge.store.claim(knowledge.lease_seconds),
-                process_fn=lambda claim: _process_index_claim(knowledge, claim),
+                process_fn=lambda claim: _process_index_claim(knowledge, claim, stop=stop),
                 poll=index_poll,
                 wake=wakes['index'],
                 on_processed=lambda: _wake_target('callback'),
@@ -561,8 +556,12 @@ def main():
                 knowledge = Knowledge(index_store, provider=provider, parser=reader, embed=embed, rerank=reranker,
                                       lease_seconds=settings.qa_lease_seconds, embedding_id=embedding_id,
                                       retrieval_top_k=settings.qa_retrieval_top_k)
+                turn_lease_seconds = min(
+                    settings.qa_lease_seconds,
+                    max(30, settings.qa_turn_timeout_seconds // 2),
+                )
                 turns = Turns(turn_store, knowledge=knowledge, model=_model_adapter(model, settings),
-                              lease_seconds=settings.qa_lease_seconds, turn_timeout_seconds=settings.qa_turn_timeout_seconds,
+                              lease_seconds=turn_lease_seconds, turn_timeout_seconds=settings.qa_turn_timeout_seconds,
                               model_retries=settings.qa_model_retries)
                 stop = Event()
                 for signum in (signal.SIGINT, signal.SIGTERM):
