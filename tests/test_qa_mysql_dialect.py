@@ -404,12 +404,25 @@ def test_index_store_mysql_sql_compilation_ensure_schema_and_char_length():
                 return 1
 
             def execute(self, stmt, params=None):
-                sql = str(stmt)
+                sql = _compile_mysql(stmt) if hasattr(stmt, 'compile') else str(stmt)
                 schema_sql.append((sql, params))
                 if sql.startswith('SELECT document_id, version FROM qa_index_versions'):
                     return SimpleNamespace(all=lambda: [('d1', 1)])
                 if sql.startswith('SELECT COUNT(*)'):
                     return SimpleNamespace(one=lambda: (2, 18))
+                if 'FROM qa_index_chunks' in sql and 'qa_index_chunks.terms' in sql:
+                    return SimpleNamespace(
+                        mappings=lambda: SimpleNamespace(
+                            all=lambda: [
+                                {
+                                    'position': 0,
+                                    'quote': '燃油检查规程',
+                                    'locator': {'section': '燃油检查'},
+                                    'terms': ' 燃油 检查 ',
+                                }
+                            ]
+                        )
+                    )
                 return SimpleNamespace()
 
         @contextmanager
@@ -432,6 +445,10 @@ def test_index_store_mysql_sql_compilation_ensure_schema_and_char_length():
         sql_texts = [s for s, _ in schema_sql]
         assert 'CREATE INDEX ix_qa_index_versions_active_queue ON qa_index_versions (status, queued_at, lease_until)' in sql_texts
         assert 'CREATE INDEX ix_qa_index_outbox_pending ON qa_index_outbox (ready_at, lease_until)' in sql_texts
+        assert 'CREATE INDEX ix_qa_index_postings_doc_ver ON qa_index_postings (document_id, version)' in sql_texts
+        assert 'ALTER TABLE qa_index_versions ADD COLUMN postings_ready BOOLEAN' in sql_texts
+        assert 'ALTER TABLE qa_index_chunks ADD COLUMN embedding_blob MEDIUMBLOB' in sql_texts
+        assert any(s.startswith('INSERT IGNORE INTO qa_index_postings') for s in sql_texts)
         assert any('CHAR_LENGTH(quote)' in s for s in sql_texts)
         assert not any(re.search(r'(?<!CHAR_)LENGTH\(quote\)', s) for s in sql_texts)
         assert all('IF NOT EXISTS' not in s for s in sql_texts)
@@ -475,9 +492,12 @@ def test_index_store_ensure_schema_ignores_mysql_1060_duplicate_column_race():
 
             def execute(self, stmt, params=None):
                 sql = str(stmt)
-                if sql.startswith('ALTER TABLE qa_index_versions ADD COLUMN'):
+                if (
+                    sql.startswith('ALTER TABLE qa_index_versions ADD COLUMN')
+                    or sql.startswith('ALTER TABLE qa_index_chunks ADD COLUMN')
+                ):
                     altered.append(sql)
-                    raise OperationalError(sql, {}, Exception(1060, "Duplicate column name 'chunk_count'"))
+                    raise OperationalError(sql, {}, Exception(1060, "Duplicate column name"))
                 if sql.startswith('SELECT document_id, version FROM qa_index_versions'):
                     return SimpleNamespace(all=lambda: [])
                 return SimpleNamespace()
@@ -490,6 +510,7 @@ def test_index_store_ensure_schema_ignores_mysql_1060_duplicate_column_race():
         insp.get_indexes.return_value = [
             {'name': 'ix_qa_index_versions_active_queue'},
             {'name': 'ix_qa_index_outbox_pending'},
+            {'name': 'ix_qa_index_postings_doc_ver'},
         ]
         insp.get_columns.return_value = [{'name': 'document_id'}, {'name': 'version'}]
 
@@ -503,6 +524,8 @@ def test_index_store_ensure_schema_ignores_mysql_1060_duplicate_column_race():
         assert altered == [
             'ALTER TABLE qa_index_versions ADD COLUMN chunk_count INTEGER',
             'ALTER TABLE qa_index_versions ADD COLUMN total_chars INTEGER',
+            'ALTER TABLE qa_index_versions ADD COLUMN postings_ready BOOLEAN',
+            'ALTER TABLE qa_index_chunks ADD COLUMN embedding_blob MEDIUMBLOB',
         ]
 
         # Non-1060 MySQL error must still propagate.

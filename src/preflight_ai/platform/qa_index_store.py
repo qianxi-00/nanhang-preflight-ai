@@ -1,10 +1,12 @@
 from array import array
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
+from functools import lru_cache
 from heapq import nsmallest
 import math
 from math import log
 import re
+import struct
 from threading import Lock
 from unicodedata import normalize
 from uuid import uuid4
@@ -17,8 +19,8 @@ except ImportError:
 _dot = getattr(math, 'sumprod', lambda a, b: sum(x * y for x, y in zip(a, b)))
 from sqlalchemy import (
     JSON, Boolean, Column, ForeignKey, ForeignKeyConstraint, Index, Integer, MetaData,
-    String, Table, Text, bindparam, case, create_engine, event, false, func, insert,
-    inspect, or_, select, text, true, tuple_, update,
+    String, Table, Text, bindparam, case, column, create_engine, event, false, func,
+    insert, inspect, or_, select, text, true, tuple_, update,
 )
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
@@ -27,6 +29,7 @@ from sqlalchemy.pool import StaticPool
 from preflight_ai.platform import qa_sync_ledger
 from preflight_ai.platform.db_compat import (
     EPOCH_FLOAT,
+    LONG_BLOB,
     LONG_TEXT,
     char_length_expr,
     db_now,
@@ -78,8 +81,19 @@ chunks = Table(
     Column('locator', JSON, nullable=False),
     Column('terms', LONG_TEXT, nullable=False),
     Column('embedding', JSON),
+    Column('embedding_blob', LONG_BLOB),
     ForeignKeyConstraint(['document_id', 'version'], [versions.c.document_id, versions.c.version]),
 )
+postings = Table(
+    'qa_index_postings', metadata,
+    Column('term', String(64), primary_key=True),
+    Column('document_id', String(128), primary_key=True),
+    Column('version', Integer, primary_key=True),
+    Column('position', Integer, primary_key=True),
+    Column('tf', Integer, nullable=False, default=1),
+    Column('in_section', Boolean, nullable=False, server_default=false()),
+)
+Index('ix_qa_index_postings_doc_ver', postings.c.document_id, postings.c.version)
 outbox = Table(
     'qa_index_outbox', metadata,
     Column('document_id', String(128), primary_key=True),
@@ -119,6 +133,7 @@ def _is_cjk(word):
     return bool(word) and '\u3400' <= word[0] <= '\u9fff'
 
 
+@lru_cache(maxsize=4096)
 def _alnum_pattern(word):
     if '.' in word:
         return re.compile(r'(?<![a-z0-9.])' + re.escape(word) + r'(?![a-z0-9]|\.[0-9])')
@@ -204,9 +219,93 @@ def _bm25_rank(rows, doc_count, total_chars, active_terms, *, query_text=None, c
 
 _MAX_OUTBOX_ATTEMPTS = 20
 _CHUNK_INSERT_BATCH = 256
+_POSTING_INSERT_BATCH = 1000
+_PK_FETCH_BATCH = 500
+_MAX_POSTING_TERM_LEN = 64
 _VEC_CACHE_MAX_FLOATS = 64_000_000
 _LEX_CACHE_MAX_CHUNKS = 60_000
 _TS_QUERY_SAFE = re.compile(r'[\u3400-\u9fffa-z0-9._-]+', re.I)
+
+
+def _pack_embedding(vec) -> bytes | None:
+    """Pack a numeric vector into little-endian IEEE-754 float32 bytes."""
+    if vec is None or isinstance(vec, (str, bytes, bytearray, memoryview)):
+        return None
+    if len(vec) == 0:
+        return None
+    if np is not None:
+        arr = np.asarray(vec, dtype='<f4')
+        if arr.ndim != 1 or arr.size == 0:
+            return None
+        return arr.tobytes()
+    return struct.pack(f'<{len(vec)}f', *vec)
+
+
+def _unpack_embedding(blob, dims: int | None = None):
+    """Unpack little-endian IEEE-754 float32 bytes with zero-copy numpy or stdlib struct fallback."""
+    if blob is None:
+        return None
+    nbytes = len(blob)
+    if dims is not None:
+        if dims <= 0 or nbytes != dims * 4:
+            return None
+    elif nbytes == 0 or nbytes % 4 != 0:
+        return None
+    if np is not None:
+        return np.frombuffer(blob, dtype='<f4')
+    return list(struct.unpack(f'<{nbytes // 4}f', blob))
+
+
+def _prepare_chunk_row(document_id, version, position, record, *, has_blob: bool, keep_json: bool) -> dict:
+    row = dict(record, document_id=document_id, version=version, position=position)
+    if has_blob:
+        blob = _pack_embedding(row.get('embedding'))
+        row['embedding_blob'] = blob
+        if blob is not None and not keep_json:
+            row['embedding'] = None
+    return row
+
+
+def _build_posting_rows(document_id: str, version: int, records) -> list[dict]:
+    """Extract deduplicated inverted-index posting rows with term frequency and section-hit flags."""
+    rows: list[dict] = []
+    for idx, record in enumerate(records):
+        position = record['position'] if 'position' in record else idx
+        terms_text = record.get('terms') or ''
+        tokens = {tok for tok in terms_text.split() if tok and len(tok) <= _MAX_POSTING_TERM_LEN}
+        if not tokens:
+            continue
+        quote = record.get('quote') or ''
+        norm_quote = normalize('NFKC', quote).casefold()
+        locator = record.get('locator') or {}
+        norm_section = normalize('NFKC', str(locator.get('section') or '')).casefold()
+        for token in sorted(tokens):
+            is_cjk = _is_cjk(token)
+            if is_cjk:
+                tf = norm_quote.count(token)
+                in_sec = bool(norm_section and len(token) >= 2 and token in norm_section)
+            else:
+                pattern = _alnum_pattern(token)
+                tf = len(pattern.findall(norm_quote))
+                in_sec = bool(norm_section and pattern.search(norm_section))
+            rows.append({
+                'term': token,
+                'document_id': document_id,
+                'version': version,
+                'position': position,
+                'tf': max(int(tf), 1),
+                'in_section': in_sec,
+            })
+    return rows
+
+
+def _replace_postings(conn, document_id: str, version: int, records) -> None:
+    conn.execute(postings.delete().where(*_key(postings, document_id, version)))
+    posting_rows = _build_posting_rows(document_id, version, records)
+    for offset in range(0, len(posting_rows), _POSTING_INSERT_BATCH):
+        batch = posting_rows[offset:offset + _POSTING_INSERT_BATCH]
+        if batch:
+            conn.execute(insert_ignore(conn, postings, batch))
 
 
 def _set_sqlite_busy_timeout(dbapi_conn, _record):
@@ -286,6 +385,15 @@ def _is_mysql_duplicate_column_error(exc: Exception) -> bool:
     return '1060' in msg and 'duplicate column name' in msg
 
 
+def _is_mysql_table_exists_error(exc: Exception) -> bool:
+    orig = getattr(exc, 'orig', exc)
+    args = getattr(orig, 'args', ())
+    if args and args[0] == 1050:
+        return True
+    msg = str(orig).lower()
+    return '1050' in msg and 'already exists' in msg
+
+
 class IndexStore:
     include_workbench = False
     max_outbox_attempts = _MAX_OUTBOX_ATTEMPTS
@@ -330,7 +438,7 @@ class IndexStore:
         self.ensure_schema()
 
     def ensure_schema(self):
-        """Idempotently add stats columns, hot indexes, PG terms_tsv+GIN, and optional pgvector."""
+        """Idempotently add postings, embedding_blob, stats columns, hot indexes, PG terms_tsv+GIN, and optional pgvector."""
         with self._transaction() as conn:
             with schema_lock(conn, 'preflight_qa_index_schema', 1176505608):
                 ensure_index(
@@ -349,15 +457,42 @@ class IndexStore:
                     where_sql='ready_at IS NOT NULL',
                     mysql_columns_sql='ready_at, lease_until',
                 )
-                # Precomputed chunk_count & total_chars on qa_index_versions.
-                ver_cols = {c['name'] for c in inspect(conn).get_columns(versions.name)}
-                for col_name in ('chunk_count', 'total_chars'):
+                insp = inspect(conn)
+                # Persistent inverted-index postings table & (document_id, version) cleanup index.
+                if not insp.has_table(postings.name):
+                    try:
+                        postings.create(conn, checkfirst=True)
+                    except SQLAlchemyError as exc:
+                        if not (self.mysql and _is_mysql_table_exists_error(exc)):
+                            raise
+                ensure_index(
+                    conn,
+                    postings.name,
+                    'ix_qa_index_postings_doc_ver',
+                    'document_id, version',
+                )
+                # Precomputed chunk_count, total_chars & postings_ready on qa_index_versions.
+                ver_cols = {c['name'] for c in insp.get_columns(versions.name)}
+                for col_name, col_type in (
+                    ('chunk_count', 'INTEGER'),
+                    ('total_chars', 'INTEGER'),
+                    ('postings_ready', 'BOOLEAN'),
+                ):
                     if col_name not in ver_cols:
                         try:
-                            conn.execute(text(f'ALTER TABLE qa_index_versions ADD COLUMN {col_name} INTEGER'))
+                            conn.execute(text(f'ALTER TABLE qa_index_versions ADD COLUMN {col_name} {col_type}'))
                         except SQLAlchemyError as exc:
                             if not (self.mysql and _is_mysql_duplicate_column_error(exc)):
                                 raise
+                # Compact float32 binary embedding column on qa_index_chunks.
+                chunk_cols = {c['name'] for c in insp.get_columns(chunks.name)}
+                blob_type = 'MEDIUMBLOB' if self.mysql else ('BYTEA' if self.postgres else 'BLOB')
+                if 'embedding_blob' not in chunk_cols:
+                    try:
+                        conn.execute(text(f'ALTER TABLE qa_index_chunks ADD COLUMN embedding_blob {blob_type}'))
+                    except SQLAlchemyError as exc:
+                        if not (self.mysql and _is_mysql_duplicate_column_error(exc)):
+                            raise
                 # Backfill stats for existing completed versions (idempotent).
                 if self.postgres:
                     conn.execute(text(
@@ -386,10 +521,26 @@ class IndexStore:
                             'WHERE document_id = :d AND version = :v'
                         ), {'c': int(row[0]), 't': int(row[1]), 'd': doc_id, 'v': ver})
 
+                # Backfill persistent inverted-index postings for existing completed versions (idempotent).
+                missing_postings = conn.execute(text(
+                    'SELECT document_id, version FROM qa_index_versions '
+                    "WHERE status = 'completed' AND (postings_ready IS NULL OR postings_ready = FALSE)"
+                )).all()
+                for doc_id, ver in missing_postings:
+                    chunk_rows = conn.execute(
+                        select(chunks.c.position, chunks.c.quote, chunks.c.locator, chunks.c.terms)
+                        .where(*_key(chunks, doc_id, ver))
+                        .order_by(chunks.c.position)
+                    ).mappings().all()
+                    _replace_postings(conn, doc_id, ver, chunk_rows)
+                    conn.execute(text(
+                        'UPDATE qa_index_versions SET postings_ready = TRUE '
+                        'WHERE document_id = :d AND version = :v'
+                    ), {'d': doc_id, 'v': ver})
+
                 has_tsv = False
                 has_pgvector = False
                 if self.postgres:
-                    chunk_cols = {c['name'] for c in inspect(conn).get_columns(chunks.name)}
                     if 'terms_tsv' not in chunk_cols:
                         conn.execute(text('ALTER TABLE qa_index_chunks ADD COLUMN terms_tsv tsvector'))
                     conn.execute(text(
@@ -443,7 +594,13 @@ class IndexStore:
                     if not res.rowcount:
                         break
         with self._schema_caps_lock:
-            self._schema_caps = {'stats': True, 'tsv': has_tsv, 'pgvector': has_pgvector}
+            self._schema_caps = {
+                'stats': True,
+                'tsv': has_tsv,
+                'pgvector': has_pgvector,
+                'postings': True,
+                'embedding_blob': True,
+            }
 
     def _caps(self, conn) -> dict[str, bool]:
         self._init_runtime_state()
@@ -457,6 +614,8 @@ class IndexStore:
             'stats': {'chunk_count', 'total_chars'} <= ver_cols,
             'tsv': self.postgres and 'terms_tsv' in chunk_cols,
             'pgvector': self.postgres and 'embedding_vec' in chunk_cols,
+            'postings': insp.has_table(postings.name) and 'postings_ready' in ver_cols,
+            'embedding_blob': 'embedding_blob' in chunk_cols,
         }
         with self._schema_caps_lock:
             self._schema_caps = caps
@@ -480,6 +639,20 @@ class IndexStore:
             lex = self._lex_cache.pop((document_id, version), None)
             if lex is not None:
                 self._lex_cache_chunks -= lex['count']
+
+    def _put_lexical_cache(self, key, built):
+        self._init_runtime_state()
+        if built['count'] > _LEX_CACHE_MAX_CHUNKS:
+            return
+        with self._cache_lock:
+            if key in self._lex_cache:
+                self._lex_cache_chunks -= self._lex_cache[key]['count']
+            self._lex_cache[key] = built
+            self._lex_cache.move_to_end(key)
+            self._lex_cache_chunks += built['count']
+            while self._lex_cache_chunks > _LEX_CACHE_MAX_CHUNKS and len(self._lex_cache) > 1:
+                _, evicted = self._lex_cache.popitem(last=False)
+                self._lex_cache_chunks -= evicted['count']
 
     def _now(self, conn):
         return db_now(conn)
@@ -573,13 +746,14 @@ class IndexStore:
         ))
         pg_notify(conn, WORKER_WAKE_CHANNEL, 'index')
 
-    @staticmethod
-    def _supersede(conn, document_id, version):
+    def _supersede(self, conn, document_id, version):
         key = _key(versions, document_id, version)
         res = conn.execute(update(versions).where(*key, versions.c.status.in_(('pending', 'processing')))
                            .values(status='superseded', lease=None, lease_until=None))
         if res.rowcount:
-            # Remove any unpublished chunks pre-written for the superseded version.
+            # Remove any unpublished chunks and postings pre-written for the superseded version.
+            if self._caps(conn).get('postings'):
+                conn.execute(postings.delete().where(*_key(postings, document_id, version)))
             conn.execute(chunks.delete().where(*_key(chunks, document_id, version)))
 
     def submit(self, document_id, version, body):
@@ -674,25 +848,39 @@ class IndexStore:
         pg_notify(conn, WORKER_WAKE_CHANNEL, 'callback')
 
     def _stage_chunks(self, claim, document_id, version, records):
-        """Write chunk batches without holding the qa_index_documents row lock."""
+        """Write chunk & posting batches without holding the qa_index_documents row lock."""
         with self._transaction() as conn:
             row, _ = self._leased_row(conn, versions, claim)
             if row is None or row['status'] != 'processing':
                 return False
             caps = self._caps(conn)
+            has_postings = bool(caps.get('postings'))
+            has_blob = bool(caps.get('embedding_blob'))
+            keep_json = (not has_blob) or (self.postgres and bool(caps.get('pgvector')))
+            if has_postings:
+                conn.execute(postings.delete().where(*_key(postings, document_id, version)))
             conn.execute(chunks.delete().where(*_key(chunks, document_id, version)))
             for offset in range(0, len(records), _CHUNK_INSERT_BATCH):
                 batch = [
-                    dict(record, document_id=document_id, version=version, position=offset + idx)
+                    _prepare_chunk_row(
+                        document_id, version, offset + idx, record,
+                        has_blob=has_blob, keep_json=keep_json,
+                    )
                     for idx, record in enumerate(records[offset:offset + _CHUNK_INSERT_BATCH])
                 ]
                 conn.execute(insert(chunks), batch)
-            if self.postgres and caps['tsv']:
+            if has_postings:
+                posting_rows = _build_posting_rows(document_id, version, records)
+                for offset in range(0, len(posting_rows), _POSTING_INSERT_BATCH):
+                    batch = posting_rows[offset:offset + _POSTING_INSERT_BATCH]
+                    if batch:
+                        conn.execute(insert_ignore(conn, postings, batch))
+            if self.postgres and caps.get('tsv'):
                 conn.execute(text(
                     "UPDATE qa_index_chunks SET terms_tsv = to_tsvector('simple', terms) "
                     'WHERE document_id = :d AND version = :v'
                 ), {'d': document_id, 'v': version})
-            if self.postgres and caps['pgvector']:
+            if self.postgres and caps.get('pgvector'):
                 conn.execute(text(
                     'UPDATE qa_index_chunks SET embedding_vec = (embedding::text)::vector '
                     'WHERE document_id = :d AND version = :v '
@@ -708,35 +896,50 @@ class IndexStore:
             if not self._stage_chunks(claim, document_id, version, records):
                 return False
             staged = True
+        version_body = None
         with self._transaction() as conn:
             head = self._document(conn, document_id)
             row, now = self._leased_row(conn, versions, claim)
             if row is None or row['status'] != 'processing':
                 return False
+            caps = self._caps(conn)
+            has_postings = bool(caps.get('postings'))
             legacy_disabled = row['category'] is None and version <= head['disabled_through']
             if head['deleted'] or version != head['latest_version'] or legacy_disabled:
-                # This content can no longer become current. End the job and remove any unused chunks.
+                # This content can no longer become current. End the job and remove any unused chunks & postings.
                 conn.execute(update(versions).where(*_version_key(versions, row)).values(
                     status='disabled' if legacy_disabled else 'superseded', lease=None, lease_until=None))
+                if has_postings:
+                    conn.execute(postings.delete().where(*_key(postings, document_id, version)))
                 conn.execute(chunks.delete().where(*_key(chunks, document_id, version)))
                 self._invalidate_version_cache(document_id, version)
                 return False
             status = 'failed' if error else 'completed'
-            caps = self._caps(conn)
             if not error:
                 if not staged and records:
-                    conn.execute(insert(chunks), [dict(record, document_id=document_id, version=version,
-                                                      position=position) for position, record in enumerate(records)])
+                    has_blob = bool(caps.get('embedding_blob'))
+                    keep_json = (not has_blob) or (self.postgres and bool(caps.get('pgvector')))
+                    conn.execute(insert(chunks), [
+                        _prepare_chunk_row(
+                            document_id, version, position, record,
+                            has_blob=has_blob, keep_json=keep_json,
+                        )
+                        for position, record in enumerate(records)
+                    ])
+                    if has_postings:
+                        _replace_postings(conn, document_id, version, records)
                 if head['enabled']:
                     conn.execute(update(documents).where(documents.c.document_id == document_id)
                                  .values(active_version=version))
             else:
+                if has_postings:
+                    conn.execute(postings.delete().where(*_key(postings, document_id, version)))
                 conn.execute(chunks.delete().where(*_key(chunks, document_id, version)))
             conn.execute(update(versions).where(*_version_key(versions, row)).values(
                 status=status, error=error, lease=None, lease_until=None,
                 embedding_id=embedding_id, dimensions=dimensions, actual_format=actual_format,
             ))
-            if not error and caps['stats']:
+            if not error and caps.get('stats'):
                 conn.execute(text(
                     'UPDATE qa_index_versions SET chunk_count = :c, total_chars = :t '
                     'WHERE document_id = :d AND version = :v'
@@ -746,9 +949,29 @@ class IndexStore:
                     'd': document_id,
                     'v': version,
                 })
+            if not error and has_postings:
+                conn.execute(text(
+                    'UPDATE qa_index_versions SET postings_ready = TRUE '
+                    'WHERE document_id = :d AND version = :v'
+                ), {'d': document_id, 'v': version})
             self._queue_notice(conn, row, status, now, error)
+            version_body = row['body']
             self._invalidate_version_cache(document_id, version)
-            return True
+        if not error and len(records) <= _LEX_CACHE_MAX_CHUNKS:
+            raw_rows = [
+                {
+                    'document_id': document_id,
+                    'version': version,
+                    'position': pos,
+                    'quote': rec['quote'],
+                    'locator': rec['locator'],
+                    'body': version_body,
+                    'terms': rec['terms'],
+                }
+                for pos, rec in enumerate(records)
+            ]
+            self._put_lexical_cache((document_id, version), _build_lexical_version(raw_rows))
+        return True
 
     def release(self, claim, *, delay, error):
         """Requeue a running version after a temporary failure. Its status and callbacks stay unchanged."""
@@ -819,6 +1042,26 @@ class IndexStore:
             query = query.where(versions.c.dimensions == dimensions)
         return [(row[0], row[1]) for row in conn.execute(query).all()]
 
+    def _load_lexical_versions(self, conn, eligible, loaded, missing):
+        if missing:
+            q = (
+                select(
+                    chunks.c.document_id, chunks.c.version, chunks.c.position,
+                    chunks.c.quote, chunks.c.locator, versions.c.body, chunks.c.terms,
+                )
+                .join(versions)
+                .where(tuple_(chunks.c.document_id, chunks.c.version).in_(missing))
+                .order_by(chunks.c.document_id, chunks.c.version, chunks.c.position)
+            )
+            grouped: dict[tuple[str, int], list[dict]] = {key: [] for key in missing}
+            for row in conn.execute(q).mappings():
+                grouped[(row['document_id'], row['version'])].append(dict(row))
+            for key, raw_rows in grouped.items():
+                built = _build_lexical_version(raw_rows)
+                loaded[key] = built
+                self._put_lexical_cache(key, built)
+        return [loaded[key] for key in eligible if key in loaded]
+
     def _get_lexical_versions(self, scope):
         self._init_runtime_state()
         with self._connection_lock, self.engine.connect() as conn:
@@ -835,33 +1078,154 @@ class IndexStore:
                         loaded[key] = cached
                     else:
                         missing.append(key)
-            if missing:
-                q = (
-                    select(
-                        chunks.c.document_id, chunks.c.version, chunks.c.position,
-                        chunks.c.quote, chunks.c.locator, versions.c.body, chunks.c.terms,
-                    )
-                    .join(versions)
-                    .where(tuple_(chunks.c.document_id, chunks.c.version).in_(missing))
-                    .order_by(chunks.c.document_id, chunks.c.version, chunks.c.position)
+            return self._load_lexical_versions(conn, eligible, loaded, missing)
+
+    def _rank_lexical_blocks(self, version_blocks, words, limit, *, query_text=None, clause_refs=()):
+        doc_count = sum(block['count'] for block in version_blocks)
+        if doc_count <= 0:
+            return []
+        total_chars = sum(block['total_chars'] for block in version_blocks)
+        active_terms = []
+        for word in words:
+            df = sum(len(block['postings'].get(word, ())) for block in version_blocks)
+            if df > 0:
+                active_terms.append((word, df))
+        if not active_terms:
+            return []
+        candidate_scores: dict[tuple[int, int], float] = {}
+        for word, df in active_terms:
+            idf = log((doc_count - df + 0.5) / (df + 0.5) + 1.0)
+            for b_idx, block in enumerate(version_blocks):
+                for r_idx in block['postings'].get(word, ()):
+                    pair = (b_idx, r_idx)
+                    candidate_scores[pair] = candidate_scores.get(pair, 0.0) + idf
+        candidate_limit = max(limit * 50, 500)
+        if len(candidate_scores) > candidate_limit:
+            top_pairs = nsmallest(
+                candidate_limit,
+                candidate_scores.items(),
+                key=lambda item: (
+                    -item[1],
+                    version_blocks[item[0][0]]['rows'][item[0][1]]['document_id'],
+                    version_blocks[item[0][0]]['rows'][item[0][1]]['version'],
+                    version_blocks[item[0][0]]['rows'][item[0][1]]['position'],
+                ),
+            )
+            rows = [version_blocks[b_idx]['rows'][r_idx] for (b_idx, r_idx), _ in top_pairs]
+        else:
+            rows = [version_blocks[b_idx]['rows'][r_idx] for (b_idx, r_idx) in candidate_scores]
+        ranked = _bm25_rank(
+            rows, doc_count, total_chars, active_terms, query_text=query_text, clause_refs=clause_refs,
+        )
+        return [_public_row(r) for r in ranked[:limit]]
+
+    def _lexical_via_postings(self, conn, eligible, words, limit, *, query_text=None, clause_refs=()):
+        """L2 persistent B-Tree inverted-index search without full-table chunk scans."""
+        caps = self._caps(conn)
+        if not (caps.get('postings') and caps.get('stats')):
+            return None
+        query_terms = [w for w in dict.fromkeys(words) if w]
+        if not query_terms:
+            return []
+        if any(' ' in w or len(w) > _MAX_POSTING_TERM_LEN for w in query_terms):
+            return None
+
+        ver_rows = []
+        for offset in range(0, len(eligible), _PK_FETCH_BATCH):
+            scope_batch = eligible[offset:offset + _PK_FETCH_BATCH]
+            ver_q = (
+                select(
+                    versions.c.document_id,
+                    versions.c.version,
+                    column('chunk_count'),
+                    column('total_chars'),
+                    column('postings_ready'),
                 )
-                grouped: dict[tuple[str, int], list[dict]] = {key: [] for key in missing}
-                for row in conn.execute(q).mappings():
-                    grouped[(row['document_id'], row['version'])].append(dict(row))
-                with self._cache_lock:
-                    for key, raw_rows in grouped.items():
-                        built = _build_lexical_version(raw_rows)
-                        loaded[key] = built
-                        if built['count'] <= _LEX_CACHE_MAX_CHUNKS:
-                            if key in self._lex_cache:
-                                self._lex_cache_chunks -= self._lex_cache[key]['count']
-                            self._lex_cache[key] = built
-                            self._lex_cache.move_to_end(key)
-                            self._lex_cache_chunks += built['count']
-                            while self._lex_cache_chunks > _LEX_CACHE_MAX_CHUNKS and len(self._lex_cache) > 1:
-                                _, evicted = self._lex_cache.popitem(last=False)
-                                self._lex_cache_chunks -= evicted['count']
-        return [loaded[key] for key in eligible if key in loaded]
+                .select_from(versions)
+                .where(tuple_(versions.c.document_id, versions.c.version).in_(scope_batch))
+            )
+            ver_rows.extend(conn.execute(ver_q).mappings().all())
+        if len(ver_rows) != len(eligible):
+            return None
+        if not all(
+            bool(r['postings_ready']) and r['chunk_count'] is not None and r['total_chars'] is not None
+            for r in ver_rows
+        ):
+            return None
+        doc_count = sum(int(r['chunk_count']) for r in ver_rows)
+        if doc_count <= 0:
+            return []
+        total_chars = sum(int(r['total_chars']) for r in ver_rows)
+
+        by_term: dict[str, list[tuple[str, int, int, int, bool]]] = {}
+        for offset in range(0, len(eligible), _PK_FETCH_BATCH):
+            scope_batch = eligible[offset:offset + _PK_FETCH_BATCH]
+            posting_q = (
+                select(
+                    postings.c.term,
+                    postings.c.document_id,
+                    postings.c.version,
+                    postings.c.position,
+                    postings.c.tf,
+                    postings.c.in_section,
+                )
+                .where(
+                    postings.c.term.in_(query_terms),
+                    tuple_(postings.c.document_id, postings.c.version).in_(scope_batch),
+                )
+            )
+            for term, doc_id, ver, pos, tf, in_sec in conn.execute(posting_q).all():
+                by_term.setdefault(term, []).append((doc_id, ver, pos, int(tf or 1), bool(in_sec)))
+
+        active_terms = []
+        for word in words:
+            hits = by_term.get(word)
+            if hits:
+                active_terms.append((word, len(hits)))
+        if not active_terms:
+            return []
+
+        candidate_scores: dict[tuple[str, int, int], float] = {}
+        for word, df in active_terms:
+            idf = log((doc_count - df + 0.5) / (df + 0.5) + 1.0)
+            is_cjk = _is_cjk(word)
+            weight = (0.5 if len(word) == 1 else 1.0 + 0.1 * min(len(word) - 2, 4)) if is_cjk else 1.0
+            for doc_id, ver, pos, tf, in_sec in by_term[word]:
+                key = (doc_id, ver, pos)
+                tf_val = max(tf, 1)
+                term_score = weight * idf * (tf_val * (_BM25_K1 + 1.0)) / (tf_val + _BM25_K1)
+                if in_sec and (not is_cjk or len(word) >= 2):
+                    term_score += 1.5 * idf
+                candidate_scores[key] = candidate_scores.get(key, 0.0) + term_score
+
+        candidate_limit = max(limit * 50, 500)
+        if len(candidate_scores) > candidate_limit:
+            top_items = nsmallest(
+                candidate_limit,
+                candidate_scores.items(),
+                key=lambda item: (-item[1], item[0][0], item[0][1], item[0][2]),
+            )
+            top_keys = [key for key, _ in top_items]
+        else:
+            top_keys = list(candidate_scores.keys())
+
+        rows = []
+        for offset in range(0, len(top_keys), _PK_FETCH_BATCH):
+            key_batch = top_keys[offset:offset + _PK_FETCH_BATCH]
+            chunk_q = (
+                select(
+                    chunks.c.document_id, chunks.c.version, chunks.c.position,
+                    chunks.c.quote, chunks.c.locator, versions.c.body, chunks.c.terms,
+                )
+                .join(versions)
+                .where(tuple_(chunks.c.document_id, chunks.c.version, chunks.c.position).in_(key_batch))
+            )
+            rows.extend(dict(r) for r in conn.execute(chunk_q).mappings())
+
+        ranked = _bm25_rank(
+            rows, doc_count, total_chars, active_terms, query_text=query_text, clause_refs=clause_refs,
+        )
+        return [_public_row(r) for r in ranked[:limit]]
 
     def _lexical_pg_gin(self, conn, scope, words, limit, *, query_text=None, clause_refs=()):
         ts_expr = _pg_tsquery_expr(words)
@@ -915,53 +1279,42 @@ class IndexStore:
     def lexical(self, scope, words, limit, *, query_text=None, clause_refs=()):
         if not scope or not words or limit <= 0:
             return []
-        # Fast immutable per-version posting-list cache (exact BM25, zero DB LIKE scan).
+        # Fast L1 (in-memory posting cache) + L2 (persistent qa_index_postings B-Tree) path.
         if not any(' ' in word for word in words):
-            version_blocks = self._get_lexical_versions(scope)
+            self._init_runtime_state()
+            with self._connection_lock, self.engine.connect() as conn:
+                eligible = self._eligible_versions(conn, scope)
+                if not eligible:
+                    return []
+                loaded = {}
+                missing = []
+                with self._cache_lock:
+                    for key in eligible:
+                        cached = self._lex_cache.get(key)
+                        if cached is not None:
+                            self._lex_cache.move_to_end(key)
+                            loaded[key] = cached
+                        else:
+                            missing.append(key)
+                if not missing:
+                    version_blocks = [loaded[key] for key in eligible]
+                else:
+                    l2_hits = self._lexical_via_postings(
+                        conn, eligible, words, limit, query_text=query_text, clause_refs=clause_refs,
+                    )
+                    if l2_hits is not None:
+                        return l2_hits
+                    version_blocks = self._load_lexical_versions(conn, eligible, loaded, missing)
             if not version_blocks:
                 return []
-            doc_count = sum(block['count'] for block in version_blocks)
-            if doc_count <= 0:
-                return []
-            total_chars = sum(block['total_chars'] for block in version_blocks)
-            active_terms = []
-            for word in words:
-                df = sum(len(block['postings'].get(word, ())) for block in version_blocks)
-                if df > 0:
-                    active_terms.append((word, df))
-            if not active_terms:
-                return []
-            candidate_scores: dict[tuple[int, int], float] = {}
-            for word, df in active_terms:
-                idf = log((doc_count - df + 0.5) / (df + 0.5) + 1.0)
-                for b_idx, block in enumerate(version_blocks):
-                    for r_idx in block['postings'].get(word, ()):
-                        pair = (b_idx, r_idx)
-                        candidate_scores[pair] = candidate_scores.get(pair, 0.0) + idf
-            candidate_limit = max(limit * 50, 500)
-            if len(candidate_scores) > candidate_limit:
-                top_pairs = nsmallest(
-                    candidate_limit,
-                    candidate_scores.items(),
-                    key=lambda item: (
-                        -item[1],
-                        version_blocks[item[0][0]]['rows'][item[0][1]]['document_id'],
-                        version_blocks[item[0][0]]['rows'][item[0][1]]['version'],
-                        version_blocks[item[0][0]]['rows'][item[0][1]]['position'],
-                    ),
-                )
-                rows = [version_blocks[b_idx]['rows'][r_idx] for (b_idx, r_idx), _ in top_pairs]
-            else:
-                rows = [version_blocks[b_idx]['rows'][r_idx] for (b_idx, r_idx) in candidate_scores]
-            ranked = _bm25_rank(
-                rows, doc_count, total_chars, active_terms, query_text=query_text, clause_refs=clause_refs,
+            return self._rank_lexical_blocks(
+                version_blocks, words, limit, query_text=query_text, clause_refs=clause_refs,
             )
-            return [_public_row(r) for r in ranked[:limit]]
 
         # Fallback SQL path (handles unusual whitespace terms or PG GIN when needed).
         with self._connection_lock, self.engine.connect() as conn:
             caps = self._caps(conn)
-            if self.postgres and caps['tsv']:
+            if self.postgres and caps.get('tsv'):
                 gin_res = self._lexical_pg_gin(conn, scope, words, limit, query_text=query_text, clause_refs=clause_refs)
                 if gin_res is not None:
                     return gin_res
@@ -1040,11 +1393,16 @@ class IndexStore:
                     else:
                         missing.append((doc_id, ver))
             if missing:
+                has_blob = bool(self._caps(conn).get('embedding_blob'))
+                expected_bytes = dims * 4
+                select_cols = [
+                    chunks.c.document_id, chunks.c.version, chunks.c.position,
+                    chunks.c.quote, chunks.c.locator, versions.c.body, chunks.c.embedding,
+                ]
+                if has_blob:
+                    select_cols.append(chunks.c.embedding_blob)
                 q = (
-                    select(
-                        chunks.c.document_id, chunks.c.version, chunks.c.position,
-                        chunks.c.quote, chunks.c.locator, versions.c.body, chunks.c.embedding,
-                    )
+                    select(*select_cols)
                     .join(versions)
                     .where(
                         tuple_(chunks.c.document_id, chunks.c.version).in_(missing),
@@ -1053,30 +1411,62 @@ class IndexStore:
                     )
                     .order_by(chunks.c.document_id, chunks.c.version, chunks.c.position)
                 )
+                grouped_blobs: dict[tuple[str, int], list] = {k: [] for k in missing}
                 grouped_vecs: dict[tuple[str, int], list] = {k: [] for k in missing}
                 grouped_rows: dict[tuple[str, int], list[dict]] = {k: [] for k in missing}
                 for row in conn.execute(q).mappings():
+                    key = (row['document_id'], row['version'])
+                    blob = row['embedding_blob'] if has_blob else None
+                    if blob is not None and len(blob) == expected_bytes:
+                        if use_np:
+                            if grouped_vecs[key]:
+                                grouped_vecs[key].append(np.frombuffer(blob, dtype='<f4'))
+                            else:
+                                grouped_blobs[key].append(blob)
+                        else:
+                            grouped_vecs[key].append(array('f', _unpack_embedding(blob, dims)))
+                        grouped_rows[key].append(_public_row(row))
+                        continue
                     emb = row['embedding']
                     if emb is None or len(emb) != dims:
                         continue
-                    key = (row['document_id'], row['version'])
-                    grouped_vecs[key].append(emb)
+                    if use_np:
+                        if grouped_blobs[key]:
+                            prefix = np.frombuffer(b''.join(grouped_blobs[key]), dtype='<f4').reshape(-1, dims)
+                            grouped_vecs[key].extend(prefix)
+                            grouped_blobs[key].clear()
+                        grouped_vecs[key].append(emb)
+                    else:
+                        grouped_vecs[key].append(array('f', emb))
                     grouped_rows[key].append(_public_row(row))
                 with self._cache_lock:
                     for key in missing:
+                        blobs = grouped_blobs[key]
                         vecs = grouped_vecs[key]
-                        if vecs:
-                            if use_np:
+                        if use_np:
+                            if blobs:
+                                mat = np.frombuffer(
+                                    b''.join(blobs), dtype='<f4',
+                                ).reshape(-1, dims).astype(np.float32, copy=False)
+                                num_floats = int(mat.size)
+                                rows_tuple = tuple(grouped_rows[key])
+                            elif vecs:
                                 mat = np.asarray(vecs, dtype=np.float32)
                                 num_floats = int(mat.size)
+                                rows_tuple = tuple(grouped_rows[key])
                             else:
-                                mat = tuple(array('f', v) for v in vecs)
-                                num_floats = len(vecs) * dims
-                            rows_tuple = tuple(grouped_rows[key])
+                                mat = np.empty((0, dims), dtype=np.float32)
+                                rows_tuple = ()
+                                num_floats = 0
                         else:
-                            mat = np.empty((0, dims), dtype=np.float32) if use_np else ()
-                            rows_tuple = ()
-                            num_floats = 0
+                            if vecs:
+                                mat = tuple(vecs)
+                                num_floats = len(vecs) * dims
+                                rows_tuple = tuple(grouped_rows[key])
+                            else:
+                                mat = ()
+                                rows_tuple = ()
+                                num_floats = 0
                         entry = (mat, rows_tuple, num_floats)
                         loaded[key] = entry
                         if num_floats <= _VEC_CACHE_MAX_FLOATS:
@@ -1134,11 +1524,30 @@ class IndexStore:
 
     @contextmanager
     def vectors(self, scope, embedding_id, dimensions):
-        query = self._scoped_chunks(scope).add_columns(chunks.c.embedding).where(
-            versions.c.embedding_id == embedding_id, versions.c.dimensions == dimensions,
-        )
         with self._connection_lock, self.engine.connect() as conn:
-            yield conn.execution_options(yield_per=64).execute(query).mappings()
+            has_blob = bool(self._caps(conn).get('embedding_blob'))
+            extra_cols = (chunks.c.embedding, chunks.c.embedding_blob) if has_blob else (chunks.c.embedding,)
+            query = self._scoped_chunks(scope).add_columns(*extra_cols).where(
+                versions.c.embedding_id == embedding_id, versions.c.dimensions == dimensions,
+            )
+            result = conn.execution_options(yield_per=64).execute(query).mappings()
+
+            def _iter_rows():
+                for row in result:
+                    emb = None
+                    if has_blob:
+                        unpacked = _unpack_embedding(row['embedding_blob'], dimensions)
+                        if unpacked is not None:
+                            emb = unpacked.tolist() if hasattr(unpacked, 'tolist') else unpacked
+                    if emb is None:
+                        emb = row['embedding']
+                    if emb is None or len(emb) != dimensions:
+                        continue
+                    out = _public_row(row)
+                    out['embedding'] = emb
+                    yield out
+
+            yield _iter_rows()
 
     def embedding_backlog(self, embedding_id):
         """Completed versions that new turns may search but that lack vectors from this embedding model."""
@@ -1174,11 +1583,34 @@ class IndexStore:
                 *_key(versions, document_id, version)).with_for_update()).first()
             if row is None or row.status != 'completed' or row.embedding_id != previous:
                 return False
-            conn.execute(update(chunks).where(*_key(chunks, document_id, version), chunks.c.position == bindparam('p'))
-                         .values(embedding=bindparam('vector', type_=JSON)),
-                         [{'p': position, 'vector': vector} for position, vector in vectors])
             caps = self._caps(conn)
-            if self.postgres and caps['pgvector']:
+            has_blob = bool(caps.get('embedding_blob'))
+            keep_json = (not has_blob) or (self.postgres and bool(caps.get('pgvector')))
+            if has_blob:
+                conn.execute(
+                    update(chunks)
+                    .where(*_key(chunks, document_id, version), chunks.c.position == bindparam('p'))
+                    .values(
+                        embedding=bindparam('vector', type_=JSON),
+                        embedding_blob=bindparam('vector_blob', type_=LONG_BLOB),
+                    ),
+                    [
+                        {
+                            'p': position,
+                            'vector': vector if keep_json else None,
+                            'vector_blob': _pack_embedding(vector),
+                        }
+                        for position, vector in vectors
+                    ],
+                )
+            else:
+                conn.execute(
+                    update(chunks)
+                    .where(*_key(chunks, document_id, version), chunks.c.position == bindparam('p'))
+                    .values(embedding=bindparam('vector', type_=JSON)),
+                    [{'p': position, 'vector': vector} for position, vector in vectors],
+                )
+            if self.postgres and caps.get('pgvector'):
                 conn.execute(text(
                     'UPDATE qa_index_chunks SET embedding_vec = (embedding::text)::vector '
                     'WHERE document_id = :d AND version = :v '
