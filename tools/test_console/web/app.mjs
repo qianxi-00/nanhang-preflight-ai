@@ -1,7 +1,7 @@
 // Application shell: bootstrap, passcode auth, module navigation, environment modal, HiAgent logs & history drawers.
 import * as api from './api.mjs';
-import { escapeHtml, formatDateTime, formatDurationMs } from './utils.mjs';
-import { downloadSnapshotJson, initMeetingModule } from './meeting.mjs';
+import { downloadSnapshotJson, escapeHtml, formatDateTime, formatDurationMs } from './utils.mjs';
+import { initMeetingModule } from './meeting.mjs';
 import { initQaModule } from './qa.mjs';
 import { initRiskModule } from './risk.mjs';
 
@@ -139,7 +139,7 @@ function renderHealthResult(data) {
   if (!container) return;
   const items = [
     { key: 'api', label: '算法 API', info: data?.api },
-    { key: 'db', label: 'PostgreSQL 只读', info: data?.db },
+    { key: 'db', label: '数据库只读 (MySQL/OceanBase)', info: data?.db },
     { key: 'hiagent_mock', label: 'HiAgent Mock', info: data?.hiagent_mock },
   ];
 
@@ -941,7 +941,14 @@ async function bootstrapModules() {
   }
   if (!state.qaApi && qaRoot) {
     try {
-      state.qaApi = initQaModule(qaRoot, { showToast, onHistoryChanged: notifyHistoryChanged });
+      const chunkMaxChars = Number(
+        state.config?.qa_chunk_max_chars || state.config?.default_env?.qa_chunk_max_chars || 600
+      );
+      state.qaApi = initQaModule(qaRoot, {
+        showToast,
+        onHistoryChanged: notifyHistoryChanged,
+        chunkMaxChars,
+      });
     } catch (err) {
       qaRoot.innerHTML = `<div class="card card-pad"><div class="alert alert-danger">智能问答模块初始化失败：${escapeHtml(err?.message || String(err))}</div></div>`;
       console.error('initQaModule failed:', err);

@@ -4,22 +4,22 @@
 
 **本分支实现 QA 0.8.0**。业务主动推送 FAQ 和文件操作，算法维护可检索版本并向业务回传文件进度。18117 自 2026-11-30 起运行 QA 0.8.0（`1f9ca2c`），问答与 SOP 共用入站凭证（`f3755a6`），同一端口接受 HTTP 和 HTTPS。存量切换和本机验证步骤见下。
 
-## 0.8.0 运行配置
+## 0.8.0 运行配置（v2.0.0）
 
-沿用 V0.7 的数据库和模型配置。QA 内网联调使用 HTTP，已有 HTTPS 的环境可沿用其证书配置。通过部署维护者管理的环境文件设置下列参数，数据库连接需要建表权限。集成部署在每套环境内共用 PostgreSQL 和 `DATABASE_URL`。保持 `QA_DATABASE_URL` 未设置。Windows 集成工作区的本地环境连接 `127.0.0.1:15432/nanhang_preflight_dev`，服务器连接 Compose 的 `postgres` 服务。数据库已启用 `vector`，首版检索仍采用词项与精确余弦排序。
+沿用统一数据库和模型配置。内网生产部署统一见 [内网生产部署手册](../../deployment/intranet-production-deploy.md)（默认内嵌 MySQL 8.0.39，支持一键切换外接 OceanBase / MySQL 8.0）。集成部署在每套环境内共用 `DATABASE_URL`（推荐 `mysql+pymysql://...?charset=utf8mb4`），保持 `QA_DATABASE_URL` 未设置。数据库无需任何外部向量插件，默认走 MySQL/OceanBase 原生倒排索引（`qa_index_postings` + `jieba` BM25），可选热启用 Embedding 时以紧凑 `MEDIUMBLOB` 存储 float32 向量。
 
 | 配置来源 | 字段及用途 |
 |---|---|
-| `qa-api.env` | `QA_SERVICE_TOKEN` 默认用于后端调用算法问答接口。只有受控的共享凭证部署才设 `QA_SHARE_SOP_INGRESS_TOKEN=true`，此时问答 API 改为只接受 `SERVICE_TOKEN`，`QA_SERVICE_TOKEN` 不再参与入站鉴权。`QA_PROVIDER_TOKEN` 仍是出站业务接口凭证，不能当作入站 token。`QA_FILE_ORIGIN` 指定 HTTP 或 HTTPS 原件服务的源地址，仅含协议、主机和端口，如 `http://files.example.com:8080`。`QA_TURN_TIMEOUT_SECONDS` 从提交时刻起算，包含排队时间 |
-| `qa-worker.env` | `QA_PROVIDER_BASE_URL` 指向业务接收文件状态通知的 HTTP 或 HTTPS 源地址，如 `http://business.example.com:8081`。填写 `QA_PROVIDER_TOKEN`、`QA_FILE_ORIGIN` 和按需使用的 `QA_FILE_TOKEN`，其中 `QA_PROVIDER_TOKEN` 和 `QA_FILE_ORIGIN` 与 API 侧配置一致。`QA_TURN_CONCURRENCY` 控制问答循环数，默认 4，范围 1–8，入库与回调另各一个循环；多副本部署需结合模型网关与数据库连接上限设定 |
-| `qa`（`config.yaml`） | 非敏感参数统一由 `config.yaml` 的 `qa` 节配置：默认留空 `qa.docreader.address`（即 `QA_DOCREADER_ADDRESS` 非必需）启用本地无 OCR 解析器（PDF 用 `pymupdf`，DOCX 用标准库 XML 含嵌套表/`w:sdt`，TXT/MD 线性计算行号且 MD 表格自动重复表头）；`chunk_max_chars=1000`、`chunk_overlap_chars=100`、`retrieval_top_k=10`、`file_max_bytes=100000000`（100 MB）、`file_timeout_seconds=300`。单文件切片上限 `_MAX_CHUNKS=4096`，DOCX `word/document.xml` 解压上限 `128 MiB`（压缩比上限 `200`，实测手册 `19,034,070` 字节 / `compress_size=1,804,137` / `ratio=10.55`），扫描件 PDF、`.doc`（无外部服务时）及超限文件均直接返回中文 `PARSE_FAILED`。仅当显式配置私网 gRPC `QA_DOCREADER_ADDRESS` 时才调用外部 DocReader |
-| `qa-worker.env` | 可选的 `QA_EMBEDDING_BASE_URL`、`QA_EMBEDDING_NAME`、`QA_EMBEDDING_API_KEY` 三项配套填写，`QA_EMBEDDING_DIMENSIONS` 指定输出维度。可选的 `QA_RERANK_BASE_URL`、`QA_RERANK_NAME`、`QA_RERANK_API_KEY` 同样配套填写。两类服务都使用获准的 HTTP 或 HTTPS 地址，直连、不读代理变量、不跟随跳转。`QA_EMBEDDING_TIMEOUT_SECONDS`（默认 15）和 `QA_RERANK_TIMEOUT_SECONDS`（默认 10）限制单次请求，超时按降级处理。配置和降级规则见下文「可选向量与重排」 |
-| `model.env` | QA Worker 和 SOP Worker 使用同一套模型配置约定。连接、模型和推理选项按部署准备 |
+| `qa-api.env` / `.env` | `QA_SERVICE_TOKEN` 默认用于后端调用算法问答接口。生产与受控共享凭证部署设 `QA_SHARE_SOP_INGRESS_TOKEN=true`，此时问答与 SOP、风险解读统一共用 `SERVICE_TOKEN`。`QA_PROVIDER_TOKEN` 仍是出站业务接口凭证，不能当作入站 token。`QA_FILE_ORIGIN` 指定 HTTP 或 HTTPS 原件服务的源地址，仅含协议、主机和端口，如 `http://files.example.com:8080`。`QA_TURN_TIMEOUT_SECONDS` 从提交时刻起算，包含排队时间 |
+| `qa-worker.env` / `.env` | `QA_PROVIDER_BASE_URL` 指向业务接收文件状态通知的 HTTP 或 HTTPS 源地址。填写 `QA_PROVIDER_TOKEN`、`QA_FILE_ORIGIN` 和按需使用的 `QA_FILE_TOKEN`。`QA_TURN_CONCURRENCY` 控制问答循环数，默认 4，范围 1–8，入库与回调另各一个循环；多副本部署需结合模型网关与数据库连接上限设定 |
+| `qa`（`config.yaml`） | 非敏感参数统一由 `config.yaml` 的 `qa` 节配置：默认使用本地无 OCR 解析器（PDF 用 `pymupdf`，DOCX 用标准库 XML 含嵌套表/`w:sdt`，TXT/MD 线性计算行号且 MD 表格自动重复表头）；**`chunk_max_chars=600`、`chunk_overlap_chars=80`**、`retrieval_top_k=10`、`file_max_bytes=100000000`（100 MB）、`file_timeout_seconds=300`。单文件切片上限 `_MAX_CHUNKS=4096`，DOCX `word/document.xml` 解压上限 `128 MiB`（压缩比上限 `200`），扫描件 PDF、`.doc` 及超限文件均直接返回中文 `PARSE_FAILED` |
+| `qa-worker.env` / `.env` | 可选的 `QA_EMBEDDING_BASE_URL`、`QA_EMBEDDING_NAME`、`QA_EMBEDDING_API_KEY` 三项配套填写（内网交付包默认注释关闭），`QA_EMBEDDING_DIMENSIONS` 可选指定截断维度。可选的 `QA_RERANK_BASE_URL`、`QA_RERANK_NAME`、`QA_RERANK_API_KEY` 同样配套填写。两类服务直连、不读代理变量、不跟随跳转。`QA_EMBEDDING_TIMEOUT_SECONDS`（默认 15）和 `QA_RERANK_TIMEOUT_SECONDS`（默认 10）限制单次请求，内置 3 次退避重试并支持超时降级 |
+| `model.env` / `.env` | QA Worker 和 SOP Worker 使用同一套模型配置约定（主推 `hiagent_workflow`，兼容 `openai` 直连）。连接、模型和推理选项按部署准备 |
 
-问答与 SOP 入站默认使用各自 Bearer；只有明确启用共享凭证模式时，二者才共同使用 `SERVICE_TOKEN`。业务提供方的回调仍使用 `QA_PROVIDER_TOKEN`。预览引用沿用提交时保存的版本地址，应在引用保留期内可用。原件下载服务与业务回调服务分别鉴权。模型回答只接收必要的上下文、候选原文和分块 ID，引用地址与原件定位由算法组装。服务侧内网 CA 如有需要，可放入运行目录的 `qa-ca` 子目录，通过 `QA_PROVIDER_CA_FILE` 指定容器内 `/run/qa-ca` 下的文件。
+问答与 SOP 入站默认使用各自 Bearer；只有明确启用共享凭证模式时，二者才共同使用 `SERVICE_TOKEN`。业务提供方的回调仍使用 `QA_PROVIDER_TOKEN`。预览引用沿用提交时保存的版本地址，应在引用保留期内可用。原件下载服务与业务回调服务分别鉴权。模型回答只接收必要的上下文、候选原文和分块 ID，引用地址与原件定位由算法组装。服务侧内网 CA 如有需要，可放入运行目录并通过 `QA_PROVIDER_CA_FILE` 指定容器内文件路径。
 
-已有的 V0.7 Compose 配置可通过问答配置文件扩展。`qa-migrate` 调用 `--init-db` 建立新库所需的 QA 表，已有 0.7.3 数据的库须先执行下文的 003 迁移。`qa-worker` 运行入库、问答和回调循环。默认情况下无需部署 WeKnora 或设置 `QA_DOCREADER_ADDRESS`，本地无 OCR 解析器直接支持可复制文本 PDF、DOCX、TXT、Markdown（仅可选启用外部 DocReader 时才需验证 gRPC 物理页码；`192.168.16.69:18117` 上旧 `nanhang-qa-reader-091-1f9ca2c` 容器已停用）。[Compose 配置](../../../deploy/compose.qa.yaml)
-统一开发版本通过 `config.yaml` 的 `model.backend` 选择文本中间层（支持 `hiagent_workflow`、`openai`、`dify_workflow`）。配置及版本冻结约束见 [运行配置说明](../sop_review/demo-runbook.md)。Embedding 与 Reranker 分别通过 `qa.embedding.*` / `qa.rerank.*`（及对应 API Key）直连，独立于文本后端；没有配置则保持 `jieba` + BM25（含 `section`/`clause` 加权）词项检索，不增加向量工作流。切换文本后端须先停止认领并处理在途任务，再有序重启 Worker，不支持热切换或自动回退。
+已有 Compose 配置可通过 `deploy/compose.qa.yaml` 扩展。`qa-migrate` 调用 `--init-db --bootstrap-empty-faq` 幂等建立新库所需的 QA 表并在全新空库时自动发布初始空 FAQ 快照。`qa-worker` 运行入库、问答、后台向量补算和回调循环，本地无 OCR 解析器直接支持可复制文本 PDF、DOCX、TXT、Markdown。[Compose 配置](../../../deploy/compose.qa.yaml)
+统一版本通过 `config.yaml` 的 `model.backend` 选择文本中间层（`hiagent_workflow` 主推，兼容 `openai`）。配置及版本冻结约束见 [运行配置说明](../sop_review/demo-runbook.md)。Embedding 与 Reranker 分别通过 `qa.embedding.*` / `qa.rerank.*`（及对应 API Key）直连，独立于文本后端；没有配置则保持 `jieba` + BM25（含 `section`/`clause` 加权）词项检索，不增加向量工作流。切换文本后端须先停止认领并处理在途任务，再有序重启 Worker，不支持热切换或自动回退。
 
 
 18117 使用运行目录里的部署脚本，它固定了 Compose 文件组合、发布层镜像标签和环境文件，各层说明见 [SOP 运行手册](../sop_review/demo-runbook.md#服务器部署)。
@@ -36,7 +36,7 @@ $D ps -a
 
 ```bash
 uv run --locked python -m preflight_ai.app.v07_worker --init-db
-uv run --locked python -m preflight_ai.app.qa_worker --init-db
+uv run --locked python -m preflight_ai.app.qa_worker --init-db --bootstrap-empty-faq
 ```
 
 ```bash
@@ -49,7 +49,7 @@ uv run --locked python -m preflight_ai.app.v07_worker
 
 ## 首版范围与联调
 
-- 检索使用 PostgreSQL 保存词项、原文定位和可选向量。词项召回采用 `jieba` 分词 + BM25 精排（含 `section`/`clause` 元数据加权），可选与向量候选按排名融合去重，每次默认最多返回 `retrieval_top_k=10` 个分块；配置 Reranker 时先取融合后的前 24 块重排，再取前 `retrieval_top_k` 块。问答内最多追加一次检索。引文校验严格要求模糊匹配的句窗包含引文中的全部数字 token 与否定词。
+- 检索使用 MySQL 8.0 / OceanBase（或 SQLite 本地单测）保存原生倒排词项、原文定位和可选紧凑 `MEDIUMBLOB` 向量。词项召回采用 `jieba` 分词 + BM25 精排（含 `section`/`clause` 元数据加权），可选与向量候选按排名融合去重，每次默认最多返回 `retrieval_top_k=10` 个分块；配置 Reranker 时先取融合后的前 24 块重排，再取前 `retrieval_top_k` 块。问答内最多追加一次检索。引文校验严格要求模糊匹配的句窗包含引文中的全部数字 token 与否定词。
 
 ### 可选向量与重排
 
@@ -74,12 +74,12 @@ QA_RERANK_API_KEY=<由环境维护者填写>
 "${compose[@]}" exec qa-worker python -m preflight_ai.app.qa_worker --embedding-status
 "${compose[@]}" exec qa-worker python -m preflight_ai.app.qa_worker --backfill-embeddings
 ```
-- TXT 和 Markdown 记录原始行号；本地 `_text_chunks` 对 Markdown 表格拆分自动重复表头（远端 `QA_DOCREADER_ADDRESS` gRPC 路径表头重复行为保持原样）。DOCX 由本地 XML 解析（支持嵌套表格与 `w:sdt`），PDF 由 `pymupdf` 提取纯文本与物理页码；扫描件 PDF 与无外部服务时的 `.doc` 直接返回中文 `PARSE_FAILED`。跨页表格、真实文档召回质量以及业务页面跳转需按验收样本核对。
-- **升级重推提示**：索引分词从早期单字/双字切换为 `jieba` 分词、切片上限调整为 `1000` 字符，已运行旧版本的部署在升级后应通过业务端重新推送存量文档，刷新 `terms` 索引与切片粒度。
-- **许可与残余风险提示**：`pymupdf` 采用 AGPL-3.0 双许可协议，对外商业或生产正式交付前须确认法务/商业授权；旧外部 WeKnora 补丁文件已于 2026-12-04 随仓库清理移除，若后续仍需对接外部 gRPC DocReader，可通过 `QA_DOCREADER_ADDRESS` 启用并以 `QA_TEST_DOCREADER_ADDRESS=<本机 gRPC 地址> uv run --locked pytest -q tests/test_qa_weknora_pdf.py` 回归。旧轮 SSE 按原样重放。已入库文档如需更新引文，由业务提交新的不可变版本并等待入库完成。
+- TXT 和 Markdown 记录原始行号；本地 `_text_chunks` 对 Markdown 表格拆分自动重复表头。DOCX 由本地 XML 解析（支持嵌套表格与 `w:sdt`），PDF 由 `pymupdf` 提取纯文本与物理页码；扫描件 PDF 与 `.doc` 直接返回中文 `PARSE_FAILED`。跨页表格、真实文档召回质量以及业务页面跳转需按验收样本核对。
+- **升级重推提示（v2.0.0）**：`v2.0.0` 将默认切片上限优化为 **`600` 字符**、滑窗重叠 **`80` 字符**。从旧版 `1000` 字切片升级后，存量文档仍可正常检索；如需获得更精细的 600 字条款命中精度，建议通过业务端或测试台重新推送存量文档刷新切片与倒排索引。
+- **许可与残余风险提示**：`pymupdf` 采用 AGPL-3.0 双许可协议，对外商业或生产正式交付前须确认法务/商业授权。旧轮 SSE 按原样重放。已入库文档如需更新引文，由业务提交新的不可变版本并等待入库完成。
 - 联调顺序为 FAQ 与文件推送、存量对账、联想与标准答案、文件进度回传、文档问答、版本预览和停用后的历史重放。业务端需要准备同一时点的全量清单、按内容版本可访问的原件，以及接收进度的测试回调。
 
-全仓验证使用 `uv run --locked pytest -q`。设置 `QA_TEST_INDEX_DATABASE_URL` 可在允许创建临时 schema 的 PostgreSQL 上重跑知识与统一 API 用例。SOP 的 PostgreSQL 恢复测试使用 `SOP_V07_TEST_POSTGRES`。[统一集成与验收记录](../../ai-work/tasks/unified-dev-integration.md)
+全仓验证使用 `uv run --locked pytest -q`。[统一集成与验收记录](../../ai-work/tasks/unified-dev-integration.md)
 
 ### 合成资料的真实模型端到端检查
 
@@ -93,28 +93,18 @@ uv run --no-env-file --locked python -m evals.qa.live_smoke --parallel 4
 
 ## 统一测试控制台（18118）
 
-旧版独立问答工作台 `tools/qa_workbench/` 已下线移除，现统一由离线控制台 `tools/test_console/`（[deploy/compose.console.yaml](../../../deploy/compose.console.yaml)，默认端口 `18118`）同时承载 **会议流程（SOP + 纪要）**、**AI 智能问答** 与 **HiAgent 模拟代理脱敏日志抽屉**。
+离线统一控制台 `tools/test_console/`（[deploy/compose.console.yaml](../../../deploy/compose.console.yaml)，默认端口 `18118`）同时承载 **会议流程（SOP + 纪要）**、**AI 智能问答**、**AI 风险解读** 与 **HiAgent 模拟代理脱敏日志抽屉**。
 
-- 通过 `deploy/compose.console.yaml` 与主栈叠加启动，或本机运行 `uv run --locked python -m tools.test_console`（按 `console.env` 配置 `UPSTREAM_API_URL`、只读 PG 连接与上传目录）。
-- 问答页支持本地上传 PDF/DOCX/TXT/MD 手册（经多源 `QA_FILE_ORIGIN` 白名单由 `qa-worker` 拉取解析）、查看文档切片、FAQ 联想、真实 SSE 问答与引文预览，全程走正式公开接口。详见[统一测试台与独立模拟代理记录](../../ai-work/tasks/test-console-and-standalone-hiagent.md)。
+- 通过 `deploy/compose.console.yaml` 与主栈叠加启动，或使用生产一体化容器 `allinone` 内置拉起；本机也可运行 `uv run --locked python -m tools.test_console`（按 `console.env` 配置 `CONSOLE_API_BASE_URL`、只读数据库连接与上传目录）。
+- 问答页支持本地上传 PDF/DOCX/TXT/MD 手册、动态展示 `QA_CHUNK_MAX_CHARS`（默认 600 字）切片超限检查、FAQ 联想、增量流式 SSE 问答与引文预览，全程走正式公开接口。详见[统一测试台与独立模拟代理记录](../../ai-work/tasks/test-console-and-standalone-hiagent.md)。
 
-## QA 0.8.0 切换与验收
+## QA 0.8.0 首次初始化与验收
 
 ### 新库首次发布
 
-1. 在新库执行上文的 `--init-db`，业务按同一截止时点推送 FAQ 和文件，逐条核对成功回执。两个推送入口默认接受最多 1 MiB 的 UTF-8 JSON（`QA_SYNC_MAX_BYTES`）。超限整批返回 `422 INVALID_REQUEST` 并在 `message` 给出字节上限。按 ID 保持顺序拆批即可重发。
-2. 业务准备对账清单。`faqs` 每项包含 `faq_id`、`content_version` 和布尔值 `enabled`。`documents` 每项包含 `document_id`、`content_version` 和 `enabled`。两组都包含停用项。比如文件 `create v1 → enable v2` 对账为 `content_version: v1`、`enabled: true`。
-3. 用 `uv run --locked python -m tools.qa_confirm_faq --postgres-schema <目标schema> --manifest <清单路径>` 核对 ID、内容版本及启停，连接从 `QA_MIGRATION_DATABASE_URL` 获取。核对通过后，在同一命令上加 `--confirm <返回的confirmation>` 发布。空 FAQ 清单还须加 `--confirm-empty`。首次确认前，联想返回 `503`，问答终帧给出 `KNOWLEDGE_NOT_READY`。SQLite 副本用 `--sqlite-copy <数据库路径>` 指定目标。
-
-### 从 0.7.3 迁移
-
-在仓库根目录运行 `tools.qa_migrate`，依次执行 `inventory`、`plan`、`apply` 和 `reconcile`。先在副本演练，每步核对同一清单和显式目标。[003 迁移命令与清单字段](migration-003.md)
-
-1. 双方约定同一业务时点。业务导出该时点的全量 FAQ、文件（含停用项）、真实启停状态、文件分类及固定版本原件地址，后续变更在业务事务中登记待发记录。算法盘点 FAQ 快照、各文档的内容版本和检索指针、在途作业、待确认回调及历史轮次引用。两端做可恢复的备份。
-2. 登记每个存量 ID 的起始操作版本、当前内容版本和旧内容版本到不可变原件／FAQ 的映射。保留轮次使用的 ETag 快照、切片、原件定位和 SSE 帧。预留所有已用于历史引用的版本号；即使旧版本不连续或格式不同，也不能映射到另一份内容。全新 ID 从 `create v1` 开始。存量先登记仅用于初始化的期望版本，起点取高于该 ID 所有已用数字版本的序号，并保留非数字历史版本的原值。业务为清单中的创建及按需启用操作预留连续版本，切换期间的第一条增量紧接其后。缺少业务确认的分类、原件版本或映射时列为差异，由业务补全。
-3. 关闭旧写入口。停止 0.7.3 的启动与定时快照写入、旧文档 PUT/DELETE 及旧 worker 的写入，核对已领未结作业和未确认回调，记录迁移后的承接版本及送达状态。对能证明内容一致且索引就绪的存量复用原切片和索引；新原件或缺少成功索引的待建内容按目标流程入队。旧轮次仍可从已保存的输入和事件恢复。
-4. 业务按清单分批推送，逐条核对 `ok`，按各 ID 的顺序恢复启停。按同一时点核对数量、ID、操作／内容版本、启停及可检索版本，双方显式登记初始化完成（空清单也要确认）。随后从清单时点按 ID 顺序补送业务 outbox 中的增量，遇 `retry` 先补期望版本，遇 `error` 纠正尚未受理的项。
-5. 用新请求验证新 FAQ／文档可见性，用切换前的原请求核对 SSE、内容版本和预览定位。对账有差异时暂停新推送出队，保留业务增量与两端回执，从最后确认的业务时点和各 ID 版本核对补齐。恢复任何旧写入前先停新写入，并对齐已确认的变更。
+1. 在新库执行 `python -m preflight_ai.app.qa_worker --init-db --bootstrap-empty-faq`（`allinone` 容器启动时自动幂等执行），自动建表并发布空 FAQ 初始快照，新库开箱即可直接上传文档并发起问答。
+2. 业务按同一截止时点推送 FAQ 和文件，逐条核对成功回执。两个推送入口默认接受最多 1 MiB 的 UTF-8 JSON（`QA_SYNC_MAX_BYTES`）。超限整批返回 `422 INVALID_REQUEST` 并在 `message` 给出字节上限。按 ID 保持顺序拆批即可重发。
+3. 如从历史 `v1.0.x` PostgreSQL 迁移至 `v2.0.0` MySQL / OceanBase，详见 [内网生产部署手册第 5.2 与第 6 节](../../deployment/intranet-production-deploy.md)。
 
 ### 目标联调用例
 

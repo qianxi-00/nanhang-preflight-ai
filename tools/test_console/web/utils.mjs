@@ -107,6 +107,22 @@ export function safeJsonStringify(value, space = 2) {
   }
 }
 
+export function downloadSnapshotJson(snapshot, filenameHint = '') {
+  const baseName = String(filenameHint || snapshot?.meeting_id || snapshot?.record_id || 'sop-snapshot')
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'sop-snapshot';
+  const jsonText = safeJsonStringify(snapshot, 2);
+  const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${baseName}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 /**
  * Splits a wave of transcript segments into sequential SOP API batches (max 20 segments per batch).
  * Strictly increments `seq` starting from `startSeq`, generates unique `batch_id`s,

@@ -112,6 +112,10 @@ function recordTrace(entry) {
   return full;
 }
 
+export function recordExternalTrace(entry) {
+  return recordTrace(entry);
+}
+
 function notifyAuthRequired() {
   authListeners.forEach((fn) => fn());
 }

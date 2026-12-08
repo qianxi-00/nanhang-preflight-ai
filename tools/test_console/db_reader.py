@@ -54,6 +54,7 @@ from .history_store import (
     summarize_risk_snapshot,
 )
 
+DEFAULT_CHUNK_MAX_CHARS = 600
 _VERSION_RE = re.compile(r'^v([1-9][0-9]{0,8})$')
 _PG_READONLY_OPT = '-cdefault_transaction_read_only=on'
 _TABLE_CACHE_HIT_TTL = 60.0
@@ -110,17 +111,20 @@ def build_readonly_engine(database_url: str) -> Engine:
             existing_options = ' '.join(str(x) for x in existing_options if x)
         options = f'{_PG_READONLY_OPT} {existing_options}'.strip() if existing_options else _PG_READONLY_OPT
         clean_url = url.set(drivername='postgresql+psycopg', query=query)
-        return create_engine(
-            clean_url,
-            poolclass=QueuePool,
-            pool_size=3,
-            max_overflow=5,
-            pool_pre_ping=True,
-            pool_timeout=10.0,
-            hide_parameters=True,
-            connect_args={'options': options, 'connect_timeout': 3},
-            isolation_level='REPEATABLE READ',
-        )
+        try:
+            return create_engine(
+                clean_url,
+                poolclass=QueuePool,
+                pool_size=3,
+                max_overflow=3,
+                pool_pre_ping=True,
+                pool_timeout=10.0,
+                hide_parameters=True,
+                connect_args={'options': options, 'connect_timeout': 3},
+                isolation_level='REPEATABLE READ',
+            )
+        except ModuleNotFoundError as exc:
+            raise ValueError('PostgreSQL 驱动（psycopg）未安装，请安装可选依赖 [postgres] 或改用 MySQL/OceanBase') from exc
 
     if backend == 'mysql':
         clean_url = url.set(drivername='mysql+pymysql')
@@ -128,12 +132,18 @@ def build_readonly_engine(database_url: str) -> Engine:
             clean_url,
             poolclass=QueuePool,
             pool_size=3,
-            max_overflow=5,
+            max_overflow=3,
             pool_pre_ping=True,
             pool_recycle=1800,
             pool_timeout=10.0,
             hide_parameters=True,
-            connect_args={'connect_timeout': 5, 'charset': 'utf8mb4'},
+            connect_args={
+                'connect_timeout': 5,
+                'read_timeout': 30,
+                'write_timeout': 30,
+                'charset': 'utf8mb4',
+            },
+            isolation_level='READ COMMITTED',
         )
         event.listen(engine, 'connect', safe_set_mysql_readonly)
         return engine
@@ -144,10 +154,11 @@ def build_readonly_engine(database_url: str) -> Engine:
 class DatabaseReader:
     """Read-only QA database inspector supporting MySQL/OceanBase, PostgreSQL, and SQLite."""
 
-    def __init__(self, database_url: str):
+    def __init__(self, database_url: str, *, chunk_max_chars: int = DEFAULT_CHUNK_MAX_CHARS):
         self._engine = build_readonly_engine(database_url)
         self._dialect = self._engine.dialect.name
         self._is_sqlite = self._dialect == 'sqlite'
+        self._chunk_max_chars = max(1, int(chunk_max_chars))
         self._table_cache: dict[str, tuple[bool, float]] = {}
         self._table_cache_lock = Lock()
 
@@ -174,7 +185,8 @@ class DatabaseReader:
         except SQLAlchemyError as exc:
             return {'ok': False, 'detail': f'数据库连接失败（{type(exc).__name__}）'}
 
-    def list_documents(self) -> dict[str, Any]:
+    def list_documents(self, *, chunk_max_chars: int | None = None) -> dict[str, Any]:
+        threshold = max(1, int(chunk_max_chars if chunk_max_chars is not None else self._chunk_max_chars))
         try:
             with self._engine.connect() as conn:
                 if not (
@@ -182,30 +194,13 @@ class DatabaseReader:
                     and self._has_table(conn, versions.name)
                     and self._has_table(conn, chunks.name)
                 ):
-                    return {'connected': True, 'documents': [], 'detail': 'QA 知识库表尚未初始化'}
+                    return {'connected': True, 'documents': [], 'chunk_max_chars': threshold, 'detail': 'QA 知识库表尚未初始化'}
 
                 has_heads = self._has_table(conn, ledger.heads.name)
-                quote_len = char_length_expr(self._dialect, chunks.c.quote)
-                chunk_stats = (
-                    select(
-                        chunks.c.document_id.label('doc_id'),
-                        chunks.c.version.label('ver'),
-                        func.count().label('chunk_count'),
-                        func.max(quote_len).label('max_chunk_chars'),
-                        func.sum(case((quote_len > 1000, 1), else_=0)).label('over_1000'),
-                    )
-                    .group_by(chunks.c.document_id, chunks.c.version)
-                    .subquery()
-                )
-
                 join_expr = documents.join(
                     versions,
                     (versions.c.document_id == documents.c.document_id)
                     & (versions.c.version == documents.c.latest_version),
-                ).outerjoin(
-                    chunk_stats,
-                    (chunk_stats.c.doc_id == versions.c.document_id)
-                    & (chunk_stats.c.ver == versions.c.version),
                 )
 
                 cols: list[Any] = [
@@ -220,9 +215,6 @@ class DatabaseReader:
                     versions.c.status,
                     versions.c.error,
                     versions.c.queued_at,
-                    chunk_stats.c.chunk_count,
-                    chunk_stats.c.max_chunk_chars,
-                    chunk_stats.c.over_1000,
                 ]
                 if has_heads:
                     join_expr = join_expr.outerjoin(
@@ -240,12 +232,57 @@ class DatabaseReader:
                 )
 
                 rows = conn.execute(stmt).mappings().all()
+
+                # Aggregate chunk stats ONLY for active/latest valid (document_id, version) pairs,
+                # avoiding full-table GROUP BY scans over historical superseded versions in qa_index_chunks.
+                target_pairs: list[tuple[str, int]] = []
+                seen_pairs: set[tuple[str, int]] = set()
+                for row in rows:
+                    ver = row['version'] or row['active_version']
+                    if isinstance(ver, int) and ver > 0:
+                        pair = (str(row['document_id']), ver)
+                        if pair not in seen_pairs:
+                            seen_pairs.add(pair)
+                            target_pairs.append(pair)
+
+                stats_by_pair: dict[tuple[str, int], tuple[int, int, int]] = {}
+                if target_pairs:
+                    quote_len = char_length_expr(self._dialect, chunks.c.quote)
+                    for offset in range(0, len(target_pairs), 100):
+                        batch = target_pairs[offset : offset + 100]
+                        pair_filter = or_(
+                            *[(chunks.c.document_id == doc_id) & (chunks.c.version == ver) for doc_id, ver in batch]
+                        )
+                        stat_rows = conn.execute(
+                            select(
+                                chunks.c.document_id.label('doc_id'),
+                                chunks.c.version.label('ver'),
+                                func.count().label('chunk_count'),
+                                func.max(quote_len).label('max_chunk_chars'),
+                                func.sum(case((quote_len > threshold, 1), else_=0)).label('over_limit'),
+                            )
+                            .where(pair_filter)
+                            .group_by(chunks.c.document_id, chunks.c.version)
+                        ).mappings().all()
+                        for srow in stat_rows:
+                            stats_by_pair[(str(srow['doc_id']), int(srow['ver']))] = (
+                                int(srow['chunk_count'] or 0),
+                                int(srow['max_chunk_chars'] or 0),
+                                int(srow['over_limit'] or 0),
+                            )
+
                 items: list[dict[str, Any]] = []
                 for row in rows:
                     body = row['body'] if isinstance(row['body'], dict) else {}
                     file_name = body.get('file_name') or row['display_name'] or row['document_id']
                     display_name = row['display_name'] or file_name
                     op_ver = row.get('operation_version') if has_heads else None
+                    ver = row['version'] or row['active_version']
+                    chunk_count, max_chunk_chars, over_limit = (
+                        stats_by_pair.get((str(row['document_id']), int(ver)), (0, 0, 0))
+                        if isinstance(ver, int) and ver > 0
+                        else (0, 0, 0)
+                    )
                     items.append(
                         {
                             'document_id': row['document_id'],
@@ -260,15 +297,22 @@ class DatabaseReader:
                             'status': row['status'],
                             'error': row['error'],
                             'enabled': bool(row['enabled']),
-                            'chunk_count': int(row['chunk_count'] or 0),
-                            'max_chunk_chars': int(row['max_chunk_chars'] or 0),
-                            'over_1000': int(row['over_1000'] or 0),
+                            'chunk_count': chunk_count,
+                            'max_chunk_chars': max_chunk_chars,
+                            'chunk_max_chars': threshold,
+                            'over_limit': over_limit,
+                            'over_1000': over_limit,
                             'updated_at': _format_ts(row['queued_at']),
                         }
                     )
-                return {'connected': True, 'documents': items}
+                return {'connected': True, 'documents': items, 'chunk_max_chars': threshold}
         except SQLAlchemyError as exc:
-            return {'connected': False, 'documents': [], 'detail': f'读取文档库失败（{type(exc).__name__}）'}
+            return {
+                'connected': False,
+                'documents': [],
+                'chunk_max_chars': threshold,
+                'detail': f'读取文档库失败（{type(exc).__name__}）',
+            }
 
     def list_chunks(
         self,
@@ -278,10 +322,12 @@ class DatabaseReader:
         page: int = 1,
         page_size: int = 20,
         q: str = '',
+        chunk_max_chars: int | None = None,
     ) -> dict[str, Any] | None:
         page = max(1, int(page))
         page_size = max(1, min(200, int(page_size)))
         query_text = (q or '').strip().casefold()
+        threshold = max(1, int(chunk_max_chars if chunk_max_chars is not None else self._chunk_max_chars))
 
         try:
             with self._engine.connect() as conn:
@@ -325,13 +371,13 @@ class DatabaseReader:
                     select(
                         func.count().label('total'),
                         func.max(quote_len).label('max_chars'),
-                        func.sum(case((quote_len > 1000, 1), else_=0)).label('over_1000'),
+                        func.sum(case((quote_len > threshold, 1), else_=0)).label('over_limit'),
                     ).where(chunks.c.document_id == document_id, chunks.c.version == ver_num)
                 ).mappings().one()
 
                 total = int(stats['total'] or 0)
                 max_chars = int(stats['max_chars'] or 0)
-                over_1000 = int(stats['over_1000'] or 0)
+                over_limit = int(stats['over_limit'] or 0)
 
                 if not query_text:
                     rows = conn.execute(
@@ -389,7 +435,9 @@ class DatabaseReader:
                     'total': total,
                     'filtered_total': filtered_total,
                     'max_chars': max_chars,
-                    'over_1000': over_1000,
+                    'chunk_max_chars': threshold,
+                    'over_limit': over_limit,
+                    'over_1000': over_limit,
                     'page': page,
                     'page_size': page_size,
                 }
@@ -402,6 +450,8 @@ class DatabaseReader:
                 'total': 0,
                 'filtered_total': 0,
                 'max_chars': 0,
+                'chunk_max_chars': threshold,
+                'over_limit': 0,
                 'over_1000': 0,
                 'page': page,
                 'page_size': page_size,
@@ -481,23 +531,61 @@ class DatabaseReader:
                 ):
                     return {'connected': True, 'items': [], 'detail': 'SOP 会议表尚未初始化'}
 
+                # Collect bounded candidate meeting IDs before aggregating segments/tasks (avoid full-table GROUP BY).
+                candidate_ids: list[str] = []
+                seen_ids: set[str] = set()
+
+                def _add_candidates(ids: list[Any], cap: int) -> None:
+                    for raw_id in ids:
+                        mid = str(raw_id)
+                        if mid not in seen_ids:
+                            seen_ids.add(mid)
+                            candidate_ids.append(mid)
+                            if len(candidate_ids) >= cap:
+                                break
+
+                task_recent_ts = func.coalesce(sop_tasks.c.ended_at, sop_tasks.c.started_at, sop_tasks.c.created_at)
+                recent_task_mids = conn.scalars(
+                    select(sop_tasks.c.meeting_id)
+                    .order_by(task_recent_ts.desc())
+                    .limit(min(limit * 8, 2000))
+                ).all()
+                _add_candidates(recent_task_mids, limit)
+
+                recent_seg_mids = conn.scalars(
+                    select(sop_segments.c.meeting_id)
+                    .where((sop_segments.c.phase == 'main') & (sop_segments.c.seq == 1))
+                    .order_by(sop_segments.c.received_at.desc())
+                    .limit(limit)
+                ).all()
+                _add_candidates(recent_seg_mids, limit * 2)
+
+                if len(candidate_ids) < limit:
+                    fallback_mids = conn.scalars(
+                        select(sop_meetings.c.id).order_by(sop_meetings.c.id.desc()).limit(limit)
+                    ).all()
+                    _add_candidates(fallback_mids, limit * 2)
+
+                if not candidate_ids:
+                    return {'connected': True, 'items': []}
+
                 seg_agg = (
                     select(
                         sop_segments.c.meeting_id.label('meeting_id'),
                         func.max(sop_segments.c.received_at).label('seg_max_ts'),
                     )
+                    .where(sop_segments.c.meeting_id.in_(candidate_ids))
                     .group_by(sop_segments.c.meeting_id)
                     .subquery()
                 )
                 task_agg = (
                     select(
                         sop_tasks.c.meeting_id.label('meeting_id'),
-                        func.max(
-                            func.coalesce(sop_tasks.c.ended_at, sop_tasks.c.started_at, sop_tasks.c.created_at)
-                        ).label('task_max_ts'),
+                        func.max(task_recent_ts).label('task_max_ts'),
                         func.max(sop_tasks.c.created_at).label('task_created_ts'),
                         func.max(sop_tasks.c.started_at).label('task_started_ts'),
                     )
+                    .where(sop_tasks.c.meeting_id.in_(candidate_ids))
                     .group_by(sop_tasks.c.meeting_id)
                     .subquery()
                 )
@@ -513,6 +601,7 @@ class DatabaseReader:
                         task_agg.c.task_created_ts,
                         task_agg.c.task_started_ts,
                     )
+                    .where(sop_meetings.c.id.in_(candidate_ids))
                     .outerjoin(seg_agg, seg_agg.c.meeting_id == sop_meetings.c.id)
                     .outerjoin(task_agg, task_agg.c.meeting_id == sop_meetings.c.id)
                     .order_by(sort_ts.desc(), sop_meetings.c.id.asc())
@@ -692,7 +781,40 @@ class DatabaseReader:
                 if not (self._has_table(conn, qa_sessions.name) and self._has_table(conn, qa_turns.name)):
                     return {'connected': True, 'items': [], 'detail': 'QA 会话表尚未初始化'}
 
-                # SQL pushdown: aggregate top-N sessions by MAX(created_at) without transferring `events`.
+                # Pick bounded candidate session IDs by recency before GROUP BY aggregation (avoid full-table GROUP BY).
+                candidate_sids: list[str] = []
+                seen_sids: set[str] = set()
+                recent_sids = conn.scalars(
+                    select(qa_turns.c.session_id)
+                    .order_by(qa_turns.c.created_at.desc())
+                    .limit(capped * 5)
+                ).all()
+                for raw_sid in recent_sids:
+                    sid = str(raw_sid)
+                    if sid not in seen_sids:
+                        seen_sids.add(sid)
+                        candidate_sids.append(sid)
+                        if len(candidate_sids) >= capped:
+                            break
+                if len(candidate_sids) < capped:
+                    first_turn_sids = conn.scalars(
+                        select(qa_turns.c.session_id)
+                        .where(qa_turns.c.position == 1)
+                        .order_by(qa_turns.c.created_at.desc())
+                        .limit(capped)
+                    ).all()
+                    for raw_sid in first_turn_sids:
+                        sid = str(raw_sid)
+                        if sid not in seen_sids:
+                            seen_sids.add(sid)
+                            candidate_sids.append(sid)
+                            if len(candidate_sids) >= capped:
+                                break
+
+                if not candidate_sids:
+                    return {'connected': True, 'items': []}
+
+                # SQL pushdown: aggregate candidate sessions without transferring `events`.
                 sess_rows = conn.execute(
                     select(
                         qa_turns.c.session_id,
@@ -700,6 +822,7 @@ class DatabaseReader:
                         func.min(qa_turns.c.created_at).label('min_ts'),
                         func.max(qa_turns.c.created_at).label('max_ts'),
                     )
+                    .where(qa_turns.c.session_id.in_(candidate_sids))
                     .group_by(qa_turns.c.session_id)
                     .order_by(func.max(qa_turns.c.created_at).desc(), qa_turns.c.session_id.asc())
                     .limit(capped)
@@ -888,10 +1011,10 @@ class DatabaseReader:
             return {'sop': 0, 'qa': 0, 'risk': 0, 'connected': False, 'detail': f'统计数据库记录失败（{type(exc).__name__}）'}
 
 
-def _resolve_dialect(dialect: str | bool) -> str:
+def _resolve_dialect(dialect: str | bool | None) -> str:
     if isinstance(dialect, bool):
-        return 'sqlite' if dialect else 'postgresql'
-    return str(dialect or 'postgresql').lower()
+        return 'sqlite' if dialect else 'mysql'
+    return str(dialect or 'mysql').lower()
 
 
 def _build_chunk_search_where(

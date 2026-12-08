@@ -48,7 +48,7 @@ services:
         format: raw
     volumes:
       - '${SOP_LOCAL_RUNTIME_DIR:-../.runtime/local-dev}/config:/run/config:ro'
-    command: [python, -m, preflight_ai.app.qa_worker, --init-db]
+    command: [python, -m, preflight_ai.app.qa_worker, --init-db, --bootstrap-empty-faq]
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -98,7 +98,7 @@ services:
       - '${SOP_LOCAL_RUNTIME_DIR:-../.runtime/local-dev}/tls:/run/tls:ro'
       - '${SOP_LOCAL_RUNTIME_DIR:-../.runtime/local-dev}/model-route:/run/model-route:ro'
       - '${SOP_LOCAL_RUNTIME_DIR:-../.runtime/local-dev}/config:/run/config:ro'
-    command: [uvicorn, 'preflight_ai.app.sop_primary:create_app', --factory, --host, 0.0.0.0, --port, '8080', --access-log]
+    command: [uvicorn, 'preflight_ai.app.v07_api:create_app', --factory, --host, 0.0.0.0, --port, '8080', --access-log]
     networks:
       default:
         aliases: [sop-api]

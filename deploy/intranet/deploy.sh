@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# 南航航前协作 AI 平台 — 内网生产双模式运维辅助脚本（v1.1.0 MySQL / OceanBase）
+# 南航航前协作 AI 平台 — 内网生产双模式运维辅助脚本（v2.0.0 默认内嵌 MySQL 8.0.39）
 # 支持一套编排覆盖两种数据库部署形态（由 .env 中 DB_MODE 切换）：
-#   - external（默认）：外接内网 OceanBase（MySQL 模式）或 MySQL 8.0，仅运行单 app 容器
-#   - embedded        ：内置私有 MySQL 8.0.39 + app 双容器（零宿主机数据库端口）
+#   - embedded（默认）：内置私有 MySQL 8.0.39 + app 双容器（零宿主机数据库端口，开箱即用）
+#   - external        ：外接内网 OceanBase（MySQL 模式）或外部 MySQL 8.0，仅运行单 app 容器
 # 所有目录路径均支持通过命令行参数或 .env 由运维自主决定，默认不强行写死系统路径。
 # 用法示例：
 #   bash deploy.sh --data-dir /data/preflight --log-dir /var/log/preflight check
 #   bash deploy.sh --no-mkdir up
-#   bash deploy.sh --no-mkdir upgrade ./images/nanhang-preflight-ai-v1.1.1.tar v1.1.1
+#   bash deploy.sh --no-mkdir upgrade --sync-config ./nanhang-preflight-ai-v2.0.0-offline v2.0.0
 #   bash deploy.sh backup
 #   bash deploy.sh logs api
 
@@ -35,13 +35,14 @@ usage() {
 命令:
   check                  部署前环境、模式、配置（自动脱敏）、目录与编排预检（只读）
   load [镜像目录或tar]    加载离线 Docker 镜像包（默认加载 ./images/*.tar）
-  up                     按 DB_MODE 启动容器（external 仅 app；embedded 为 mysql + app）并等待健康
-  upgrade <tar或目录> [版本]  无损升级应用（embedded 自动先热备 MySQL -> 加载新镜像 -> 仅重建 app -> 健康检查）
+  up                     按 DB_MODE 启动容器（默认 embedded 为 mysql + app；external 仅 app）并等待健康
+  upgrade [--sync-config] <tar或目录> [版本]
+                         无损升级应用（embedded 先热备 MySQL -> 加载新镜像 -> 可选同步 compose/config 但永不覆盖 .env -> 仅重建 app -> 健康检查）
   backup                 立即热备份内置 MySQL 到 BACKUP_DIR（external 模式跳过并提示由 DBA 备份）
   restore <sql.gz>       从 .sql.gz 恢复内置 MySQL（仅 embedded 模式；先停 app 防写入冲突）
   status                 查看容器状态、端口映射、资源占用与 /healthz
   logs [服务名]          查看日志（可选: supervisor|api|worker|qa-worker|sender|console|mysql|docker）
-  restart                重建并重启 app 容器以应用 .env 新配置（不动数据库，不丢数据）
+  restart                重建并重启 app 容器以应用 .env / config.prod.yaml 新配置（不动数据库，不丢数据）
   down                   停止并移除容器（绝不加 -v，绝不删除宿主机数据目录）
 EOF
 }
@@ -85,6 +86,16 @@ redact_database_url() {
   printf '%s\n' "$raw" | sed -E 's|^([a-zA-Z0-9+._-]+://[^:/]+):[^/]*@|\1:***@|'
 }
 
+warn_legacy_postgres() {
+  local legacy_pg
+  legacy_pg="$(docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}' 2>/dev/null | grep -iE 'postgres|pgvector' || true)"
+  if [[ -n "$legacy_pg" ]]; then
+    echo "[WARN] 检测到宿主机存在旧版 PostgreSQL 容器（v2.0.0 已默认切换为 MySQL 8.0 / OceanBase）："
+    printf '       %s\n' "$legacy_pg"
+    echo "       如需彻底清理旧 PG 容器、镜像与数据目录，请确认新库验证通过后按部署手册《彻底清理旧 PostgreSQL》章节操作。"
+  fi
+}
+
 load_env() {
   if [[ ! -f "$ENV_FILE" ]]; then
     echo "[ERROR] 未找到配置文件: $ENV_FILE" >&2
@@ -96,9 +107,9 @@ load_env() {
   source "$ENV_FILE"
   set +a
 
-  DB_MODE="$(printf '%s' "${DB_MODE:-external}" | tr '[:upper:]' '[:lower:]')"
+  DB_MODE="$(printf '%s' "${DB_MODE:-embedded}" | tr '[:upper:]' '[:lower:]')"
   if [[ "$DB_MODE" != "external" && "$DB_MODE" != "embedded" ]]; then
-    echo "[ERROR] 无效的 DB_MODE='${DB_MODE}'，仅支持 external（外接 OceanBase/MySQL）或 embedded（内置 MySQL 8.0）。" >&2
+    echo "[ERROR] 无效的 DB_MODE='${DB_MODE}'，仅支持 embedded（默认内置 MySQL 8.0）或 external（外接 OceanBase/MySQL）。" >&2
     exit 1
   fi
 
@@ -109,7 +120,7 @@ load_env() {
   CONSOLE_PORT="${CONSOLE_PORT:-18118}"
   CONSOLE_ENABLED="${CONSOLE_ENABLED:-true}"
   APP_IMAGE="${APP_IMAGE:-nanhang-preflight-ai}"
-  APP_VERSION="${APP_VERSION:-latest}"
+  APP_VERSION="${APP_VERSION:-v2.0.0}"
   MYSQL_IMAGE="${MYSQL_IMAGE:-mysql:8.0.39}"
   MYSQL_DATABASE="${MYSQL_DATABASE:-preflight}"
   MYSQL_USER="${MYSQL_USER:-preflight}"
@@ -262,6 +273,7 @@ cmd_check() {
       echo "  [WARN] DB_MODE=external 但 DATABASE_URL 为空或仍指向内置容器 mysql:3306，启动前请修改为外接 OceanBase/MySQL 连接串！"
     fi
   fi
+  warn_legacy_postgres
   echo "=== 3. 目录存在性与磁盘空间 ==="
   while IFS= read -r d; do
     if [[ -d "$d" ]]; then
@@ -339,6 +351,8 @@ cmd_up() {
     fi
   fi
 
+  warn_legacy_postgres
+
   local loaded_images=0
   if [[ -d "${SCRIPT_DIR}/images" ]] && ! docker image inspect "${APP_IMAGE}:${APP_VERSION}" >/dev/null 2>&1; then
     cmd_load "${SCRIPT_DIR}/images"
@@ -349,27 +363,75 @@ cmd_up() {
       cmd_load "${SCRIPT_DIR}/images"
     fi
     if ! docker image inspect "${MYSQL_IMAGE}" >/dev/null 2>&1; then
-      echo "[WARN] 本地尚未检测到内置数据库镜像 ${MYSQL_IMAGE}；离线环境请先导入可选 MySQL 镜像包（docker load -i mysql-*.tar）。" >&2
+      echo "[WARN] 本地尚未检测到内置数据库镜像 ${MYSQL_IMAGE}；离线环境请先导入 MySQL 镜像包（docker load -i images/mysql-*.tar）。" >&2
     fi
   fi
 
   ensure_dirs
   if [[ "$DB_MODE" == "embedded" ]]; then
-    echo "[INFO] 启动双容器（mysql + app，DB_MODE=embedded）..."
+    echo "[INFO] 启动双容器（mysql + app，DB_MODE=embedded，附加 --remove-orphans 清理已停用孤立容器，绝不删除宿主机数据目录）..."
   else
-    echo "[INFO] 启动应用容器（app，DB_MODE=external）..."
+    echo "[INFO] 启动应用容器（app，DB_MODE=external，附加 --remove-orphans 清理已停用孤立容器，绝不删除宿主机数据目录）..."
   fi
-  dc up -d
+  dc up -d --remove-orphans
   wait_healthy 120
 }
 
+sync_upgrade_configs() {
+  local pkg_dir="$1"
+  local sync_flag="$2"
+  local ts
+  ts="$(date +%Y%m%d-%H%M%S)"
+  local synced_any=0
+  local has_diff=0
+
+  for fname in docker-compose.yaml config.prod.yaml; do
+    local src="${pkg_dir}/${fname}"
+    local dst="${SCRIPT_DIR}/${fname}"
+    if [[ -f "$src" && "$src" != "$dst" ]]; then
+      if [[ ! -f "$dst" ]] || ! cmp -s "$src" "$dst"; then
+        has_diff=1
+        if [[ "$sync_flag" -eq 1 ]]; then
+          if [[ -f "$dst" ]]; then
+            cp -p "$dst" "${dst}.bak.${ts}"
+            echo "[INFO] 已备份原 ${fname} -> ${fname}.bak.${ts}"
+          fi
+          cp "$src" "$dst"
+          echo "[OK] 已同步更新 ${fname}（严格未修改 ${ENV_FILE}）"
+          synced_any=1
+        fi
+      fi
+    fi
+  done
+
+  if [[ "$has_diff" -eq 1 && "$sync_flag" -eq 0 ]]; then
+    echo "[INFO] 检测到升级包目录内包含新版 docker-compose.yaml / config.prod.yaml；如需同步更新（绝不覆盖 .env），请加 --sync-config 参数重试或手动备份后拷贝。"
+  fi
+  if [[ "$synced_any" -eq 1 && -f "${pkg_dir}/deploy.sh" && "${pkg_dir}/deploy.sh" != "${SCRIPT_DIR}/deploy.sh" ]]; then
+    if ! cmp -s "${pkg_dir}/deploy.sh" "${SCRIPT_DIR}/deploy.sh"; then
+      echo "[INFO] 提示：升级包内亦包含新版 deploy.sh，升级完成后可执行 cp ${pkg_dir}/deploy.sh ${SCRIPT_DIR}/deploy.sh && chmod 0755 ${SCRIPT_DIR}/deploy.sh"
+    fi
+  fi
+}
+
 cmd_upgrade() {
-  local target="${1:-}"
-  local new_version="${2:-}"
+  local sync_config=0
+  local positional=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --sync-config) sync_config=1; shift ;;
+      *)             positional+=("$1"); shift ;;
+    esac
+  done
+
+  local target="${positional[0]:-}"
+  local new_version="${positional[1]:-}"
   local tar_file=""
+  local pkg_dir=""
   if [[ -f "$target" ]]; then
     tar_file="$target"
   elif [[ -d "$target" ]]; then
+    pkg_dir="$target"
     shopt -s nullglob
     local candidates=("${target}/images/${APP_IMAGE}-"*.tar "${target}/${APP_IMAGE}-"*.tar)
     shopt -u nullglob
@@ -386,7 +448,7 @@ cmd_upgrade() {
     echo "[INFO] 自动定位到增量包镜像: ${tar_file}"
   fi
   if [[ -z "$tar_file" || ! -f "$tar_file" ]]; then
-    echo "[ERROR] 用法: bash deploy.sh [--no-mkdir] upgrade <新镜像.tar或增量包目录> [新版本号]" >&2
+    echo "[ERROR] 用法: bash deploy.sh [--no-mkdir] upgrade [--sync-config] <新镜像.tar或升级包目录> [新版本号]" >&2
     exit 1
   fi
 
@@ -405,11 +467,15 @@ cmd_upgrade() {
     new_version="$(echo "$load_out" | awk -F':' '/Loaded image:/{print $NF; exit}' | tr -d '[:space:]')"
   fi
 
+  if [[ -n "$pkg_dir" ]]; then
+    sync_upgrade_configs "$pkg_dir" "$sync_config"
+  fi
+
   if [[ -n "$new_version" ]]; then
     if [[ "$DB_MODE" == "embedded" ]]; then
-      echo "=== 步骤 3/4: 更新 ${ENV_FILE} 中 APP_VERSION=${new_version} 并仅重建 app 容器（不动 mysql） ==="
+      echo "=== 步骤 3/4: 更新 ${ENV_FILE} 中 APP_VERSION=${new_version} 并仅重建 app 容器（不动 mysql，保留既有 .env 业务/HiAgent 配置） ==="
     else
-      echo "=== 步骤 3/4: 更新 ${ENV_FILE} 中 APP_VERSION=${new_version} 并平滑重建 app 容器 ==="
+      echo "=== 步骤 3/4: 更新 ${ENV_FILE} 中 APP_VERSION=${new_version} 并平滑重建 app 容器（保留既有 .env 业务/HiAgent 配置） ==="
     fi
     if grep -q '^APP_VERSION=' "$ENV_FILE"; then
       sed -i.bak "s|^APP_VERSION=.*|APP_VERSION=${new_version}|" "$ENV_FILE"

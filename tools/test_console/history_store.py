@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -514,53 +515,60 @@ def _resolve_risk_record_id(
     raise ValueError('快照 record_id 须为字符串。')
 
 
-class HistoryStore:
-    """File-backed atomic JSON store for archived SOP test snapshots with stat-keyed summary cache."""
+class _RefLock:
+    __slots__ = ('lock', 'refs')
 
-    def __init__(self, root_dir: Path, max_bytes: int = DEFAULT_MAX_HISTORY_BYTES):
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.refs = 0
+
+
+class _BaseHistoryStore:
+    """Shared file-backed atomic JSON store with stat-keyed summary cache and ref-counted per-key locks."""
+
+    def __init__(
+        self,
+        root_dir: Path,
+        *,
+        normalizer,
+        summarizer,
+        id_resolver,
+        max_bytes: int = DEFAULT_MAX_HISTORY_BYTES,
+    ):
         self.root_dir = Path(root_dir)
         self.max_bytes = max(1, int(max_bytes))
+        self._normalizer = normalizer
+        self._summarizer = summarizer
+        self._id_resolver = id_resolver
         self._cache_lock = Lock()
         self._summary_cache: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
         self._key_locks_guard = Lock()
-        self._key_locks: dict[str, Lock] = {}
+        self._key_locks: dict[str, _RefLock] = {}
 
-    def _lock_for(self, rid: str) -> Lock:
+    @contextmanager
+    def _lock_for(self, rid: str):
         with self._key_locks_guard:
-            lock = self._key_locks.get(rid)
-            if lock is None:
-                lock = Lock()
-                self._key_locks[rid] = lock
-            return lock
-
-    def _record_path(self, record_id: str) -> Path:
-        rid = self.validate_record_id(record_id)
-        return self.root_dir.resolve() / f'{rid}.json'
+            entry = self._key_locks.get(rid)
+            if entry is None:
+                entry = _RefLock()
+                self._key_locks[rid] = entry
+            entry.refs += 1
+        entry.lock.acquire()
+        try:
+            yield
+        finally:
+            entry.lock.release()
+            with self._key_locks_guard:
+                entry.refs -= 1
+                if entry.refs <= 0 and self._key_locks.get(rid) is entry:
+                    self._key_locks.pop(rid, None)
 
     def validate_record_id(self, record_id: str) -> str:
         return validate_record_id(record_id, root_dir=self.root_dir)
 
-    def normalize_snapshot(
-        self,
-        snapshot: dict[str, Any],
-        *,
-        record_id: str | None = None,
-        title: str | None = None,
-        notes: str | None = None,
-        pinned: bool | None = None,
-        existing: dict[str, Any] | None = None,
-        copy_payload: bool = True,
-    ) -> dict[str, Any]:
-        return normalize_snapshot(
-            snapshot,
-            record_id=record_id,
-            title=title,
-            notes=notes,
-            pinned=pinned,
-            existing=existing,
-            root_dir=self.root_dir,
-            copy_payload=copy_payload,
-        )
+    def _record_path(self, record_id: str) -> Path:
+        rid = self.validate_record_id(record_id)
+        return self.root_dir.resolve() / f'{rid}.json'
 
     def _read_existing_raw(self, path: Path) -> dict[str, Any] | None:
         if not path.is_file():
@@ -568,8 +576,7 @@ class HistoryStore:
         try:
             if path.stat().st_size > self.max_bytes:
                 return None
-            raw = path.read_text(encoding='utf-8')
-            data = json.loads(raw)
+            data = json.loads(path.read_text(encoding='utf-8'))
             return data if isinstance(data, dict) else None
         except (OSError, UnicodeDecodeError, ValueError, RecursionError):
             return None
@@ -617,10 +624,10 @@ class HistoryStore:
                 continue
             try:
                 data = json.loads(path.read_text(encoding='utf-8'))
-                normalized = self.normalize_snapshot(data, record_id=rid, copy_payload=False)
-                summary = summarize_snapshot(normalized)
+                normalized = self._normalizer(data, record_id=rid, root_dir=self.root_dir, copy_payload=False)
+                summary = self._summarizer(normalized)
             except (OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
-                log.warning('skipping invalid history snapshot %s: %s', name, exc)
+                log.warning('skipping invalid snapshot %s: %s', name, exc)
                 continue
             with self._cache_lock:
                 self._summary_cache[name] = (stat_key, summary)
@@ -642,7 +649,7 @@ class HistoryStore:
             data = json.loads(path.read_text(encoding='utf-8'))
         except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise ValueError(f'归档快照读取失败：{type(exc).__name__}') from exc
-        return self.normalize_snapshot(data, record_id=rid)
+        return self._normalizer(data, record_id=rid, root_dir=self.root_dir)
 
     def save_snapshot(
         self,
@@ -653,17 +660,18 @@ class HistoryStore:
         notes: str | None = None,
         pinned: bool | None = None,
     ) -> dict[str, Any]:
-        rid = _resolve_sop_record_id(snapshot, record_id=record_id, root_dir=self.root_dir)
+        rid = self._id_resolver(snapshot, record_id=record_id, root_dir=self.root_dir)
         target = self._record_path(rid)
         with self._lock_for(rid):
             existing = self._read_existing_raw(target)
-            normalized = self.normalize_snapshot(
+            normalized = self._normalizer(
                 snapshot,
                 record_id=rid,
                 title=title,
                 notes=notes,
                 pinned=pinned,
                 existing=existing,
+                root_dir=self.root_dir,
             )
             payload_bytes = json.dumps(normalized, ensure_ascii=False, indent=2).encode('utf-8')
             if len(payload_bytes) > self.max_bytes:
@@ -683,6 +691,41 @@ class HistoryStore:
             with self._cache_lock:
                 self._summary_cache.pop(path.name, None)
         return True
+
+
+class HistoryStore(_BaseHistoryStore):
+    """File-backed atomic JSON store for archived SOP test snapshots."""
+
+    def __init__(self, root_dir: Path, max_bytes: int = DEFAULT_MAX_HISTORY_BYTES):
+        super().__init__(
+            root_dir,
+            normalizer=normalize_snapshot,
+            summarizer=summarize_snapshot,
+            id_resolver=_resolve_sop_record_id,
+            max_bytes=max_bytes,
+        )
+
+    def normalize_snapshot(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        record_id: str | None = None,
+        title: str | None = None,
+        notes: str | None = None,
+        pinned: bool | None = None,
+        existing: dict[str, Any] | None = None,
+        copy_payload: bool = True,
+    ) -> dict[str, Any]:
+        return normalize_snapshot(
+            snapshot,
+            record_id=record_id,
+            title=title,
+            notes=notes,
+            pinned=pinned,
+            existing=existing,
+            root_dir=self.root_dir,
+            copy_payload=copy_payload,
+        )
 
 
 def _write_json_atomic(root_dir: Path, target: Path, rid: str, payload_bytes: bytes) -> None:
@@ -1079,162 +1122,7 @@ def summarize_risk_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-class _BaseSubHistoryStore:
-    """Shared file-backed JSON archive store with stat-keyed summary cache and per-key locking."""
-
-    def __init__(
-        self,
-        root_dir: Path,
-        *,
-        normalizer,
-        summarizer,
-        id_resolver,
-        max_bytes: int = DEFAULT_MAX_HISTORY_BYTES,
-    ):
-        self.root_dir = Path(root_dir)
-        self.max_bytes = max(1, int(max_bytes))
-        self._normalizer = normalizer
-        self._summarizer = summarizer
-        self._id_resolver = id_resolver
-        self._cache_lock = Lock()
-        self._summary_cache: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
-        self._key_locks_guard = Lock()
-        self._key_locks: dict[str, Lock] = {}
-
-    def _lock_for(self, rid: str) -> Lock:
-        with self._key_locks_guard:
-            lock = self._key_locks.get(rid)
-            if lock is None:
-                lock = Lock()
-                self._key_locks[rid] = lock
-            return lock
-
-    def _record_path(self, record_id: str) -> Path:
-        rid = validate_record_id(record_id, root_dir=self.root_dir)
-        return self.root_dir.resolve() / f'{rid}.json'
-
-    def _read_existing_raw(self, path: Path) -> dict[str, Any] | None:
-        if not path.is_file():
-            return None
-        try:
-            if path.stat().st_size > self.max_bytes:
-                return None
-            data = json.loads(path.read_text(encoding='utf-8'))
-            return data if isinstance(data, dict) else None
-        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
-            return None
-
-    def list_summaries(self) -> list[dict[str, Any]]:
-        if not self.root_dir.exists():
-            with self._cache_lock:
-                self._summary_cache.clear()
-            return []
-        resolved_root = self.root_dir.resolve()
-        entries: list[tuple[str, Path, tuple[int, int, int]]] = []
-        seen_names: set[str] = set()
-        try:
-            with os.scandir(resolved_root) as it:
-                for entry in it:
-                    if not entry.name.endswith('.json'):
-                        continue
-                    try:
-                        if not entry.is_file(follow_symlinks=True):
-                            continue
-                        st = entry.stat(follow_symlinks=True)
-                    except OSError:
-                        continue
-                    entries.append((entry.name, Path(entry.path), (st.st_ino, st.st_mtime_ns, st.st_size)))
-        except OSError:
-            return []
-
-        entries.sort(key=lambda item: item[0])
-        summaries: list[dict[str, Any]] = []
-        for name, path, stat_key in entries:
-            seen_names.add(name)
-            try:
-                path.resolve().relative_to(resolved_root)
-                rid = validate_record_id(path.stem, root_dir=self.root_dir)
-            except (OSError, ValueError):
-                continue
-            if stat_key[2] > self.max_bytes:
-                continue
-            with self._cache_lock:
-                cached = self._summary_cache.get(name)
-            if cached is not None and cached[0] == stat_key:
-                summaries.append(dict(cached[1]))
-                continue
-            try:
-                data = json.loads(path.read_text(encoding='utf-8'))
-                normalized = self._normalizer(data, record_id=rid, root_dir=self.root_dir, copy_payload=False)
-                summary = self._summarizer(normalized)
-            except (OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
-                log.warning('skipping invalid snapshot %s: %s', name, exc)
-                continue
-            with self._cache_lock:
-                self._summary_cache[name] = (stat_key, summary)
-            summaries.append(dict(summary))
-
-        with self._cache_lock:
-            for stale in [k for k in self._summary_cache if k not in seen_names]:
-                del self._summary_cache[stale]
-        return summaries
-
-    def get_snapshot(self, record_id: str) -> dict[str, Any] | None:
-        rid = validate_record_id(record_id, root_dir=self.root_dir)
-        path = self._record_path(rid)
-        if not path.is_file():
-            return None
-        if path.stat().st_size > self.max_bytes:
-            raise SnapshotTooLargeError('归档快照文件超过大小上限。')
-        try:
-            data = json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
-            raise ValueError(f'归档快照读取失败：{type(exc).__name__}') from exc
-        return self._normalizer(data, record_id=rid, root_dir=self.root_dir)
-
-    def save_snapshot(
-        self,
-        snapshot: dict[str, Any],
-        *,
-        record_id: str | None = None,
-        title: str | None = None,
-        notes: str | None = None,
-        pinned: bool | None = None,
-    ) -> dict[str, Any]:
-        rid = self._id_resolver(snapshot, record_id=record_id, root_dir=self.root_dir)
-        target = self._record_path(rid)
-        with self._lock_for(rid):
-            existing = self._read_existing_raw(target)
-            normalized = self._normalizer(
-                snapshot,
-                record_id=rid,
-                title=title,
-                notes=notes,
-                pinned=pinned,
-                existing=existing,
-                root_dir=self.root_dir,
-            )
-            payload_bytes = json.dumps(normalized, ensure_ascii=False, indent=2).encode('utf-8')
-            if len(payload_bytes) > self.max_bytes:
-                raise SnapshotTooLargeError(f'归档快照超过上限（{self.max_bytes} 字节）。')
-            _write_json_atomic(self.root_dir, target, rid, payload_bytes)
-            with self._cache_lock:
-                self._summary_cache.pop(target.name, None)
-        return normalized
-
-    def delete_snapshot(self, record_id: str) -> bool:
-        rid = validate_record_id(record_id, root_dir=self.root_dir)
-        path = self._record_path(rid)
-        with self._lock_for(rid):
-            if not path.is_file():
-                return False
-            path.unlink()
-            with self._cache_lock:
-                self._summary_cache.pop(path.name, None)
-        return True
-
-
-class QaHistoryStore(_BaseSubHistoryStore):
+class QaHistoryStore(_BaseHistoryStore):
     """File-backed atomic JSON store for archived QA session benchmarks."""
 
     def __init__(self, root_dir: Path, max_bytes: int = DEFAULT_MAX_HISTORY_BYTES):
@@ -1247,7 +1135,7 @@ class QaHistoryStore(_BaseSubHistoryStore):
         )
 
 
-class RiskHistoryStore(_BaseSubHistoryStore):
+class RiskHistoryStore(_BaseHistoryStore):
     """File-backed atomic JSON store for archived AI risk interpretation benchmarks."""
 
     def __init__(self, root_dir: Path, max_bytes: int = DEFAULT_MAX_HISTORY_BYTES):

@@ -7,8 +7,8 @@
 - 入站：SOP 和问答都只接受 `SERVICE_TOKEN`（问答开启了 `QA_SHARE_SOP_INGRESS_TOKEN=true`）。更新代码、重建镜像或重启容器时继续使用这枚令牌，轮换方式见[凭证台账](#凭证台账)。
 - 出站：sender 把四类结果事件推到业务测试服务 `http://192.168.16.102:8088/api/v1/sop-provider/task-results`。只有 `204` 算送达；网络错误、`408`、`425`、`429`、`5xx` 退避重试；其他状态码（含 `400`、`401`、`403`）把该事件隔离，同场后续事件停在队列里，处理后用 `python -m preflight_ai.app.v08_sender --replay EVENT_ID` 重投。发送器不保存业务返回的正文，排查隔离原因要看业务侧日志。问答的原件下载和进度回调也走 `http://192.168.16.102:8088`，进度通知未收到 `204` 时持续重试。
 - 在 18117 上自建的测试会议同样会推给业务测试服务。业务不认识这类会议，会返回 `400`（2026-11-30 的回放会议即如此）。自测回放在本机进行，不要在 18117 上建会。
-- 切换前已创建的 V0.7 会议仍按原协议完成，任务 ID 继续查询。新会议的 `main/end` 返回 `404`。历史协议可用 `git show 664ca25:docs/modules/sop_review/openapi.json` 查阅。
-- 18117 同时挂载问答。`GET /healthz` 验证 API 和数据库连接。问答可用性还取决于业务推送的知识、本地解析器和问答 Worker。[问答运行说明](../qa/runbook.md) · [统一集成与实网验收记录](../../ai-work/tasks/unified-dev-integration.md)
+- 协议统一为 V0.8（历史 V0.7 `main/end` 端点已下线，返回 `404`）。
+- 18117 同时挂载 SOP 审查、协作会议纪要、智能问答与 AI 风险解读。`GET /healthz` 验证 API 和数据库连接。内网正式生产部署统一见 [内网生产部署手册](../../deployment/intranet-production-deploy.md)。[问答运行说明](../qa/runbook.md) · [统一集成与实网验收记录](../../ai-work/tasks/unified-dev-integration.md)
 
 ## 服务器部署
 
@@ -16,7 +16,7 @@
 
 | 层 | 位置 | 内容 |
 |---|---|---|
-| 仓库 | 检出里的 `deploy/compose.v07.yaml`、`deploy/compose.pgvector.yaml`、`deploy/compose.qa.yaml`、`deploy/compose.primary.yaml`、`deploy/compose.ingress.yaml`（可选叠加 `deploy/compose.hiagent-net.yaml`、`deploy/compose.console.yaml`） | 服务定义。ingress 层由 nginx（`deploy/ingress.nginx.conf`）占用 18117 并终结 TLS，api 只在项目内网用明文 8080 监听；编排文件已于 2026-12-04 统一迁入 `deploy/` |
+| 仓库 | 检出里的 `deploy/compose.v07.yaml`、`deploy/compose.mysql.yaml`（已替代旧 `compose.pgvector.yaml`）、`deploy/compose.qa.yaml`、`deploy/compose.primary.yaml`、`deploy/compose.ingress.yaml`（可选叠加 `deploy/compose.hiagent-net.yaml`、`deploy/compose.console.yaml`） | 服务定义。ingress 层由 nginx（`deploy/ingress.nginx.conf`）占用 18117 并终结 TLS，api 入口为 `preflight_ai.app.v07_api:create_app`（项目内网明文 8080 监听） |
 | 发布 | `/data/caoke/.nanhang-sop-v07/releases/<发布 SHA>/` | 镜像标签和发布专用环境：`compose.release.env`（worker、sender 用的 `SOP_PRIMARY_IMAGE`，sender 环境文件路径）、`compose.release.yaml`（qa-worker 镜像和问答发布环境）、`compose.shared-ingress-f3755a6.yaml`（api 镜像和共享入站开关） |
 | 运行目录 | `/data/caoke/.nanhang-sop-v07/` | `deploy.env`（绑定地址、端口、运行目录）、`config/config.yaml`、各服务环境文件、`tls/` |
 
@@ -41,14 +41,14 @@ docker logs --since 10m nanhang-sop-v07-ingress-1   # 每个连接一行：clien
 
 ### 配置分层与模型后端
 
-非敏感业务与模型参数统一在 `config.yaml`（模板见 [config.example.yaml](../../../config.example.yaml)，挂载至容器 `/run/config/config.yaml`）中按 `project` / `model` / `sop` / `minutes` / `qa` 分节配置，默认 `context_tokens=96000`、`output_tokens=16384`、`timeout_seconds=180`；密钥与凭证保存在运行目录 `.env` 文件中。显式指定的 `CONFIG_FILE` 不存在或含未知键时服务立即报错，不静默回退默认值。
+非敏感业务与模型参数统一在 `config.yaml`（模板见 [config.example.yaml](../../../config.example.yaml)，内网生产模板见 [deploy/intranet/config.prod.yaml](../../../deploy/intranet/config.prod.yaml)，挂载至容器 `/run/config/config.yaml`）中按 `project` / `model` / `sop` / `minutes` / `qa` / `risk_interpretation` 分节配置，默认 `context_tokens=112000`、`output_tokens=32768`、`timeout_seconds=180`、`worker_concurrency=4`；密钥与凭证保存在运行目录 `.env` 文件中。显式指定的 `CONFIG_FILE` 不存在或含未知键时服务立即报错，不静默回退默认值。
 
-- **主推后端 `hiagent_workflow`**：对接 HiAgent 2.6 Workflow（异步轮询 + 退避重试 + 超时/取消自动 `stop`）。本地与 69 测试环境通过独立解耦的 `tools/hiagent_mock_proxy.py`（`deploy/compose.hiagent-mock.standalone.yaml`，端口 `18095`，共享网络 `nanhang-hiagent-net`）转发至 DeepSeek 官方 `deepseek-flash` 并脱敏落盘 JSONL 日志；主栈通过 `deploy/compose.hiagent-net.yaml` 接入。待内网生产 HiAgent 工作流就绪后，仅需把 `HIAGENT_BASE_URL` 与 `HIAGENT_API_KEY` 指向生产地址即可平滑切换（生产可导入工作流见 [HiAgent 生产导入指南](../../生产HiAgentDSL/生产导入与测试用例指南.md)）。
-- **兼容后端 `openai` / `dify_workflow`**：按 `config.yaml` 中 `model.backend` 切换，保留相同提示词、JSON Schema 校验、任务预算与重试规则；切换后端前须结清在途任务，不支持热切换或自动回退。
+- **主推后端 `hiagent_workflow`**：对接 HiAgent 2.6 Workflow（同步优先 + 异步轮询 + 统一指数退避重试 + 超时/取消自动 `stop`）。本地与 69 测试环境通过独立解耦的 `tools/hiagent_mock_proxy.py`（`deploy/compose.hiagent-mock.standalone.yaml`，端口 `18095`，共享网络 `nanhang-hiagent-net`）转发至获准模型并脱敏落盘 JSONL 日志；主栈通过 `deploy/compose.hiagent-net.yaml` 接入。待内网生产 HiAgent 工作流就绪后，仅需把 `HIAGENT_BASE_URL` 与 `HIAGENT_API_KEY` 指向生产地址即可平滑切换（生产可导入工作流见 [HiAgent 生产导入指南](../../生产HiAgentDSL/生产导入与测试用例指南.md)，`v2.0.0` LLM 节点为 `Retries: 0` + `MaxTokens: 16384`）。
+- **兼容后端 `openai`**：按 `config.yaml` 中 `model.backend` 切换，保留相同提示词、JSON Schema 校验、任务预算与重试规则；切换后端前须结清在途任务，不支持热切换或自动回退。
 
 ### 统一测试控制台（18118）
 
-`deploy/compose.console.yaml` 启动零构建离线统一测试台（[tools/test_console/](../../../tools/test_console/)，69 测试服地址 `http://192.168.16.69:18118`），覆盖 **会议流程（主会 → 补录 → 纪要生成）**、**AI 智能问答** 与 **HiAgent 模拟代理脱敏日志抽屉**，所有测试走正式公开接口，不改动 OpenAPI 契约（详见 [统一测试台与独立模拟代理记录](../../ai-work/tasks/test-console-and-standalone-hiagent.md)）。
+`deploy/compose.console.yaml` 启动零构建离线统一测试台（[tools/test_console/](../../../tools/test_console/)，69 测试服地址 `http://192.168.16.69:18118`），覆盖 **会议流程（主会 → 补录 → 纪要生成）**、**AI 智能问答**、**AI 风险解读** 与 **HiAgent 模拟代理脱敏日志抽屉**，所有测试走正式公开接口，不改动 OpenAPI 契约（详见 [统一测试台与独立模拟代理记录](../../ai-work/tasks/test-console-and-standalone-hiagent.md)）。
 
 ### 探活与本地回归
 
@@ -72,8 +72,8 @@ docker logs --since 10m nanhang-sop-v07-ingress-1   # 每个连接一行：clien
 | `HIAGENT_BASE_URL`、`HIAGENT_API_KEY`（及按需分组 Key） | HiAgent 2.6 Workflow 地址与鉴权密钥（测试环境指向 `http://hiagent-mock:18095`，生产指向内网 HiAgent） | `<R7>/model.env`、`config/config.yaml` | worker、qa-worker | 不涉及 |
 | `UPSTREAM_BASE_URL`、`UPSTREAM_API_KEY` | 独立 `hiagent-mock` 转发至 DeepSeek 官方接口的上游地址与密钥 | `<R7>/hiagent-mock.env` | hiagent-mock | 不涉及 |
 | `MODEL_BASE_URL`、`MODEL_API_KEY` | 可选直连 OpenAI 兼容接口的地址和密钥（`model.backend=openai` 时使用） | `<R7>/model.env` | worker、qa-worker | 不涉及 |
-| `DATABASE_URL` | 连 PostgreSQL 的连接串，含 `preflight` 角色口令 | `<R7>/database.env` | 全部应用服务 | 不涉及 |
-| `POSTGRES_PASSWORD` | postgres 容器初始化 `preflight` 角色的口令，须与 `DATABASE_URL` 一致 | `<R7>/postgres.env` | postgres | 不涉及 |
+| `DATABASE_URL` | 连 MySQL 8.0 / OceanBase（或旧 PostgreSQL）的连接串，含 `preflight` 角色口令 | `<R7>/database.env` | 全部应用服务 | 不涉及 |
+| `MYSQL_PASSWORD`（原 `POSTGRES_PASSWORD`） | 内置数据库容器初始化 `preflight` 角色的口令，须与 `DATABASE_URL` 一致 | `<R7>/mysql.env` | mysql | 不涉及 |
 | TLS 私钥 | `server.key` 是 18117 证书私钥，`ca.key` 是测试 CA 私钥 | `<R7>/tls/server.key`、`<R7>/ca.key` | ingress | 业务只需 `tls/ca.crt` |
 
 已停用的 18128/18129 另有 `.nanhang-sop-v08-candidate/api.env` 的 `SERVICE_TOKEN`（与 18117 不同）、`receiver.env` 的 `SOP_RESULT_TOKEN`（模拟接收器的校验值）和 `sender.env`（与 18117 sender 同值）。服务器检出从 GitLab 拉取时用 `/data/caoke/.git-credentials`。
@@ -111,18 +111,18 @@ python -m preflight_ai.app.v08_sender --replay-meeting MEETING_ID
 
 API 的 `api_access` 日志包含方法、路由模板、状态码、`request_id`、有界会议 ID 和耗时，不记录请求体。`api_storage_error` 只带异常类型。Worker 的 `task_failure` 带任务类型，`task_settle_error`、`task_claim_error` 只带类型和调用位置，不含异常消息/源码行。模型请求的 `model_call` 记录真实输入/输出 token（未提供为 `None`）、耗时、HTTP 状态和结果码；网关 `400` 的 `model_request_diagnostic` 只记录有界 `type/code/param`，不记录 message。
 
-以下查询在算法 PostgreSQL 中执行，只读运行状态，不读取转写或事件正文：
+以下查询在算法 MySQL / OceanBase 数据库中执行，只读运行状态，不读取转写或事件正文：
 
 ```sql
 SELECT meeting_id, kind, status,
-       ROUND((EXTRACT(EPOCH FROM clock_timestamp()) - created_at)::numeric, 1) AS age_seconds
+       ROUND(UNIX_TIMESTAMP() - created_at, 1) AS age_seconds
 FROM sop_v07_tasks WHERE status IN ('queued', 'running')
 ORDER BY created_at LIMIT 50;
 
 SELECT status, COUNT(*) FROM sop_v08_outbox GROUP BY status;
 
 SELECT o.meeting_id, o.event_seq, o.status, o.last_error,
-       ROUND((EXTRACT(EPOCH FROM clock_timestamp()) - t.ended_at)::numeric, 1) AS unconfirmed_seconds
+       ROUND(UNIX_TIMESTAMP() - t.ended_at, 1) AS unconfirmed_seconds
 FROM sop_v08_outbox o JOIN sop_v07_tasks t ON t.id = o.task_id
 WHERE o.status <> 'confirmed' ORDER BY t.ended_at LIMIT 50;
 

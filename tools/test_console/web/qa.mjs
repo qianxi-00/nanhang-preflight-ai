@@ -54,11 +54,12 @@ function formatSourceShort(src, idx) {
   return `[${idx + 1}] ${parts.join(' · ')}`;
 }
 
-export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
+export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars = 600 } = {}) {
   const firstSession = createSession('默认会话 1');
 
   const state = {
     activeTab: 'chat', // 'chat' | 'library' | 'faqs'
+    chunkMaxChars: Math.max(1, Number(chunkMaxChars) || 600),
     presets: { questions: [], faqs: [] },
 
     // Tab 1: Chat
@@ -105,7 +106,7 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
     chunkQuery: '',
     chunkPage: 1,
     chunkPageSize: 20,
-    chunkData: null, // { items, total, filtered_total, max_chars, over_1000, page, page_size }
+    chunkData: null, // { items, total, filtered_total, max_chars, chunk_max_chars, over_limit, page, page_size }
     loadingChunks: false,
     highlightQuote: '',
 
@@ -133,6 +134,9 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
 
   let suggestTimer = null;
   let ingestPollTimer = null;
+  let ingestPollBusy = false;
+  let streamRenderTimer = null;
+  let streamPendingTurn = null;
 
   function activeSession() {
     return state.sessions.find((s) => s.sessionId === state.activeSessionId) || state.sessions[0];
@@ -169,13 +173,20 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
       if (res.body && typeof res.body === 'object') {
         state.docsConnected = Boolean(res.body.connected);
         state.docsDetail = res.body.detail || '';
+        if (Number(res.body.chunk_max_chars) > 0) {
+          state.chunkMaxChars = Number(res.body.chunk_max_chars);
+        }
         state.documents = normalizeArrayPayload(res.body, ['documents', 'items']);
       } else if (!silent) {
         showToast(res.error || '加载知识文档列表失败', 'danger');
       }
     } finally {
       state.loadingDocs = false;
-      render();
+      if (silent && state.activeTab === 'library' && root.querySelector('#qa-docs-tbody')) {
+        patchLibraryDocsDom();
+      } else {
+        render();
+      }
     }
   }
 
@@ -198,6 +209,9 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
         q: state.chunkQuery,
       });
       if (res.ok && res.body) {
+        if (Number(res.body.chunk_max_chars) > 0) {
+          state.chunkMaxChars = Number(res.body.chunk_max_chars);
+        }
         state.chunkData = res.body;
       } else {
         state.chunkData = null;
@@ -336,10 +350,17 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
                 turn.stageTimes[stage] = evt.elapsedMs;
                 turn.activeStage = stage;
               }
+              updateTurnStagesDom(turn);
             } else if (evt.event === 'delta' || evt.event === 'chunk') {
               const deltaText = evt.data?.text ?? evt.data?.delta ?? '';
-              if (deltaText) turn.answerText += String(deltaText);
+              if (deltaText) {
+                turn.answerText += String(deltaText);
+                scheduleStreamAnswerUpdate(turn);
+              } else {
+                updateTurnFrameCountDom(turn);
+              }
             } else if (evt.event === 'done') {
+              clearPendingStreamRender();
               turn.done = evt.data;
               turn.stageTimes.done = evt.elapsedMs;
               if (!turn.stages.includes('done')) turn.stages.push('done');
@@ -347,11 +368,16 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
               if (evt.data?.answer) {
                 turn.answerText = evt.data.answer;
               }
+              updateTurnCardDom(turn);
+              scrollMessagesToBottom();
             } else if (evt.event === 'error') {
+              clearPendingStreamRender();
               turn.error = evt.data?.message || String(evt.rawData || 'SSE Error');
+              updateTurnCardDom(turn);
+              scrollMessagesToBottom();
+            } else {
+              updateTurnFrameCountDom(turn);
             }
-            updateTurnCardDom(turn);
-            scrollMessagesToBottom();
           },
         }
       );
@@ -365,6 +391,7 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
         showToast(turn.error, 'danger', 4500);
       }
     } finally {
+      clearPendingStreamRender();
       turn.streaming = false;
       state.abortController = null;
       render();
@@ -377,10 +404,78 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
     if (el) el.scrollTop = el.scrollHeight;
   }
 
+  function clearPendingStreamRender() {
+    if (streamRenderTimer) {
+      window.clearTimeout(streamRenderTimer);
+      streamRenderTimer = null;
+    }
+    streamPendingTurn = null;
+  }
+
+  function populateTurnFramesIfOpen(cardEl, turn) {
+    const details = cardEl?.querySelector('details[data-turn-frames]');
+    if (!details || !details.open) return;
+    const pre = details.querySelector('[data-turn-frames-pre]');
+    if (pre) {
+      pre.textContent = safeJsonStringify({ request_id: turn.requestId, frames: turn.frames, done: turn.done });
+    }
+  }
+
+  function updateTurnFrameCountDom(turn) {
+    const cardEl = root.querySelector(`[data-turn-card="${turn.id}"]`);
+    if (!cardEl) return;
+    const countEl = cardEl.querySelector('[data-turn-frame-count]');
+    if (countEl) countEl.textContent = String(turn.frames.length);
+    populateTurnFramesIfOpen(cardEl, turn);
+  }
+
+  function updateTurnStagesDom(turn) {
+    const cardEl = root.querySelector(`[data-turn-card="${turn.id}"]`);
+    if (!cardEl) return;
+    const stagesEl = cardEl.querySelector('[data-turn-stages]');
+    if (stagesEl) stagesEl.innerHTML = renderTurnStagesHtml(turn);
+    updateTurnFrameCountDom(turn);
+  }
+
+  function updateTurnAnswerDom(turn) {
+    const cardEl = root.querySelector(`[data-turn-card="${turn.id}"]`);
+    if (!cardEl) return;
+    const answerEl = cardEl.querySelector('[data-turn-answer]');
+    if (answerEl) {
+      const sources = Array.isArray(turn.done?.sources) ? turn.done.sources : [];
+      answerEl.innerHTML = turn.answerText
+        ? renderRichTextSafe(turn.answerText, { enableCitations: sources.length > 0 })
+        : '<span class="muted-text">正在检索并生成回答...</span>';
+    }
+    updateTurnFrameCountDom(turn);
+  }
+
+  function scheduleStreamAnswerUpdate(turn) {
+    streamPendingTurn = turn;
+    if (streamRenderTimer) return;
+    streamRenderTimer = window.setTimeout(() => {
+      streamRenderTimer = null;
+      const pending = streamPendingTurn;
+      streamPendingTurn = null;
+      if (pending) {
+        updateTurnAnswerDom(pending);
+        scrollMessagesToBottom();
+      }
+    }, 40);
+  }
+
   function updateTurnCardDom(turn) {
     const el = root.querySelector(`[data-turn-card="${turn.id}"]`);
     if (!el) return;
+    const wasFramesOpen = Boolean(el.querySelector('details[data-turn-frames]')?.open);
     el.innerHTML = renderAssistantTurnInner(turn);
+    if (wasFramesOpen) {
+      const nextDetails = el.querySelector('details[data-turn-frames]');
+      if (nextDetails) {
+        nextDetails.open = true;
+        populateTurnFramesIfOpen(el, turn);
+      }
+    }
   }
 
   async function jumpToChunkLibrary(src) {
@@ -408,6 +503,17 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
       window.clearInterval(ingestPollTimer);
       ingestPollTimer = null;
     }
+    ingestPollBusy = false;
+  }
+
+  function patchLibraryDocsDom() {
+    if (state.activeTab !== 'library') return;
+    const trackingSlot = root.querySelector('#qa-tracking-slot');
+    if (trackingSlot) trackingSlot.innerHTML = renderTrackingBannerHtml();
+    const statusSlot = root.querySelector('#qa-docs-status-slot');
+    if (statusSlot) statusSlot.innerHTML = renderDocsStatusHtml();
+    const tbody = root.querySelector('#qa-docs-tbody');
+    if (tbody) tbody.innerHTML = renderDocsTableBodyHtml();
   }
 
   function startIngestPolling(docId, version) {
@@ -418,68 +524,77 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
 
     let attempts = 0;
     const check = async () => {
-      attempts += 1;
-      const [docsRes, cbRes] = await Promise.all([
-        api.getLibraryDocuments(),
-        api.getCallbacks('qa'),
-      ]);
+      if (ingestPollBusy) return;
+      ingestPollBusy = true;
+      try {
+        attempts += 1;
+        const [docsRes, cbRes] = await Promise.all([
+          api.getLibraryDocuments(),
+          api.getCallbacks('qa'),
+        ]);
 
-      let terminal = false;
-      if (docsRes.body && typeof docsRes.body === 'object') {
-        state.docsConnected = Boolean(docsRes.body.connected);
-        state.docsDetail = docsRes.body.detail || '';
-        state.documents = normalizeArrayPayload(docsRes.body, ['documents', 'items']);
-        const match = state.documents.find((d) => d.document_id === docId);
-        if (match && (match.status === 'completed' || match.status === 'failed')) {
-          terminal = true;
-          state.trackingStatus = {
-            status: match.status,
-            error: match.error,
-            detail:
+        let terminal = false;
+        if (docsRes.body && typeof docsRes.body === 'object') {
+          state.docsConnected = Boolean(docsRes.body.connected);
+          state.docsDetail = docsRes.body.detail || '';
+          if (Number(docsRes.body.chunk_max_chars) > 0) {
+            state.chunkMaxChars = Number(docsRes.body.chunk_max_chars);
+          }
+          state.documents = normalizeArrayPayload(docsRes.body, ['documents', 'items']);
+          const match = state.documents.find((d) => d.document_id === docId);
+          if (match && (match.status === 'completed' || match.status === 'failed')) {
+            terminal = true;
+            state.trackingStatus = {
+              status: match.status,
+              error: match.error,
+              detail:
+                match.status === 'completed'
+                  ? `解析入库完成：共 ${match.chunk_count ?? 0} 个切片，最大 ${match.max_chunk_chars ?? 0} 字`
+                  : match.error?.message || match.error || '文档解析失败',
+            };
+            showToast(
               match.status === 'completed'
-                ? `解析入库完成：共 ${match.chunk_count ?? 0} 个切片，最大 ${match.max_chunk_chars ?? 0} 字`
-                : match.error?.message || match.error || '文档解析失败',
-          };
-          showToast(
-            match.status === 'completed'
-              ? `文档「${match.display_name || docId}」入库成功（${match.chunk_count ?? 0} 切片）`
-              : `文档解析失败：${state.trackingStatus.detail}`,
-            match.status === 'completed' ? 'success' : 'danger',
-            5500
-          );
+                ? `文档「${match.display_name || docId}」入库成功（${match.chunk_count ?? 0} 切片）`
+                : `文档解析失败：${state.trackingStatus.detail}`,
+              match.status === 'completed' ? 'success' : 'danger',
+              5500
+            );
+          }
         }
-      }
 
-      if (!terminal && cbRes.ok) {
-        const cbs = normalizeArrayPayload(cbRes.body, ['items']);
-        const cbMatch = cbs.find(
-          (c) => c.payload?.document_id === docId && (!version || c.payload?.version === version)
-        );
-        if (cbMatch && (cbMatch.payload.status === 'completed' || cbMatch.payload.status === 'failed')) {
-          terminal = true;
-          const err = cbMatch.payload.error;
-          state.trackingStatus = {
-            status: cbMatch.payload.status,
-            error: err,
-            detail:
+        if (!terminal && cbRes.ok) {
+          const cbs = normalizeArrayPayload(cbRes.body, ['items']);
+          const cbMatch = cbs.find(
+            (c) => c.payload?.document_id === docId && (!version || c.payload?.version === version)
+          );
+          if (cbMatch && (cbMatch.payload.status === 'completed' || cbMatch.payload.status === 'failed')) {
+            terminal = true;
+            const err = cbMatch.payload.error;
+            state.trackingStatus = {
+              status: cbMatch.payload.status,
+              error: err,
+              detail:
+                cbMatch.payload.status === 'completed'
+                  ? '已收到解析完成回调（completed）'
+                  : `${err?.code ? `[${err.code}] ` : ''}${err?.message || '解析失败'}`,
+            };
+            showToast(
               cbMatch.payload.status === 'completed'
-                ? '已收到解析完成回调（completed）'
-                : `${err?.code ? `[${err.code}] ` : ''}${err?.message || '解析失败'}`,
-          };
-          showToast(
-            cbMatch.payload.status === 'completed'
-              ? `文档 ${docId} 解析完成`
-              : `文档解析失败：${state.trackingStatus.detail}`,
-            cbMatch.payload.status === 'completed' ? 'success' : 'danger',
-            5500
-          );
+                ? `文档 ${docId} 解析完成`
+                : `文档解析失败：${state.trackingStatus.detail}`,
+              cbMatch.payload.status === 'completed' ? 'success' : 'danger',
+              5500
+            );
+          }
         }
-      }
 
-      if (terminal || attempts >= 60) {
-        stopIngestPolling();
+        if (terminal || attempts >= 60) {
+          stopIngestPolling();
+        }
+        patchLibraryDocsDom();
+      } finally {
+        ingestPollBusy = false;
       }
-      render();
     };
 
     check();
@@ -813,14 +928,9 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
     `;
   }
 
-  function renderAssistantTurnInner(turn) {
+  function renderTurnStagesHtml(turn) {
     const done = turn.done;
     const statusInfo = done?.status ? STATUS_LABELS[done.status] || { text: done.status, cls: 'badge-muted' } : null;
-    const sources = Array.isArray(done?.sources) ? done.sources : [];
-    const uncovered = Array.isArray(done?.uncovered) ? done.uncovered : [];
-    const selectedSrc =
-      turn.selectedSourceIdx !== null && sources[turn.selectedSourceIdx] ? sources[turn.selectedSourceIdx] : null;
-
     const stageHtml = STAGE_META.map((st, idx) => {
       const seen = turn.stages.includes(st.key);
       const isActive = turn.streaming && turn.activeStage === st.key;
@@ -836,6 +946,21 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
         </span>
       `;
     }).join('');
+    return `
+      ${stageHtml}
+      <span style="margin-left:auto;display:inline-flex;align-items:center;gap:6px;">
+        ${statusInfo ? `<span class="badge ${statusInfo.cls}">${escapeHtml(statusInfo.text)}</span>` : ''}
+        ${turn.latencyMs !== null ? `<span class="badge badge-muted mono">总耗时 ${escapeHtml(formatDurationMs(turn.latencyMs))}</span>` : ''}
+      </span>
+    `;
+  }
+
+  function renderAssistantTurnInner(turn) {
+    const done = turn.done;
+    const sources = Array.isArray(done?.sources) ? done.sources : [];
+    const uncovered = Array.isArray(done?.uncovered) ? done.uncovered : [];
+    const selectedSrc =
+      turn.selectedSourceIdx !== null && sources[turn.selectedSourceIdx] ? sources[turn.selectedSourceIdx] : null;
 
     const answerHtml = turn.answerText
       ? renderRichTextSafe(turn.answerText, { enableCitations: sources.length > 0 })
@@ -844,12 +969,8 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
         : '<span class="muted-text">（无正文返回）</span>';
 
     return `
-      <div class="stage-timeline">
-        ${stageHtml}
-        <span style="margin-left:auto;display:inline-flex;align-items:center;gap:6px;">
-          ${statusInfo ? `<span class="badge ${statusInfo.cls}">${escapeHtml(statusInfo.text)}</span>` : ''}
-          ${turn.latencyMs !== null ? `<span class="badge badge-muted mono">总耗时 ${escapeHtml(formatDurationMs(turn.latencyMs))}</span>` : ''}
-        </span>
+      <div class="stage-timeline" data-turn-stages>
+        ${renderTurnStagesHtml(turn)}
       </div>
 
       ${turn.error ? `<div class="alert alert-danger mb-12">${escapeHtml(turn.error)}</div>` : ''}
@@ -857,7 +978,7 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
         ? `<div class="alert alert-danger mb-12"><strong>${escapeHtml(done.error.code || 'ERROR')}：</strong>${escapeHtml(done.error.message || '')}</div>`
         : ''}
 
-      <div class="rich-text" data-turn-id="${escapeHtml(turn.id)}">${answerHtml}</div>
+      <div class="rich-text" data-turn-id="${escapeHtml(turn.id)}" data-turn-answer>${answerHtml}</div>
 
       ${uncovered.length > 0
         ? `
@@ -917,9 +1038,9 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
         `
         : ''}
 
-      <details class="evidence-details mt-12">
-        <summary>查看原始 SSE 帧 (${turn.frames.length}) 与 Done JSON</summary>
-        <pre class="json-viewer mt-8">${escapeHtml(safeJsonStringify({ request_id: turn.requestId, frames: turn.frames, done: turn.done }))}</pre>
+      <details class="evidence-details mt-12" data-turn-frames="${escapeHtml(turn.id)}">
+        <summary>查看原始 SSE 帧 (<span data-turn-frame-count>${turn.frames.length}</span>) 与 Done JSON</summary>
+        <pre class="json-viewer mt-8" data-turn-frames-pre></pre>
       </details>
     `;
   }
@@ -1038,11 +1159,80 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
     `;
   }
 
+  function renderTrackingBannerHtml() {
+    if (!state.trackingStatus) return '';
+    return `
+      <div class="alert ${state.trackingStatus.status === 'completed' ? 'alert-success' : state.trackingStatus.status === 'failed' ? 'alert-danger' : 'alert-info'} mt-12">
+        ${state.trackingStatus.status === 'processing' ? '<span class="spinner"></span>' : ''}
+        <div>
+          <strong>追踪文档 ${escapeHtml(state.trackingDocId)} (${escapeHtml(state.trackingDocVersion)})：</strong>
+          ${escapeHtml(state.trackingStatus.detail)}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderDocsStatusHtml() {
+    return `
+      <h3 class="card-title">
+        知识文档库
+        <span class="badge ${state.docsConnected ? 'badge-success' : 'badge-warning'}">${state.docsConnected ? '数据库只读已连接' : '数据库未直连'}</span>
+      </h3>
+      ${state.docsDetail ? `<p class="card-subtitle">${escapeHtml(state.docsDetail)}</p>` : ''}
+    `;
+  }
+
+  function renderDocsTableBodyHtml() {
+    if (!state.documents.length) {
+      return `<tr><td colspan="6" class="empty-cell">${state.loadingDocs ? '正在加载文档列表...' : '暂无知识文档，请在上方上传或点击刷新。'}</td></tr>`;
+    }
+    return state.documents
+      .map((doc) => {
+        const st = doc.status || 'unknown';
+        const stCls = st === 'completed' ? 'badge-success' : st === 'failed' ? 'badge-danger' : 'badge-primary';
+        const errMsg = typeof doc.error === 'object' ? doc.error?.message || doc.error?.code : doc.error;
+        const maxC = doc.max_chunk_chars;
+        const limit = Number(doc.chunk_max_chars || state.chunkMaxChars || 600);
+        const overCount = Number(doc.over_limit ?? doc.over_1000 ?? 0);
+        const over = overCount > 0 || (maxC !== null && maxC !== undefined && Number(maxC) > limit);
+        const isSelected = state.selectedDocId === doc.document_id;
+        return `
+          <tr style="${isSelected ? 'background:var(--primary-soft);' : ''}">
+            <td>
+              <div style="font-weight:700;color:var(--ink-strong);">${escapeHtml(doc.display_name || doc.file_name || doc.document_id)}</div>
+              <div class="text-xs muted-text">
+                <span class="mono">${escapeHtml(doc.document_id)}</span> · ${escapeHtml(doc.category || '—')} · ${escapeHtml(doc.active_version || doc.version || 'v1')}
+              </div>
+              ${st === 'failed' && errMsg ? `<div class="text-xs" style="color:var(--crimson-dark);margin-top:3px;">${escapeHtml(errMsg)}</div>` : ''}
+            </td>
+            <td><span class="badge ${stCls}">${escapeHtml(st)}</span></td>
+            <td><span class="badge ${doc.enabled ? 'badge-success' : 'badge-muted'}">${doc.enabled ? '启用' : '停用'}</span></td>
+            <td class="num mono">${escapeHtml(doc.chunk_count ?? '—')}</td>
+            <td class="num">
+              ${maxC !== null && maxC !== undefined
+                ? `<span class="badge ${over ? 'badge-danger' : 'badge-success'} mono">${escapeHtml(maxC)} ${over ? `>${limit}` : `≤${limit}`}</span>`
+                : '<span class="muted-text">—</span>'}
+            </td>
+            <td>
+              <div class="toolbar-group" style="gap:4px;">
+                <button type="button" class="btn btn-secondary btn-sm" data-view-chunks="${escapeHtml(doc.document_id)}" data-view-version="${escapeHtml(doc.active_version || doc.version || '')}">切片</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-doc-op="${doc.enabled ? 'disable' : 'enable'}" data-doc-id="${escapeHtml(doc.document_id)}">${doc.enabled ? '停用' : '启用'}</button>
+                <button type="button" class="btn btn-ghost btn-sm" style="color:var(--crimson-dark);" data-doc-op="delete" data-doc-id="${escapeHtml(doc.document_id)}">删除</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      })
+      .join('');
+  }
+
   function renderLibraryTab() {
     const chunkData = state.chunkData;
     const chunkItems = Array.isArray(chunkData?.items) ? chunkData.items : [];
     const totalFiltered = Number(chunkData?.filtered_total ?? chunkData?.total ?? chunkItems.length);
     const totalPages = Math.max(1, Math.ceil(totalFiltered / state.chunkPageSize));
+    const chunkLimit = Number(chunkData?.chunk_max_chars || state.chunkMaxChars || 600);
+    const chunkOverCount = Number(chunkData?.over_limit ?? chunkData?.over_1000 ?? 0);
 
     return `
       <!-- Upload / URL Sync Card -->
@@ -1150,29 +1340,15 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
             </div>
           `}
 
-        ${state.trackingStatus
-          ? `
-            <div class="alert ${state.trackingStatus.status === 'completed' ? 'alert-success' : state.trackingStatus.status === 'failed' ? 'alert-danger' : 'alert-info'} mt-12">
-              ${state.trackingStatus.status === 'processing' ? '<span class="spinner"></span>' : ''}
-              <div>
-                <strong>追踪文档 ${escapeHtml(state.trackingDocId)} (${escapeHtml(state.trackingDocVersion)})：</strong>
-                ${escapeHtml(state.trackingStatus.detail)}
-              </div>
-            </div>
-          `
-          : ''}
+        <div id="qa-tracking-slot">${renderTrackingBannerHtml()}</div>
       </div>
 
       <!-- Split Pane: Document List & Chunk Browser -->
       <div class="library-split mt-16">
         <div class="card card-pad">
           <div class="toolbar mb-12">
-            <div>
-              <h3 class="card-title">
-                知识文档库
-                <span class="badge ${state.docsConnected ? 'badge-success' : 'badge-warning'}">${state.docsConnected ? '数据库只读已连接' : '数据库未直连'}</span>
-              </h3>
-              ${state.docsDetail ? `<p class="card-subtitle">${escapeHtml(state.docsDetail)}</p>` : ''}
+            <div id="qa-docs-status-slot">
+              ${renderDocsStatusHtml()}
             </div>
             <button type="button" class="btn btn-secondary btn-sm" data-qa-action="refresh-docs" ${state.loadingDocs ? 'disabled' : ''}>
               ${state.loadingDocs ? '刷新中...' : '刷新列表'}
@@ -1191,45 +1367,8 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
                   <th>操作</th>
                 </tr>
               </thead>
-              <tbody>
-                ${state.documents.length
-                  ? state.documents
-                      .map((doc) => {
-                        const st = doc.status || 'unknown';
-                        const stCls = st === 'completed' ? 'badge-success' : st === 'failed' ? 'badge-danger' : 'badge-primary';
-                        const errMsg = typeof doc.error === 'object' ? doc.error?.message || doc.error?.code : doc.error;
-                        const maxC = doc.max_chunk_chars;
-                        const over = Number(doc.over_1000 || 0) > 0 || (maxC !== null && maxC !== undefined && Number(maxC) > 1000);
-                        const isSelected = state.selectedDocId === doc.document_id;
-                        return `
-                          <tr style="${isSelected ? 'background:var(--primary-soft);' : ''}">
-                            <td>
-                              <div style="font-weight:700;color:var(--ink-strong);">${escapeHtml(doc.display_name || doc.file_name || doc.document_id)}</div>
-                              <div class="text-xs muted-text">
-                                <span class="mono">${escapeHtml(doc.document_id)}</span> · ${escapeHtml(doc.category || '—')} · ${escapeHtml(doc.active_version || doc.version || 'v1')}
-                              </div>
-                              ${st === 'failed' && errMsg ? `<div class="text-xs" style="color:var(--crimson-dark);margin-top:3px;">${escapeHtml(errMsg)}</div>` : ''}
-                            </td>
-                            <td><span class="badge ${stCls}">${escapeHtml(st)}</span></td>
-                            <td><span class="badge ${doc.enabled ? 'badge-success' : 'badge-muted'}">${doc.enabled ? '启用' : '停用'}</span></td>
-                            <td class="num mono">${escapeHtml(doc.chunk_count ?? '—')}</td>
-                            <td class="num">
-                              ${maxC !== null && maxC !== undefined
-                                ? `<span class="badge ${over ? 'badge-danger' : 'badge-success'} mono">${escapeHtml(maxC)} ${over ? '>1000' : '≤1000'}</span>`
-                                : '<span class="muted-text">—</span>'}
-                            </td>
-                            <td>
-                              <div class="toolbar-group" style="gap:4px;">
-                                <button type="button" class="btn btn-secondary btn-sm" data-view-chunks="${escapeHtml(doc.document_id)}" data-view-version="${escapeHtml(doc.active_version || doc.version || '')}">切片</button>
-                                <button type="button" class="btn btn-ghost btn-sm" data-doc-op="${doc.enabled ? 'disable' : 'enable'}" data-doc-id="${escapeHtml(doc.document_id)}">${doc.enabled ? '停用' : '启用'}</button>
-                                <button type="button" class="btn btn-ghost btn-sm" style="color:var(--crimson-dark);" data-doc-op="delete" data-doc-id="${escapeHtml(doc.document_id)}">删除</button>
-                              </div>
-                            </td>
-                          </tr>
-                        `;
-                      })
-                      .join('')
-                  : `<tr><td colspan="6" class="empty-cell">${state.loadingDocs ? '正在加载文档列表...' : '暂无知识文档，请在上方上传或点击刷新。'}</td></tr>`}
+              <tbody id="qa-docs-tbody">
+                ${renderDocsTableBodyHtml()}
               </tbody>
             </table>
           </div>
@@ -1247,7 +1386,7 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
                 <div class="toolbar-group">
                   <span class="badge badge-navy">总切片 ${escapeHtml(chunkData.total ?? 0)}</span>
                   <span class="badge badge-primary">最大 ${escapeHtml(chunkData.max_chars ?? 0)} 字</span>
-                  <span class="badge ${(chunkData.over_1000 ?? 0) > 0 ? 'badge-danger' : 'badge-success'}">超1000: ${escapeHtml(chunkData.over_1000 ?? 0)}</span>
+                  <span class="badge ${chunkOverCount > 0 ? 'badge-danger' : 'badge-success'}">超${escapeHtml(chunkLimit)}: ${escapeHtml(chunkOverCount)}</span>
                 </div>
               `
               : ''}
@@ -1283,7 +1422,7 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
                                   ${loc.page ? `<span class="badge badge-purple">P${escapeHtml(loc.page)}</span>` : ''}
                                   ${loc.start_line ? `<span class="badge badge-muted">L${escapeHtml(loc.start_line)}-${escapeHtml(loc.end_line ?? loc.start_line)}</span>` : ''}
                                 </div>
-                                <span class="badge ${charLen > 1000 ? 'badge-danger' : 'badge-success'} mono">${escapeHtml(charLen)} 字</span>
+                                <span class="badge ${charLen > chunkLimit ? 'badge-danger' : 'badge-success'} mono">${escapeHtml(charLen)} 字</span>
                               </div>
                               <div class="rich-text text-sm">${renderRichTextSafe(c.quote || '', { highlightTerm: state.chunkQuery })}</div>
                             </div>
@@ -1865,6 +2004,22 @@ export function initQaModule(root, { showToast, onHistoryChanged } = {}) {
     const file = e.dataTransfer?.files?.[0];
     if (file) selectUploadFile(file);
   });
+
+  // Lazily serialize raw SSE frames JSON only when user opens the <details> panel.
+  root.addEventListener(
+    'toggle',
+    (e) => {
+      const details = e.target;
+      if (!details?.matches?.('details[data-turn-frames]') || !details.open) return;
+      const turnId = details.dataset.turnFrames;
+      const turn = activeSession().turns.find((t) => t.id === turnId);
+      const pre = details.querySelector('[data-turn-frames-pre]');
+      if (turn && pre) {
+        pre.textContent = safeJsonStringify({ request_id: turn.requestId, frames: turn.frames, done: turn.done });
+      }
+    },
+    true
+  );
 
   function loadHistoricalRecord(snapshot) {
     if (!snapshot || typeof snapshot !== 'object') return;

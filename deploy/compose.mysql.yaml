@@ -12,6 +12,7 @@ services:
       - '--character-set-server=utf8mb4'
       - '--collation-server=utf8mb4_unicode_ci'
       - '--max-allowed-packet=67108864'
+      - '--max-connections=300'
       - '--default-authentication-plugin=mysql_native_password'
     env_file:
       - path: ${SOP_V07_RUNTIME_DIR:-../.runtime}/mysql.env

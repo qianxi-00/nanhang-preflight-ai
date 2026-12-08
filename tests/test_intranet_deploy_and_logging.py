@@ -210,6 +210,7 @@ def test_intranet_compose_dual_mode_mysql_and_no_exposed_db_port():
     assert '--character-set-server=utf8mb4' in mysql['command']
     assert '--collation-server=utf8mb4_unicode_ci' in mysql['command']
     assert '--max-allowed-packet=67108864' in mysql['command']
+    assert '--max-connections=300' in mysql['command']
     assert '--default-authentication-plugin=mysql_native_password' in mysql['command']
     assert any('/var/lib/mysql' in v for v in mysql['volumes'])
     hc_cmd = ' '.join(mysql['healthcheck']['test'])
@@ -250,6 +251,7 @@ def test_dev_mysql_and_qa_compose_overlays():
     assert 'mysql_data:/var/lib/mysql' in services['mysql']['volumes']
     assert '--character-set-server=utf8mb4' in services['mysql']['command']
     assert '--max-allowed-packet=67108864' in services['mysql']['command']
+    assert '--max-connections=300' in services['mysql']['command']
     assert services['migrate']['depends_on']['postgres'] == ('!reset', 'null')
     assert services['migrate']['depends_on']['mysql'] == {'condition': 'service_healthy'}
     assert 'mysql_data' in mysql_data['volumes']
@@ -479,24 +481,37 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
     assert 'supervisor|api|worker|qa-worker|sender|console|mysql|docker' in deploy_text
     assert 'restart)  dc up -d --no-deps --force-recreate app && wait_healthy 120 ;;' in deploy_text
     assert 'dc restart app' not in deploy_text
+    assert 'DB_MODE:-embedded' in deploy_text
+    assert '--remove-orphans' in deploy_text
+    assert 'warn_legacy_postgres' in deploy_text
+    assert '--sync-config' in deploy_text
 
     pack_text = pack_sh.read_text(encoding='utf-8')
     assert 'chmod 0755 "${STAGE_DIR}/deploy.sh"' in pack_text
     assert 'core|mysql-addon|full' in pack_text
+    assert 'MODE="full"' in pack_text
+    assert '--no-split|--dir-only' in pack_text
+    assert 'SPLIT_SIZE="95m"' in pack_text
+    assert 'SHA256SUMS.txt' in pack_text
+    assert 'README.txt' in pack_text
     assert 'MYSQL_ADDON_README.txt' in pack_text
     assert 'if [[ "$APP_ONLY" -eq 0 ]]; then' in pack_text
     assert 'REPLACE_WITH_YOUR_HIAGENT_API_KEY' in pack_text
 
     env_text = env_example.read_text(encoding='utf-8')
-    assert 'DB_MODE=external' in env_text
+    assert 'DB_MODE=embedded' in env_text
     assert 'DATABASE_URL=mysql+pymysql://' in env_text
     assert '%40' in env_text and '%23' in env_text
     assert 'MYSQL_IMAGE=mysql:8.0.39' in env_text
     assert 'SERVICE_TOKEN=NH-Preflight-AI-2026' in env_text
+    assert 'APP_VERSION=v2.0.0' in env_text
+    assert 'HIAGENT_BASE_URL=https://test-agent.csair.com/api/proxy/api/v1' in env_text
+    assert 'HIAGENT_USER_ID=nanhang-preflight-ai' in env_text
 
     doc_text = doc_md.read_text(encoding='utf-8')
     assert 'bash deploy.sh --no-mkdir up' in doc_text
     assert 'bash deploy.sh --no-mkdir upgrade' in doc_text
+    assert 'bash deploy.sh --no-mkdir restart' in doc_text
     assert './deploy.sh' not in doc_text
     assert 'DB_MODE=external' in doc_text
     assert 'DB_MODE=embedded' in doc_text
@@ -505,6 +520,13 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
     assert '--no-tablespaces --set-gtid-purged=OFF --default-character-set=utf8mb4' in doc_text
     assert 'CREATE DATABASE IF NOT EXISTS preflight' in doc_text
     assert 'GRANT SELECT, INSERT, UPDATE, DELETE' in doc_text
+
+    # Ensure zero legacy sop_primary module references or dify mentions across deploy/
+    for deploy_file in (REPO_ROOT / 'deploy').rglob('*'):
+        if deploy_file.is_file():
+            content = deploy_file.read_text(encoding='utf-8', errors='ignore')
+            assert 'sop_primary' not in content, f'stale sop_primary found in {deploy_file}'
+            assert 'dify' not in content.lower(), f'stale dify found in {deploy_file}'
 
 
 def test_deploy_sh_redact_database_url_handles_oceanbase_unescaped_at_and_passwordless():
@@ -568,6 +590,7 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
         'QA_EMBEDDING_TIMEOUT_SECONDS': '${QA_EMBEDDING_TIMEOUT_SECONDS:-}',
         'QA_EMBEDDING_RETRIES': '${QA_EMBEDDING_RETRIES:-}',
         'QA_EMBEDDING_CA_FILE': '${QA_EMBEDDING_CA_FILE:-}',
+        'QA_EMBEDDING_QUERY_INSTRUCTION': '${QA_EMBEDDING_QUERY_INSTRUCTION:-}',
         # Rerank
         'QA_RERANK_BASE_URL': '${QA_RERANK_BASE_URL:-}',
         'QA_RERANK_NAME': '${QA_RERANK_NAME:-}',
@@ -575,6 +598,15 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
         'QA_RERANK_TIMEOUT_SECONDS': '${QA_RERANK_TIMEOUT_SECONDS:-}',
         'QA_RERANK_RETRIES': '${QA_RERANK_RETRIES:-}',
         'QA_RERANK_CA_FILE': '${QA_RERANK_CA_FILE:-}',
+        'QA_RERANK_INSTRUCTION': '${QA_RERANK_INSTRUCTION:-}',
+        # HiAgent v2.0.0 pass-throughs
+        'HIAGENT_CA_FILE': '${HIAGENT_CA_FILE:-}',
+        'HIAGENT_SOP_REVIEW_API_KEY': '${HIAGENT_SOP_REVIEW_API_KEY:-}',
+        'HIAGENT_SOP_FINAL_REVIEW_API_KEY': '${HIAGENT_SOP_FINAL_REVIEW_API_KEY:-}',
+        'HIAGENT_MINUTES_ROUTE_API_KEY': '${HIAGENT_MINUTES_ROUTE_API_KEY:-}',
+        'HIAGENT_MINUTES_COMPOSE_API_KEY': '${HIAGENT_MINUTES_COMPOSE_API_KEY:-}',
+        'HIAGENT_QA_API_KEY': '${HIAGENT_QA_API_KEY:-}',
+        'HIAGENT_RISK_INTERPRETATION_API_KEY': '${HIAGENT_RISK_INTERPRETATION_API_KEY:-}',
         # Model budget & retries
         'V07_MODEL_CONTEXT_TOKENS': '${V07_MODEL_CONTEXT_TOKENS:-}',
         'V07_MODEL_OUTPUT_TOKENS': '${V07_MODEL_OUTPUT_TOKENS:-}',
@@ -588,16 +620,41 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
     for key, expected in expected_interpolations.items():
         assert app_env.get(key) == expected, f'{key} mismatch: got {app_env.get(key)!r}'
 
+    # Verify v2.0.0 non-empty default interpolations in compose parse cleanly with Settings
+    assert app_env.get('QA_CHUNK_MAX_CHARS') == '${QA_CHUNK_MAX_CHARS:-600}'
+    assert app_env.get('QA_CHUNK_OVERLAP_CHARS') == '${QA_CHUNK_OVERLAP_CHARS:-80}'
+    assert app_env.get('HIAGENT_TRANSPORT_MODE') == '${HIAGENT_TRANSPORT_MODE:-async}'
+    assert app_env.get('HIAGENT_PREFER_SYNC_CAPABILITIES') == (
+        '${HIAGENT_PREFER_SYNC_CAPABILITIES:-["risk_interpretation","minutes_route","qa","sop_live_review","sop_review"]}'
+    )
+
     # Blank strings injected by Compose ${VAR:-} must fall back cleanly to config.prod.yaml / defaults
     # without raising pydantic int/float ValidationError or clobbering ops edits to config.prod.yaml.
     for key in expected_interpolations:
         if key != 'CONSOLE_SOP_PRESETS_FILE':
             monkeypatch.setenv(key, '')
+    monkeypatch.setenv('QA_CHUNK_MAX_CHARS', '600')
+    monkeypatch.setenv('QA_CHUNK_OVERLAP_CHARS', '80')
+    monkeypatch.setenv('HIAGENT_TRANSPORT_MODE', 'async')
+    monkeypatch.setenv(
+        'HIAGENT_PREFER_SYNC_CAPABILITIES',
+        '["risk_interpretation","minutes_route","qa","sop_live_review","sop_review"]',
+    )
 
     settings = Settings(
         _env_file=None,
         config_file=str(REPO_ROOT / 'deploy' / 'intranet' / 'config.prod.yaml'),
         service_token=SecretStr('NH-Preflight-AI-2026'),
+    )
+    assert settings.qa_chunk_max_chars == 600
+    assert settings.qa_chunk_overlap_chars == 80
+    assert settings.hiagent_transport_mode == 'async'
+    assert settings.hiagent_prefer_sync_capabilities == (
+        'risk_interpretation',
+        'minutes_route',
+        'qa',
+        'sop_live_review',
+        'sop_review',
     )
     assert settings.qa_embedding_dimensions is None
     assert settings.qa_embedding_timeout_seconds == 15
@@ -668,9 +725,19 @@ def test_intranet_env_example_pack_offline_doc_and_hiagent_dsl_v120():
     for text_name, text in (('.env.example', env_text), ('pack_offline.sh', pack_text)):
         for key in required_env_keys:
             assert key in text, f'{text_name} missing {key}'
-        # Ensure QA_EMBEDDING_DIMENSIONS is commented out by default, never active blank assignment
-        assert '\nQA_EMBEDDING_DIMENSIONS=\n' not in text.replace('\r\n', '\n')
+        # Ensure Embedding/Rerank vars remain commented out by default (disabled in intranet bundle)
+        norm_text = text.replace('\r\n', '\n')
+        assert '\nQA_EMBEDDING_DIMENSIONS=\n' not in norm_text
         assert '# QA_EMBEDDING_DIMENSIONS=' in text
+        for disabled_key in (
+            'QA_EMBEDDING_BASE_URL',
+            'QA_EMBEDDING_NAME',
+            'QA_EMBEDDING_API_KEY',
+            'QA_RERANK_BASE_URL',
+            'QA_RERANK_NAME',
+            'QA_RERANK_API_KEY',
+        ):
+            assert f'\n{disabled_key}=' not in norm_text, f'{disabled_key} must be commented out in {text_name}'
 
     # Check git executable mode 100755 for deploy.sh and pack_offline.sh
     git_bin = shutil.which('git')
@@ -684,7 +751,7 @@ def test_intranet_env_example_pack_offline_doc_and_hiagent_dsl_v120():
             ).stdout.strip()
             assert stage.startswith('100755 '), f'expected 100755 for {script_rel}, got: {stage!r}'
 
-    # Check production deployment manual covers optional advanced configurations
+    # Check production deployment manual covers v2.0.0 deploy, upgrade, PG cleanup, config reload & optional features
     doc_text = doc_md.read_text(encoding='utf-8')
     for marker in (
         '可选进阶配置',
@@ -694,8 +761,17 @@ def test_intranet_env_example_pack_offline_doc_and_hiagent_dsl_v120():
         'QA_RERANK_BASE_URL',
         'V07_MODEL_CONTEXT_TOKENS',
         'V07_MODEL_OUTPUT_TOKENS',
-        'Retries: 1',
+        'Retries: 0',
+        'MaxTokens: 16384',
         'CONSOLE_SOP_PRESETS_FILE',
+        'QA_CHUNK_MAX_CHARS',
+        '--sync-config',
+        'pg_dump',
+        'docker rmi pgvector/pgvector:0.8.2-pg16',
+        'pgdata',
+        'POSTGRES_',
+        'docker restart',
+        'inode',
     ):
         assert marker in doc_text, f'deployment doc missing {marker!r}'
 

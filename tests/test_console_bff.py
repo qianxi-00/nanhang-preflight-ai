@@ -665,7 +665,7 @@ def test_optional_passcode_auth_and_config_secret_redaction(tmp_path: Path):
         api_base_url='https://ingress:8443',
         sop_token='super-secret-sop-token',
         qa_token='super-secret-qa-token',
-        database_url='postgresql://user:db-pass@postgres:5432/preflight',
+        database_url='mysql+pymysql://user:db-pass@mysql:3306/preflight?charset=utf8mb4',
         file_host_origin='http://test-console:18118',
         hiagent_mock_url='http://hiagent-mock:18095',
         hiagent_mock_api_key='secret-hiagent-key',
@@ -677,9 +677,17 @@ def test_optional_passcode_auth_and_config_secret_redaction(tmp_path: Path):
     app = create_app(cfg)
     with TestClient(app) as client:
         assert client.get('/healthz').json() == {'status': 'ok'}
-        assert client.get('/').status_code == 200
-        assert client.get('/assets/app.mjs').status_code == 200
-        assert 'no-store' in client.get('/assets/app.mjs').headers['cache-control']
+        index_resp = client.get('/')
+        assert index_resp.status_code == 200
+        assert 'no-store' in index_resp.headers['cache-control']
+        asset_resp = client.get('/assets/app.mjs')
+        assert asset_resp.status_code == 200
+        assert asset_resp.headers['cache-control'] == 'public, max-age=60, must-revalidate'
+        etag = asset_resp.headers.get('etag')
+        assert etag
+        not_modified = client.get('/assets/app.mjs', headers={'If-None-Match': etag})
+        assert not_modified.status_code == 304
+        assert not_modified.headers.get('etag') == etag
         # Path traversal blocked
         assert client.get('/assets/..%2fserver.py').status_code == 404
         assert client.get('/assets/..\\server.py').status_code == 404
@@ -687,12 +695,15 @@ def test_optional_passcode_auth_and_config_secret_redaction(tmp_path: Path):
         # /api/config works before login and never leaks any secret
         cfg_resp = client.get('/api/config')
         assert cfg_resp.status_code == 200
+        assert 'no-store' in cfg_resp.headers['cache-control']
         raw_text = cfg_resp.text
         for secret in ('super-secret-sop-token', 'super-secret-qa-token', 'db-pass', 'console-pass-123', 'secret-hiagent-key'):
             assert secret not in raw_text
         data = cfg_resp.json()
         assert data['auth_required'] is True
         assert data['authenticated'] is False
+        assert data['qa_chunk_max_chars'] == 600
+        assert data['default_env']['qa_chunk_max_chars'] == 600
         assert data['default_env']['has_sop_token'] is True
         assert data['default_env']['has_qa_token'] is True
         assert data['default_env']['has_db'] is True
@@ -989,13 +1000,26 @@ def test_readonly_db_reader_documents_chunks_and_faqs(tmp_path: Path):
     finally:
         reader.close()
 
-    # PostgreSQL DSN builder accepts Docker container hostnames & appends read-only option
-    pg_engine = build_readonly_engine('postgresql://qa:secret@postgres:5432/preflight?options=-csearch_path=qa_v08')
+    # MySQL DSN builder accepts Docker container hostnames & applies read-only/timeouts/READ COMMITTED
+    mysql_engine = build_readonly_engine('mysql+pymysql://qa:secret@mysql:3306/preflight?charset=utf8mb4')
     try:
-        assert pg_engine.dialect.name == 'postgresql'
-        assert pg_engine.url.host == 'postgres'
+        assert mysql_engine.dialect.name == 'mysql'
+        assert mysql_engine.url.host == 'mysql'
+        assert mysql_engine.dialect._on_connect_isolation_level == 'READ COMMITTED'
     finally:
-        pg_engine.dispose()
+        mysql_engine.dispose()
+
+    # PostgreSQL DSN raises clean ValueError when optional psycopg extra is not installed
+    try:
+        pg_engine = build_readonly_engine('postgresql://qa:secret@postgres:5432/preflight?options=-csearch_path=qa_v08')
+    except ValueError as exc:
+        assert 'psycopg' in str(exc)
+    else:
+        try:
+            assert pg_engine.dialect.name == 'postgresql'
+            assert pg_engine.url.host == 'postgres'
+        finally:
+            pg_engine.dispose()
 
     cfg = ConsoleConfig(database_url=dsn, upload_dir=str(tmp_path / 'uploads'))
     app = create_app(cfg)
@@ -1004,6 +1028,7 @@ def test_readonly_db_reader_documents_chunks_and_faqs(tmp_path: Path):
         assert docs_resp.status_code == 200
         docs_data = docs_resp.json()
         assert docs_data['connected'] is True
+        assert docs_data['chunk_max_chars'] == 600
         by_id = {d['document_id']: d for d in docs_data['documents']}
         assert set(by_id) == {'doc-manual-01', 'doc-scan-02'}
         d1 = by_id['doc-manual-01']
@@ -1014,6 +1039,8 @@ def test_readonly_db_reader_documents_chunks_and_faqs(tmp_path: Path):
         assert d1['operation_version'] == 'v2'
         assert d1['chunk_count'] == 3
         assert d1['max_chunk_chars'] == 1026
+        assert d1['chunk_max_chars'] == 600
+        assert d1['over_limit'] == 1
         assert d1['over_1000'] == 1
         assert d1['updated_at'] is not None
 
@@ -1025,6 +1052,8 @@ def test_readonly_db_reader_documents_chunks_and_faqs(tmp_path: Path):
         chunks_p1 = client.get('/api/qa/library/chunks?document_id=doc-manual-01&version=v1&page=1&page_size=2').json()
         assert chunks_p1['total'] == 3
         assert chunks_p1['max_chars'] == 1026
+        assert chunks_p1['chunk_max_chars'] == 600
+        assert chunks_p1['over_limit'] == 1
         assert chunks_p1['over_1000'] == 1
         assert len(chunks_p1['items']) == 2
         assert chunks_p1['items'][0]['chunk_id'] == 'doc-manual-01/v1/1'
@@ -2283,7 +2312,7 @@ def test_console_security_hardening_ssrf_session_csrf_files_and_counts(tmp_path:
 
 def test_db_reader_postgresql_dialect_projections_register_subquery_columns():
     from sqlalchemy import func, select
-    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.dialects import mysql, postgresql
 
     from preflight_ai.platform.qa_turn_store import turns as qa_turns
     from preflight_ai.platform.risk_store import risk_runs
@@ -2294,9 +2323,10 @@ def test_db_reader_postgresql_dialect_projections_register_subquery_columns():
     )
 
     pg_dialect = postgresql.dialect()
+    mysql_dialect = mysql.dialect()
 
     # 1. SOP stage subquery preserves all projected columns & compares integer phase_final != 0 (never boolean true)
-    sop_stmt = _build_sop_stage_query(['mtg-1'], is_sqlite=False)
+    sop_stmt = _build_sop_stage_query(['mtg-1'], dialect='postgresql')
     sop_cols = set(sop_stmt.selected_columns.keys())
     assert {'has_result_obj', 'cov_covered', 'cov_total', 'fallback_result', 'rn'}.issubset(sop_cols)
     sop_sql = str(sop_stmt.compile(dialect=pg_dialect, compile_kwargs={'literal_binds': True}))
@@ -2306,7 +2336,7 @@ def test_db_reader_postgresql_dialect_projections_register_subquery_columns():
         assert f'AS {col_name}' in sop_sql
 
     # 2. QA edge-turns subquery registers done_status and compiles cleanly under PG dialect
-    qa_stmt, done_sources_col = _build_qa_edge_turns_query(['sid-1'], is_sqlite=False)
+    qa_stmt, done_sources_col = _build_qa_edge_turns_query(['sid-1'], dialect='postgresql')
     qa_cols = set(qa_stmt.selected_columns.keys())
     assert {'session_id', 'question', 'status', 'done_status', 'rn_asc', 'rn_desc'}.issubset(qa_cols)
     qa_sql = str(qa_stmt.compile(dialect=pg_dialect, compile_kwargs={'literal_binds': True}))
@@ -2316,7 +2346,7 @@ def test_db_reader_postgresql_dialect_projections_register_subquery_columns():
     assert 'jsonb_array_length' in src_sql
 
     # 3. Risk summary PG projection registers all 4 labeled JSONB columns
-    risk_cols = _risk_summary_projection_cols(False)
+    risk_cols = _risk_summary_projection_cols('postgresql')
     risk_stmt = select(risk_runs.c.run_id, *risk_cols)
     assert {'combination_logic', 'factor_count', 'point_count', 'reference_count'}.issubset(
         set(risk_stmt.selected_columns.keys())
@@ -2324,6 +2354,156 @@ def test_db_reader_postgresql_dialect_projections_register_subquery_columns():
     risk_sql = str(risk_stmt.compile(dialect=pg_dialect, compile_kwargs={'literal_binds': True}))
     for col_name in ('combination_logic', 'factor_count', 'point_count', 'reference_count'):
         assert f'AS {col_name}' in risk_sql
+
+    # 4. Default non-SQLite dialect (is_sqlite=False) compiles cleanly for MySQL/OceanBase
+    mysql_sop = _build_sop_stage_query(['mtg-1'], is_sqlite=False)
+    mysql_sop_sql = str(mysql_sop.compile(dialect=mysql_dialect, compile_kwargs={'literal_binds': True}))
+    assert 'JSON_EXTRACT' in mysql_sop_sql
+    mysql_qa, mysql_src_col = _build_qa_edge_turns_query(['sid-1'], is_sqlite=False)
+    mysql_src_sql = str(select(mysql_src_col).compile(dialect=mysql_dialect, compile_kwargs={'literal_binds': True}))
+    assert 'JSON_LENGTH' in mysql_src_sql
+    mysql_risk_sql = str(
+        select(risk_runs.c.run_id, *_risk_summary_projection_cols(False)).compile(
+            dialect=mysql_dialect, compile_kwargs={'literal_binds': True}
+        )
+    )
+    assert 'JSON_LENGTH' in mysql_risk_sql
+
+
+def test_db_reader_list_documents_ignores_superseded_versions_and_uses_dynamic_chunk_limit(tmp_path: Path):
+    db_path = tmp_path / 'qa_versions.db'
+    dsn = f'sqlite:///{db_path.as_posix()}'
+    turn_store = TurnStore(dsn, initialize=True)
+    index_store = IndexStore(dsn, initialize=True)
+    try:
+        # v1 (superseded) contains a huge 1500-char chunk; v2 (active) contains a 650-char and 400-char chunk
+        assert index_store.sync_item(
+            {
+                'document_id': 'doc-ver-01',
+                'operation': 'create',
+                'version': 'v1',
+                'file_name': 'v1.txt',
+                'file_url': 'http://files.local/v1.txt',
+                'category': '测试手册',
+            }
+        )['result'] == 'ok'
+        assert index_store.sync_item({'document_id': 'doc-ver-01', 'operation': 'enable', 'version': 'v2'})['result'] == 'ok'
+        claim1 = index_store.claim(lease_seconds=60)
+        assert claim1 is not None
+        assert index_store.finish(
+            claim1,
+            records=[{'quote': '甲' * 1500, 'locator': {'page': 1}, 'terms': ' 甲 '}],
+            actual_format='txt',
+        ) is True
+
+        # Update to v3 with new content_version='v3'
+        assert index_store.sync_item(
+            {
+                'document_id': 'doc-ver-01',
+                'operation': 'update',
+                'version': 'v3',
+                'file_name': 'v3.txt',
+                'file_url': 'http://files.local/v3.txt',
+                'category': '测试手册',
+            }
+        )['result'] == 'ok'
+        claim2 = index_store.claim(lease_seconds=60)
+        assert claim2 is not None
+        assert index_store.finish(
+            claim2,
+            records=[
+                {'quote': '乙' * 650, 'locator': {'page': 1}, 'terms': ' 乙 '},
+                {'quote': '丙' * 400, 'locator': {'page': 2}, 'terms': ' 丙 '},
+            ],
+            actual_format='txt',
+        ) is True
+    finally:
+        turn_store.close()
+        index_store.close()
+
+    reader_600 = DatabaseReader(dsn, chunk_max_chars=600)
+    try:
+        docs = reader_600.list_documents()['documents']
+        assert len(docs) == 1
+        d = docs[0]
+        assert d['active_version'] == 'v3'
+        assert d['chunk_count'] == 2
+        assert d['max_chunk_chars'] == 650  # Superseded v1 1500-char chunk ignored
+        assert d['chunk_max_chars'] == 600
+        assert d['over_limit'] == 1
+    finally:
+        reader_600.close()
+
+    reader_700 = DatabaseReader(dsn, chunk_max_chars=700)
+    try:
+        d = reader_700.list_documents()['documents'][0]
+        assert d['max_chunk_chars'] == 650
+        assert d['chunk_max_chars'] == 700
+        assert d['over_limit'] == 0
+    finally:
+        reader_700.close()
+
+
+def test_rate_limiter_pruning_history_lock_reclamation_and_mtime_caches(tmp_path: Path):
+    from collections import deque
+    import os
+    from tools.test_console.server import _LoginRateLimiter
+
+    # 1. _LoginRateLimiter prunes expired buckets and caps total tracked buckets
+    limiter = _LoginRateLimiter(window_seconds=1.0, max_failures=3, max_buckets=4)
+    for idx in range(6):
+        limiter.record_failure(f'10.0.0.{idx}')
+    assert len(limiter._buckets) <= 4
+    limiter._buckets['stale-ip'] = deque([0.0])
+    limiter._last_prune = 0.0
+    limiter.check_blocked('10.0.0.99')
+    assert 'stale-ip' not in limiter._buckets
+
+    # 2. HistoryStore reclaims per-record locks after save & delete
+    store = HistoryStore(tmp_path / 'hist')
+    saved = store.save_snapshot(_synthetic_snapshot(meeting_id='mtg-lock-1', title='锁清理测试'))
+    assert len(store._key_locks) == 0
+    assert store.delete_snapshot(saved['record_id']) is True
+    assert len(store._key_locks) == 0
+
+    # 3. Static SOP & external presets mtime caches refresh immediately when files change
+    sop_file = tmp_path / 'static_sop.json'
+    sop_file.write_text(json.dumps([{'id': 'r1', 'name': '规则一'}]), encoding='utf-8')
+    presets_file = tmp_path / 'presets.json'
+    presets_file.write_text(
+        json.dumps([{'id': 'p1', 'name': '预设一', 'main_segments': [{'speaker_id': 's1', 'text': '一'}]}]),
+        encoding='utf-8',
+    )
+
+    cfg = ConsoleConfig(
+        upload_dir=str(tmp_path / 'uploads'),
+        history_dir=tmp_path / 'hist',
+        static_sop_path=str(sop_file),
+        sop_presets_file=str(presets_file),
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        r1 = client.get('/api/sop/rules/default')
+        assert r1.status_code == 200 and r1.json()['count'] == 1
+        p1 = client.get('/api/sop/presets')
+        assert p1.status_code == 200 and p1.json()['presets'][0]['name'] == '预设一'
+
+        # Update files & bump mtime
+        sop_file.write_text(json.dumps([{'id': 'r1', 'name': '规则一'}, {'id': 'r2', 'name': '规则二'}]), encoding='utf-8')
+        presets_file.write_text(
+            json.dumps([{'id': 'p1', 'name': '预设二已更新', 'main_segments': [{'speaker_id': 's1', 'text': '二'}]}]),
+            encoding='utf-8',
+        )
+        st_sop = sop_file.stat()
+        os.utime(sop_file, ns=(st_sop.st_atime_ns, st_sop.st_mtime_ns + 1_000_000_000))
+        st_pre = presets_file.stat()
+        os.utime(presets_file, ns=(st_pre.st_atime_ns, st_pre.st_mtime_ns + 1_000_000_000))
+
+        r2 = client.get('/api/sop/rules/default')
+        assert r2.status_code == 200 and r2.json()['count'] == 2
+        p2 = client.get('/api/sop/presets')
+        assert p2.status_code == 200 and p2.json()['presets'][0]['name'] == '预设二已更新'
+
 
 
 

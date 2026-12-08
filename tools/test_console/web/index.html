@@ -116,8 +116,8 @@
               </label>
             </div>
             <label class="field">
-              <span class="field-label">Risk 服务 Token（可选，独立凭证不回退 SOP）</span>
-              <input type="password" id="env-risk-token" class="input" autocomplete="off" placeholder="留空则不发送 X-Target-Risk-Token" />
+              <span class="field-label">Risk 服务 Token（可选，留空自动复用 SOP Token）</span>
+              <input type="password" id="env-risk-token" class="input" autocomplete="off" placeholder="留空则自动复用 SOP Service Token" />
             </label>
             <label class="checkbox-row">
               <input type="checkbox" id="env-ignore-tls" />
@@ -132,7 +132,7 @@
             </div>
             <div id="env-health-result" class="health-badges-grid">
               <div class="health-card"><span class="health-name">算法 API</span><span class="badge badge-muted">未检测</span></div>
-              <div class="health-card"><span class="health-name">PostgreSQL 只读</span><span class="badge badge-muted">未检测</span></div>
+              <div class="health-card"><span class="health-name">数据库只读 (MySQL/OceanBase)</span><span class="badge badge-muted">未检测</span></div>
               <div class="health-card"><span class="health-name">HiAgent Mock</span><span class="badge badge-muted">未检测</span></div>
             </div>
           </div>

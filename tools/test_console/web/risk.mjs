@@ -1,4 +1,4 @@
-// Module 3: AI 风险解读（纯会话态调试台，不写本地历史库）
+// Module 3: AI 风险解读（同步调试、并发压测与历史标杆归档）
 import * as api from './api.mjs';
 import {
   escapeHtml,
@@ -316,7 +316,7 @@ export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
           <div class="risk-hero-title-row">
             <h2 class="card-title">AI 风险解读调试台</h2>
             <span class="badge badge-navy">POST /api/v1/risk/interpret</span>
-            <span class="badge badge-muted">纯会话态 · 不写历史库</span>
+            <span class="badge badge-muted">自动留痕 · 支持标杆归档</span>
           </div>
           <p class="card-subtitle">
             支持 4 组多样化合成风险示例（AND / SINGLE / OR / 省略 factor_code）、可视化字段与完整 JSON 双向编辑、并发压测及 iPad 弹窗预览。
@@ -475,6 +475,7 @@ export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
     previewHost: root.querySelector('#risk-preview-host'),
     rawBody: root.querySelector('#risk-raw-body'),
     rawHint: root.querySelector('#risk-raw-hint'),
+    traceDetails: root.querySelector('#risk-trace-details'),
     traceCount: root.querySelector('#risk-trace-count'),
     traceBody: root.querySelector('#risk-trace-body'),
   };
@@ -865,9 +866,12 @@ export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
     });
   }
 
-  function renderTraceList() {
+  function renderTraceList({ forceBody = false } = {}) {
     const list = api.getTraces('risk');
     els.traceCount.textContent = `${list.length} 条`;
+    if (!forceBody && !els.traceDetails?.open) {
+      return;
+    }
     if (!list.length) {
       els.traceBody.innerHTML = '<div class="muted-text text-sm">本会话暂无 Risk 调用记录。</div>';
       return;
@@ -943,6 +947,7 @@ export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
   }
 
   async function runCurrentRequest({ forceNewRequestId = false } = {}) {
+    flushPendingEdits();
     if (state.jsonError) {
       showToast(`请先修复 JSON 语法错误：${state.jsonError}`, 'danger');
       return;
@@ -1128,29 +1133,28 @@ export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
     renderPreview();
   });
 
-  const bindField = (el, key, evtName = 'input') => {
-    el.addEventListener(evtName, () => {
-      state.payload = applyFormPatchToPayload(state.payload, { [key]: el.value });
+  let fieldDebounceTimer = null;
+  let pendingFieldPatch = null;
+  let jsonDebounceTimer = null;
+
+  function applyPendingFieldPatch() {
+    if (fieldDebounceTimer) {
+      window.clearTimeout(fieldDebounceTimer);
+      fieldDebounceTimer = null;
+    }
+    if (pendingFieldPatch) {
+      const patch = pendingFieldPatch;
+      pendingFieldPatch = null;
+      state.payload = applyFormPatchToPayload(state.payload, patch);
       syncJsonTextareaFromPayload();
-    });
-  };
-  bindField(els.flightNo, 'flight_no');
-  bindField(els.flightDate, 'flight_date');
-  bindField(els.aircraft, 'aircraft_type');
-  bindField(els.ruleName, 'rule_name');
-  bindField(els.logic, 'combination_logic', 'change');
-  bindField(els.requestId, 'request_id');
-  bindField(els.aiPrompt, 'ai_prompt');
-  bindField(els.knowledge, 'knowledge_content');
+    }
+  }
 
-  els.genReqIdBtn.addEventListener('click', () => {
-    const nextId = generateRiskRequestId('risk');
-    state.payload = applyFormPatchToPayload(state.payload, { request_id: nextId });
-    els.requestId.value = nextId;
-    syncJsonTextareaFromPayload();
-  });
-
-  els.jsonEditor.addEventListener('input', () => {
+  function applyJsonEditorText() {
+    if (jsonDebounceTimer) {
+      window.clearTimeout(jsonDebounceTimer);
+      jsonDebounceTimer = null;
+    }
     const raw = els.jsonEditor.value;
     state.jsonText = raw;
     try {
@@ -1166,9 +1170,55 @@ export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
       state.jsonError = `JSON 解析失败：${err.message}`;
     }
     renderValidationStatus();
+  }
+
+  function flushPendingEdits() {
+    if (fieldDebounceTimer || pendingFieldPatch) {
+      applyPendingFieldPatch();
+    }
+    if (jsonDebounceTimer) {
+      applyJsonEditorText();
+    }
+  }
+
+  const bindField = (el, key, evtName = 'input') => {
+    el.addEventListener(evtName, () => {
+      if (evtName === 'change') {
+        applyPendingFieldPatch();
+        state.payload = applyFormPatchToPayload(state.payload, { [key]: el.value });
+        syncJsonTextareaFromPayload();
+        return;
+      }
+      pendingFieldPatch = { ...(pendingFieldPatch || {}), [key]: el.value };
+      if (fieldDebounceTimer) window.clearTimeout(fieldDebounceTimer);
+      fieldDebounceTimer = window.setTimeout(applyPendingFieldPatch, 180);
+    });
+  };
+  bindField(els.flightNo, 'flight_no');
+  bindField(els.flightDate, 'flight_date');
+  bindField(els.aircraft, 'aircraft_type');
+  bindField(els.ruleName, 'rule_name');
+  bindField(els.logic, 'combination_logic', 'change');
+  bindField(els.requestId, 'request_id');
+  bindField(els.aiPrompt, 'ai_prompt');
+  bindField(els.knowledge, 'knowledge_content');
+
+  els.genReqIdBtn.addEventListener('click', () => {
+    flushPendingEdits();
+    const nextId = generateRiskRequestId('risk');
+    state.payload = applyFormPatchToPayload(state.payload, { request_id: nextId });
+    els.requestId.value = nextId;
+    syncJsonTextareaFromPayload();
+  });
+
+  els.jsonEditor.addEventListener('input', () => {
+    state.jsonText = els.jsonEditor.value;
+    if (jsonDebounceTimer) window.clearTimeout(jsonDebounceTimer);
+    jsonDebounceTimer = window.setTimeout(applyJsonEditorText, 180);
   });
 
   els.formatBtn.addEventListener('click', () => {
+    flushPendingEdits();
     if (state.jsonError) {
       showToast('请先修正 JSON 语法错误再格式化', 'warning');
       return;
@@ -1180,7 +1230,16 @@ export function initRiskModule(root, { showToast, onHistoryChanged } = {}) {
   els.sendTopBtn.addEventListener('click', () => runCurrentRequest());
   els.batchRunBtn.addEventListener('click', () => runAllPresetsConcurrently());
 
-  api.onTraceChange(() => renderTraceList());
+  els.traceDetails?.addEventListener('toggle', () => {
+    if (els.traceDetails.open) {
+      renderTraceList({ forceBody: true });
+    }
+  });
+
+  api.onTraceChange(() => {
+    if (!root.classList.contains('active')) return;
+    renderTraceList();
+  });
 
   async function loadInitialData() {
     const res = await api.getRiskPresets();

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   computeSopStats,
+  downloadSnapshotJson,
   escapeHtml,
   generateUuidV4,
   nextVersion,
@@ -33,9 +34,11 @@ import {
   listRiskHistory,
   listSopHistory,
   onAuthRequired,
+  recordExternalTrace,
   saveEnvConfig,
 } from './web/api.mjs';
 import {
+  downloadSnapshotJson as meetingDownloadSnapshotJson,
   extractStageCoverage,
   formatHistorySnapshot,
   formatSegmentsAsText,
@@ -768,4 +771,28 @@ test('getHistoryCounts fetches lightweight /api/history/counts endpoint', async 
   assert.deepEqual(res.body, { sop: 3, qa: 2, risk: 5 });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, '/api/history/counts');
+});
+
+test('downloadSnapshotJson is deduplicated in utils.mjs and recordExternalTrace records without HTTP call', () => {
+  assert.equal(typeof downloadSnapshotJson, 'function');
+  assert.equal(meetingDownloadSnapshotJson, downloadSnapshotJson);
+
+  clearTraces('sop');
+  const recorded = recordExternalTrace({
+    module: 'sop',
+    method: 'GET',
+    path: '/api/sop/tasks/task-terminal-1',
+    status: 200,
+    http_status: 200,
+    latency_ms: 12.5,
+    processing_duration_ms: 4200,
+    request_body: null,
+    response_body: { task_id: 'task-terminal-1', status: 'succeeded' },
+    error: '',
+  });
+  const sopTraces = getTraces('sop');
+  assert.equal(sopTraces.length, 1);
+  assert.equal(sopTraces[0].id, recorded.id);
+  assert.equal(sopTraces[0].path, '/api/sop/tasks/task-terminal-1');
+  assert.equal(sopTraces[0].processing_duration_ms, 4200);
 });

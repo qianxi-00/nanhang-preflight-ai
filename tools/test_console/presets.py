@@ -8,9 +8,10 @@ import json
 import logging
 from pathlib import Path
 import re
+from threading import Lock
 from typing import Any
 
-from .parsers import format_segments_as_text
+from .parsers import _normalize_speaker, format_segments_as_text
 
 log = logging.getLogger('test_console.presets')
 
@@ -437,13 +438,10 @@ def _normalize_meeting_info(raw_info: Any) -> dict[str, Any]:
     return info
 
 
-def _normalize_speaker(value: Any) -> str | None:
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return f'Speaker{value}'
-    text = str(value).strip()
-    return text or None
+_PRESETS_FILE_CACHE_LOCK = Lock()
+_PRESETS_FILE_CACHE: dict[str, tuple[tuple[int, int], list[dict[str, Any]]]] = {}
+_HISTORY_PRESETS_CACHE_LOCK = Lock()
+_HISTORY_PRESETS_CACHE: dict[tuple[str, int], tuple[tuple[tuple[str, str, str, int, int], ...], list[dict[str, Any]]]] = {}
 
 
 def _normalize_segments(
@@ -521,18 +519,27 @@ def _make_unique_id(candidate: str, used: set[str]) -> str:
     return unique
 
 
-def _load_presets_from_file(presets_file: Path | str) -> list[dict[str, Any]]:
+def _load_presets_from_file(presets_file: Path | str, *, copy: bool = True) -> list[dict[str, Any]]:
     try:
         path = Path(presets_file)
         if not path.is_file():
             log.warning('SOP presets file does not exist, falling back: %s', path)
             return []
-        if path.stat().st_size > _MAX_PRESETS_FILE_BYTES:
+        st = path.stat()
+        if st.st_size > _MAX_PRESETS_FILE_BYTES:
             log.warning('SOP presets file exceeds size limit (%d bytes), falling back: %s', _MAX_PRESETS_FILE_BYTES, path)
             return []
+        resolved_key = str(path.resolve())
+        stat_sig = (st.st_mtime_ns, st.st_size)
+        with _PRESETS_FILE_CACHE_LOCK:
+            cached = _PRESETS_FILE_CACHE.get(resolved_key)
+        if cached is not None and cached[0] == stat_sig:
+            return deepcopy(cached[1]) if copy else cached[1]
         data = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         log.warning('Failed to read SOP presets file %s (%s), falling back', presets_file, type(exc).__name__)
+        with _PRESETS_FILE_CACHE_LOCK:
+            _PRESETS_FILE_CACHE.pop(str(Path(presets_file).resolve()), None)
         return []
 
     if isinstance(data, dict):
@@ -628,10 +635,15 @@ def _load_presets_from_file(presets_file: Path | str) -> list[dict[str, Any]]:
 
     if not presets:
         log.warning('No valid SOP presets parsed from %s, falling back', path)
-    return presets
+        with _PRESETS_FILE_CACHE_LOCK:
+            _PRESETS_FILE_CACHE.pop(resolved_key, None)
+        return []
+    with _PRESETS_FILE_CACHE_LOCK:
+        _PRESETS_FILE_CACHE[resolved_key] = (stat_sig, presets)
+    return deepcopy(presets) if copy else presets
 
 
-def _load_presets_from_history(history_store: Any, *, max_items: int) -> list[dict[str, Any]]:
+def _load_presets_from_history(history_store: Any, *, max_items: int, copy: bool = True) -> list[dict[str, Any]]:
     try:
         summaries = history_store.list_summaries()
     except Exception as exc:  # pragma: no cover - defensive boundary for custom stores
@@ -649,6 +661,24 @@ def _load_presets_from_history(history_store: Any, *, max_items: int) -> list[di
     pinned.sort(key=lambda item: str(item.get('record_id') or ''))
 
     limit = max(1, int(max_items))
+    root_dir = getattr(history_store, 'root_dir', None)
+    cache_key = (str(Path(root_dir).resolve()), limit) if root_dir is not None else None
+    pinned_sig = tuple(
+        (
+            str(item.get('record_id') or ''),
+            str(item.get('updated_at') or ''),
+            str(item.get('title') or ''),
+            int(item.get('main_segment_count') or 0),
+            int(item.get('supplement_segment_count') or 0),
+        )
+        for item in pinned
+    )
+    if cache_key is not None:
+        with _HISTORY_PRESETS_CACHE_LOCK:
+            cached = _HISTORY_PRESETS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == pinned_sig:
+            return deepcopy(cached[1]) if copy else cached[1]
+
     presets: list[dict[str, Any]] = []
     used_ids: set[str] = set()
     for idx, summary in enumerate(pinned, start=1):
@@ -707,7 +737,10 @@ def _load_presets_from_history(history_store: Any, *, max_items: int) -> list[di
                 'supplement_transcript_text': format_segments_as_text(supp_segs),
             }
         )
-    return presets
+    if cache_key is not None:
+        with _HISTORY_PRESETS_CACHE_LOCK:
+            _HISTORY_PRESETS_CACHE[cache_key] = (pinned_sig, presets)
+    return deepcopy(presets) if copy else presets
 
 
 def load_sop_presets(
@@ -715,19 +748,20 @@ def load_sop_presets(
     presets_file: Path | str | None = None,
     history_store: Any | None = None,
     max_items: int = 3,
+    copy: bool = True,
 ) -> list[dict[str, Any]]:
     """Hot-load SOP presets with 3-tier priority: external JSON file -> pinned benchmarks -> built-in synthetic."""
     if presets_file is not None and str(presets_file).strip():
-        from_file = _load_presets_from_file(presets_file)
+        from_file = _load_presets_from_file(presets_file, copy=copy)
         if from_file:
             return from_file
 
     if history_store is not None:
-        from_history = _load_presets_from_history(history_store, max_items=max_items)
+        from_history = _load_presets_from_history(history_store, max_items=max_items, copy=copy)
         if from_history:
             return from_history
 
-    return get_sop_presets()
+    return deepcopy(_SOP_PRESETS) if copy else _SOP_PRESETS
 
 _QA_PRESETS: dict[str, Any] = {
     'questions': [

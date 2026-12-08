@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ import secrets
 import ssl
 from threading import Lock
 from time import monotonic
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
@@ -28,8 +29,9 @@ import httpx
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
+import yaml
 
-from .db_reader import DatabaseReader
+from .db_reader import DEFAULT_CHUNK_MAX_CHARS, DatabaseReader
 from .history_store import (
     HistoryStore,
     QaHistoryStore,
@@ -99,6 +101,52 @@ _SESSION_TTL_SECONDS = 12 * 3600.0
 _SESSION_MAX_ENTRIES = 1000
 _LOGIN_RATE_WINDOW_SECONDS = 60.0
 _LOGIN_MAX_FAILURES = 10
+_LOGIN_MAX_BUCKETS = 4096
+_ASSET_CACHE_CONTROL = 'public, max-age=60, must-revalidate'
+_STATIC_SOP_CACHE_LOCK = Lock()
+_STATIC_SOP_CACHE: dict[str, tuple[tuple[int, int], bytes]] = {}
+
+
+def _resolve_chunk_max_chars_from_env() -> int:
+    raw_env = os.environ.get('QA_CHUNK_MAX_CHARS', '').strip()
+    if raw_env:
+        try:
+            val = int(raw_env)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    cfg_path_raw = os.environ.get('CONFIG_FILE', '').strip()
+    candidates = [Path(cfg_path_raw)] if cfg_path_raw else [Path('config.yaml')]
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            parsed = yaml.safe_load(candidate.read_text(encoding='utf-8'))
+            qa_sec = parsed.get('qa') if isinstance(parsed, dict) else None
+            raw_val = qa_sec.get('chunk_max_chars') if isinstance(qa_sec, dict) else None
+            if isinstance(raw_val, int) and not isinstance(raw_val, bool) and raw_val > 0:
+                return raw_val
+        except (OSError, ValueError, yaml.YAMLError):
+            continue
+    return DEFAULT_CHUNK_MAX_CHARS
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    norm_etag = etag.strip()
+    if norm_etag.startswith('W/'):
+        norm_etag = norm_etag[2:].strip()
+    for candidate in if_none_match.split(','):
+        token = candidate.strip()
+        if token == '*':
+            return True
+        if token.startswith('W/'):
+            token = token[2:].strip()
+        if token == norm_etag:
+            return True
+    return False
 
 
 def _parse_bool(raw: str | None, *, default: bool) -> bool:
@@ -237,28 +285,53 @@ class _SessionStore:
 
 
 class _LoginRateLimiter:
-    """Sliding-window failed-login rate limiter keyed by client IP."""
+    """Sliding-window failed-login rate limiter keyed by client IP with stale bucket cleanup."""
 
     def __init__(
         self,
         *,
         window_seconds: float = _LOGIN_RATE_WINDOW_SECONDS,
         max_failures: int = _LOGIN_MAX_FAILURES,
+        max_buckets: int = _LOGIN_MAX_BUCKETS,
     ):
         self._window = max(1.0, float(window_seconds))
         self._max = max(1, int(max_failures))
+        self._max_buckets = max(1, int(max_buckets))
         self._lock = Lock()
         self._buckets: dict[str, deque[float]] = {}
+        self._last_prune = monotonic()
+
+    def _prune_locked(self, now: float) -> None:
+        cutoff = now - self._window
+        stale_keys: list[str] = []
+        for k, bucket in self._buckets.items():
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if not bucket:
+                stale_keys.append(k)
+        for k in stale_keys:
+            del self._buckets[k]
+        if len(self._buckets) > self._max_buckets:
+            # Drop oldest IP buckets by most recent failure timestamp to bound memory.
+            ordered = sorted(self._buckets.items(), key=lambda item: item[1][-1] if item[1] else 0.0)
+            for k, _ in ordered[: len(self._buckets) - self._max_buckets]:
+                del self._buckets[k]
+        self._last_prune = now
 
     def check_blocked(self, key: str) -> int:
         now = monotonic()
         cutoff = now - self._window
         with self._lock:
+            if now - self._last_prune >= self._window or len(self._buckets) > self._max_buckets:
+                self._prune_locked(now)
             bucket = self._buckets.get(key)
             if not bucket:
                 return 0
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
+            if not bucket:
+                self._buckets.pop(key, None)
+                return 0
             if len(bucket) >= self._max:
                 return max(1, int(self._window - (now - bucket[0])) + 1)
             return 0
@@ -271,6 +344,8 @@ class _LoginRateLimiter:
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
             bucket.append(now)
+            if now - self._last_prune >= self._window or len(self._buckets) > self._max_buckets:
+                self._prune_locked(now)
 
     def clear(self, key: str) -> None:
         with self._lock:
@@ -347,6 +422,7 @@ class ConsoleConfig:
     allowed_target_origins: tuple[str, ...] = ()
     callback_secret: str = ''
     sop_presets_file: str = ''
+    qa_chunk_max_chars: int = DEFAULT_CHUNK_MAX_CHARS
 
     def __post_init__(self) -> None:
         if self.history_dir is None or (isinstance(self.history_dir, str) and not self.history_dir.strip()):
@@ -423,6 +499,7 @@ class ConsoleConfig:
             allowed_target_origins=tuple(allowed_origins),
             callback_secret=os.environ.get('CONSOLE_CALLBACK_SECRET', '').strip(),
             sop_presets_file=os.environ.get('CONSOLE_SOP_PRESETS_FILE', '').strip(),
+            qa_chunk_max_chars=_resolve_chunk_max_chars_from_env(),
         )
 
 
@@ -516,7 +593,7 @@ def create_app(
     db_init_error: str | None = None
     if cfg.database_url:
         try:
-            db_reader = DatabaseReader(cfg.database_url)
+            db_reader = DatabaseReader(cfg.database_url, chunk_max_chars=cfg.qa_chunk_max_chars)
         except ValueError as exc:
             db_init_error = str(exc)
 
@@ -612,7 +689,7 @@ def create_app(
                 if not exempt and not _is_authenticated(request):
                     return _problem(401, 'CONSOLE_AUTH_REQUIRED', '请先输入控制台访问密码。')
         response = await call_next(request)
-        if path == '/' or path.startswith('/assets/') or path.startswith('/api/'):
+        if path == '/' or path.startswith('/api/'):
             response.headers.setdefault('Cache-Control', 'no-store')
         response.headers.setdefault('X-Content-Type-Options', 'nosniff')
         return response
@@ -737,7 +814,7 @@ def create_app(
         return FileResponse(index_file, media_type='text/html; charset=utf-8', headers={'Cache-Control': 'no-store'})
 
     @app.get('/assets/{asset_path:path}')
-    async def asset(asset_path: str) -> Response:
+    async def asset(asset_path: str, request: Request) -> Response:
         if not asset_path or '\\' in asset_path or asset_path.startswith('/'):
             return _problem(404, 'ASSET_NOT_FOUND', '资源不存在。')
         parts = Path(asset_path).parts
@@ -751,8 +828,16 @@ def create_app(
             return _problem(404, 'ASSET_NOT_FOUND', '资源不存在。')
         if not candidate.is_file():
             return _problem(404, 'ASSET_NOT_FOUND', '资源不存在。')
+        try:
+            st = await run_in_threadpool(candidate.stat)
+        except OSError:
+            return _problem(404, 'ASSET_NOT_FOUND', '资源不存在。')
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        headers = {'ETag': etag, 'Cache-Control': _ASSET_CACHE_CONTROL}
+        if _etag_matches(request.headers.get('if-none-match', ''), etag):
+            return Response(status_code=304, headers=headers)
         mime = _ASSET_MIME.get(candidate.suffix.lower(), 'application/octet-stream')
-        return FileResponse(candidate, media_type=mime, headers={'Cache-Control': 'no-store'})
+        return FileResponse(candidate, media_type=mime, headers=headers)
 
     # ── Config, Auth, Env Health, HiAgent Logs ───────────────────────────
 
@@ -763,6 +848,7 @@ def create_app(
         return {
             'auth_required': bool(cfg.access_password),
             'authenticated': authed,
+            'qa_chunk_max_chars': cfg.qa_chunk_max_chars,
             'default_env': {
                 'api_base_url': default_api_url if expose_internal else '',
                 'has_sop_token': bool(cfg.sop_token),
@@ -772,6 +858,7 @@ def create_app(
                 'has_file_host': bool(default_file_origin),
                 'file_host_origin': default_file_origin if expose_internal else '',
                 'has_hiagent_mock': bool(hiagent_url),
+                'qa_chunk_max_chars': cfg.qa_chunk_max_chars,
             },
         }
 
@@ -825,43 +912,44 @@ def create_app(
 
     @app.post('/api/env/health')
     async def api_env_health(request: Request) -> dict[str, Any]:
-        api_health: dict[str, Any]
-        is_default_env = not bool(request.headers.get('x-target-url', '').strip())
-        try:
-            target = _resolve_target(request)
+        is_default_env = not _has_custom_target(request)
+
+        async def _check_api() -> dict[str, Any]:
+            try:
+                target = _resolve_target(request)
+            except ValueError as exc:
+                return {'ok': False, 'status': None, 'latency_ms': 0.0, 'detail': str(exc)}
             client = _http_client(target.verify_tls)
             started = monotonic()
             try:
                 resp = await client.get(target.base_url + '/healthz', timeout=httpx.Timeout(5.0, connect=3.0))
                 latency_ms = round((monotonic() - started) * 1000, 1)
-                api_health = {
+                return {
                     'ok': 200 <= resp.status_code < 300,
                     'status': resp.status_code,
                     'latency_ms': latency_ms,
                     'detail': 'ok' if 200 <= resp.status_code < 300 else f'HTTP {resp.status_code}',
                 }
             except httpx.HTTPError as exc:
-                api_health = {
+                return {
                     'ok': False,
                     'status': None,
                     'latency_ms': round((monotonic() - started) * 1000, 1),
                     'detail': f'连接失败（{type(exc).__name__}）',
                 }
-        except ValueError as exc:
-            api_health = {'ok': False, 'status': None, 'latency_ms': 0.0, 'detail': str(exc)}
 
-        if not is_default_env:
-            db_health = {'ok': False, 'detail': '自定义目标环境不直连本地只读数据库'}
-        elif db_reader is not None:
-            db_health = await run_in_threadpool(db_reader.check_health)
-        elif db_init_error:
-            db_health = {'ok': False, 'detail': f'数据库配置无效（{db_init_error}）'}
-        else:
-            db_health = {'ok': False, 'detail': '未配置 CONSOLE_DATABASE_URL'}
+        async def _check_db() -> dict[str, Any]:
+            if not is_default_env:
+                return {'ok': False, 'detail': '自定义目标环境不直连本地只读数据库'}
+            if db_reader is not None:
+                return await run_in_threadpool(db_reader.check_health)
+            if db_init_error:
+                return {'ok': False, 'detail': f'数据库配置无效（{db_init_error}）'}
+            return {'ok': False, 'detail': '未配置 CONSOLE_DATABASE_URL'}
 
-        if not hiagent_url:
-            hiagent_health = {'ok': False, 'latency_ms': None, 'detail': '未配置 CONSOLE_HIAGENT_MOCK_URL'}
-        else:
+        async def _check_hiagent() -> dict[str, Any]:
+            if not hiagent_url:
+                return {'ok': False, 'latency_ms': None, 'detail': '未配置 CONSOLE_HIAGENT_MOCK_URL'}
             headers = {'Apikey': cfg.hiagent_mock_api_key} if cfg.hiagent_mock_api_key else {}
             client = _http_client(True)
             started = monotonic()
@@ -872,18 +960,23 @@ def create_app(
                     timeout=httpx.Timeout(5.0, connect=3.0),
                 )
                 latency_ms = round((monotonic() - started) * 1000, 1)
-                hiagent_health = {
+                return {
                     'ok': 200 <= resp.status_code < 300,
                     'latency_ms': latency_ms,
                     'detail': 'ok' if 200 <= resp.status_code < 300 else f'HTTP {resp.status_code}',
                 }
             except httpx.HTTPError as exc:
-                hiagent_health = {
+                return {
                     'ok': False,
                     'latency_ms': round((monotonic() - started) * 1000, 1),
                     'detail': f'连接失败（{type(exc).__name__}）',
                 }
 
+        api_health, db_health, hiagent_health = await asyncio.gather(
+            _check_api(),
+            _check_db(),
+            _check_hiagent(),
+        )
         return {'api': api_health, 'db': db_health, 'hiagent_mock': hiagent_health}
 
     @app.get('/api/hiagent/logs')
@@ -916,19 +1009,51 @@ def create_app(
 
     # ── SOP & Meeting Minutes ────────────────────────────────────────────
 
+    def _load_static_sop_json_bytes(path: Path) -> tuple[bytes | None, tuple[int, str, str] | None]:
+        resolved = str(path.resolve())
+        try:
+            if not path.is_file():
+                with _STATIC_SOP_CACHE_LOCK:
+                    _STATIC_SOP_CACHE.pop(resolved, None)
+                return None, (404, 'STATIC_SOP_NOT_FOUND', f'未找到静态 SOP 规则文件：{path.name}')
+            st = path.stat()
+        except OSError as exc:
+            return None, (500, 'STATIC_SOP_INVALID', f'读取静态 SOP 规则失败：{type(exc).__name__}')
+
+        sig = (st.st_mtime_ns, st.st_size)
+        with _STATIC_SOP_CACHE_LOCK:
+            cached = _STATIC_SOP_CACHE.get(resolved)
+            if cached is not None and cached[0] == sig:
+                return cached[1], None
+
+        try:
+            raw = path.read_text(encoding='utf-8')
+            rules = json.loads(raw)
+        except (OSError, ValueError) as exc:
+            with _STATIC_SOP_CACHE_LOCK:
+                _STATIC_SOP_CACHE.pop(resolved, None)
+            return None, (500, 'STATIC_SOP_INVALID', f'读取静态 SOP 规则失败：{type(exc).__name__}')
+        if not isinstance(rules, list):
+            return None, (500, 'STATIC_SOP_INVALID', '静态 SOP 规则文件格式须为数组。')
+
+        encoded = json.dumps(
+            {'rules': rules, 'count': len(rules), 'source': path.name},
+            ensure_ascii=False,
+        ).encode('utf-8')
+        with _STATIC_SOP_CACHE_LOCK:
+            if len(_STATIC_SOP_CACHE) >= 16:
+                _STATIC_SOP_CACHE.clear()
+            _STATIC_SOP_CACHE[resolved] = (sig, encoded)
+        return encoded, None
+
     @app.get('/api/sop/rules/default')
     async def api_sop_rules_default() -> Response:
         path = cfg.effective_static_sop_path
-        if not path.is_file():
-            return _problem(404, 'STATIC_SOP_NOT_FOUND', f'未找到静态 SOP 规则文件：{path.name}')
-        try:
-            raw = await run_in_threadpool(path.read_text, 'utf-8')
-            rules = json.loads(raw)
-        except (OSError, ValueError) as exc:
-            return _problem(500, 'STATIC_SOP_INVALID', f'读取静态 SOP 规则失败：{type(exc).__name__}')
-        if not isinstance(rules, list):
-            return _problem(500, 'STATIC_SOP_INVALID', '静态 SOP 规则文件格式须为数组。')
-        return JSONResponse({'rules': rules, 'count': len(rules), 'source': path.name})
+        encoded, err = await run_in_threadpool(_load_static_sop_json_bytes, path)
+        if err is not None or encoded is None:
+            status_code, code, message = err or (500, 'STATIC_SOP_INVALID', '读取静态 SOP 规则失败。')
+            return _problem(status_code, code, message)
+        return Response(content=encoded, media_type='application/json')
 
     @app.get('/api/sop/presets')
     async def api_sop_presets() -> dict[str, Any]:
@@ -936,6 +1061,7 @@ def create_app(
             load_sop_presets,
             presets_file=cfg.sop_presets_file or None,
             history_store=history_store,
+            copy=False,
         )
         return {'presets': presets}
 
@@ -984,7 +1110,7 @@ def create_app(
                 start_seq = body['start_seq']
 
         try:
-            result = parse_transcript(text_content, start_seq=start_seq)
+            result = await run_in_threadpool(parse_transcript, text_content, start_seq=start_seq)
         except ValueError as exc:
             return _problem(422, 'INVALID_TRANSCRIPT', str(exc))
         return JSONResponse(result)
@@ -1035,276 +1161,75 @@ def create_app(
             include_request_body=False,
         )
 
-    # ── SOP History Records (Archived Snapshots + Read-Only DB) ──────────
+    # ── Shared History Helpers (SOP / QA / Risk) ─────────────────────────
 
-    @app.get('/api/sop/history')
-    async def api_sop_history_list(
-        request: Request,
-        q: str = Query(''),
-        source: Literal['all', 'archived', 'db'] = Query('all'),
-        has_minutes: bool = Query(False),
-        limit: int = Query(100, ge=1, le=200),
-    ) -> dict[str, Any]:
-        archived_items = await run_in_threadpool(history_store.list_summaries)
-        archived_meeting_ids = {item['meeting_id'] for item in archived_items if item.get('meeting_id')}
+    @dataclass(frozen=True)
+    class _HistoryModuleSpec:
+        store: Any
+        entity_id_field: str
+        db_id_field: str
+        invalid_db_id_code: str
+        not_found_db_code: str
+        db_list_method: str
+        db_detail_method: str
+        summarize_fn: Callable[[dict[str, Any]], dict[str, Any]]
+        search_fields: tuple[str, ...]
+        db_label: str
+        archive_label: str
+        db_not_found_msg: str
+        detail_db_not_found_msg: str
+        detail_archive_not_found_msg: str
 
-        if _has_custom_target(request):
-            db_connected = False
-            db_detail: str | None = '自定义目标环境模式下不读取本机数据库，仅展示本地归档记录'
-            db_items: list[dict[str, Any]] = []
-        elif db_reader is None:
-            db_connected = False
-            db_detail = db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）'
-            db_items = []
-        else:
-            db_res = await run_in_threadpool(db_reader.list_sop_meetings, 200)
-            db_connected = bool(db_res.get('connected', False))
-            db_detail = db_res.get('detail')
-            raw_db_items = db_res.get('items')
-            db_items = raw_db_items if isinstance(raw_db_items, list) else []
-
-        deduped_db_items = [
-            item for item in db_items if item.get('meeting_id') not in archived_meeting_ids
-        ]
-        archived_count = len(archived_items)
-        db_count = len(deduped_db_items)
-
-        merged = [*archived_items, *deduped_db_items]
-        # Pinned first, then updated_at desc, then record_id asc for deterministic tie-breaking.
-        merged.sort(key=lambda item: str(item.get('record_id') or ''))
-        merged.sort(key=lambda item: parse_iso_timestamp(item.get('updated_at')), reverse=True)
-        merged.sort(key=lambda item: bool(item.get('pinned')), reverse=True)
-
-        filtered = merged
-        if source != 'all':
-            filtered = [item for item in filtered if item.get('source') == source]
-        if has_minutes:
-            filtered = [item for item in filtered if bool(item.get('has_minutes'))]
-
-        query_text = q.strip().casefold()
-        if query_text:
-            def _matches_query(item: dict[str, Any]) -> bool:
-                for field in ('title', 'flight_no', 'meeting_id', 'crew_leader_name', 'route', 'notes'):
-                    val = item.get(field)
-                    if isinstance(val, str) and query_text in val.casefold():
-                        return True
-                return False
-
-            filtered = [item for item in filtered if _matches_query(item)]
-
-        return {
-            'items': filtered[:limit],
-            'total': len(filtered),
-            'archived_count': archived_count,
-            'db_count': db_count,
-            'db_connected': db_connected,
-            'db_detail': db_detail,
-        }
-
-    @app.post('/api/sop/history/archive')
-    async def api_sop_history_archive(request: Request) -> Response:
-        content_length = request.headers.get('content-length')
-        if content_length is not None:
-            if not re.fullmatch(r'[0-9]{1,15}', content_length.strip()):
-                return _problem(400, 'INVALID_CONTENT_LENGTH', '无效的 Content-Length 请求头。')
-            if int(content_length.strip()) > history_store.max_bytes:
-                return _problem(413, 'ARCHIVE_TOO_LARGE', '归档快照超过 10 MiB 上限。')
-
-        raw = bytearray()
-        async for chunk in request.stream():
-            if len(raw) + len(chunk) > history_store.max_bytes:
-                return _problem(413, 'ARCHIVE_TOO_LARGE', '归档快照超过 10 MiB 上限。')
-            raw.extend(chunk)
-
-        try:
-            body = json.loads(raw.decode('utf-8')) if raw else None
-        except (UnicodeDecodeError, ValueError):
-            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
-        if not isinstance(body, dict):
-            return _problem(400, 'INVALID_REQUEST', '请求体须为 JSON 对象。')
-
-        override_record_id: str | None = None
-        if 'record_id' in body and body['record_id'] is not None:
-            raw_rid = body['record_id']
-            if not isinstance(raw_rid, str):
-                return _problem(400, 'INVALID_RECORD_ID', 'record_id 须为字符串。')
-            if raw_rid != '':
-                override_record_id = raw_rid
-
-        override_title: str | None = None
-        if 'title' in body and body['title'] is not None:
-            if not isinstance(body['title'], str):
-                return _problem(400, 'INVALID_REQUEST', 'title 须为字符串。')
-            override_title = body['title']
-
-        override_notes: str | None = None
-        if 'notes' in body and body['notes'] is not None:
-            if not isinstance(body['notes'], str):
-                return _problem(400, 'INVALID_REQUEST', 'notes 须为字符串。')
-            override_notes = body['notes']
-
-        override_pinned: bool | None = None
-        if 'pinned' in body and body['pinned'] is not None:
-            if not isinstance(body['pinned'], bool):
-                return _problem(400, 'INVALID_REQUEST', 'pinned 须为布尔值。')
-            override_pinned = body['pinned']
-
-        has_db_id = 'from_db_meeting_id' in body and body['from_db_meeting_id'] is not None
-        has_snapshot = 'snapshot' in body and body['snapshot'] is not None
-        if has_db_id and has_snapshot:
-            return _problem(400, 'INVALID_REQUEST', '不能同时提供 from_db_meeting_id 与 snapshot。')
-        if not has_db_id and not has_snapshot:
-            return _problem(400, 'INVALID_REQUEST', '请提供 from_db_meeting_id 或 snapshot。')
-
-        if has_db_id:
-            from_db_id = body['from_db_meeting_id']
-            if not isinstance(from_db_id, str) or not _SAFE_PATH_ID_RE.fullmatch(from_db_id) or '..' in from_db_id:
-                return _problem(400, 'INVALID_MEETING_ID', 'from_db_meeting_id 格式无效。')
-            if _has_custom_target(request):
-                return _problem(400, 'CUSTOM_TARGET_DB_DISABLED', '自定义目标环境模式下不能从本机数据库归档。')
-            if db_reader is None:
-                return _problem(503, 'DB_UNCONFIGURED', db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）。')
-            try:
-                detail = await run_in_threadpool(db_reader.get_sop_meeting_detail, from_db_id)
-            except SQLAlchemyError as exc:
-                return _problem(503, 'DB_ERROR', f'读取数据库会议失败（{type(exc).__name__}）')
-            if detail is None:
-                return _problem(404, 'MEETING_NOT_FOUND', '未找到指定数据库会议记录。')
-            target_snapshot = detail
-        else:
-            raw_snapshot = body['snapshot']
-            if not isinstance(raw_snapshot, dict):
-                return _problem(400, 'INVALID_SNAPSHOT', 'snapshot 须为 JSON 对象。')
-            target_snapshot = raw_snapshot
-
-        try:
-            saved = await run_in_threadpool(
-                history_store.save_snapshot,
-                target_snapshot,
-                record_id=override_record_id,
-                title=override_title,
-                notes=override_notes,
-                pinned=override_pinned,
-            )
-        except SnapshotTooLargeError as exc:
-            return _problem(413, 'ARCHIVE_TOO_LARGE', str(exc))
-        except ValueError as exc:
-            return _problem(400, 'INVALID_SNAPSHOT', str(exc))
-
-        return JSONResponse(
-            {
-                'ok': True,
-                'record_id': saved['record_id'],
-                'item': summarize_snapshot(saved),
-                'snapshot': saved,
-            },
-            status_code=200,
-        )
-
-    @app.get('/api/sop/history/{record_id:path}')
-    async def api_sop_history_detail(record_id: str, request: Request) -> Response:
-        if record_id.startswith('db:'):
-            meeting_id = record_id[3:]
-            if not _SAFE_PATH_ID_RE.fullmatch(meeting_id) or '..' in meeting_id:
-                return _problem(400, 'INVALID_RECORD_ID', '无效的数据库会议记录 ID。')
-            if _has_custom_target(request):
-                return _problem(400, 'CUSTOM_TARGET_DB_DISABLED', '自定义目标环境模式下不读取本机数据库记录。')
-            if db_reader is None:
-                return _problem(503, 'DB_UNCONFIGURED', db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）。')
-            try:
-                detail = await run_in_threadpool(db_reader.get_sop_meeting_detail, meeting_id)
-            except SQLAlchemyError as exc:
-                return _problem(503, 'DB_ERROR', f'读取数据库会议失败（{type(exc).__name__}）')
-            if detail is None:
-                return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定历史会议记录。')
-            return JSONResponse(detail)
-
-        try:
-            snapshot = await run_in_threadpool(history_store.get_snapshot, record_id)
-        except SnapshotTooLargeError as exc:
-            return _problem(413, 'ARCHIVE_TOO_LARGE', str(exc))
-        except ValueError as exc:
-            return _problem(400, 'INVALID_RECORD_ID', str(exc))
-        if snapshot is None:
-            return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定历史归档快照。')
-        return JSONResponse(snapshot)
-
-    @app.delete('/api/sop/history/{record_id:path}')
-    async def api_sop_history_delete(record_id: str) -> Response:
-        if record_id.startswith('db:'):
-            return _problem(400, 'READONLY_DB_RECORD', '数据库实时记录为只读，仅支持删除本地归档快照。')
-        try:
-            deleted = await run_in_threadpool(history_store.delete_snapshot, record_id)
-        except ValueError as exc:
-            return _problem(400, 'INVALID_RECORD_ID', str(exc))
-        if not deleted:
-            return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定历史归档快照。')
-        return JSONResponse({'ok': True, 'deleted': record_id})
-
-    # ── QA History Records (Archived Benchmarks + Read-Only DB) ──────────
-
-    @app.get('/api/qa/history')
-    async def api_qa_history_list(
-        request: Request,
-        q: str = Query(''),
-        source: Literal['all', 'archived', 'db'] = Query('all'),
-        status: str = Query(''),
-        limit: int = Query(100, ge=1, le=200),
-    ) -> dict[str, Any]:
-        archived_items = await run_in_threadpool(qa_history_store.list_summaries)
-        archived_session_ids = {item['session_id'] for item in archived_items if item.get('session_id')}
-
-        if _has_custom_target(request):
-            db_connected = False
-            db_detail: str | None = '自定义目标环境模式下不读取本机数据库，仅展示本地归档记录'
-            db_items: list[dict[str, Any]] = []
-        elif db_reader is None:
-            db_connected = False
-            db_detail = db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）'
-            db_items = []
-        else:
-            db_res = await run_in_threadpool(db_reader.list_qa_sessions, 200)
-            db_connected = bool(db_res.get('connected', False))
-            db_detail = db_res.get('detail')
-            raw_db_items = db_res.get('items')
-            db_items = raw_db_items if isinstance(raw_db_items, list) else []
-
-        deduped_db_items = [
-            item for item in db_items if item.get('session_id') not in archived_session_ids
-        ]
-        archived_count = len(archived_items)
-        db_count = len(deduped_db_items)
-
-        merged = [*archived_items, *deduped_db_items]
-        merged.sort(key=lambda item: str(item.get('record_id') or ''))
-        merged.sort(key=lambda item: parse_iso_timestamp(item.get('updated_at')), reverse=True)
-        merged.sort(key=lambda item: bool(item.get('pinned')), reverse=True)
-
-        filtered = merged
-        if source != 'all':
-            filtered = [item for item in filtered if item.get('source') == source]
-        status_filter = status.strip()
-        if status_filter:
-            filtered = [item for item in filtered if item.get('status') == status_filter]
-        query_text = q.strip().casefold()
-        if query_text:
-            filtered = [
-                item
-                for item in filtered
-                if any(
-                    isinstance(item.get(f), str) and query_text in item[f].casefold()
-                    for f in ('title', 'session_id', 'first_question', 'last_question', 'notes')
-                )
-            ]
-
-        return {
-            'items': filtered[:limit],
-            'total': len(filtered),
-            'archived_count': archived_count,
-            'db_count': db_count,
-            'db_connected': db_connected,
-            'db_detail': db_detail,
-        }
+    _history_specs: dict[str, _HistoryModuleSpec] = {
+        'sop': _HistoryModuleSpec(
+            store=history_store,
+            entity_id_field='meeting_id',
+            db_id_field='from_db_meeting_id',
+            invalid_db_id_code='INVALID_MEETING_ID',
+            not_found_db_code='MEETING_NOT_FOUND',
+            db_list_method='list_sop_meetings',
+            db_detail_method='get_sop_meeting_detail',
+            summarize_fn=summarize_snapshot,
+            search_fields=('title', 'flight_no', 'meeting_id', 'crew_leader_name', 'route', 'notes'),
+            db_label='会议',
+            archive_label='历史归档快照',
+            db_not_found_msg='未找到指定数据库会议记录。',
+            detail_db_not_found_msg='未找到指定历史会议记录。',
+            detail_archive_not_found_msg='未找到指定历史归档快照。',
+        ),
+        'qa': _HistoryModuleSpec(
+            store=qa_history_store,
+            entity_id_field='session_id',
+            db_id_field='from_db_session_id',
+            invalid_db_id_code='INVALID_SESSION_ID',
+            not_found_db_code='SESSION_NOT_FOUND',
+            db_list_method='list_qa_sessions',
+            db_detail_method='get_qa_session_detail',
+            summarize_fn=summarize_qa_snapshot,
+            search_fields=('title', 'session_id', 'first_question', 'last_question', 'notes'),
+            db_label='QA 会话',
+            archive_label='QA 归档快照',
+            db_not_found_msg='未找到指定数据库 QA 会话记录。',
+            detail_db_not_found_msg='未找到指定 QA 历史会话。',
+            detail_archive_not_found_msg='未找到指定 QA 归档快照。',
+        ),
+        'risk': _HistoryModuleSpec(
+            store=risk_history_store,
+            entity_id_field='run_id',
+            db_id_field='from_db_run_id',
+            invalid_db_id_code='INVALID_RUN_ID',
+            not_found_db_code='RUN_NOT_FOUND',
+            db_list_method='list_risk_runs',
+            db_detail_method='get_risk_run_detail',
+            summarize_fn=summarize_risk_snapshot,
+            search_fields=('title', 'flight_no', 'rule_id', 'rule_name', 'request_id', 'error_code', 'notes'),
+            db_label='风险解读记录',
+            archive_label='风险解读归档快照',
+            db_not_found_msg='未找到指定数据库风险解读记录。',
+            detail_db_not_found_msg='未找到指定风险解读历史记录。',
+            detail_archive_not_found_msg='未找到指定风险解读归档快照。',
+        ),
+    }
 
     async def _parse_archive_envelope(
         request: Request,
@@ -1337,135 +1262,47 @@ def create_app(
             return None, _problem(400, 'INVALID_REQUEST', f'请提供 {db_id_field} 或 snapshot。')
         return body, None
 
-    @app.post('/api/qa/history/archive')
-    async def api_qa_history_archive(request: Request) -> Response:
-        body, err = await _parse_archive_envelope(
-            request,
-            store_max_bytes=qa_history_store.max_bytes,
-            db_id_field='from_db_session_id',
-        )
-        if err is not None or body is None:
-            return err or _problem(400, 'INVALID_REQUEST', '请求无效。')
-
-        override_record_id = body.get('record_id') if isinstance(body.get('record_id'), str) and body.get('record_id') else None
-        override_title = body.get('title') if isinstance(body.get('title'), str) else None
-        override_notes = body.get('notes') if isinstance(body.get('notes'), str) else None
-        override_pinned = body.get('pinned') if isinstance(body.get('pinned'), bool) else None
-
-        if body.get('from_db_session_id') is not None:
-            sid = body['from_db_session_id']
-            if not isinstance(sid, str) or not _SAFE_PATH_ID_RE.fullmatch(sid) or '..' in sid:
-                return _problem(400, 'INVALID_SESSION_ID', 'from_db_session_id 格式无效。')
-            if _has_custom_target(request):
-                return _problem(400, 'CUSTOM_TARGET_DB_DISABLED', '自定义目标环境模式下不能从本机数据库归档。')
-            if db_reader is None:
-                return _problem(503, 'DB_UNCONFIGURED', db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）。')
-            try:
-                detail = await run_in_threadpool(db_reader.get_qa_session_detail, sid)
-            except SQLAlchemyError as exc:
-                return _problem(503, 'DB_ERROR', f'读取数据库 QA 会话失败（{type(exc).__name__}）')
-            if detail is None:
-                return _problem(404, 'SESSION_NOT_FOUND', '未找到指定数据库 QA 会话记录。')
-            target_snapshot = detail
-        else:
-            raw_snap = body['snapshot']
-            if not isinstance(raw_snap, dict):
-                return _problem(400, 'INVALID_SNAPSHOT', 'snapshot 须为 JSON 对象。')
-            target_snapshot = raw_snap
-
-        try:
-            saved = await run_in_threadpool(
-                qa_history_store.save_snapshot,
-                target_snapshot,
-                record_id=override_record_id,
-                title=override_title,
-                notes=override_notes,
-                pinned=override_pinned,
-            )
-        except SnapshotTooLargeError as exc:
-            return _problem(413, 'ARCHIVE_TOO_LARGE', str(exc))
-        except ValueError as exc:
-            return _problem(400, 'INVALID_SNAPSHOT', str(exc))
-
-        return JSONResponse(
-            {'ok': True, 'record_id': saved['record_id'], 'item': summarize_qa_snapshot(saved), 'snapshot': saved},
-            status_code=200,
-        )
-
-    @app.get('/api/qa/history/{record_id:path}')
-    async def api_qa_history_detail(record_id: str, request: Request) -> Response:
-        if record_id.startswith('db:'):
-            sid = record_id[3:]
-            if not _SAFE_PATH_ID_RE.fullmatch(sid) or '..' in sid:
-                return _problem(400, 'INVALID_RECORD_ID', '无效的数据库 QA 会话 ID。')
-            if _has_custom_target(request):
-                return _problem(400, 'CUSTOM_TARGET_DB_DISABLED', '自定义目标环境模式下不读取本机数据库记录。')
-            if db_reader is None:
-                return _problem(503, 'DB_UNCONFIGURED', db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）。')
-            try:
-                detail = await run_in_threadpool(db_reader.get_qa_session_detail, sid)
-            except SQLAlchemyError as exc:
-                return _problem(503, 'DB_ERROR', f'读取数据库 QA 会话失败（{type(exc).__name__}）')
-            if detail is None:
-                return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定 QA 历史会话。')
-            return JSONResponse(detail)
-        try:
-            snapshot = await run_in_threadpool(qa_history_store.get_snapshot, record_id)
-        except SnapshotTooLargeError as exc:
-            return _problem(413, 'ARCHIVE_TOO_LARGE', str(exc))
-        except ValueError as exc:
-            return _problem(400, 'INVALID_RECORD_ID', str(exc))
-        if snapshot is None:
-            return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定 QA 归档快照。')
-        return JSONResponse(snapshot)
-
-    @app.delete('/api/qa/history/{record_id:path}')
-    async def api_qa_history_delete(record_id: str) -> Response:
-        if record_id.startswith('db:'):
-            return _problem(400, 'READONLY_DB_RECORD', '数据库实时记录为只读，仅支持删除本地归档快照。')
-        try:
-            deleted = await run_in_threadpool(qa_history_store.delete_snapshot, record_id)
-        except ValueError as exc:
-            return _problem(400, 'INVALID_RECORD_ID', str(exc))
-        if not deleted:
-            return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定 QA 归档快照。')
-        return JSONResponse({'ok': True, 'deleted': record_id})
-
-    # ── AI Risk History Records (Archived Benchmarks + Read-Only DB) ─────
-
-    @app.get('/api/risk/history')
-    async def api_risk_history_list(
+    async def _history_list(
+        spec: _HistoryModuleSpec,
         request: Request,
-        q: str = Query(''),
-        source: Literal['all', 'archived', 'db'] = Query('all'),
-        status: str = Query(''),
-        limit: int = Query(100, ge=1, le=200),
+        *,
+        q: str,
+        source: Literal['all', 'archived', 'db'],
+        limit: int,
+        extra_filter: Callable[[dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
-        archived_items = await run_in_threadpool(risk_history_store.list_summaries)
-        archived_run_ids = {item['run_id'] for item in archived_items if item.get('run_id')}
-
         if _has_custom_target(request):
+            archived_items = await run_in_threadpool(spec.store.list_summaries)
             db_connected = False
             db_detail: str | None = '自定义目标环境模式下不读取本机数据库，仅展示本地归档记录'
             db_items: list[dict[str, Any]] = []
         elif db_reader is None:
+            archived_items = await run_in_threadpool(spec.store.list_summaries)
             db_connected = False
             db_detail = db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）'
             db_items = []
         else:
-            db_res = await run_in_threadpool(db_reader.list_risk_runs, 200)
+            db_list_fn = getattr(db_reader, spec.db_list_method)
+            archived_items, db_res = await asyncio.gather(
+                run_in_threadpool(spec.store.list_summaries),
+                run_in_threadpool(db_list_fn, 200),
+            )
             db_connected = bool(db_res.get('connected', False))
             db_detail = db_res.get('detail')
             raw_db_items = db_res.get('items')
             db_items = raw_db_items if isinstance(raw_db_items, list) else []
 
+        archived_entity_ids = {
+            item[spec.entity_id_field] for item in archived_items if item.get(spec.entity_id_field)
+        }
         deduped_db_items = [
-            item for item in db_items if item.get('run_id') not in archived_run_ids
+            item for item in db_items if item.get(spec.entity_id_field) not in archived_entity_ids
         ]
         archived_count = len(archived_items)
         db_count = len(deduped_db_items)
 
         merged = [*archived_items, *deduped_db_items]
+        # Pinned first, then updated_at desc, then record_id asc for deterministic tie-breaking.
         merged.sort(key=lambda item: str(item.get('record_id') or ''))
         merged.sort(key=lambda item: parse_iso_timestamp(item.get('updated_at')), reverse=True)
         merged.sort(key=lambda item: bool(item.get('pinned')), reverse=True)
@@ -1473,17 +1310,17 @@ def create_app(
         filtered = merged
         if source != 'all':
             filtered = [item for item in filtered if item.get('source') == source]
-        status_filter = status.strip()
-        if status_filter:
-            filtered = [item for item in filtered if item.get('status') == status_filter]
+        if extra_filter is not None:
+            filtered = [item for item in filtered if extra_filter(item)]
+
         query_text = q.strip().casefold()
         if query_text:
             filtered = [
                 item
                 for item in filtered
                 if any(
-                    isinstance(item.get(f), str) and query_text in item[f].casefold()
-                    for f in ('title', 'flight_no', 'rule_id', 'rule_name', 'request_id', 'error_code', 'notes')
+                    isinstance(item.get(field), str) and query_text in item[field].casefold()
+                    for field in spec.search_fields
                 )
             ]
 
@@ -1496,45 +1333,65 @@ def create_app(
             'db_detail': db_detail,
         }
 
-    @app.post('/api/risk/history/archive')
-    async def api_risk_history_archive(request: Request) -> Response:
+    async def _history_archive(spec: _HistoryModuleSpec, request: Request) -> Response:
         body, err = await _parse_archive_envelope(
             request,
-            store_max_bytes=risk_history_store.max_bytes,
-            db_id_field='from_db_run_id',
+            store_max_bytes=spec.store.max_bytes,
+            db_id_field=spec.db_id_field,
         )
         if err is not None or body is None:
             return err or _problem(400, 'INVALID_REQUEST', '请求无效。')
 
-        override_record_id = body.get('record_id') if isinstance(body.get('record_id'), str) and body.get('record_id') else None
-        override_title = body.get('title') if isinstance(body.get('title'), str) else None
-        override_notes = body.get('notes') if isinstance(body.get('notes'), str) else None
-        override_pinned = body.get('pinned') if isinstance(body.get('pinned'), bool) else None
+        override_record_id: str | None = None
+        if 'record_id' in body and body['record_id'] is not None:
+            if not isinstance(body['record_id'], str):
+                return _problem(400, 'INVALID_RECORD_ID', 'record_id 须为字符串。')
+            if body['record_id'] != '':
+                override_record_id = body['record_id']
 
-        if body.get('from_db_run_id') is not None:
-            run_id = body['from_db_run_id']
-            if not isinstance(run_id, str) or not _SAFE_PATH_ID_RE.fullmatch(run_id) or '..' in run_id:
-                return _problem(400, 'INVALID_RUN_ID', 'from_db_run_id 格式无效。')
+        override_title: str | None = None
+        if 'title' in body and body['title'] is not None:
+            if not isinstance(body['title'], str):
+                return _problem(400, 'INVALID_REQUEST', 'title 须为字符串。')
+            override_title = body['title']
+
+        override_notes: str | None = None
+        if 'notes' in body and body['notes'] is not None:
+            if not isinstance(body['notes'], str):
+                return _problem(400, 'INVALID_REQUEST', 'notes 须为字符串。')
+            override_notes = body['notes']
+
+        override_pinned: bool | None = None
+        if 'pinned' in body and body['pinned'] is not None:
+            if not isinstance(body['pinned'], bool):
+                return _problem(400, 'INVALID_REQUEST', 'pinned 须为布尔值。')
+            override_pinned = body['pinned']
+
+        if body.get(spec.db_id_field) is not None:
+            from_db_id = body[spec.db_id_field]
+            if not isinstance(from_db_id, str) or not _SAFE_PATH_ID_RE.fullmatch(from_db_id) or '..' in from_db_id:
+                return _problem(400, spec.invalid_db_id_code, f'{spec.db_id_field} 格式无效。')
             if _has_custom_target(request):
                 return _problem(400, 'CUSTOM_TARGET_DB_DISABLED', '自定义目标环境模式下不能从本机数据库归档。')
             if db_reader is None:
                 return _problem(503, 'DB_UNCONFIGURED', db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）。')
+            db_detail_fn = getattr(db_reader, spec.db_detail_method)
             try:
-                detail = await run_in_threadpool(db_reader.get_risk_run_detail, run_id)
+                detail = await run_in_threadpool(db_detail_fn, from_db_id)
             except SQLAlchemyError as exc:
-                return _problem(503, 'DB_ERROR', f'读取数据库风险解读记录失败（{type(exc).__name__}）')
+                return _problem(503, 'DB_ERROR', f'读取数据库{spec.db_label}失败（{type(exc).__name__}）')
             if detail is None:
-                return _problem(404, 'RUN_NOT_FOUND', '未找到指定数据库风险解读记录。')
+                return _problem(404, spec.not_found_db_code, spec.db_not_found_msg)
             target_snapshot = detail
         else:
-            raw_snap = body['snapshot']
-            if not isinstance(raw_snap, dict):
+            raw_snapshot = body['snapshot']
+            if not isinstance(raw_snapshot, dict):
                 return _problem(400, 'INVALID_SNAPSHOT', 'snapshot 须为 JSON 对象。')
-            target_snapshot = raw_snap
+            target_snapshot = raw_snapshot
 
         try:
             saved = await run_in_threadpool(
-                risk_history_store.save_snapshot,
+                spec.store.save_snapshot,
                 target_snapshot,
                 record_id=override_record_id,
                 title=override_title,
@@ -1547,56 +1404,154 @@ def create_app(
             return _problem(400, 'INVALID_SNAPSHOT', str(exc))
 
         return JSONResponse(
-            {'ok': True, 'record_id': saved['record_id'], 'item': summarize_risk_snapshot(saved), 'snapshot': saved},
+            {
+                'ok': True,
+                'record_id': saved['record_id'],
+                'item': spec.summarize_fn(saved),
+                'snapshot': saved,
+            },
             status_code=200,
         )
 
-    @app.get('/api/risk/history/{record_id:path}')
-    async def api_risk_history_detail(record_id: str, request: Request) -> Response:
+    async def _history_detail(spec: _HistoryModuleSpec, record_id: str, request: Request) -> Response:
         if record_id.startswith('db:'):
-            run_id = record_id[3:]
-            if not _SAFE_PATH_ID_RE.fullmatch(run_id) or '..' in run_id:
-                return _problem(400, 'INVALID_RECORD_ID', '无效的数据库风险解读记录 ID。')
+            entity_id = record_id[3:]
+            if not _SAFE_PATH_ID_RE.fullmatch(entity_id) or '..' in entity_id:
+                return _problem(400, 'INVALID_RECORD_ID', f'无效的数据库{spec.db_label} ID。')
             if _has_custom_target(request):
                 return _problem(400, 'CUSTOM_TARGET_DB_DISABLED', '自定义目标环境模式下不读取本机数据库记录。')
             if db_reader is None:
                 return _problem(503, 'DB_UNCONFIGURED', db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）。')
+            db_detail_fn = getattr(db_reader, spec.db_detail_method)
             try:
-                detail = await run_in_threadpool(db_reader.get_risk_run_detail, run_id)
+                detail = await run_in_threadpool(db_detail_fn, entity_id)
             except SQLAlchemyError as exc:
-                return _problem(503, 'DB_ERROR', f'读取数据库风险解读记录失败（{type(exc).__name__}）')
+                return _problem(503, 'DB_ERROR', f'读取数据库{spec.db_label}失败（{type(exc).__name__}）')
             if detail is None:
-                return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定风险解读历史记录。')
+                return _problem(404, 'HISTORY_NOT_FOUND', spec.detail_db_not_found_msg)
             return JSONResponse(detail)
+
         try:
-            snapshot = await run_in_threadpool(risk_history_store.get_snapshot, record_id)
+            snapshot = await run_in_threadpool(spec.store.get_snapshot, record_id)
         except SnapshotTooLargeError as exc:
             return _problem(413, 'ARCHIVE_TOO_LARGE', str(exc))
         except ValueError as exc:
             return _problem(400, 'INVALID_RECORD_ID', str(exc))
         if snapshot is None:
-            return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定风险解读归档快照。')
+            return _problem(404, 'HISTORY_NOT_FOUND', spec.detail_archive_not_found_msg)
         return JSONResponse(snapshot)
 
-    @app.delete('/api/risk/history/{record_id:path}')
-    async def api_risk_history_delete(record_id: str) -> Response:
+    async def _history_delete(spec: _HistoryModuleSpec, record_id: str) -> Response:
         if record_id.startswith('db:'):
             return _problem(400, 'READONLY_DB_RECORD', '数据库实时记录为只读，仅支持删除本地归档快照。')
         try:
-            deleted = await run_in_threadpool(risk_history_store.delete_snapshot, record_id)
+            deleted = await run_in_threadpool(spec.store.delete_snapshot, record_id)
         except ValueError as exc:
             return _problem(400, 'INVALID_RECORD_ID', str(exc))
         if not deleted:
-            return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定风险解读归档快照。')
+            return _problem(404, 'HISTORY_NOT_FOUND', f'未找到指定{spec.archive_label}。')
         return JSONResponse({'ok': True, 'deleted': record_id})
+
+    # ── SOP / QA / Risk History Routes ───────────────────────────────────
+
+    @app.get('/api/sop/history')
+    async def api_sop_history_list(
+        request: Request,
+        q: str = Query(''),
+        source: Literal['all', 'archived', 'db'] = Query('all'),
+        has_minutes: bool = Query(False),
+        limit: int = Query(100, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return await _history_list(
+            _history_specs['sop'],
+            request,
+            q=q,
+            source=source,
+            limit=limit,
+            extra_filter=(lambda item: bool(item.get('has_minutes'))) if has_minutes else None,
+        )
+
+    @app.post('/api/sop/history/archive')
+    async def api_sop_history_archive(request: Request) -> Response:
+        return await _history_archive(_history_specs['sop'], request)
+
+    @app.get('/api/sop/history/{record_id:path}')
+    async def api_sop_history_detail(record_id: str, request: Request) -> Response:
+        return await _history_detail(_history_specs['sop'], record_id, request)
+
+    @app.delete('/api/sop/history/{record_id:path}')
+    async def api_sop_history_delete(record_id: str) -> Response:
+        return await _history_delete(_history_specs['sop'], record_id)
+
+    @app.get('/api/qa/history')
+    async def api_qa_history_list(
+        request: Request,
+        q: str = Query(''),
+        source: Literal['all', 'archived', 'db'] = Query('all'),
+        status: str = Query(''),
+        limit: int = Query(100, ge=1, le=200),
+    ) -> dict[str, Any]:
+        status_filter = status.strip()
+        return await _history_list(
+            _history_specs['qa'],
+            request,
+            q=q,
+            source=source,
+            limit=limit,
+            extra_filter=(lambda item: item.get('status') == status_filter) if status_filter else None,
+        )
+
+    @app.post('/api/qa/history/archive')
+    async def api_qa_history_archive(request: Request) -> Response:
+        return await _history_archive(_history_specs['qa'], request)
+
+    @app.get('/api/qa/history/{record_id:path}')
+    async def api_qa_history_detail(record_id: str, request: Request) -> Response:
+        return await _history_detail(_history_specs['qa'], record_id, request)
+
+    @app.delete('/api/qa/history/{record_id:path}')
+    async def api_qa_history_delete(record_id: str) -> Response:
+        return await _history_delete(_history_specs['qa'], record_id)
+
+    @app.get('/api/risk/history')
+    async def api_risk_history_list(
+        request: Request,
+        q: str = Query(''),
+        source: Literal['all', 'archived', 'db'] = Query('all'),
+        status: str = Query(''),
+        limit: int = Query(100, ge=1, le=200),
+    ) -> dict[str, Any]:
+        status_filter = status.strip()
+        return await _history_list(
+            _history_specs['risk'],
+            request,
+            q=q,
+            source=source,
+            limit=limit,
+            extra_filter=(lambda item: item.get('status') == status_filter) if status_filter else None,
+        )
+
+    @app.post('/api/risk/history/archive')
+    async def api_risk_history_archive(request: Request) -> Response:
+        return await _history_archive(_history_specs['risk'], request)
+
+    @app.get('/api/risk/history/{record_id:path}')
+    async def api_risk_history_detail(record_id: str, request: Request) -> Response:
+        return await _history_detail(_history_specs['risk'], record_id, request)
+
+    @app.delete('/api/risk/history/{record_id:path}')
+    async def api_risk_history_delete(record_id: str) -> Response:
+        return await _history_delete(_history_specs['risk'], record_id)
 
     # ── Lightweight History Counts (replaces 3x100 startup full list fetch) ──
 
     @app.get('/api/history/counts')
     async def api_history_counts(request: Request) -> dict[str, Any]:
-        sop_archived = await run_in_threadpool(history_store.list_summaries)
-        qa_archived = await run_in_threadpool(qa_history_store.list_summaries)
-        risk_archived = await run_in_threadpool(risk_history_store.list_summaries)
+        sop_archived, qa_archived, risk_archived = await asyncio.gather(
+            run_in_threadpool(history_store.list_summaries),
+            run_in_threadpool(qa_history_store.list_summaries),
+            run_in_threadpool(risk_history_store.list_summaries),
+        )
 
         sop_arch_ids = {str(item['meeting_id']) for item in sop_archived if item.get('meeting_id')}
         qa_arch_ids = {str(item['session_id']) for item in qa_archived if item.get('session_id')}
@@ -1798,7 +1753,7 @@ def create_app(
             try:
                 file_origin = normalize_origin(str(request.base_url).rstrip('/'))
             except ValueError:
-                storage.delete_key(stored.key)
+                await run_in_threadpool(storage.delete_key, stored.key)
                 return _problem(400, 'INVALID_FILE_HOST', '未配置 CONSOLE_FILE_HOST_ORIGIN 且请求 Host 头无效。')
         file_url = f'{file_origin}/files/{stored.key}'
 
@@ -1840,9 +1795,9 @@ def create_app(
             status_code = resp.status_code
             response_body = _decode_response_body(resp)
             if status_code >= 400:
-                storage.delete_key(stored.key)
+                await run_in_threadpool(storage.delete_key, stored.key)
         except httpx.HTTPError as exc:
-            storage.delete_key(stored.key)
+            await run_in_threadpool(storage.delete_key, stored.key)
             status_code = 502
             response_body = {
                 'code': 'UPSTREAM_UNREACHABLE',
@@ -1879,7 +1834,7 @@ def create_app(
         elif cfg.access_password and not _is_authenticated(request):
             return _problem(401, 'CONSOLE_AUTH_REQUIRED', '请先输入控制台访问密码。')
         try:
-            file_path, media_type = storage.resolve_key(key)
+            file_path, media_type = await run_in_threadpool(storage.resolve_key, key)
         except UploadError as exc:
             return _problem(exc.status_code, exc.code, exc.message)
         return FileResponse(
@@ -1893,10 +1848,22 @@ def create_app(
     @app.get('/api/qa/library/documents')
     async def api_qa_library_documents(request: Request) -> dict[str, Any]:
         if request.headers.get('x-target-url', '').strip():
-            return {'connected': False, 'documents': [], 'detail': '自定义目标环境不支持直连本地只读数据库'}
+            return {
+                'connected': False,
+                'documents': [],
+                'chunk_max_chars': cfg.qa_chunk_max_chars,
+                'detail': '自定义目标环境不支持直连本地只读数据库',
+            }
         if db_reader is None:
-            return {'connected': False, 'documents': [], 'detail': db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）'}
-        return await run_in_threadpool(db_reader.list_documents)
+            return {
+                'connected': False,
+                'documents': [],
+                'chunk_max_chars': cfg.qa_chunk_max_chars,
+                'detail': db_init_error or '未配置只读数据库连接（CONSOLE_DATABASE_URL）',
+            }
+        result = await run_in_threadpool(db_reader.list_documents)
+        result.setdefault('chunk_max_chars', cfg.qa_chunk_max_chars)
+        return result
 
     @app.get('/api/qa/library/chunks')
     async def api_qa_library_chunks(
@@ -1915,6 +1882,8 @@ def create_app(
                     'total': 0,
                     'filtered_total': 0,
                     'max_chars': 0,
+                    'chunk_max_chars': cfg.qa_chunk_max_chars,
+                    'over_limit': 0,
                     'over_1000': 0,
                     'page': page,
                     'page_size': page_size,
@@ -1929,6 +1898,8 @@ def create_app(
                     'total': 0,
                     'filtered_total': 0,
                     'max_chars': 0,
+                    'chunk_max_chars': cfg.qa_chunk_max_chars,
+                    'over_limit': 0,
                     'over_1000': 0,
                     'page': page,
                     'page_size': page_size,

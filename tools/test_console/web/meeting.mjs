@@ -2,6 +2,7 @@
 import * as api from './api.mjs';
 import {
   computeSopStats,
+  downloadSnapshotJson,
   escapeHtml,
   formatAudioMs,
   formatDateTime,
@@ -12,6 +13,8 @@ import {
   safeJsonStringify,
   splitWaveIntoBatches,
 } from './utils.mjs';
+
+export { downloadSnapshotJson };
 
 const TERMINAL_TASK_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'superseded']);
 const READ_ONLY_HINT = '当前为历史回放只读模式，点击顶部“退出历史 / 开始新测试”后可新建测试';
@@ -231,22 +234,6 @@ export function formatHistorySnapshot(sourceState = {}, overrides = {}) {
   };
 }
 
-export function downloadSnapshotJson(snapshot, filenameHint = '') {
-  const baseName = String(filenameHint || snapshot?.meeting_id || snapshot?.record_id || 'sop-snapshot')
-    .replace(/[^A-Za-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '') || 'sop-snapshot';
-  const jsonText = safeJsonStringify(snapshot, 2);
-  const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${baseName}.json`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 function todayDateStr() {
   const d = new Date();
   const pad = (n) => String(n).padStart(2, '0');
@@ -410,23 +397,52 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
         const body = res.body;
         const prev = state.tasks.get(taskId);
         const nextStatus = body.status || prev.status;
+        const nextKind = body.kind || prev.kind;
+        const nextDuration = body.processing_duration_ms ?? prev.processing_duration_ms;
+        const nextResult = body.result ?? prev.result;
+        const nextMinutesId = body.next_minutes_task_id ?? prev.next_minutes_task_id;
+        const nextErrorCode = body.error_code ?? prev.error_code;
+        const hasDiff =
+          prev.status !== nextStatus ||
+          prev.kind !== nextKind ||
+          prev.processing_duration_ms !== nextDuration ||
+          prev.next_minutes_task_id !== nextMinutesId ||
+          prev.error_code !== nextErrorCode ||
+          (prev.result == null) !== (nextResult == null) ||
+          TERMINAL_TASK_STATUSES.has(nextStatus);
         const updated = {
           ...prev,
-          kind: body.kind || prev.kind,
+          kind: nextKind,
           status: nextStatus,
-          processing_duration_ms: body.processing_duration_ms ?? prev.processing_duration_ms,
-          result: body.result ?? prev.result,
-          next_minutes_task_id: body.next_minutes_task_id ?? prev.next_minutes_task_id,
-          error_code: body.error_code ?? prev.error_code,
+          processing_duration_ms: nextDuration,
+          result: nextResult,
+          next_minutes_task_id: nextMinutesId,
+          error_code: nextErrorCode,
           retryable: body.retryable,
           updatedAt: Date.now(),
         };
         state.tasks.set(taskId, updated);
-        changed = true;
+        if (hasDiff) {
+          changed = true;
+        }
 
         if (TERMINAL_TASK_STATUSES.has(nextStatus)) {
-          // Record terminal snapshot in API trace once for easy raw JSON inspection
-          api.getSopTask(taskId, { record: true });
+          // Record terminal snapshot directly in API trace without firing a duplicate HTTP request
+          api.recordExternalTrace({
+            module: 'sop',
+            method: 'GET',
+            path: `/api/sop/tasks/${encodeURIComponent(taskId)}`,
+            status: res.statusCode,
+            http_status: res.httpStatus,
+            latency_ms: res.latencyMs,
+            processing_duration_ms:
+              typeof body.processing_duration_ms === 'number' ? body.processing_duration_ms : null,
+            request_body: null,
+            response_body: body,
+            error:
+              res.error ||
+              (res.statusCode >= 400 ? body?.message || body?.detail || `HTTP ${res.statusCode}` : ''),
+          });
 
           if (nextStatus === 'succeeded' && updated.result) {
             if (updated.kind === 'minutes_generate') {
@@ -683,14 +699,14 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
     const mainSegs = Array.isArray(preset.main_segments) ? preset.main_segments : [];
     state.main = {
       ...createPhaseState(state.main.waveSize, state.main.intervalSec),
-      rawText: preset.main_transcript_text || mainSegs.map((s) => `${s.speaker_id}: ${s.text}`).join('\n'),
+      rawText: preset.main_transcript_text || formatSegmentsAsText(mainSegs),
       format: 'preset',
       segments: mainSegs,
     };
     const suppSegs = Array.isArray(preset.supplement_segments) ? preset.supplement_segments : [];
     state.supplement = {
       ...createPhaseState(state.supplement.waveSize, state.supplement.intervalSec),
-      rawText: preset.supplement_transcript_text || suppSegs.map((s) => `${s.speaker_id}: ${s.text}`).join('\n'),
+      rawText: preset.supplement_transcript_text || formatSegmentsAsText(suppSegs),
       format: suppSegs.length ? 'preset' : '',
       segments: suppSegs,
     };
@@ -1450,28 +1466,49 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
     `;
   }
 
-  function renderSopCoverageDashboard() {
-    const { stages, hasFinalStages, activeStageInfo, cov } = getDisplayedCoverageContext();
-    const stats = activeStageInfo ? activeStageInfo.stats : computeSopStats(cov);
-    const stageDurationMs = activeStageInfo ? activeStageInfo.durationMs : state.latestCoverageTask?.processing_duration_ms ?? null;
-    const latestTask = activeStageInfo?.task || state.latestCoverageTask;
-    const activeRunning = Array.from(state.tasks.values()).find((t) => !TERMINAL_TASK_STATUSES.has(t.status));
-
+  function renderCoverageGroupsHtml(cov, stats) {
+    if (!cov) {
+      return '<div class="empty-cell mt-12">尚未收到 SOP 审查结果。推送转写批次后，控制台会自动轮询任务并在此渲染结构化覆盖详情。</div>';
+    }
+    const query = state.coverageSearch.trim().toLowerCase();
     const filteredGroups = stats.groups
       .map((g) => ({
         ...g,
         rules: g.rules.filter((r) => {
           if (state.coverageFilter === 'uncovered' && r.status === 'covered') return false;
           if (state.coverageFilter === 'covered' && r.status !== 'covered') return false;
-          if (state.coverageSearch.trim()) {
-            const q = state.coverageSearch.trim().toLowerCase();
+          if (query) {
             const hay = `${r.rule_name} ${r.rule_id} ${r.sop_stage} ${r.explanation || ''}`.toLowerCase();
-            if (!hay.includes(q)) return false;
+            if (!hay.includes(query)) return false;
           }
           return true;
         }),
       }))
       .filter((g) => g.rules.length > 0);
+    if (filteredGroups.length === 0) {
+      return '<div class="empty-cell mt-12">当前筛选条件下无匹配规则。</div>';
+    }
+    return filteredGroups
+      .map(
+        (g) => `
+        <div class="sop-stage-group">
+          <div class="sop-stage-head">
+            <span>${escapeHtml(g.stage)}</span>
+            <span class="badge ${g.covered === g.total ? 'badge-success' : 'badge-warning'}">${g.covered} / ${g.total} 已覆盖</span>
+          </div>
+          ${g.rules.map((r) => renderCoverageRuleCard(r)).join('')}
+        </div>
+      `
+      )
+      .join('');
+  }
+
+  function renderSopCoverageDashboard() {
+    const { stages, hasFinalStages, activeStageInfo, cov } = getDisplayedCoverageContext();
+    const stats = activeStageInfo ? activeStageInfo.stats : computeSopStats(cov);
+    const stageDurationMs = activeStageInfo ? activeStageInfo.durationMs : state.latestCoverageTask?.processing_duration_ms ?? null;
+    const latestTask = activeStageInfo?.task || state.latestCoverageTask;
+    const activeRunning = Array.from(state.tasks.values()).find((t) => !TERMINAL_TASK_STATUSES.has(t.status));
 
     const durationLabel = activeStageInfo ? `${activeStageInfo.label}耗时` : '主会末检耗时 / 最新任务';
     const isMainFinalStage = activeStageInfo?.stage === 'main_final';
@@ -1577,23 +1614,9 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
 
         ${renderMissingPointsReminder(cov, stats, activeStageInfo?.label)}
 
-        ${!cov
-          ? `<div class="empty-cell mt-12">尚未收到 SOP 审查结果。推送转写批次后，控制台会自动轮询任务并在此渲染结构化覆盖详情。</div>`
-          : filteredGroups.length === 0
-            ? `<div class="empty-cell mt-12">当前筛选条件下无匹配规则。</div>`
-            : filteredGroups
-                .map(
-                  (g) => `
-                  <div class="sop-stage-group">
-                    <div class="sop-stage-head">
-                      <span>${escapeHtml(g.stage)}</span>
-                      <span class="badge ${g.covered === g.total ? 'badge-success' : 'badge-warning'}">${g.covered} / ${g.total} 已覆盖</span>
-                    </div>
-                    ${g.rules.map((r) => renderCoverageRuleCard(r)).join('')}
-                  </div>
-                `
-                )
-                .join('')}
+        <div id="sop-coverage-groups">
+          ${renderCoverageGroupsHtml(cov, stats)}
+        </div>
       </div>
     `;
   }
@@ -2433,12 +2456,13 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
     }
     if (el.hasAttribute('data-cov-search')) {
       state.coverageSearch = el.value;
-      render();
-      // Preserve search input focus after re-render
-      const nextInput = root.querySelector('[data-cov-search]');
-      if (nextInput) {
-        nextInput.focus();
-        nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
+      const groupsEl = root.querySelector('#sop-coverage-groups');
+      if (groupsEl) {
+        const { activeStageInfo, cov } = getDisplayedCoverageContext();
+        const stats = activeStageInfo ? activeStageInfo.stats : computeSopStats(cov);
+        groupsEl.innerHTML = renderCoverageGroupsHtml(cov, stats);
+      } else {
+        render();
       }
     }
   });
