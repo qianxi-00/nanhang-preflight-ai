@@ -20,14 +20,11 @@ MESSAGES = {
     'BATCH_ID_CONFLICT': '该批次 ID 已用于其他内容，请检查原回执。',
     'SEGMENT_GAP': '分句序号存在缺口，请从 next_expected_seq 继续发送。',
     'SEGMENT_OVERLAP': '分句 ID 或序号已存在，请检查原回执。',
-    'LAST_SEQ_MISMATCH': '最终分句序号小于已确认游标。',
     'EMPTY_MAIN_TRANSCRIPT': '主会没有可用分句。',
     'EMPTY_SUPPLEMENT_TRANSCRIPT': '补录没有可用分句。',
     'PHASE_FINALIZED': '该阶段已封口。',
     'MAIN_RESULT_NOT_READY': '主会末检结果尚未就绪。',
     'SUPPLEMENT_NOT_ALLOWED': '该场会议没有可补录的主会遗漏。',
-    'SUPPLEMENT_NOT_FINALIZED': '补录最终批尚未确认。',
-    'SUPPLEMENT_STATE_MISMATCH': '补录标记与收稿状态不一致。',
     'OPERATION_INPUT_CONFLICT': '此操作已用不同参数受理。',
     'INVALID_REQUEST': '请求字段缺失或不符合接口约定。',
     'INVALID_RULE': '规则字段缺失、不合法或重复。',
@@ -78,16 +75,13 @@ def common_status(task):
     return {'meeting_id': task['meeting_id'], 'task_id': task['id'], 'kind': task['kind'], 'status': task['status']}
 
 
-def accepted(task):
-    return (202 if task['status'] in ACTIVE else 200,
-            {**common_status(task), 'poll_after_ms': 1500 if task['kind'] == MINUTES else 1000})
-
-
 class SopService:
+    """Unified V0.8 SOP meeting ingestion, scheduling, and task-status service."""
+
     def __init__(self, store, settings, *, protocol=None):
         self.store = store
         self.settings = settings
-        self.phase_seal = (protocol or settings.sop_protocol) == '0.8.0'
+        self.phase_seal = True
 
     def _meeting(self, conn, meeting_id):
         row = self.store.meeting(conn, meeting_id)
@@ -99,8 +93,7 @@ class SopService:
         meeting_id = request.meeting_id
         rules = [rule.model_dump(mode='json') for rule in request.rules]
         state = initial_state()
-        if self.phase_seal:
-            state.update(protocol='0.8.0', meeting_info=request.meeting_info.model_dump(exclude_unset=True))
+        state.update(protocol='0.8.0', meeting_info=request.meeting_info.model_dump(exclude_unset=True))
         snapshot = 'snap-' + uuid4().hex
         try:
             with self.store.transaction() as conn:
@@ -214,60 +207,14 @@ class SopService:
                 'received_count': len(bodies), 'through_seq': through, 'next_expected_seq': through + 1,
                 'accepted_at': utc_time(now), 'review_task_id': task_id,
                 'review_state': 'queued' if task_id else 'not_scheduled',
+                'is_final': request.is_final,
             }
-            if self.phase_seal:
-                receipt['is_final'] = request.is_final
             conn.execute(insert(batches).values(meeting_id=meeting_id, phase=phase, batch_id=request.batch_id,
                                                 digest=signature, receipt=receipt))
             self.store.save_state(conn, meeting_id, state)
         if scheduled_notify:
             self.store.notify('sop_v07_task')
         return receipt
-
-    def trigger(self, meeting_id, kind, params):
-        with self.store.transaction() as conn:
-            meeting = self._meeting(conn, meeting_id)
-            state = meeting['state']
-            operations = state['operations']
-            phase = 'main' if kind == MAIN_FINAL else 'final'
-            now = self.store.now(conn)
-            if previous := operations.get(kind):
-                if previous['params'] != params:
-                    raise Problem(409, 'OPERATION_INPUT_CONFLICT', meeting_id)
-                old = self.store.task(conn, previous['task_id'])
-                if old['status'] != 'failed' or not old['retryable']:
-                    return accepted(old)
-                target = old['target']
-            elif kind == MAIN_FINAL:
-                target = params['last_seq']
-                through = state['main']['received']
-                if target > through:
-                    raise Problem(409, 'SEGMENT_GAP', meeting_id, through + 1)
-                if target < through:
-                    raise Problem(409, 'LAST_SEQ_MISMATCH', meeting_id, through + 1)
-                if not target:
-                    raise Problem(422, 'EMPTY_MAIN_TRANSCRIPT', meeting_id)
-                state['main']['sealed'] = target
-                for task in active_tasks(conn, meeting_id):
-                    if task['kind'] == MAIN_LIVE:
-                        self.store.save_task(conn, task['id'], status='absorbed', ended_at=now, lease=None, lease_until=None)
-                        conn.execute(update(attempts).where(
-                            attempts.c.task_id == task['id'], attempts.c.ended_at.is_(None),
-                        ).values(ended_at=now, outcome='ABSORBED'))
-            else:
-                if not state['main_baseline']:
-                    raise Problem(409, 'MAIN_RESULT_NOT_READY', meeting_id)
-                supplement = state['supplement']
-                if params['supplement_used'] != bool(supplement['received']):
-                    raise Problem(409, 'SUPPLEMENT_STATE_MISMATCH', meeting_id)
-                if params['supplement_used'] and supplement['sealed'] is None:
-                    raise Problem(409, 'SUPPLEMENT_NOT_FINALIZED', meeting_id)
-                target = supplement['sealed'] or state['main']['sealed']
-            task = new_task(conn, meeting_id, state, now, kind, phase, target, final=True)
-            operations[kind] = {'task_id': task['id'], 'params': params}
-            self.store.save_state(conn, meeting_id, state)
-        self.store.notify('sop_v07_task')
-        return accepted(task)
 
     def create_minutes(self, conn, meeting_id, state, now, *, automatic):
         supplement = state['supplement']['sealed'] or 0
@@ -344,29 +291,24 @@ class SopService:
 
     def status(self, task_id):
         with self.store.engine.connect() as conn:
-            if self.phase_seal:
-                # Avoid reading 200KB tasks.result when V0.8 will return outbox.body.
-                row = conn.execute(select(
-                    tasks.c.id, tasks.c.meeting_id, tasks.c.kind, tasks.c.status,
-                    tasks.c.started_at, tasks.c.ended_at, tasks.c.error_code, tasks.c.retryable,
-                ).where(tasks.c.id == task_id)).mappings().one_or_none()
-                if not row or row['kind'] == MAIN_LIVE:
-                    raise Problem(404, 'TASK_NOT_FOUND')
-                if row['status'] not in ACTIVE:
-                    event = conn.scalar(select(outbox.c.body).where(outbox.c.task_id == row['id']))
-                    if event is not None:
-                        return event['task']
-                    if row['status'] == 'succeeded':
-                        result = conn.scalar(select(tasks.c.result).where(tasks.c.id == row['id']))
-                        return self.serialize_task({**row, 'result': result})
-                return self.serialize_task(row)
-            task = self.store.task(conn, task_id)
-            if not task or task['kind'] == MAIN_LIVE:
+            # Avoid reading 200KB tasks.result when V0.8 returns outbox.body.
+            row = conn.execute(select(
+                tasks.c.id, tasks.c.meeting_id, tasks.c.kind, tasks.c.status,
+                tasks.c.started_at, tasks.c.ended_at, tasks.c.error_code, tasks.c.retryable,
+            ).where(tasks.c.id == task_id)).mappings().one_or_none()
+            if not row or row['kind'] == MAIN_LIVE:
                 raise Problem(404, 'TASK_NOT_FOUND')
-            return self.public_task(conn, task)
+            if row['status'] not in ACTIVE:
+                event = conn.scalar(select(outbox.c.body).where(outbox.c.task_id == row['id']))
+                if event is not None:
+                    return event['task']
+                if row['status'] == 'succeeded':
+                    result = conn.scalar(select(tasks.c.result).where(tasks.c.id == row['id']))
+                    return self.serialize_task({**row, 'result': result})
+            return self.serialize_task(row)
 
     def public_task(self, conn, task):
-        if self.phase_seal and task['status'] not in ACTIVE:
+        if task['status'] not in ACTIVE:
             event = conn.scalar(select(outbox.c.body).where(outbox.c.task_id == task['id']))
             if event is not None:
                 return event['task']

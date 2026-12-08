@@ -64,7 +64,7 @@ def assert_invalid(response, meeting_id):
     assert PRIVATE_TEXT not in response.text
 
 
-@pytest.fixture(params=['0.7.0', '0.8.0'])
+@pytest.fixture(params=['0.8.0'])
 def api(request, tmp_path):
     settings = Settings(_env_file=None, database_url=f'sqlite:///{tmp_path / "ids.db"}',
                         service_token=HEADERS['Authorization'].removeprefix('Bearer '), qa_enabled=False)

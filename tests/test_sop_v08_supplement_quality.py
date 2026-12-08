@@ -57,23 +57,6 @@ def test_v08_short_reply_uses_same_rule_context_and_own_supplement_evidence(repl
         assert 'main-private-speaker' not in repr(payload)
 
 
-def test_v07_supplement_keeps_historical_transcript_and_has_no_main_context():
-    rules = [rule('duties', ['清单', '设备交接'], mode='all')]
-    main = [segment(1, '清单已经核对。')]
-    supplement = [segment(1, '设备交接已完成。', phase='supplement')]
-    baseline = main_result(rules, main, v08=False)
-    runtime = ModelDouble(literal_match)
-
-    result = supplement_result(runtime, rules, baseline, main + supplement, v08=False, phase_final=False)
-
-    assert result['coverage_rate'] == 1
-    assert result['rules'][0]['covered_by'] == 'supplement'
-    assert len(runtime.calls) == 1
-    payload = runtime.calls[0][1]
-    assert 'main_context' not in payload
-    assert [part['phase'] for part in payload['segments']] == ['main', 'supplement']
-
-
 def test_main_address_is_never_evidence_for_a_new_supplement_point():
     rules = [rule('duties', ['清单', '设备交接'], mode='all')]
     main = [segment(1, '清单已经核对。')]

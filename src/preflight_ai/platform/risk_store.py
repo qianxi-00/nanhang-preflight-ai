@@ -15,7 +15,6 @@ from sqlalchemy import (
     MetaData,
     String,
     Table,
-    create_engine,
     delete,
     insert,
     select,
@@ -23,7 +22,13 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import QueuePool
 
-from preflight_ai.platform.db_compat import EPOCH_FLOAT, ensure_index, schema_lock, server_engine_kwargs
+from preflight_ai.platform.db_compat import (
+    EPOCH_FLOAT,
+    ensure_index,
+    release_shared_engine,
+    schema_lock,
+    shared_server_engine,
+)
 
 
 metadata = MetaData()
@@ -93,15 +98,20 @@ def _prepare_row(
 
 
 class RiskRunStore:
-    """Append-only run ledger for risk interpretation calls with isolated server-DB pool and retention pruning."""
+    """Append-only run ledger for risk interpretation calls using process-shared server engines and retention pruning."""
 
-    def __init__(self, engine: Engine, *, dedicated_pool: bool = True):
-        if dedicated_pool and engine.dialect.name in ('postgresql', 'mysql'):
-            self.engine = create_engine(
+    def __init__(self, engine: Engine, *, dedicated_pool: bool = True, role: str | None = None):
+        if role is not None and engine.dialect.name in ('postgresql', 'mysql'):
+            self.engine = shared_server_engine(engine.url, role=role)
+            self._owns_engine = True
+        elif dedicated_pool and engine.dialect.name in ('postgresql', 'mysql'):
+            self.engine = shared_server_engine(
                 engine.url,
-                poolclass=QueuePool,
+                role='default',
+                pool_size=2,
+                max_overflow=2,
                 pool_timeout=5.0,
-                **server_engine_kwargs(engine.url, pool_size=2, max_overflow=2),
+                poolclass=QueuePool,
             )
             self._owns_engine = True
         else:
@@ -116,7 +126,7 @@ class RiskRunStore:
 
     def close(self) -> None:
         if self._owns_engine:
-            self.engine.dispose()
+            release_shared_engine(self.engine)
 
     def record_run(
         self,

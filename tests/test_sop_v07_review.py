@@ -178,20 +178,22 @@ def test_supplement_combines_partial_all_and_leaves_main_only_discovery_for_fina
 
     rules = [rule('done', ['装备', '分工']), rule('duties', ['核对', '清单'], mode='all'),
              rule('missed', ['清单主会'])]
-    segments = [segment(1, '装备、核对、清单主会待定位'), segment(1, '确认清单和分工', phase='supplement')]
+    main_segments = [segment(1, '装备、核对、清单主会待定位')]
+    supp_segments = [segment(1, '确认清单和分工', phase='supplement')]
 
     def main_answer(payload):
-        return answer_each(payload, lambda name: judgment([ref(segments[0], name)] if name in ('装备', '核对') else []))
+        return answer_each(payload, lambda name: judgment([ref(main_segments[0], name)] if name in ('装备', '核对') else []))
 
-    baseline = review(runtime=ModelDouble(main_answer), rules=rules, segments=segments[:1],
+    baseline = review(runtime=ModelDouble(main_answer), rules=rules, segments=main_segments,
                       phase='main', through_seq=1)
 
     def supplement_answer(payload):
-        available = {'清单': ref(segments[1], '清单'), '清单主会': ref(segments[0], '清单主会')}
+        assert all(part['phase'] == 'supplement' for part in payload['segments'])
+        available = {'清单': [ref(supp_segments[0], '清单')], '清单主会': []}
         assert {point['name'] for item in payload['rules'] for point in item['recognitionPoints']} <= set(available)
-        return answer_each(payload, lambda name: judgment([available[name]]))
+        return answer_each(payload, lambda name: judgment(available[name]))
 
-    result = review(runtime=ModelDouble(supplement_answer), rules=rules, segments=segments,
+    result = review(runtime=ModelDouble(supplement_answer), rules=rules, segments=supp_segments,
                     phase='supplement', through_seq=1, main_baseline=baseline, phase_final=False)
 
     assert (result['phase_scope'], result['through_seq'], result['phase_final']) == ('main_and_supplement', 1, False)
@@ -199,7 +201,7 @@ def test_supplement_combines_partial_all_and_leaves_main_only_discovery_for_fina
         ('done', 'main', ['分工']), ('duties', 'supplement', []), ('missed', None, ['清单主会']),
     ]
     assert result['rules'][1]['point_results'][0]['evidence_segment_ids'] == ['main-1']
-    assert result['coverage_rate'] == 2 / 3
+    assert 'coverage_rate' not in result
     assert result['omitted_rule_ids'] == ['missed']
 
 
@@ -299,7 +301,7 @@ def test_same_cursor_phase_end_and_empty_candidate_work_skip_model_calls():
 
     ended = review(runtime=runtime, rules=rules, segments=first_segments, phase='main',
                    through_seq=1, reviewed_seq=1, previous=previous)
-    assert ended == {**previous, 'phase_final': True}
+    assert ended == {**previous, 'phase_final': True, 'coverage_rate': 1.0}
 
     result = review(runtime=runtime, rules=rules, segments=first_segments + [segment(2, '继续下一个议题')],
                     phase='main', through_seq=2, reviewed_seq=1, previous=previous)
@@ -562,10 +564,10 @@ def test_same_stage_rereads_resolve_each_point_in_one_shared_call_and_skip_clean
     assert [row['point_results'][0]['evidence_segment_ids'] for row in result['rules']] == [['main-1'], []]
     assert [call['operation'] for _, call in runtime.calls] == ['scan', 'reread']
     payload = runtime.calls[-1][1]
-    assert [part['seq'] for part in payload['segments']] == [1, 2, 5, 6]
-    assert [(item['rule_id'], item['point_name'], item['segment_indexes']) for item in payload['point_context']] == [
-        ('r1', '装备', [0, 1]),
-        ('r2', '清单', [2, 3]),
+    assert 'segments' not in payload
+    assert [(item['rule_id'], item['point_name'], [p['seq'] for p in item['segments']]) for item in payload['point_context']] == [
+        ('r1', '装备', [1, 2]),
+        ('r2', '清单', [5, 6]),
     ]
 
     clean_runtime = ModelDouble(lambda payload: answer_each(payload, lambda name: judgment([anchors[name]])))
@@ -736,42 +738,43 @@ def test_dynamic_budget_packing_combines_multiple_stages_into_fewer_batches():
 
     rules = [rule(f'r{i}', [f'点{i}'], stage=f'阶段{i % 5}') for i in range(1, 14)]
     segments = [segment(1, '全部规则均已简要提及。')]
-    rt_main = ModelDouble(literal_match)
-    review(runtime=rt_main, rules=rules, segments=segments, phase='main', through_seq=1)
-    main_scans = [p for _, p in rt_main.calls if p['operation'] == 'scan']
+    rt_main_default = ModelDouble(literal_match)
+    review(runtime=rt_main_default, rules=rules, segments=segments, phase='main', through_seq=1)
+    assert len([p for _, p in rt_main_default.calls if p['operation'] == 'scan']) == 1
+
+    rt_main_6 = ModelDouble(literal_match)
+    review(runtime=rt_main_6, rules=rules, segments=segments, phase='main', through_seq=1, group_max_points=6)
+    main_scans = [p for _, p in rt_main_6.calls if p['operation'] == 'scan']
     assert len(main_scans) == 3
     assert all(sum(len(r['recognitionPoints']) for r in p['rules']) <= 6 for p in main_scans)
-
-    rt_main_15 = ModelDouble(literal_match)
-    review(runtime=rt_main_15, rules=rules, segments=segments, phase='main', through_seq=1, group_max_points=15)
-    assert len([p for _, p in rt_main_15.calls if p['operation'] == 'scan']) == 1
 
     rt_final = ModelDouble(literal_match)
     review(runtime=rt_final, rules=rules, segments=segments, phase='final', through_seq=1)
     final_scans = [p for _, p in rt_final.calls if p['operation'] == 'scan']
-    assert len(final_scans) == 3
-    assert all(sum(len(r['recognitionPoints']) for r in p['rules']) <= 6 for p in final_scans)
+    assert len(final_scans) == 1
+    assert all(sum(len(r['recognitionPoints']) for r in p['rules']) <= 16 for p in final_scans)
 
 
 def test_dynamic_item_category_grouping_packs_small_keeps_fitting_and_splits_oversized():
     from preflight_ai.modules.sop_review.v07_review import _pack_groups, review
 
-    # Categories: A(3+3=6), B(4, fallback sopStage), C(5) -> A+B=10 fits, C(5) packs with A+B=15;
+    # Stage-first cohesion (falls back to itemCategory when sopStage is empty):
+    # Stage A(3+3=6), B(4, fallback category), C(5) -> A+B+C=15 fits in 1 group;
     # D(8) stays intact in next group; E(12+6=18 > 15) splits into [12] and [6].
     rules = [
-        rule('a1', ['a1', 'a2', 'a3'], category='类A'),
-        rule('b1', ['b1', 'b2', 'b3', 'b4'], stage='阶段B', category=''),
-        rule('a2', ['a4', 'a5', 'a6'], category='类A'),
-        rule('c1', ['c1', 'c2', 'c3', 'c4', 'c5'], category='类C'),
-        rule('d1', [f'd{i}' for i in range(1, 9)], category='类D'),
-        rule('e1', [f'e{i}' for i in range(1, 13)], category='类E'),
-        rule('e2', [f'e{i}' for i in range(13, 19)], category='类E'),
+        rule('a1', ['a1', 'a2', 'a3'], stage='阶段A'),
+        rule('b1', ['b1', 'b2', 'b3', 'b4'], stage='', category='类B'),
+        rule('a2', ['a4', 'a5', 'a6'], stage='阶段A'),
+        rule('c1', ['c1', 'c2', 'c3', 'c4', 'c5'], stage='阶段C'),
+        rule('d1', [f'd{i}' for i in range(1, 9)], stage='阶段D'),
+        rule('e1', [f'e{i}' for i in range(1, 13)], stage='阶段E'),
+        rule('e2', [f'e{i}' for i in range(13, 19)], stage='阶段E'),
     ]
     groups = _pack_groups(rules, max_points=15)
     assert [[r['id'] for r in group] for group in groups] == [
         ['a1', 'a2', 'b1', 'c1'],  # 6 + 4 + 5 = 15
         ['d1'],                    # 8 (intact, next unit is 12)
-        ['e1'],                    # 12 (split from oversized 类E)
+        ['e1'],                    # 12 (split from oversized 阶段E)
         ['e2'],                    # 6
     ]
     assert all(sum(len(r['recognitionPoints']) for r in g) <= 15 for g in groups)

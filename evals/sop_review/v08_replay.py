@@ -5,12 +5,106 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
+import ssl
 import time
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
-from v07_smoke import APPROVED_URL_ENV, BASE, Client, check_evidence
-from v07_vad_replay import validate_coverage
+
+BASE = '/api/v1/sop'
+APPROVED_URL_ENV = 'SOP_REPLAY_APPROVED_URL'
+_ORIGIN = re.compile(r'https?://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?/?')
+_API_PATH = re.compile(
+    rf'{BASE}/(?:meetings/start|transcripts|tasks/[A-Za-z0-9_-]+|'
+    r'meetings/[A-Za-z0-9_-]+/minutes/generate)'
+)
+
+
+class _RejectRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class Client:
+    def __init__(self, url, ca, token, wait_seconds, *, local_synthetic=False):
+        if not _ORIGIN.fullmatch(url):
+            raise ValueError('Require a bare replay origin without credentials, path, query or fragment')
+        origin = urlsplit(url)
+        if origin.port == 0:
+            raise ValueError('Invalid replay port')
+        self._url = url.rstrip('/')
+        handlers = [ProxyHandler({}), _RejectRedirects()]
+        if local_synthetic:
+            if origin.scheme != 'http' or origin.hostname not in ('127.0.0.1', '::1'):
+                raise ValueError('Local synthetic mode requires a numeric loopback HTTP origin')
+        else:
+            approved = os.environ.get(APPROVED_URL_ENV, '').removesuffix('/')
+            if origin.scheme != 'https' or self._url != approved or not ca:
+                raise ValueError(f'Require HTTPS matching {APPROVED_URL_ENV} and an explicit CA bundle')
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations(cafile=ca)
+            handlers.append(HTTPSHandler(context=context))
+        self.token = token
+        self.wait_seconds = wait_seconds
+        self._opener = build_opener(*handlers)
+
+    def request(self, method, path, expected, body=None, *, authorized=True):
+        if path != '/healthz' and not _API_PATH.fullmatch(path):
+            raise ValueError('Request path is outside the replay API')
+        headers = {'Authorization': f'Bearer {self.token}'} if authorized else {}
+        data = None
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+            data = json.dumps(body, ensure_ascii=False).encode('utf-8')
+        request = Request(self._url + path, method=method, headers=headers, data=data)
+        try:
+            response = self._opener.open(request, timeout=10)
+        except HTTPError as exc:
+            response = exc
+        with response:
+            if 300 <= response.status < 400:
+                raise RuntimeError(f'{method} {path} returned {response.status}; redirects are forbidden')
+            value = json.load(response)
+            if response.status != expected:
+                raise RuntimeError(f'{method} {path} returned {response.status} {value.get("code", "")}; expected {expected}')
+        return value
+
+
+def check_evidence(value, sources):
+    if isinstance(value, list):
+        return sum(check_evidence(item, sources) for item in value)
+    if not isinstance(value, dict):
+        return 0
+    assert 'speaker_id' not in value and 'speaker_ref' not in value
+    if {'phase', 'seq', 'segment_id', 'quote'} <= value.keys():
+        source = sources[(value['phase'], value['seq'])]
+        assert value['segment_id'] == source['segment_id'] and value['quote'] in source['text']
+        assert value.get('audio_start_ms') == source['audio_start_ms']
+        assert value.get('audio_end_ms') == source['audio_end_ms']
+        return 1
+    return sum(check_evidence(item, sources) for item in value.values())
+
+
+def validate_coverage(result, rules, sources):
+    ids = {rule['id'] for rule in rules}
+    assert len(result['rules']) == len(ids)
+    assert {row['rule_id'] for row in result['rules']} == ids
+    rule_points = {rule['id']: [point['name'] for point in rule['recognitionPoints']] for rule in rules}
+    covered, missed = set(), set()
+    for row in result['rules']:
+        assert [point['point_name'] for point in row['point_results']] == rule_points[row['rule_id']]
+        matches = [point['status'] == 'covered' for point in row['point_results']]
+        succeeds = any(matches) if row['coverage_mode'] == 'any' else all(matches)
+        assert row['status'] == ('covered' if succeeds else 'uncovered')
+        (covered if succeeds else missed).add(row['rule_id'])
+    assert set(result['omitted_rule_ids']) == missed
+    assert result['covered_rule_count'] == len(covered)
+    assert abs(result['coverage_rate'] - len(covered) / len(ids)) < 0.0001
+    return check_evidence(result, sources)
 
 
 def execute(route, args):

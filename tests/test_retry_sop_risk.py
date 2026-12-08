@@ -20,7 +20,6 @@ from preflight_ai.modules.risk_interpretation import RiskInterpretationService, 
 from preflight_ai.modules.sop_review.v07_review import ReviewError, review
 from preflight_ai.modules.sop_review.v08_final_evidence import reconcile_final
 from preflight_ai.platform.config import Settings
-from preflight_ai.platform.dify_model import PROBE_METHOD as DIFY_PROBE_METHOD, DifyStructuredModel
 from preflight_ai.platform.hiagent_model import PROBE_METHOD as HIAGENT_PROBE_METHOD, HiAgentStructuredModel
 from preflight_ai.platform.sop_v07_model import (
     ExecutionError,
@@ -30,7 +29,6 @@ from preflight_ai.platform.sop_v07_model import (
 )
 from preflight_ai.platform.sop_v07_runtime import TaskRuntime
 from preflight_ai.platform.sop_v07_store import LeaseLost, outbox
-from test_dify_model import configured as dify_configured, envelope as dify_envelope, gateway as dify_gateway
 from test_hiagent_model import PROBE_JSON as HIAGENT_PROBE_JSON, _settings as hiagent_settings
 from test_risk_interpretation_module import (
     _sample_request_dict as risk_request_dict,
@@ -242,48 +240,6 @@ def test_openai_probe_and_aprobe_backoff_and_auto_method_switch(monkeypatch):
         assert len(async_sleeps) == 2
 
     asyncio.run(_run_async())
-
-
-def test_dify_probe_retries_transient_and_invalid_output_but_not_config_changed_or_lazy_call(monkeypatch):
-    sleeps: list[float] = []
-    monkeypatch.setattr('preflight_ai.platform.retry.sleep_with_cancel', lambda d, _c=None: (sleeps.append(d), False)[1])
-
-    # Fails 2 times (503 + MODEL_INVALID_OUTPUT) -> 3rd attempt succeeds
-    sent, http = dify_gateway(
-        httpx.Response(503, text='unavailable'),
-        dify_envelope(text='not-valid-json'),
-        dify_envelope(),
-    )
-    model = DifyStructuredModel(dify_configured(v07_model_retries=3), http_client=http)
-    try:
-        assert model.probe(10.0) == DIFY_PROBE_METHOD
-    finally:
-        model.close()
-    assert len([r for r in sent if r.method == 'POST']) == 3
-    assert len(sleeps) == 2
-
-    # MODEL_CONFIGURATION_CHANGED is NOT retried by probe
-    sleeps.clear()
-    sent_cfg, http_cfg = dify_gateway(dify_envelope(profile_id='wrong-profile'))
-    cfg_model = DifyStructuredModel(dify_configured(v07_model_retries=3), http_client=http_cfg)
-    try:
-        with pytest.raises(ExecutionError) as err:
-            cfg_model.probe(10.0)
-        assert err.value.code == 'MODEL_CONFIGURATION_CHANGED'
-    finally:
-        cfg_model.close()
-    assert len([r for r in sent_cfg if r.method == 'POST']) == 1
-    assert sleeps == []
-
-    # Lazy probe inside __call__() does NOT retry internally
-    sent_lazy, http_lazy = dify_gateway(httpx.Response(503, text='down'))
-    lazy_model = DifyStructuredModel(dify_configured(v07_model_retries=3), http_client=http_lazy)
-    try:
-        with pytest.raises(TransportError):
-            lazy_model('k', 'p', {}, ProbeResult, timeout=10.0, output_tokens=256)
-    finally:
-        lazy_model.close()
-    assert len([r for r in sent_lazy if r.method == 'POST']) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -628,14 +584,14 @@ def test_minutes_route_and_draft_recover_on_third_attempt_and_respect_budget(mon
     assert draft_attempts[0] == 3
     assert len(sleeps) == 4  # 2 route retries + 2 draft retries
     assert [k for k, _ in replay.calls if '/route/' in k] == [
-        'minutes/v09/route/0/0',
-        'minutes/v09/route/0/0/retry',
-        'minutes/v09/route/0/0/retry:2',
+        'minutes/v10/route/0/0',
+        'minutes/v10/route/0/0/retry',
+        'minutes/v10/route/0/0/retry:2',
     ]
     assert [k for k, _ in replay.calls if '/draft' in k] == [
-        'minutes/v09/draft/0',
-        'minutes/v09/draft-retry/0',
-        'minutes/v09/draft-retry/0:2',
+        'minutes/v10/draft/0',
+        'minutes/v10/draft-retry/0',
+        'minutes/v10/draft-retry/0:2',
     ]
 
     # Budget < 2.0s aborts route retry immediately without sleeping

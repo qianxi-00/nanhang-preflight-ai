@@ -12,7 +12,7 @@ from urllib.response import addinfourl
 import certifi
 import pytest
 
-from evals.sop_review.v07_smoke import BASE, Client
+from evals.sop_review.v08_replay import BASE, Client
 
 
 APPROVED = 'https://replay.example.test:8443'

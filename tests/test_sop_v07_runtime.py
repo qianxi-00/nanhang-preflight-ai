@@ -31,8 +31,12 @@ def client(app):
         yield client
 
 
-def start(client, meeting, rules=None):
-    return client.post(BASE + '/meetings/start', json={'meeting_id': meeting, 'rules': rules or [RULE]})
+def start(client, meeting, rules=None, info=None):
+    return client.post(BASE + '/meetings/start', json={
+        'meeting_id': meeting,
+        'meeting_info': {'flight_no': 'DEMO01', 'flight_date': '2026-11-24'} if info is None else info,
+        'rules': rules or [RULE],
+    })
 
 
 def ingest(client, meeting, seqs, phase='main', final=False, batch=None, segments=None):
@@ -45,13 +49,13 @@ def ingest(client, meeting, seqs, phase='main', final=False, batch=None, segment
     })
 
 
-def end(client, meeting, last_seq):
-    return client.post(f'{BASE}/meetings/{meeting}/main/end', json={'last_seq': last_seq})
+def end(client, meeting, last_seq=None, *, batch=None):
+    return ingest(client, meeting, [], phase='main', final=True, batch=batch or 'main-seal', segments=[])
 
 
-def minutes(client, meeting, supplement_used):
+def minutes(client, meeting, supplement_used=False):
     return client.post(f'{BASE}/meetings/{meeting}/minutes/generate', json={
-        'meeting_info': {'flight_no': 'DEMO01', 'flight_date': '2026-11-24', 'supplement_used': supplement_used},
+        'supplement_used': supplement_used,
     })
 
 
@@ -70,17 +74,15 @@ def test_receipt_replay_is_durable_and_atomic(client, app):
     assert accepted.status_code == 200 and accepted.json()['through_seq'] == 2
     assert ingest(client, meeting, [3], batch='a').json()['code'] == 'BATCH_ID_CONFLICT'
     assert ingest(client, meeting, [3], batch='b').status_code == 200
-    assert end(client, meeting, 4).json()['next_expected_seq'] == 4
-    assert end(client, meeting, 2).json()['code'] == 'LAST_SEQ_MISMATCH'
-    task = end(client, meeting, 3)
-    assert task.status_code == 202
-    assert end(client, meeting, 3).json() == task.json()
-    assert end(client, meeting, 2).json()['code'] == 'OPERATION_INPUT_CONFLICT'
+    sealed = end(client, meeting, batch='seal')
+    assert sealed.status_code == 200
+    task_id = sealed.json()['review_task_id']
+    assert end(client, meeting, batch='seal').json() == {**sealed.json(), 'ack': 'duplicate'}
     assert ingest(client, meeting, [4]).json()['code'] == 'PHASE_FINALIZED'
     with TestClient(create_app(app.state.settings), headers=TOKEN) as restarted:
         assert ingest(restarted, meeting, [1, 2], batch='a').json() == {**accepted.json(), 'ack': 'duplicate'}
-        queued = restarted.get(f'{BASE}/tasks/{task.json()["task_id"]}').json()
-        assert queued == {key: value for key, value in task.json().items() if key != 'poll_after_ms'}
+        queued = restarted.get(f'{BASE}/tasks/{task_id}').json()
+        assert queued['task_id'] == task_id and queued['kind'] == 'main_final_review' and queued['status'] == 'queued'
 
 
 def test_requests_fail_without_echoing_raw_text(client):
@@ -97,7 +99,7 @@ def test_requests_fail_without_echoing_raw_text(client):
         bad = ingest(client, meeting, [], segments=[{**item, **patch}])
         assert bad.status_code == 422 and 'DO-NOT-ECHO-ME' not in bad.text
     assert ingest(client, meeting, list(range(1, 22))).status_code == 413
-    assert end(client, meeting, 0).json()['code'] == 'EMPTY_MAIN_TRANSCRIPT'
+    assert end(client, meeting, batch='empty-seal').status_code == 422
     assert ingest(client, meeting, [1], phase='supplement').json()['code'] == 'MAIN_RESULT_NOT_READY'
     assert minutes(client, meeting, False).json()['code'] == 'MAIN_RESULT_NOT_READY'
     assert ingest(client, meeting, [], segments=[{**item, 'speaker_id': None}]).status_code == 200
@@ -124,7 +126,8 @@ def test_schedule_wait_lease_takeover_and_manual_retry(tmp_path):
 
     now = [1000.0]
     settings = Settings(_env_file=None, database_url=f'sqlite:///{tmp_path / "lease.db"}',
-                        service_token='integration-token', v07_lease_seconds=5, main_review_max_wait_seconds=180)
+                        service_token='integration-token', v07_lease_seconds=5,
+                        main_review_max_wait_seconds=180, v08_main_final_reruns=0)
     store = Store(settings.database_url, clock=lambda: now[0])
     app = create_app(settings, store=store)
     queue = Queue(app.state.service)
@@ -147,15 +150,14 @@ def test_schedule_wait_lease_takeover_and_manual_retry(tmp_path):
         with pytest.raises(LeaseLost):
             queue.fail(live, 'MODEL_TIMEOUT', True)
         queue.fail(recovered, 'MODEL_TIMEOUT', True)
-        final = end(client, 'clock', 2).json()
+        final_tid = end(client, 'clock', batch='seal').json()['review_task_id']
         claimed = queue.claim('clock')
-        assert claimed['id'] == final['task_id'] and claimed['plan']['previous'] is None
+        assert claimed['id'] == final_tid and claimed['plan']['previous'] is None
         queue.fail(claimed, 'MODEL_TIMEOUT', True)
-        failed = client.get(f'{BASE}/tasks/{final["task_id"]}').json()
+        failed = client.get(f'{BASE}/tasks/{final_tid}').json()
         assert failed['error_code'] == 'MODEL_TIMEOUT' and failed['retryable']
-        retry = end(client, 'clock', 2)
-        assert retry.status_code == 202 and retry.json()['task_id'] != final['task_id']
-        assert client.get(f'{BASE}/tasks/{final["task_id"]}').json() == failed
+        assert end(client, 'clock', batch='seal').json()['ack'] == 'duplicate'
+        assert client.get(f'{BASE}/tasks/{final_tid}').json() == failed
 
 
 @pytest.mark.parametrize('optional_cap', [None, 1_200_000])
@@ -168,8 +170,7 @@ def test_model_request_limits_and_optional_task_budget(tmp_path, optional_cap):
     queue = Queue(app.state.service)
     with TestClient(app, headers=TOKEN) as client:
         assert start(client, 'budget').status_code == 201
-        assert ingest(client, 'budget', [1]).status_code == 200
-        assert end(client, 'budget', 1).status_code == 202
+        assert ingest(client, 'budget', [1], final=True).status_code == 200
     claim = queue.claim('budget')
     limits = claim['plan']['limits']
     assert (limits['context'], limits['output'], limits['tokens']) == (112_000, 32_768, None)
@@ -211,16 +212,45 @@ def replay_model(key, prompt, payload, schema, **limits):
             'status': 'covered' if evidence else 'uncovered', 'explanation': '合成冲突复核判定。',
             'evidence': evidence, 'counterevidence': [],
         })
+    if payload.get('operation') == 'final_conflict_recheck_batch':
+        rows = []
+        for point in payload['rules'][0]['recognitionPoints']:
+            evidence = [citation(seg) for seg in payload['segments'] if point['name'] in seg['text']]
+            rows.append({
+                'point_code': point['point_code'],
+                'status': 'covered' if evidence else 'uncovered', 'explanation': '合成冲突复核判定。',
+                'evidence': evidence, 'counterevidence': [],
+            })
+        return schema.model_validate({'points': rows})
     if payload.get('operation') == 'minutes_route':
         return schema.model_validate({'routes': []})
+    if payload.get('operation') == 'minutes_draft_batch':
+        seg_map = {(seg['phase'], seg['seq']): seg for seg in payload.get('segments', [])}
+        topics_out = []
+        for topic_item in payload.get('topics', []):
+            blocks = []
+            for ref in topic_item.get('coverage_evidence', []):
+                part = seg_map.get((ref['phase'], ref['seq']))
+                quote = part['text'] if part is not None else ref.get('quote', ref.get('short_quote', ''))
+                ev = {'phase': ref['phase'], 'seq': ref['seq'], 'quote': quote}
+                if part is not None and 'segment_id' in part:
+                    ev['segment_id'] = part['segment_id']
+                blocks.append({'phase': ref['phase'], 'kind': 'paragraph', 'text': quote, 'evidence': [ev]})
+            topics_out.append({'topic_id': topic_item['topic_id'], 'blocks': blocks})
+        return schema.model_validate({'topics': topics_out})
     if 'include_other' in payload:
         return schema.model_validate({'candidates': []})
     if 'coverage_evidence' in payload:
-        return schema.model_validate({'blocks': [
-            {'phase': ref['phase'], 'kind': 'paragraph', 'text': ref['quote'],
-             'evidence': [{k: ref[k] for k in ('phase', 'seq', 'segment_id')}]}
-            for ref in payload['coverage_evidence']
-        ]})
+        seg_map = {(seg['phase'], seg['seq']): seg for seg in payload.get('segments', [])}
+        blocks = []
+        for ref in payload['coverage_evidence']:
+            part = seg_map.get((ref['phase'], ref['seq']))
+            quote = part['text'] if part is not None else ref.get('quote', ref.get('short_quote', ''))
+            ev = {'phase': ref['phase'], 'seq': ref['seq'], 'quote': quote}
+            if part is not None and 'segment_id' in part:
+                ev['segment_id'] = part['segment_id']
+            blocks.append({'phase': ref['phase'], 'kind': 'paragraph', 'text': quote, 'evidence': [ev]})
+        return schema.model_validate({'blocks': blocks})
     raise AssertionError('Unexpected model request')
 
 
@@ -239,7 +269,7 @@ def test_worker_publishes_coverage_and_minutes_via_http(app, client, use_supplem
     main_sources = [source(1, '已确认核对岗位。'), source(2, '已完成复核清单。')]
     assert ingest(client, meeting, [], segments=main_sources).status_code == 200
     assert worker.run_one()
-    main_id = end(client, meeting, 2).json()['task_id']
+    main_id = end(client, meeting, batch='main-seal').json()['review_task_id']
     assert worker.run_one()
     main = client.get(f'{BASE}/tasks/{main_id}').json()
     assert main['status'] == 'succeeded', main
@@ -254,16 +284,15 @@ def test_worker_publishes_coverage_and_minutes_via_http(app, client, use_supplem
         intermediate = client.get(f'{BASE}/tasks/{live["review_task_id"]}').json()
         assert intermediate['status'] == 'succeeded', intermediate
         assert intermediate['result']['phase_final'] is False
-        assert intermediate['result']['coverage_rate'] == 1
+        assert 'coverage_rate' not in intermediate['result']
         final = ingest(client, meeting, [], phase='supplement', final=True).json()
         assert final['review_task_id'] != live['review_task_id']
-    request = minutes(client, meeting, use_supplement)
-    assert request.status_code == 202
-    task_id = request.json()['task_id']
-    if use_supplement:
         assert worker.run_one()
-        completed = client.get(f'{BASE}/tasks/{final["review_task_id"]}').json()
-        assert completed['status'] == 'succeeded' and completed['result']['phase_final'] is True, completed
+        completed_supp = client.get(f'{BASE}/tasks/{final["review_task_id"]}').json()
+        assert completed_supp['status'] == 'succeeded' and completed_supp['result']['phase_final'] is True
+        task_id = completed_supp['next_minutes_task_id']
+    else:
+        task_id = main['next_minutes_task_id']
     assert worker.run_one()
     completed = client.get(f'{BASE}/tasks/{task_id}').json()
     assert completed['status'] == 'succeeded', completed
@@ -273,4 +302,3 @@ def test_worker_publishes_coverage_and_minutes_via_http(app, client, use_supplem
     assert result['main_omitted_rule_ids'] == (['r2'] if use_supplement else [])
     assert bool(result['minutes']['supplement_sections']) is use_supplement
     assert 'speaker_id' not in str(result['minutes'])
-    assert minutes(client, meeting, use_supplement).status_code == 200

@@ -1,4 +1,4 @@
-"""Local-only evidence and report adapted from runtime/dify-local recording tools."""
+"""Local-only evidence and report recording tools for replay evaluation."""
 import argparse
 from contextvars import ContextVar
 from copy import deepcopy
@@ -143,7 +143,7 @@ def decoded(content):
         return content.decode('utf-8', errors='replace') if content else None
 
 
-def _parse_sse_dify(raw: bytes):
+def _parse_sse_workflow(raw: bytes):
     text = raw.decode('utf-8', errors='replace')
     finished = None
     for line in text.splitlines():
@@ -212,7 +212,7 @@ class RecordingTransport(httpx.BaseTransport):
                 if 'text/event-stream' in content_type:
                     response.stream = TeeSyncStream(
                         response.stream,
-                        lambda raw: self.finish(ident, started, response=_parse_sse_dify(raw)),
+                        lambda raw: self.finish(ident, started, response=_parse_sse_workflow(raw)),
                     )
                 else:
                     response.read()

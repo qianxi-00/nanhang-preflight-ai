@@ -11,10 +11,15 @@ from time import monotonic, process_time, sleep
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
-import psycopg
-from psycopg import sql
 from sqlalchemy import event, select
 from sqlalchemy.engine import make_url
+
+try:
+    import psycopg
+    from psycopg import sql
+except ImportError:  # Optional [postgres] extra
+    psycopg = None
+    sql = None
 
 from preflight_ai.app.v07_api import PREFIX, create_app
 from preflight_ai.app.v07_worker import Worker, init_db
@@ -71,15 +76,46 @@ class SyntheticModel:
                     'status': 'covered' if evidence else 'uncovered', 'explanation': '合成复核。',
                     'evidence': evidence, 'counterevidence': [],
                 })
+            if payload.get('operation') == 'final_conflict_recheck_batch':
+                rows = []
+                for point in payload['rules'][0]['recognitionPoints']:
+                    evidence = [{**{name: part[name] for name in ('phase', 'seq', 'segment_id')},
+                                 'quote': part['text']} for part in payload['segments'] if point['name'] in part['text']]
+                    rows.append({
+                        'point_code': point['point_code'],
+                        'status': 'covered' if evidence else 'uncovered', 'explanation': '合成复核。',
+                        'evidence': evidence, 'counterevidence': [],
+                    })
+                return schema.model_validate({'points': rows})
             if payload.get('operation') == 'minutes_route':
                 return schema.model_validate({'routes': []})
+            if payload.get('operation') == 'minutes_draft_batch':
+                seg_map = {(p['phase'], p['seq']): p for p in payload.get('segments', [])}
+                topics_out = []
+                for topic in payload.get('topics', []):
+                    blocks = []
+                    for ref in topic.get('coverage_evidence', []):
+                        part = seg_map.get((ref['phase'], ref['seq']))
+                        quote = part['text'] if part else ref.get('short_quote', ref.get('quote', ''))
+                        ev = {'phase': ref['phase'], 'seq': ref['seq'], 'quote': quote}
+                        if part is not None and 'segment_id' in part:
+                            ev['segment_id'] = part['segment_id']
+                        blocks.append(dict(phase=ref['phase'], kind='paragraph', text=quote, evidence=[ev]))
+                    topics_out.append({'topic_id': topic['topic_id'], 'blocks': blocks})
+                return schema.model_validate({'topics': topics_out})
             if 'include_other' in payload:
                 return schema.model_validate({'candidates': []})
             if 'coverage_evidence' in payload:
-                return schema.model_validate({'blocks': [dict(
-                    phase=ref['phase'], kind='paragraph', text=ref['quote'],
-                    evidence=[{name: ref[name] for name in ('phase', 'seq', 'segment_id')}],
-                ) for ref in payload['coverage_evidence']]})
+                seg_map = {(p['phase'], p['seq']): p for p in payload.get('segments', [])}
+                blocks = []
+                for ref in payload['coverage_evidence']:
+                    part = seg_map.get((ref['phase'], ref['seq']))
+                    quote = part['text'] if part else ref.get('short_quote', ref.get('quote', ''))
+                    ev = {'phase': ref['phase'], 'seq': ref['seq'], 'quote': quote}
+                    if part is not None and 'segment_id' in part:
+                        ev['segment_id'] = part['segment_id']
+                    blocks.append(dict(phase=ref['phase'], kind='paragraph', text=quote, evidence=[ev]))
+                return schema.model_validate({'blocks': blocks})
             raise ValueError('Unexpected synthetic model operation')
         finally:
             with self.lock:
@@ -98,6 +134,8 @@ def run_case(database_url, *, meetings=5, supplement=False, concurrency=2, worke
         raise ValueError('Use a disposable loopback PostgreSQL database')
     if set(url.query) - {'options', 'connect_timeout', 'sslmode'}:
         raise ValueError('Unsupported connection parameters for a local load test')
+    if psycopg is None or sql is None:
+        raise RuntimeError('psycopg optional extra is required for PostgreSQL load runs')
     host = '127.0.0.1' if url.host == 'localhost' else url.host
     url = url.set(host=host, port=url.port or 5432, query={**url.query, 'hostaddr': host})
     schema = 'sop_load_' + uuid4().hex

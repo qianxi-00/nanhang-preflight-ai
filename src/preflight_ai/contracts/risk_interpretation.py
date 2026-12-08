@@ -104,7 +104,7 @@ class RiskInterpretResponse(BaseModel):
     flight_date: IsoDateStr
     data_as_of: str | None
     risk_summary: NonBlank
-    briefing_points: list[NonBlank] = Field(min_length=1, max_length=8)
+    briefing_points: list[NonBlank] = Field(min_length=1, max_length=5)
     references: list[NonBlank] = Field(default_factory=list)
     knowledge_truncated: bool
     processing_duration_ms: int = Field(ge=0)

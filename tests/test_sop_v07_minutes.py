@@ -3,7 +3,6 @@ from datetime import datetime, timedelta
 import json
 
 import pytest
-from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import ValidationError
 
 from preflight_ai.modules.meeting_minutes._v07_content import (
@@ -18,7 +17,7 @@ from test_sop_v07_api_contract import SCHEMAS, schema_accepts
 
 
 class Replay:
-    """Model boundary with a real LangGraph graph and an isolated JSON work store."""
+    """Model boundary with an isolated JSON memo store."""
 
     def __init__(self, respond, *, window_parts=100):
         self.respond = respond
@@ -26,7 +25,6 @@ class Replay:
         self.calls = []
         self.capabilities = []
         self.work = {}
-        self.saver = InMemorySaver()
 
     def fits(self, prompt, payload, schema):
         return payload.get('operation') != 'minutes_route' or len(payload['segments']) <= self.window_parts
@@ -45,11 +43,6 @@ class Replay:
             self.work[key] = json.loads(json.dumps(value))
         return deepcopy(self.work[key])
 
-    def run_graph(self, name, builder, initial):
-        config = {'configurable': {'thread_id': name}}
-        graph = builder.compile(checkpointer=self.saver)
-        return graph.invoke(None if graph.get_state(config).next else initial, config)
-
 
 def rule(ident, title, mode='any', points=('确认',), stage='协作确认'):
     return {
@@ -62,12 +55,22 @@ def source(phase, seq, text, speaker='anonymous-replay-id', **audio):
     return dict(phase=phase, segment_id=f'{phase}-{seq}', seq=seq, text=text, speaker_id=speaker, **audio)
 
 
-def source_ref(segment):
-    return {'phase': segment['phase'], 'segment_id': segment['segment_id'], 'seq': segment['seq']}
+def source_ref(segment, quote=None):
+    return {
+        'phase': segment['phase'],
+        'segment_id': segment['segment_id'],
+        'seq': segment['seq'],
+        'quote': segment['text'] if quote is None else quote,
+    }
 
 
 def ref(segment, quote=None):
-    return {**source_ref(segment), 'quote': quote if quote is not None else segment['text']}
+    return {
+        'phase': segment['phase'],
+        'segment_id': segment['segment_id'],
+        'seq': segment['seq'],
+        'quote': quote if quote is not None else segment['text'],
+    }
 
 
 def route_item(ident, *, main_seqs=(), supplement_seqs=(), notes=''):
@@ -212,6 +215,18 @@ def test_two_stage_map_reduce_reconciles_main_supplement_and_other_matters():
                 route_item('record', supplement_seqs=[3]),
                 route_item(None, main_seqs=[3], supplement_seqs=[2]),
             ]}
+        if payload['operation'] == 'minutes_draft_batch':
+            topics_out = []
+            for item in payload['topics']:
+                tid = item['topic_id']
+                if tid == 'duty':
+                    assert item['supplement_required'] is False
+                    assert item['citable_seqs']['supplement'] == []
+                if tid == 'equipment':
+                    assert item['supplement_required'] is True
+                    assert 2 in item['citable_seqs']['main'] and 1 in item['citable_seqs']['supplement']
+                topics_out.append({'topic_id': tid, 'blocks': drafted.get(tid, [])})
+            return {'topics': topics_out}
         ident = payload['rule']['id'] if payload['rule'] else None
         if ident == 'duty':
             # Duty was covered by main in final review -> supplement_required is False and no supplement segments shown.
@@ -244,11 +259,10 @@ def test_two_stage_map_reduce_reconciles_main_supplement_and_other_matters():
     assert topic(result['supplement_sections'], 'equipment')['blocks'][0]['evidence'] == [ref(handover)]
     assert 'speaker_id' not in json.dumps(result) and 'anonymous-replay-id' not in json.dumps(result)
     assert work['final_coverage']['omitted_rule_ids'] == ['record', 'extra']
-    assert '二号位负责资料核对。' not in repr(list(replay.saver.list(None)))
-    # Single Stage 1 route call + 3 active Stage 2 draft calls (record/extra skipped!).
-    assert [key for key, _ in replay.calls if '/route/' in key] == ['minutes/v09/route/0/0']
-    assert len([key for key, _ in replay.calls if '/draft/' in key]) == 3
-    assert replay.capabilities == ['minutes_route', 'minutes_compose', 'minutes_compose', 'minutes_compose']
+    # Single Stage 1 route call + 1 batched Stage 2 draft call (duty+equipment) + 1 single draft call (other).
+    assert [key for key, _ in replay.calls if '/route/' in key] == ['minutes/v10/route/0/0']
+    assert len([key for key, _ in replay.calls if '/draft' in key]) == 2
+    assert replay.capabilities == ['minutes_route', 'minutes_compose', 'minutes_compose']
 
 
 def test_stage1_windows_only_when_exceeding_context_budget_and_merges_routes():
@@ -265,8 +279,9 @@ def test_stage1_windows_only_when_exceeding_context_budget_and_merges_routes():
         if payload['operation'] == 'minutes_route':
             seqs = [s['seq'] for s in payload['segments'] if s['seq'] in (1, 6, 9, 10, 11)]
             return {'routes': [route_item('duty', main_seqs=seqs, notes='含三轮复习与冒烟案例')] if seqs else []}
-        # Stage 2 sees routed segments PLUS ±1 adjacent neighbors!
-        assert {s['seq'] for s in payload['segments']} >= {1, 2, 5, 6, 7, 8, 9, 10, 11}
+        # Stage 2 puts routed citable segments in payload['segments'] and physically isolates ±1 neighbors into context_segments.
+        assert {s['seq'] for s in payload['segments']} == {1, 6, 9, 10, 11}
+        assert {s['seq'] for s in payload.get('context_segments', [])} == {2, 5, 7, 8}
         assert payload['routed_seqs'] == {'main': [1, 6, 9, 10, 11], 'supplement': []}
         return {'blocks': [
             qa('灭火瓶复习', [
@@ -341,11 +356,12 @@ def test_three_turn_qa_and_case_card_contracts():
     assert brief['evidence'] == [ref(brief_case)]
     assert 'text' not in brief and 'source_mode' not in brief
 
-    # Brief case with prose text + turns both present
-    both_case = public_block(Block.model_validate(case_block(
-        '综合案例', text='会上提及相关事件。', turns=[turn('question', brief_case)], evidence=[source_ref(brief_case)],
-    )), shown)
-    assert both_case['text'] == '会上提及相关事件。' and len(both_case['turns']) == 1
+    # Case with BOTH prose text and turns is strictly forbidden (text XOR turns).
+    with pytest.raises(MinutesError) as both_err:
+        public_block(Block.model_validate(case_block(
+            '综合案例', text='会上提及相关事件。', turns=[turn('question', brief_case)], evidence=[source_ref(brief_case)],
+        )), shown)
+    assert both_err.value.code == 'MODEL_INVALID_OUTPUT'
 
     # Multi-round Q -> A -> Q -> A and Q -> A -> Q -> A -> Q (valid in OpenAPI!)
     qa_multi = public_block(Block.model_validate(qa(
@@ -395,27 +411,28 @@ def test_three_turn_qa_and_case_card_contracts():
 def test_strict_address_validation_and_authoritative_quote_attachment():
     s = source('main', 1, '先复核设备状态。', audio_start_ms=100, audio_end_ms=900)
     shown = Presented([s], {('main', s['segment_id'], 1): s})
-    draft = dict(phase='main', kind='paragraph', text='会上要求先复核设备状态。', evidence=[{'phase': 'main', 'seq': 1}])
+    draft = dict(phase='main', kind='paragraph', text='会上要求先复核设备状态。',
+                 evidence=[{'phase': 'main', 'seq': 1, 'quote': '先复核设备状态。'}])
     rendered = public_block(Block.model_validate(draft), shown)
     assert rendered == {
         'kind': 'paragraph',
         'text': '会上要求先复核设备状态。',
         'evidence': [dict(ref(s), audio_start_ms=100, audio_end_ms=900)],
     }
-    # Quote field is strictly forbidden on SourceRef!
+    # Quote field is strictly required on SourceRef!
     with pytest.raises(ValidationError):
-        Block.model_validate({**draft, 'evidence': [ref(s)]})
-    # Non-presented seq rejected
+        Block.model_validate({**draft, 'evidence': [{'phase': 'main', 'seq': 1}]})
+    # Non-presented seq with hallucinated quote rejected
     with pytest.raises(MinutesError) as err:
-        public_block(Block.model_validate({**draft, 'evidence': [{'phase': 'main', 'seq': 2}]}), shown)
+        public_block(Block.model_validate({**draft, 'evidence': [{'phase': 'main', 'seq': 2, 'quote': '不存在的原话'}]}), shown)
     assert err.value.code == 'INVALID_EVIDENCE'
     # Mismatched segment_id rejected
     with pytest.raises(MinutesError) as err:
-        public_block(Block.model_validate({**draft, 'evidence': [{'phase': 'main', 'seq': 1, 'segment_id': 'wrong-id'}]}), shown)
+        public_block(Block.model_validate({**draft, 'evidence': [{'phase': 'main', 'seq': 1, 'segment_id': 'wrong-id', 'quote': '先复核设备状态。'}]}), shown)
     assert err.value.code == 'INVALID_EVIDENCE'
-    # Cross-phase citation rejected
+    # Cross-phase citation with non-matching quote rejected
     with pytest.raises(MinutesError) as err:
-        public_block(Block.model_validate({**draft, 'evidence': [{'phase': 'supplement', 'seq': 1}]}), shown)
+        public_block(Block.model_validate({**draft, 'evidence': [{'phase': 'supplement', 'seq': 1, 'quote': '补录不存在的原话'}]}), shown)
     assert err.value.code == 'INVALID_EVIDENCE'
 
 
@@ -468,7 +485,7 @@ def test_single_topic_targeted_retry_on_invalid_address_and_missing_anchor():
                 paragraph(check, '主会已核对清单。'),
                 paragraph(handover, '补录确认装备已完成交接。'),
             ]}
-        forged = dict(paragraph(handover), evidence=[{'phase': 'supplement', 'seq': 99}])
+        forged = dict(paragraph(handover), evidence=[{'phase': 'supplement', 'seq': 99, 'quote': '完全不存在的伪造锚点'}])
         return {'blocks': [paragraph(check, '主会已核对清单。'), forged]}
 
     replay = Replay(respond_recovers)
@@ -489,9 +506,9 @@ def test_single_topic_targeted_retry_on_invalid_address_and_missing_anchor():
     assert failure.value.code == 'INVALID_EVIDENCE' and failure.value.retryable is True
     assert len([key for key, _ in bad_replay.calls if '/draft/' in key]) == 1
     assert [key for key, _ in bad_replay.calls if '/draft-retry/' in key] == [
-        'minutes/v09/draft-retry/0',
-        'minutes/v09/draft-retry/0:2',
-        'minutes/v09/draft-retry/0:3',
+        'minutes/v10/draft-retry/0',
+        'minutes/v10/draft-retry/0:2',
+        'minutes/v10/draft-retry/0:3',
     ]
 
 
@@ -595,7 +612,7 @@ def test_main_question_with_supplement_answer_enforces_phase_isolation():
 
 
 def test_graph_resume_reuses_completed_route_and_topic_drafts():
-    rules = [rule(f'r{i}', f'合成主题{i}') for i in range(1, 5)]
+    rules = [rule(f'r{i}', f'合成主题{i}', stage=f'阶段{i}') for i in range(1, 5)]
     parts = [source('main', i, f'已确认事项{i}。') for i in range(1, 5)]
     work = data(
         rules, parts,
@@ -618,11 +635,9 @@ def test_graph_resume_reuses_completed_route_and_topic_drafts():
     with pytest.raises(ConnectionError, match='synthetic interruption'):
         generate(runtime=replay, **work)
     result = generate(runtime=replay, **work)
-    assert len(result['sections'][0]['topics']) == 4
+    assert sum(len(s['topics']) for s in result['sections']) == 4
     # Stage 1 route ran only once across crash recovery!
     assert len([key for key, _ in replay.calls if '/route/' in key]) == 1
-    checkpoints = repr(list(replay.saver.list(None)))
-    assert all(seg['text'] not in checkpoints for seg in parts)
 
 
 def test_empty_transcript_produces_empty_sections_with_zero_model_calls():

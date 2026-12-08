@@ -3,9 +3,7 @@ from hashlib import sha256
 import inspect
 import json
 import logging
-from typing import TypedDict
 
-from preflight_ai.platform.sop_v07_runtime import END, START, StateGraph
 from pydantic import ValidationError
 
 from preflight_ai.contracts.sop_v07 import MeetingInfo
@@ -15,15 +13,18 @@ from preflight_ai.platform.retry import RetryPolicy, compute_backoff, sleep_with
 from preflight_ai.platform.sop_v07_model import ExecutionError
 
 from ._v07_content import (
+    BATCH_DRAFT_PROMPT,
     DRAFT_PROMPT,
     DRAFT_RETRY_PROMPT,
     ROUTE_PROMPT,
     ROUTE_RETRY_PROMPT,
+    BatchDraftOutput,
     DraftOutput,
     MinutesError,
     Presented,
     RouteOutput,
     address,
+    build_batch_draft_prompt,
     build_draft_prompt,
     build_draft_retry_prompt,
     build_route_prompt,
@@ -40,8 +41,14 @@ from ._v07_coverage import (
 )
 
 log = logging.getLogger(__name__)
-_PREFIX = 'minutes/v09'
+_PREFIX = 'minutes/v10'
 _OTHER = '其他会议事项'
+_BATCH_MAX_SEGMENTS = 18
+_SHORT_ANCHOR_QUOTE_CHARS = 30
+_MACRO_OVERVIEW_STAGE = '航班信息'
+_MACRO_OVERVIEW_KEYWORDS = ('航班信息', '重点风险识别', '航班概况', '总体概况')
+_COMPLEX_QA_STAGE = '号位职责'
+_COMPLEX_QA_KEYWORDS = ('抽查', '多轮', '问答')
 _MINUTES_RETRY_POLICY = RetryPolicy(
     max_retries=3,
     base_delay=0.5,
@@ -72,18 +79,20 @@ def _minutes_retry_backoff(runtime, attempt: int) -> bool:
     return True
 
 
-class _State(TypedDict, total=False):
-    route_ref: str
-    draft_ref: str
-    result_ref: str
-
-
 def _context_limit() -> MinutesError:
     return MinutesError('MODEL_CONTEXT_LIMIT', 'Minutes cannot read all required sources within the configured context')
 
 
-def _missing_work():
-    raise MinutesError('MINUTES_WORK_MISSING', 'A minutes work reference is unavailable')
+def _cached_memo(runtime, key: str):
+    """Best-effort read-only memo check so already-verified topics are not re-batched on rerun."""
+    store = getattr(runtime, 'store', None)
+    claim = getattr(runtime, 'claim', None)
+    if store is not None and claim is not None and hasattr(store, 'artifact'):
+        return store.artifact(claim, sha256(key.encode()).hexdigest())
+    memos = getattr(runtime, 'memos', None)
+    if isinstance(memos, dict):
+        return memos.get(key)
+    return None
 
 
 def _parallel_limit(runtime) -> int:
@@ -113,6 +122,87 @@ def _compact_rule(rule: dict) -> dict:
     if isinstance(prompt, str) and prompt.strip():
         compacted['recognitionPrompt'] = prompt.strip()
     return compacted
+
+
+def _short_anchor_quote(quote: str, max_chars: int = _SHORT_ANCHOR_QUOTE_CHARS) -> str:
+    cleaned = ' '.join((quote or '').split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[:max_chars] + '…'
+
+
+def _light_coverage_evidence(refs: list[dict]) -> list[dict]:
+    """Send compact (phase, seq, short_quote) anchor hints instead of duplicating full VAD texts."""
+    seen: set[tuple[str, int, str]] = set()
+    light: list[dict] = []
+    for ref in refs:
+        short = _short_anchor_quote(ref.get('quote', ''))
+        sig = (ref['phase'], ref['seq'], short)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        light.append({'phase': ref['phase'], 'seq': ref['seq'], 'short_quote': short})
+    return light
+
+
+def _is_macro_overview_rule(rule: dict | None) -> bool:
+    if rule is None:
+        return False
+    if rule.get('sopStage') == _MACRO_OVERVIEW_STAGE or rule.get('id') == 'sop-base-07':
+        return True
+    name = rule.get('name') or ''
+    return any(kw in name for kw in _MACRO_OVERVIEW_KEYWORDS)
+
+
+def _arbitrate_required_anchors(
+    covered_rules: list[dict],
+    required: dict[str, list[dict]],
+    routed_main: dict[str | None, set[int]],
+    routed_supp: dict[str | None, set[int]],
+) -> tuple[dict[str, list[dict]], dict[str, list[dict]]]:
+    """Demote cross-rule macro anchors owned by specialized covered rules from mandatory to optional."""
+    specialized_ids = {rule['id'] for rule in covered_rules if not _is_macro_overview_rule(rule)}
+    specialized_positions: set[tuple[str, int]] = set()
+    for sid in specialized_ids:
+        for ref in required.get(sid, ()):
+            specialized_positions.add((ref['phase'], ref['seq']))
+        for seq in routed_main.get(sid, ()):
+            specialized_positions.add(('main', seq))
+        for seq in routed_supp.get(sid, ()):
+            specialized_positions.add(('supplement', seq))
+
+    effective_required: dict[str, list[dict]] = {}
+    optional_anchors: dict[str, list[dict]] = {}
+    for rule in covered_rules:
+        ident = rule['id']
+        refs = list(required.get(ident, ()))
+        if not _is_macro_overview_rule(rule) or not specialized_positions:
+            effective_required[ident] = refs
+            optional_anchors[ident] = []
+            continue
+        kept = [ref for ref in refs if (ref['phase'], ref['seq']) not in specialized_positions]
+        demoted = [ref for ref in refs if (ref['phase'], ref['seq']) in specialized_positions]
+        remaining_routed_main = {seq for seq in routed_main.get(ident, ()) if ('main', seq) not in specialized_positions}
+        remaining_routed_supp = {seq for seq in routed_supp.get(ident, ()) if ('supplement', seq) not in specialized_positions}
+        if not kept and not remaining_routed_main and not remaining_routed_supp:
+            # Never strip a covered macro rule down to zero segments.
+            effective_required[ident] = refs
+            optional_anchors[ident] = []
+        else:
+            effective_required[ident] = kept
+            optional_anchors[ident] = demoted
+            if demoted:
+                demoted_main = {ref['seq'] for ref in demoted if ref['phase'] == 'main'}
+                demoted_supp = {ref['seq'] for ref in demoted if ref['phase'] == 'supplement'}
+                if routed_main.get(ident) - demoted_main or kept:
+                    routed_main[ident].difference_update(demoted_main)
+                if routed_supp.get(ident) - demoted_supp or kept:
+                    routed_supp[ident].difference_update(demoted_supp)
+                log.info(
+                    'minutes_macro_anchor_arbitrated rule_id=%s kept=%d demoted=%d',
+                    ident, len(kept), len(demoted),
+                )
+    return effective_required, optional_anchors
 
 
 def _window_anchors(rules: list[dict], required: dict[str, list[dict]], window: list[dict]) -> list[dict]:
@@ -325,42 +415,61 @@ def _scope_required(win_segments: list[dict], required: list[dict]) -> list[dict
     return [ref for ref in required if address(ref) in win_keys]
 
 
-def _topic_segments(runtime, prompt: str, payload: dict, main_seqs: list[int], supplement_seqs: list[int],
-                    required: list[dict], by_position: dict) -> tuple[list[list[dict]], list[dict]]:
+def _collect_citable_and_context(
+    main_seqs: list[int],
+    supplement_seqs: list[int],
+    required: list[dict],
+    by_position: dict,
+) -> tuple[list[dict], list[dict]]:
+    """Physically separate primary citable segments from read-only ±1 neighbor context segments."""
     primary_positions = {('main', seq) for seq in main_seqs} | {('supplement', seq) for seq in supplement_seqs}
     for ref in required:
         primary_positions.add((ref['phase'], ref['seq']))
 
-    expanded = {}
-    primary = {}
+    primary: dict[tuple[str, str, int], dict] = {}
+    context_only: dict[tuple[str, str, int], dict] = {}
     for phase, seq in sorted(primary_positions, key=lambda pair: (pair[0] == 'supplement', pair[1])):
         seg = by_position.get((phase, seq))
         if seg is not None:
             primary[address(seg)] = seg
-        for nearby in (seq - 1, seq, seq + 1):
+        for nearby in (seq - 1, seq + 1):
+            if (phase, nearby) in primary_positions:
+                continue
             neighbor = by_position.get((phase, nearby))
             if neighbor is not None:
-                expanded[address(neighbor)] = neighbor
+                context_only[address(neighbor)] = neighbor
 
-    full = sorted(expanded.values(), key=order)
-    compact = sorted(primary.values(), key=order)
-    if runtime.fits(prompt, {**payload, 'segments': _llm_segments(full)}, DraftOutput):
-        return [full], compact
+    citable = sorted(primary.values(), key=order)
+    context = sorted(context_only.values(), key=order)
+    return citable, context
 
-    if runtime.fits(prompt, {**payload, 'segments': _llm_segments(compact)}, DraftOutput):
-        return [compact], compact
+
+def _topic_segments(runtime, prompt: str, payload: dict, main_seqs: list[int], supplement_seqs: list[int],
+                    required: list[dict], by_position: dict) -> tuple[list[list[dict]], list[dict]]:
+    """Plan citable segment windows while keeping ±1 context physically isolated from citable segments."""
+    citable, context = _collect_citable_and_context(main_seqs, supplement_seqs, required, by_position)
+    if not citable:
+        return [], []
+
+    if context:
+        with_ctx = {**payload, 'segments': _llm_segments(citable), 'context_segments': _llm_segments(context)}
+        if runtime.fits(prompt, with_ctx, DraftOutput):
+            return [citable], context
+
+    if runtime.fits(prompt, {**payload, 'segments': _llm_segments(citable)}, DraftOutput):
+        return [citable], []
 
     def window_fits(win: list[dict]) -> bool:
         win_req = _scope_required(win, required)
         return runtime.fits(
             prompt,
-            {**payload, 'coverage_evidence': win_req, 'segments': _llm_segments(win)},
+            {**payload, 'coverage_evidence': _light_coverage_evidence(win_req), 'segments': _llm_segments(win)},
             DraftOutput,
         )
 
     windows: list[list[dict]] = []
     current: list[dict] = []
-    for seg in compact:
+    for seg in citable:
         candidate = [*current, seg]
         if window_fits(candidate):
             current = candidate
@@ -373,7 +482,7 @@ def _topic_segments(runtime, prompt: str, payload: dict, main_seqs: list[int], s
         windows.append(current)
     if not windows:
         raise _context_limit()
-    return windows, compact
+    return windows, []
 
 
 def _validate_draft_output(output: DraftOutput, presented: Presented, *,
@@ -410,18 +519,21 @@ def _validate_draft_output(output: DraftOutput, presented: Presented, *,
 
 
 def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
-                  win_segments: list[dict], win_required: list[dict], *,
+                  win_citable: list[dict], win_required: list[dict], *,
                   supplement_required: bool, sources: dict, rule: dict | None,
-                  compact_fallback: list[dict] | None = None,
+                  context_segments: list[dict] | None = None,
                   draft_prompt: str = DRAFT_PROMPT,
                   draft_retry_prompt: str = DRAFT_RETRY_PROMPT) -> dict:
-    win_base = {**base_payload, 'coverage_evidence': win_required}
-    payload = {**win_base, 'segments': _llm_segments(win_segments)}
-    presented = Presented(win_segments, sources)
+    win_base = {**base_payload, 'coverage_evidence': _light_coverage_evidence(win_required)}
+    payload = {**win_base, 'segments': _llm_segments(win_citable)}
+    if context_segments:
+        payload['context_segments'] = _llm_segments(context_segments)
+    # Presented receives ONLY citable segments — never ±1 context_segments!
+    presented = Presented(win_citable, sources)
     topic_label = rule['name'] if rule is not None else _OTHER
 
-    def attempt(call_key: str, call_prompt: str, call_payload: dict,
-                call_presented: Presented, *, salvage: bool = False) -> tuple[list[dict], list[tuple[str, str]], DraftOutput | None]:
+    def attempt(call_key: str, call_prompt: str, call_payload: dict, *,
+                salvage: bool = False) -> tuple[list[dict], list[tuple[str, str]], DraftOutput | None]:
         try:
             output = _call_minutes(runtime, call_key, call_prompt, call_payload, DraftOutput)
         except Exception as exc:
@@ -434,12 +546,12 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
                 return [], [('MODEL_OUTPUT_LIMIT', '模型输出超长被截断，请精简块数与文字篇幅并输出完整合法 JSON')], None
             return [], [('MODEL_INVALID_OUTPUT', '模型输出不符合 DraftOutput JSON 结构规范')], None
         valid, errors = _validate_draft_output(
-            output, call_presented, required=win_required, supplement_required=supplement_required,
+            output, presented, required=win_required, supplement_required=supplement_required,
             salvage=salvage, topic_label=topic_label,
         )
         return valid, errors, output
 
-    valid, errors, prev_output = attempt(draft_key, draft_prompt, payload, presented, salvage=False)
+    valid, errors, prev_output = attempt(draft_key, draft_prompt, payload, salvage=False)
     if not errors:
         return {'blocks': valid}
 
@@ -451,34 +563,31 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
             **win_base,
             'operation': 'minutes_draft_retry',
             'validation_errors': [msg for _, msg in errors],
-            'valid_seqs': _valid_seqs(win_segments),
+            'valid_seqs': _valid_seqs(win_citable),
             'missing_required_anchors': missing_anchors,
         }
         if prev_output is not None:
             retry_base['previous_output'] = prev_output.model_dump(exclude_none=True)
 
-        retry_presented = presented
-        retry_payload = {**retry_base, 'segments': _llm_segments(win_segments)}
+        retry_payload = {**retry_base, 'segments': _llm_segments(win_citable)}
+        if context_segments:
+            retry_payload['context_segments'] = _llm_segments(context_segments)
+        if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput) and 'context_segments' in retry_payload:
+            retry_payload = {k: v for k, v in retry_payload.items() if k != 'context_segments'}
         if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput) and 'previous_output' in retry_base:
             retry_base = {k: v for k, v in retry_base.items() if k != 'previous_output'}
-            retry_payload = {**retry_base, 'segments': _llm_segments(win_segments)}
+            retry_payload = {**retry_base, 'segments': _llm_segments(win_citable)}
         if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput):
             retry_base = {**retry_base, 'validation_errors': [msg for _, msg in errors[:3]]}
-            retry_payload = {**retry_base, 'segments': _llm_segments(win_segments)}
+            retry_payload = {**retry_base, 'segments': _llm_segments(win_citable)}
         if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput):
-            if compact_fallback is None:
-                raise _context_limit()
-            fallback_base = {**retry_base, 'valid_seqs': _valid_seqs(compact_fallback)}
-            retry_payload = {**fallback_base, 'segments': _llm_segments(compact_fallback)}
-            if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput):
-                raise _context_limit()
-            retry_presented = Presented(compact_fallback, sources)
+            raise _context_limit()
 
         if not _minutes_retry_backoff(runtime, retry_idx):
             break
         is_final_retry = retry_idx == len(retry_keys) - 1
         valid, errors, prev_output = attempt(
-            current_retry_key, draft_retry_prompt, retry_payload, retry_presented, salvage=is_final_retry,
+            current_retry_key, draft_retry_prompt, retry_payload, salvage=is_final_retry,
         )
         if not errors:
             return {'blocks': valid}
@@ -500,6 +609,7 @@ def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
                  route_entry: dict, required: list[dict], *,
                  supplement_required: bool, final_review: dict | None,
                  sources: dict, by_position: dict,
+                 optional_anchors: list[dict] | None = None,
                  sibling_covered_topics: list[str] | None = None,
                  draft_prompt: str = DRAFT_PROMPT,
                  draft_retry_prompt: str = DRAFT_RETRY_PROMPT) -> dict:
@@ -508,26 +618,29 @@ def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
     if not main_seqs and not supp_seqs and not required:
         return {'blocks': []}
 
-    base_payload = {
+    base_payload: dict = {
         'operation': 'minutes_draft',
         'rule': rule,
         'supplement_required': supplement_required,
         'final_review': final_review,
         'sibling_covered_topics': list(sibling_covered_topics or ()),
-        'coverage_evidence': required,
+        'coverage_evidence': _light_coverage_evidence(required),
         'routed_seqs': {'main': main_seqs, 'supplement': supp_seqs},
         'route_notes': route_entry['notes'],
     }
-    windows, compact = _topic_segments(
+    if optional_anchors:
+        base_payload['optional_anchors'] = _light_coverage_evidence(optional_anchors)
+
+    windows, context = _topic_segments(
         runtime, draft_prompt, base_payload, main_seqs, supp_seqs, required, by_position,
     )
+    if not windows:
+        return {'blocks': []}
     if len(windows) == 1:
-        win = windows[0]
-        fallback = compact if len(win) > len(compact) else None
         return _draft_window(
-            runtime, draft_key, retry_key, base_payload, win, required,
+            runtime, draft_key, retry_key, base_payload, windows[0], required,
             supplement_required=supplement_required, sources=sources, rule=rule,
-            compact_fallback=fallback, draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
+            context_segments=context or None, draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
         )
 
     combined: list[dict] = []
@@ -540,11 +653,94 @@ def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
             lambda dk=win_draft_key, rk=win_retry_key, w=win, wreq=win_required: _draft_window(
                 runtime, dk, rk, base_payload, w, wreq,
                 supplement_required=supplement_required, sources=sources, rule=rule,
-                compact_fallback=None, draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
+                context_segments=None, draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
             ),
         )
         combined.extend(res['blocks'])
     return {'blocks': combined}
+
+
+def _is_batch_eligible(rule: dict | None, route_entry: dict, citable: list[dict]) -> bool:
+    if rule is None or not citable or len(citable) > _BATCH_MAX_SEGMENTS:
+        return False
+    if rule.get('sopStage') == _COMPLEX_QA_STAGE:
+        return False
+    name = rule.get('name') or ''
+    notes = route_entry.get('notes') or ''
+    if any(kw in name or kw in notes for kw in _COMPLEX_QA_KEYWORDS):
+        return False
+    question_marks = sum((seg.get('text') or '').count('？') + (seg.get('text') or '').count('?') for seg in citable)
+    if question_marks >= 3:
+        return False
+    return True
+
+
+def _build_batch_payload(
+    stage: str,
+    entries: list[dict],
+    *,
+    by_position: dict,
+    other_stage_siblings: list[str],
+    include_context: bool = True,
+) -> tuple[dict, list[dict]]:
+    shared_citable_map: dict[tuple[str, str, int], dict] = {}
+    for entry in entries:
+        for seg in entry['citable']:
+            shared_citable_map[address(seg)] = seg
+    shared_citable = sorted(shared_citable_map.values(), key=order)
+    citable_positions = {(seg['phase'], seg['seq']) for seg in shared_citable}
+
+    shared_context: list[dict] = []
+    if include_context:
+        ctx_map: dict[tuple[str, str, int], dict] = {}
+        for phase, seq in citable_positions:
+            for nearby in (seq - 1, seq + 1):
+                if (phase, nearby) in citable_positions:
+                    continue
+                neighbor = by_position.get((phase, nearby))
+                if neighbor is not None:
+                    ctx_map[address(neighbor)] = neighbor
+        shared_context = sorted(ctx_map.values(), key=order)
+
+    topics_payload = []
+    for entry in entries:
+        item: dict = {
+            'topic_id': entry['rule']['id'],
+            'rule': entry['rule'],
+            'supplement_required': entry['supp_req'],
+            'final_review': entry['final_review'],
+            'coverage_evidence': _light_coverage_evidence(entry['refs']),
+            'citable_seqs': _valid_seqs(entry['citable']),
+            'routed_seqs': {
+                'main': entry['route_entry']['main_seqs'],
+                'supplement': entry['route_entry']['supplement_seqs'] if entry['supp_req'] else [],
+            },
+            'route_notes': entry['route_entry']['notes'],
+        }
+        if entry['optional_anchors']:
+            item['optional_anchors'] = _light_coverage_evidence(entry['optional_anchors'])
+        topics_payload.append(item)
+
+    payload: dict = {
+        'operation': 'minutes_draft_batch',
+        'sop_stage': stage,
+        'segments': _llm_segments(shared_citable),
+        'topics': topics_payload,
+        'sibling_covered_topics': other_stage_siblings,
+    }
+    if shared_context:
+        payload['context_segments'] = _llm_segments(shared_context)
+    return payload, shared_citable
+
+
+def _block_order(block: dict) -> tuple[bool, float, int]:
+    """Order blocks by median evidence seq (tie-broken by earliest seq) instead of dragging to evidence[0]."""
+    ev = block['evidence']
+    orders = sorted(order(cite) for cite in ev)
+    n = len(orders)
+    mid = n // 2
+    median_seq = float(orders[mid][1]) if n % 2 == 1 else (orders[mid - 1][1] + orders[mid][1]) / 2.0
+    return orders[0][0], median_seq, orders[0][1]
 
 
 def _assemble(items: list[tuple[dict | None, dict, list[dict]]], topics: list[dict], phase: str, *,
@@ -565,7 +761,7 @@ def _assemble(items: list[tuple[dict | None, dict, list[dict]]], topics: list[di
         stage = rule['sopStage'] if rule is not None else _OTHER
         blocks = [block for block in topic['blocks'] if block['evidence'][0]['phase'] == phase]
         unique = []
-        for block in sorted(blocks, key=lambda blk: order(blk['evidence'][0])):
+        for block in sorted(blocks, key=_block_order):
             if block not in unique:
                 unique.append(block)
         if unique:
@@ -588,11 +784,29 @@ def _prepare_inputs(segments: list[dict]) -> tuple[list[dict], dict[tuple[str, i
     return inputs, by_position
 
 
-def _verified_route_key(base_prefix: str, group: int, index: int, batch: list[dict],
-                        include_other: bool, total_plans: int) -> str:
-    if total_plans == 1:
-        return f'{base_prefix}/verified/route/{group}/{index}'
-    deps = json.dumps([[r['id'] for r in batch], include_other], ensure_ascii=True, separators=(',', ':'))
+def _verified_route_key(
+    base_prefix: str,
+    group: int,
+    index: int,
+    batch: list[dict],
+    include_other: bool,
+    total_plans: int = 1,
+    *,
+    required_anchors: list[dict] | None = None,
+    retry_generation: int = 0,
+) -> str:
+    deps = json.dumps(
+        {
+            'batch_rule_ids': [r['id'] for r in batch],
+            'include_other': bool(include_other),
+            'total_plans': int(total_plans),
+            'required_anchors': required_anchors or [],
+            'retry_generation': int(retry_generation),
+        },
+        sort_keys=True,
+        ensure_ascii=True,
+        separators=(',', ':'),
+    )
     return f'{base_prefix}/verified/route/{group}/{index}/{sha256(deps.encode()).hexdigest()[:16]}'
 
 
@@ -620,7 +834,10 @@ def pre_route_meeting(*, runtime, rules: list[dict], segments: list[dict], suppl
     def run_window(item):
         group, index, batch, include_other, window = item
         window_key = f'{prefix}/route/{group}/{index}'
-        verified_key = _verified_route_key(base_prefix, group, index, batch, include_other, len(plans))
+        verified_key = _verified_route_key(
+            base_prefix, group, index, batch, include_other, len(plans),
+            required_anchors=[], retry_generation=retry_generation,
+        )
 
         def execute_window():
             try:
@@ -641,14 +858,32 @@ def pre_route_meeting(*, runtime, rules: list[dict], segments: list[dict], suppl
     return {'raw_results': results, 'inputs': inputs, 'by_position': by_position, 'sources': sources}
 
 
-def verified_topic_key_for(base_prefix: str, index: int, rule: dict | None, route_entry: dict,
-                           refs: list[dict], final_review: dict | None, supplement_required: bool,
-                           sibling_topics: list[str]) -> str:
-    deps = json.dumps(
-        [rule, route_entry, refs, final_review, supplement_required, sibling_topics],
-        sort_keys=True, ensure_ascii=False,
+def verified_topic_key_for(
+    base_prefix: str,
+    rule: dict | None,
+    route_entry: dict,
+    refs: list[dict],
+    final_review: dict | None = None,
+    supplement_required: bool = False,
+) -> str:
+    """Stable per-topic memo key depending solely on this rule's own (rule_id, anchors, segments, review)."""
+    rule_id = rule['id'] if rule is not None else '__other__'
+    anchor_sigs = sorted(
+        (ref['phase'], ref['seq'], ref.get('segment_id', ''), ref.get('quote', ''))
+        for ref in refs
     )
-    return f'{base_prefix}/verified/topic/{index}/{sha256(deps.encode()).hexdigest()}'
+    seg_sigs = {
+        'main': sorted(set(route_entry.get('main_seqs', ()))),
+        'supplement': sorted(set(route_entry.get('supplement_seqs', ()))) if supplement_required else [],
+    }
+    deps = json.dumps(
+        [rule_id, anchor_sigs, seg_sigs, final_review, bool(supplement_required)],
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(',', ':'),
+    )
+    safe_id = sha256(rule_id.encode('utf-8')).hexdigest()[:12]
+    return f'{base_prefix}/verified/topic/{safe_id}/{sha256(deps.encode()).hexdigest()}'
 
 
 def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: dict,
@@ -656,7 +891,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
              retry_generation: int = 0, asr_glossary: dict[str, str] | None = None,
              precomputed_routes: dict | None = None,
              prelaunched_drafts: dict | None = None) -> dict:
-    """Generate a V0.7/V0.8 MinutesDocument via a 2-stage Map-Reduce pipeline."""
+    """Generate a V0.8 MinutesDocument via a 2-stage Map-Reduce pipeline (direct ordered_parallel + memo)."""
     try:
         MeetingInfo.model_validate(meeting_info)
         if not rules or len({rule['id'] for rule in rules}) != len(rules):
@@ -666,7 +901,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
 
     supplement_used = meeting_info['supplement_used']
     sources, through = locked_sources(segments, supplement_used)
-    required = review_anchors(
+    raw_required = review_anchors(
         rules, sources, through,
         main_baseline=main_baseline, final_coverage=final_coverage, supplement_used=supplement_used,
     )
@@ -687,6 +922,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     route_retry_prompt = build_route_retry_prompt(effective_glossary)
     draft_prompt = build_draft_prompt(effective_glossary) if effective_glossary else DRAFT_PROMPT
     draft_retry_prompt = build_draft_retry_prompt(effective_glossary) if effective_glossary else DRAFT_RETRY_PROMPT
+    batch_draft_prompt = build_batch_draft_prompt(effective_glossary) if effective_glossary else BATCH_DRAFT_PROMPT
 
     def review_for(rule: dict | None) -> dict | None:
         if rule is None:
@@ -699,185 +935,333 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
 
     inputs, by_position = _prepare_inputs(segments)
 
-    def load(key: str):
-        return runtime.memo(key, _missing_work)
+    def compute_routed() -> dict:
+        by_rule_main: dict[str | None, set[int]] = {rule['id']: set() for rule in covered_compact_rules}
+        by_rule_main[None] = set()
+        by_rule_supp: dict[str | None, set[int]] = {rule['id']: set() for rule in covered_compact_rules}
+        by_rule_supp[None] = set()
+        by_rule_notes: dict[str | None, list[str]] = {rule['id']: [] for rule in covered_compact_rules}
+        by_rule_notes[None] = []
+        reclaimed_other_main: set[int] = set()
 
-    def route(_state: _State):
-        key = f'{prefix}/routed'
+        if inputs:
+            if precomputed_routes is not None and 'raw_results' in precomputed_routes:
+                results = precomputed_routes['raw_results']
+            else:
+                plans = _route_plan(runtime, covered_compact_rules, inputs, raw_required, route_prompt=route_prompt)
+                items = []
+                for group, (batch, include_other, windows) in enumerate(plans):
+                    _verify_route_windows(windows, sources)
+                    for index, window in enumerate(windows):
+                        items.append((group, index, batch, include_other, window))
 
-        def compute():
-            by_rule_main: dict[str | None, set[int]] = {rule['id']: set() for rule in covered_compact_rules}
-            by_rule_main[None] = set()
-            by_rule_supp: dict[str | None, set[int]] = {rule['id']: set() for rule in covered_compact_rules}
-            by_rule_supp[None] = set()
-            by_rule_notes: dict[str | None, list[str]] = {rule['id']: [] for rule in covered_compact_rules}
-            by_rule_notes[None] = []
+                def run_window(item):
+                    group, index, batch, include_other, window = item
+                    window_key = f'{prefix}/route/{group}/{index}'
+                    win_anchors = _window_anchors(batch, raw_required, window)
+                    verified_key = _verified_route_key(
+                        base_prefix, group, index, batch, include_other, len(plans),
+                        required_anchors=win_anchors, retry_generation=retry_generation,
+                    )
 
-            if inputs:
-                if precomputed_routes is not None and 'raw_results' in precomputed_routes:
-                    results = precomputed_routes['raw_results']
-                else:
-                    plans = _route_plan(runtime, covered_compact_rules, inputs, required, route_prompt=route_prompt)
-                    items = []
-                    for group, (batch, include_other, windows) in enumerate(plans):
-                        _verify_route_windows(windows, sources)
-                        for index, window in enumerate(windows):
-                            items.append((group, index, batch, include_other, window))
+                    def execute_window():
+                        try:
+                            return _route_window(
+                                runtime, window_key, batch, include_other, window, raw_required,
+                                ignored_rule_ids=uncovered_ids,
+                                route_prompt=route_prompt, route_retry_prompt=route_retry_prompt,
+                            )
+                        except MinutesError as exc:
+                            return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
 
-                    def run_window(item):
-                        group, index, batch, include_other, window = item
-                        window_key = f'{prefix}/route/{group}/{index}'
-                        verified_key = _verified_route_key(base_prefix, group, index, batch, include_other, len(plans))
+                    return runtime.memo(verified_key, execute_window, cache_if=lambda res: 'error' not in res)
 
-                        def execute_window():
-                            try:
-                                return _route_window(
-                                    runtime, window_key, batch, include_other, window, required,
-                                    ignored_rule_ids=uncovered_ids,
-                                    route_prompt=route_prompt, route_retry_prompt=route_retry_prompt,
-                                )
-                            except MinutesError as exc:
-                                return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
+                results = ordered_parallel(items, run_window, limit=parallel_limit)
+            for result in results:
+                if 'error' in result:
+                    err = result['error']
+                    raise MinutesError(err['code'], err['message'], retryable=err['retryable'])
+            pure_supplement_ids = {
+                ident for ident in supplement_allowed
+                if not any(ref['phase'] == 'main' for ref in raw_required.get(ident, ()))
+            } if align_final_evidence else set()
+            for result in results:
+                for entry in result['routes']:
+                    ident = entry['rule_id']
+                    if ident is not None and ident not in covered_ids:
+                        # Reassign main segments pre-routed to uncovered rules into __other__ instead of dropping.
+                        reclaimed_other_main.update(entry['main_seqs'])
+                        continue
+                    if ident not in pure_supplement_ids:
+                        by_rule_main[ident].update(entry['main_seqs'])
+                    if ident in supplement_allowed:
+                        by_rule_supp[ident].update(entry['supplement_seqs'])
+                    if entry['notes'] and entry['notes'] not in by_rule_notes[ident]:
+                        by_rule_notes[ident].append(entry['notes'])
 
-                        return runtime.memo(verified_key, execute_window, cache_if=lambda res: 'error' not in res)
+        # Cross-rule anchor arbitration: demote specialized-owned segments from macro overview mandatory anchors.
+        effective_required, optional_anchors = _arbitrate_required_anchors(
+            covered_compact_rules, raw_required, by_rule_main, by_rule_supp,
+        )
 
-                    results = ordered_parallel(items, run_window, limit=parallel_limit)
-                for result in results:
-                    if 'error' in result:
-                        err = result['error']
-                        raise MinutesError(err['code'], err['message'], retryable=err['retryable'])
-                pure_supplement_ids = {
-                    ident for ident in supplement_allowed
-                    if not any(ref['phase'] == 'main' for ref in required.get(ident, ()))
-                } if align_final_evidence else set()
-                for result in results:
-                    for entry in result['routes']:
-                        ident = entry['rule_id']
-                        if ident is not None and ident not in covered_ids:
-                            continue
-                        if ident not in pure_supplement_ids:
-                            by_rule_main[ident].update(entry['main_seqs'])
-                        if ident in supplement_allowed:
-                            by_rule_supp[ident].update(entry['supplement_seqs'])
-                        if entry['notes'] and entry['notes'] not in by_rule_notes[ident]:
-                            by_rule_notes[ident].append(entry['notes'])
+        # Merge authoritative mandatory final_coverage anchors so no covered rule or key segment is lost.
+        for ident, refs in effective_required.items():
+            if ident not in covered_ids:
+                continue
+            for ref in refs:
+                if ref['phase'] == 'main':
+                    by_rule_main[ident].add(ref['seq'])
+                elif ident in supplement_allowed:
+                    by_rule_supp[ident].add(ref['seq'])
 
-            # Always merge authoritative independent final_coverage anchors so no covered rule or key segment is lost.
-            for ident, refs in required.items():
-                if ident not in covered_ids:
-                    continue
-                for ref in refs:
-                    if ref['phase'] == 'main':
-                        by_rule_main[ident].add(ref['seq'])
-                    elif ident in supplement_allowed:
-                        by_rule_supp[ident].add(ref['seq'])
+        # Flow uncovered-rule pre-routed segments to __other__, then deduct all segments claimed by covered rules.
+        claimed_main: set[int] = set()
+        for rule in covered_compact_rules:
+            claimed_main.update(by_rule_main[rule['id']])
+        by_rule_main[None].update(reclaimed_other_main)
+        by_rule_main[None].difference_update(claimed_main)
 
-            merged = {}
-            for ident in [*[rule['id'] for rule in covered_compact_rules], None]:
-                merged_key = '__other__' if ident is None else ident
-                merged[merged_key] = {
-                    'main_seqs': sorted(by_rule_main[ident]),
-                    'supplement_seqs': sorted(by_rule_supp[ident]) if ident in supplement_allowed else [],
-                    'notes': '；'.join(by_rule_notes[ident])[:200],
-                }
-            return {'routes': merged}
+        merged = {}
+        for ident in [*[rule['id'] for rule in covered_compact_rules], None]:
+            merged_key = '__other__' if ident is None else ident
+            merged[merged_key] = {
+                'main_seqs': sorted(by_rule_main[ident]),
+                'supplement_seqs': sorted(by_rule_supp[ident]) if ident in supplement_allowed else [],
+                'notes': '；'.join(by_rule_notes[ident])[:200],
+            }
+        return {
+            'routes': merged,
+            'effective_required': effective_required,
+            'optional_anchors': optional_anchors,
+        }
 
-        runtime.memo(key, compute)
-        return {'route_ref': key}
+    def compute_drafted(routed_data: dict) -> dict:
+        routed = routed_data['routes']
+        eff_required = routed_data['effective_required']
+        opt_anchors = routed_data['optional_anchors']
+        speculative = prelaunched_drafts or {}
 
-    def topic_items(state: _State) -> list[tuple[dict | None, dict, list[dict]]]:
-        routed = load(state['route_ref'])['routes']
         items: list[tuple[dict | None, dict, list[dict]]] = [
-            (rule, routed[rule['id']], required.get(rule['id'], []))
+            (rule, routed[rule['id']], eff_required.get(rule['id'], []))
             for rule in covered_compact_rules
         ]
         items.append((None, routed['__other__'], []))
-        return items
 
-    def verified_topic_key(index: int, rule: dict | None, route_entry: dict, refs: list[dict]) -> str:
-        ident = rule['id'] if rule is not None else None
-        return verified_topic_key_for(
-            base_prefix, index, rule, route_entry, refs,
-            review_for(rule), ident in supplement_allowed, sibling_topics_for(rule),
-        )
+        topic_results: list[dict | None] = [None] * len(items)
 
-    def draft(state: _State):
-        key = f'{prefix}/drafted'
+        def execute_single_topic(index: int, rule: dict | None, route_entry: dict, refs: list[dict]) -> dict:
+            ident = rule['id'] if rule is not None else None
+            supp_req = ident in supplement_allowed
+            opt_refs = opt_anchors.get(ident, []) if ident is not None else []
+            draft_key = f'{prefix}/draft/{index}'
+            retry_key = f'{prefix}/draft-retry/{index}'
+            vkey = verified_topic_key_for(base_prefix, rule, route_entry, refs, review_for(rule), supp_req)
 
-        def compute():
-            items = list(enumerate(topic_items(state)))
-            speculative = prelaunched_drafts or {}
+            def execute_topic():
+                try:
+                    return _draft_topic(
+                        runtime, draft_key, retry_key, rule, route_entry, refs,
+                        supplement_required=supp_req, final_review=review_for(rule),
+                        sources=sources, by_position=by_position,
+                        optional_anchors=opt_refs or None,
+                        sibling_covered_topics=sibling_topics_for(rule),
+                        draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
+                    )
+                except MinutesError as exc:
+                    return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
 
-            def run_topic(item):
-                index, (rule, route_entry, refs) = item
-                ident = rule['id'] if rule is not None else None
-                if ident is not None and ident not in covered_ids:
-                    return {'blocks': []}
-                supp_req = ident in supplement_allowed
-                if not route_entry['main_seqs'] and not (supp_req and route_entry['supplement_seqs']) and not refs:
-                    return {'blocks': []}
+            return runtime.memo(vkey, execute_topic, cache_if=lambda res: 'error' not in res)
 
-                draft_key = f'{prefix}/draft/{index}'
-                retry_key = f'{prefix}/draft-retry/{index}'
-                vkey = verified_topic_key(index, rule, route_entry, refs)
-                if ident in speculative:
-                    spec_vkey, spec_future = speculative[ident]
-                    if spec_vkey == vkey:
-                        return spec_future.result()
+        # Partition topics: empty/speculative-hit topics vs stage-batchable short topics vs single topics.
+        stage_buckets: dict[str, list[dict]] = {}
+        work_units: list[tuple[str, object]] = []
 
-                def execute_topic():
-                    try:
-                        return _draft_topic(
-                            runtime, draft_key, retry_key, rule, route_entry, refs,
-                            supplement_required=supp_req, final_review=review_for(rule),
-                            sources=sources, by_position=by_position,
-                            sibling_covered_topics=sibling_topics_for(rule),
-                            draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
-                        )
-                    except MinutesError as exc:
-                        return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
+        for index, (rule, route_entry, refs) in enumerate(items):
+            ident = rule['id'] if rule is not None else None
+            if ident is not None and ident not in covered_ids:
+                topic_results[index] = {'blocks': []}
+                continue
+            supp_req = ident in supplement_allowed
+            if not route_entry['main_seqs'] and not (supp_req and route_entry['supplement_seqs']) and not refs:
+                topic_results[index] = {'blocks': []}
+                continue
 
-                return runtime.memo(vkey, execute_topic, cache_if=lambda res: 'error' not in res)
+            vkey = verified_topic_key_for(base_prefix, rule, route_entry, refs, review_for(rule), supp_req)
+            if ident in speculative:
+                spec_vkey, spec_future = speculative[ident]
+                if spec_vkey == vkey:
+                    work_units.append(('spec', (index, spec_future)))
+                    continue
+            cached = _cached_memo(runtime, vkey)
+            if isinstance(cached, dict) and 'error' not in cached:
+                topic_results[index] = cached
+                continue
 
-            results = ordered_parallel(items, run_topic, limit=parallel_limit)
-            errors = [res['error'] for res in results if 'error' in res]
-            if errors:
-                chosen = next((e for e in errors if e['code'] == 'INVALID_EVIDENCE'), errors[0])
-                raise MinutesError(chosen['code'], chosen['message'], retryable=chosen['retryable'])
-            return {'topics': results}
+            main_seqs = route_entry['main_seqs']
+            supp_seqs = route_entry['supplement_seqs'] if supp_req else []
+            citable, _ = _collect_citable_and_context(main_seqs, supp_seqs, refs, by_position)
+            if _is_batch_eligible(rule, route_entry, citable):
+                stage = rule['sopStage']
+                stage_buckets.setdefault(stage, []).append({
+                    'index': index,
+                    'rule': rule,
+                    'route_entry': route_entry,
+                    'refs': refs,
+                    'optional_anchors': opt_anchors.get(ident, []),
+                    'supp_req': supp_req,
+                    'final_review': review_for(rule),
+                    'citable': citable,
+                    'vkey': vkey,
+                })
+            else:
+                work_units.append(('single', (index, rule, route_entry, refs)))
 
-        runtime.memo(key, compute)
-        return {'draft_ref': key}
+        # Pack eligible short topics per sopStage into batches (>= 2 topics, <= 18 unique citable segments).
+        for stage, entries in stage_buckets.items():
+            other_stage_siblings = [r['name'] for r in covered_compact_rules if r['sopStage'] != stage]
+            batches: list[list[dict]] = []
+            cur_batch: list[dict] = []
+            cur_seg_keys: set[tuple[str, str, int]] = set()
+            for entry in entries:
+                entry_keys = {address(seg) for seg in entry['citable']}
+                combined_keys = cur_seg_keys | entry_keys
+                if cur_batch and len(combined_keys) > _BATCH_MAX_SEGMENTS:
+                    batches.append(cur_batch)
+                    cur_batch = [entry]
+                    cur_seg_keys = set(entry_keys)
+                else:
+                    cur_batch.append(entry)
+                    cur_seg_keys = combined_keys
+            if cur_batch:
+                batches.append(cur_batch)
 
-    def assemble(state: _State):
-        def compute():
-            topics = load(state['draft_ref'])['topics']
-            items = topic_items(state)
-            stage_order = [rule['sopStage'] for rule in compact_rules]
-            return {
-                'title': f"{meeting_info['flight_no']} 航前协作会议纪要",
-                'generated_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
-                'meeting_info': dict(meeting_info),
-                'sections': _assemble(items, topics, 'main', covered_ids=covered_ids, stage_order=stage_order),
-                'supplement_sections': _assemble(
-                    items, topics, 'supplement', covered_ids=covered_ids, stage_order=stage_order,
-                ),
-            }
+            for batch_idx, batch_entries in enumerate(batches):
+                if len(batch_entries) < 2:
+                    only = batch_entries[0]
+                    work_units.append(('single', (only['index'], only['rule'], only['route_entry'], only['refs'])))
+                    continue
+                payload, _ = _build_batch_payload(
+                    stage, batch_entries, by_position=by_position,
+                    other_stage_siblings=other_stage_siblings, include_context=True,
+                )
+                if not runtime.fits(batch_draft_prompt, payload, BatchDraftOutput):
+                    payload, _ = _build_batch_payload(
+                        stage, batch_entries, by_position=by_position,
+                        other_stage_siblings=other_stage_siblings, include_context=False,
+                    )
+                if runtime.fits(batch_draft_prompt, payload, BatchDraftOutput):
+                    work_units.append(('batch', (stage, batch_idx, batch_entries, payload)))
+                else:
+                    for entry in batch_entries:
+                        work_units.append(('single', (entry['index'], entry['rule'], entry['route_entry'], entry['refs'])))
 
-        runtime.memo(document_key, compute)
-        return {'result_ref': document_key}
+        def run_unit(unit):
+            kind, arg = unit
+            if kind == 'spec':
+                index, spec_future = arg
+                return [(index, spec_future.result())]
+            if kind == 'single':
+                index, rule, route_entry, refs = arg
+                return [(index, execute_single_topic(index, rule, route_entry, refs))]
 
-    graph = StateGraph(_State)
-    graph.add_node('route', route)
-    graph.add_node('draft', draft)
-    graph.add_node('assemble', assemble)
-    graph.add_edge(START, 'route')
-    graph.add_edge('route', 'draft')
-    graph.add_edge('draft', 'assemble')
-    graph.add_edge('assemble', END)
+            # kind == 'batch'
+            stage, batch_idx, batch_entries, batch_payload = arg
+            batch_ids = [e['rule']['id'] for e in batch_entries]
+            batch_key = f'{prefix}/draft-batch/{sha256(f"{stage}:{batch_idx}:{batch_ids}".encode()).hexdigest()[:16]}'
+            resolved: dict[int, dict] = {}
+            failed_entries: list[dict] = []
+            batch_err_reason = ''
+            try:
+                raw_output = _call_minutes(
+                    runtime, batch_key, batch_draft_prompt, batch_payload, BatchDraftOutput,
+                    capability='minutes_compose',
+                )
+                output = (
+                    raw_output
+                    if isinstance(raw_output, BatchDraftOutput)
+                    else BatchDraftOutput.model_validate(
+                        raw_output.model_dump() if hasattr(raw_output, 'model_dump') else raw_output
+                    )
+                )
+            except Exception as exc:
+                err_code = getattr(exc, 'code', None)
+                if not isinstance(exc, ValidationError) and err_code not in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT'):
+                    raise
+                batch_err_reason = f'{type(exc).__name__}:{err_code or "schema"}'
+                failed_entries = list(batch_entries)
+            else:
+                by_tid: dict[str, list] = {}
+                for topic_draft in output.topics:
+                    by_tid.setdefault(topic_draft.topic_id, []).append(topic_draft)
+                for entry in batch_entries:
+                    tid = entry['rule']['id']
+                    matched = by_tid.get(tid)
+                    if not matched or len(matched) != 1:
+                        failed_entries.append(entry)
+                        batch_err_reason = batch_err_reason or f'missing_or_dup_topic:{tid}'
+                        continue
+                    presented = Presented(entry['citable'], sources)
+                    valid, errors = _validate_draft_output(
+                        DraftOutput(blocks=matched[0].blocks),
+                        presented,
+                        required=entry['refs'],
+                        supplement_required=entry['supp_req'],
+                        salvage=False,
+                        topic_label=entry['rule']['name'],
+                    )
+                    if errors:
+                        failed_entries.append(entry)
+                        batch_err_reason = batch_err_reason or f'topic_validation:{tid}'
+                    else:
+                        res = {'blocks': valid}
+                        runtime.memo(entry['vkey'], lambda r=res: r)
+                        resolved[entry['index']] = res
+
+            if failed_entries:
+                log.warning(
+                    'minutes_batch_draft_fallback stage=%s total=%d failed=%d reason=%s',
+                    stage, len(batch_entries), len(failed_entries), batch_err_reason or 'validation',
+                )
+                fallback_results = ordered_parallel(
+                    failed_entries,
+                    lambda e: (e['index'], execute_single_topic(e['index'], e['rule'], e['route_entry'], e['refs'])),
+                    limit=min(parallel_limit, len(failed_entries)),
+                )
+                for idx, res in fallback_results:
+                    resolved[idx] = res
+            return [(e['index'], resolved[e['index']]) for e in batch_entries]
+
+        unit_outputs = ordered_parallel(work_units, run_unit, limit=parallel_limit)
+        for pairs in unit_outputs:
+            for index, res in pairs:
+                topic_results[index] = res
+
+        finalized = [res if res is not None else {'blocks': []} for res in topic_results]
+        errors = [res['error'] for res in finalized if 'error' in res]
+        if errors:
+            chosen = next((e for e in errors if e['code'] == 'INVALID_EVIDENCE'), errors[0])
+            raise MinutesError(chosen['code'], chosen['message'], retryable=chosen['retryable'])
+        return {'topics': finalized}
 
     def build_document():
-        completed = runtime.run_graph(prefix, graph, {})
-        return load(completed['result_ref'])
+        routed_data = runtime.memo(f'{prefix}/routed', compute_routed)
+        drafted_data = runtime.memo(f'{prefix}/drafted', lambda: compute_drafted(routed_data))
+        routed = routed_data['routes']
+        eff_required = routed_data['effective_required']
+        items: list[tuple[dict | None, dict, list[dict]]] = [
+            (rule, routed[rule['id']], eff_required.get(rule['id'], []))
+            for rule in covered_compact_rules
+        ]
+        items.append((None, routed['__other__'], []))
+        stage_order = [rule['sopStage'] for rule in compact_rules]
+        return {
+            'title': f"{meeting_info['flight_no']} 航前协作会议纪要",
+            'generated_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
+            'meeting_info': dict(meeting_info),
+            'sections': _assemble(items, drafted_data['topics'], 'main', covered_ids=covered_ids, stage_order=stage_order),
+            'supplement_sections': _assemble(
+                items, drafted_data['topics'], 'supplement', covered_ids=covered_ids, stage_order=stage_order,
+            ),
+        }
 
     return runtime.memo(document_key, build_document)

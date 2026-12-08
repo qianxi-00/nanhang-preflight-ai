@@ -11,15 +11,19 @@ def test_load_runner_rejects_remote_databases():
 
 @pytest.mark.parametrize('suffix', ['host=192.0.2.1', 'hostaddr=192.0.2.1', 'service=remote'])
 def test_load_runner_rejects_connection_target_overrides_before_connecting(monkeypatch, suffix):
+    from evals.sop_review import v08_load
+
     def forbidden(*args, **kwargs):
         pytest.fail('target overrides must be rejected before opening a database connection')
 
-    monkeypatch.setattr('evals.sop_review.v08_load.psycopg.connect', forbidden)
+    if v08_load.psycopg is not None:
+        monkeypatch.setattr('evals.sop_review.v08_load.psycopg.connect', forbidden)
     with pytest.raises(ValueError, match='connection'):
         run_case('postgresql://synthetic@127.0.0.1/preflight?' + suffix)
 
 
 def test_load_runner_pins_loopback_hostaddr_even_with_libpq_environment(monkeypatch):
+    psycopg = pytest.importorskip('psycopg')
     from psycopg.conninfo import conninfo_to_dict
 
     class Inspected(BaseException):

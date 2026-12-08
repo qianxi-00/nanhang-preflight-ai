@@ -76,7 +76,8 @@ def test_stage2_guardrails_reject_invalid_citations_and_retry_cleanly(violation)
                 paragraph(target, '会上说明清单已发送至协作群。'),
                 paragraph(supp, '补录确认已完成归档。'),
             ]}
-        assert {s['seq'] for s in payload['segments'] if s['phase'] == 'main'} == {1, 2, 8, 9}
+        assert {s['seq'] for s in payload['segments'] if s['phase'] == 'main'} == {1, 9}
+        assert {s['seq'] for s in payload.get('context_segments', []) if s['phase'] == 'main'} == {2, 8}
         return {'blocks': bad_blocks[violation]}
 
     replay = Replay(respond)
@@ -127,9 +128,9 @@ def test_malformed_draft_schema_retries_twice_then_raises_model_invalid_output()
     assert exc.value.code == 'MODEL_INVALID_OUTPUT' and exc.value.retryable is True
     assert '非法原始响应' not in repr(replay.work)
     assert [key for key, _ in replay.calls if '/draft-retry/' in key] == [
-        'minutes/v09/draft-retry/0',
-        'minutes/v09/draft-retry/0:2',
-        'minutes/v09/draft-retry/0:3',
+        'minutes/v10/draft-retry/0',
+        'minutes/v10/draft-retry/0:2',
+        'minutes/v10/draft-retry/0:3',
     ]
 
 
@@ -142,7 +143,7 @@ def test_qa_and_turn_only_case_ignore_top_level_evidence_and_require_turn_ground
 
     qa_with_top = Block.model_validate({
         **qa('安全复核', [turn('question', q), turn('answer', a)], include_top_evidence=False),
-        'evidence': [source_ref(anchor_only), {'phase': 'main', 'seq': 999}],
+        'evidence': [source_ref(anchor_only), {'phase': 'main', 'seq': 999, 'quote': '不存在的顶层引文'}],
     })
     rendered_qa = public_block(qa_with_top, shown)
     assert rendered_qa['evidence'] == [ref(q), ref(a)]
@@ -150,7 +151,7 @@ def test_qa_and_turn_only_case_ignore_top_level_evidence_and_require_turn_ground
     case_with_top = Block.model_validate(case_block(
         '设备确认案例',
         turns=[turn('question', q), turn('answer', a)],
-        evidence=[source_ref(anchor_only), {'phase': 'supplement', 'seq': 1}],
+        evidence=[source_ref(anchor_only), {'phase': 'supplement', 'seq': 1, 'quote': '不存在的补录引文'}],
     ))
     rendered_case = public_block(case_with_top, shown)
     assert rendered_case['evidence'] == [ref(q), ref(a)]
@@ -211,8 +212,8 @@ def test_tight_context_budget_splits_topic_into_windows_without_truncating_text(
     assert [blk['text'] for blk in blocks] == ['第一窗口核对完成。', '第二窗口交接完成。']
     assert [blk['evidence'][0]['seq'] for blk in blocks] == [1, 2]
     draft_keys = [key for key, _ in replay.calls if '/draft' in key]
-    assert draft_keys == ['minutes/v09/draft/0:w0', 'minutes/v09/draft/0:w1', 'minutes/v09/draft-retry/0:w1']
-    assert 'minutes/v09/draft/0:w0' in replay.work and 'minutes/v09/draft/0:w1' in replay.work
+    assert draft_keys == ['minutes/v10/draft/0:w0', 'minutes/v10/draft/0:w1', 'minutes/v10/draft-retry/0:w1']
+    assert 'minutes/v10/draft/0:w0' in replay.work and 'minutes/v10/draft/0:w1' in replay.work
 
     # Single segment exceeding budget raises non-retryable MODEL_CONTEXT_LIMIT.
     class ImpossibleDraftReplay(Replay):
@@ -410,8 +411,8 @@ def test_draft_second_retry_succeeds_with_valid_seqs_and_missing_anchors_feedbac
             return {'blocks': [paragraph(s1, '客舱应急设备已完成检查。')]}
         retry_payloads.append((key, payload))
         if not key.endswith(':2'):
-            # Retry 1: cites invalid seq=99, still missing s2.
-            bad = dict(paragraph(s2), evidence=[{'phase': 'main', 'seq': 99}])
+            # Retry 1: cites invalid seq=99 with unmatchable quote, still missing s2.
+            bad = dict(paragraph(s2), evidence=[{'phase': 'main', 'seq': 99, 'quote': '完全不存在的伪造锚点'}])
             return {'blocks': [paragraph(s1, '客舱应急设备已完成检查。'), bad]}
         # Retry 2: succeeds using valid_seqs + missing_required_anchors feedback.
         return {'blocks': [
@@ -422,7 +423,7 @@ def test_draft_second_retry_succeeds_with_valid_seqs_and_missing_anchors_feedbac
     replay = Replay(respond)
     result = generate(runtime=replay, **work)
     assert schema_accepts(result, SCHEMAS['MinutesDocument'])
-    assert [key for key, _ in retry_payloads] == ['minutes/v09/draft-retry/0', 'minutes/v09/draft-retry/0:2']
+    assert [key for key, _ in retry_payloads] == ['minutes/v10/draft-retry/0', 'minutes/v10/draft-retry/0:2']
     for _, payload in retry_payloads:
         assert payload['valid_seqs'] == {'main': [1, 2], 'supplement': []}
         assert payload['missing_required_anchors'] == [{'phase': 'main', 'seq': 2}]
@@ -445,7 +446,7 @@ def test_draft_final_retry_salvages_valid_blocks_when_all_required_anchors_cover
     def respond_salvageable(key, payload):
         if payload['operation'] == 'minutes_route':
             return {'routes': [route_item('door', main_seqs=[1, 2])]}
-        stray_bad = dict(paragraph(s2), evidence=[{'phase': 'main', 'seq': 999}])
+        stray_bad = dict(paragraph(s2), evidence=[{'phase': 'main', 'seq': 999, 'quote': '完全不存在的伪造锚点'}])
         return {'blocks': [paragraph(s1, '会上明确前舱门双人操作要求。'), stray_bad]}
 
     caplog.clear()
@@ -454,9 +455,9 @@ def test_draft_final_retry_salvages_valid_blocks_when_all_required_anchors_cover
         result = generate(runtime=replay, **work)
     assert schema_accepts(result, SCHEMAS['MinutesDocument'])
     assert [key for key, _ in replay.calls if '/draft-retry/' in key] == [
-        'minutes/v09/draft-retry/0',
-        'minutes/v09/draft-retry/0:2',
-        'minutes/v09/draft-retry/0:3',
+        'minutes/v10/draft-retry/0',
+        'minutes/v10/draft-retry/0:2',
+        'minutes/v10/draft-retry/0:3',
     ]
     blocks = topic(result['sections'], 'door')['blocks']
     assert len(blocks) == 1 and blocks[0]['evidence'] == [ref(s1)]
@@ -466,7 +467,7 @@ def test_draft_final_retry_salvages_valid_blocks_when_all_required_anchors_cover
     def respond_missing_anchor(key, payload):
         if payload['operation'] == 'minutes_route':
             return {'routes': [route_item('door', main_seqs=[1, 2])]}
-        stray_bad = dict(paragraph(s1), evidence=[{'phase': 'main', 'seq': 999}])
+        stray_bad = dict(paragraph(s1), evidence=[{'phase': 'main', 'seq': 999, 'quote': '完全不存在的伪造锚点'}])
         return {'blocks': [paragraph(s2, '补充说明客舱巡视频次。'), stray_bad]}
 
     replay_fail = Replay(respond_missing_anchor)

@@ -51,8 +51,8 @@ def make_case(route, rule_mode):
         if ref and covered_rule
     ]
     if not covered_rule:
-        final_labels['facts'].append(dict(id='uncovered-rule-excluded', phase='main', role='paragraph',
-                                          contains=[main_refs[0]['quote']], forbidden=True))
+        final_labels['facts'].append(dict(id='reclaimed-other-discussion', phase='main', role='paragraph',
+                                          contains=[main_refs[0]['quote']], evidence=[[main_refs[0]]], critical=True))
     if route != 'all':
         final_labels['facts'].append(dict(id='false-affirmation', phase='main', role='answer',
                                           contains=['清点已完成'], forbidden=True))
@@ -120,30 +120,75 @@ def oracle(key, prompt, payload, schema, **limits):
             'status': 'covered' if refs else 'uncovered', 'explanation': '合成复核',
             'evidence': refs, 'counterevidence': [],
         })
+    if payload.get('operation') == 'final_conflict_recheck_batch':
+        rows = []
+        for point in payload['rules'][0]['recognitionPoints']:
+            name = point['name']
+            explicit = {'岗位': ('岗位已确认。',), '清点': ('清点已完成。', '第二项也已完成。')}[name]
+            refs = [cite(part['phase'], part) for part in payload['segments'] if part['text'] in explicit]
+            rows.append({
+                'point_code': point['point_code'],
+                'status': 'covered' if refs else 'uncovered', 'explanation': '合成复核',
+                'evidence': refs, 'counterevidence': [],
+            })
+        return schema.model_validate({'points': rows})
     if payload.get('operation') == 'minutes_route':
         return schema.model_validate({'routes': [
             {'rule_id': 'r', 'main_seqs': [part['seq']], 'supplement_seqs': [], 'notes': '岗位确认'}
             for part in payload['segments'] if payload['rules'] and part['text'] == '岗位已确认。'
         ]})
+    if payload.get('operation') == 'minutes_draft_batch':
+        seg_map = {(p['phase'], p['seq']): p for p in payload.get('segments', [])}
+        topics_out = []
+        for topic in payload.get('topics', []):
+            routed = topic.get('routed_seqs') or topic.get('citable_seqs') or {}
+            routed_refs = [
+                cite(part['phase'], part)
+                for part in payload.get('segments', [])
+                if part['seq'] in routed.get(part['phase'], ())
+            ]
+            cov_refs = [
+                cite(part['phase'], part)
+                for ref in topic.get('coverage_evidence', [])
+                if (part := seg_map.get((ref['phase'], ref['seq']))) is not None
+            ]
+            unique = {(ref['phase'], ref['segment_id'], ref['seq']): ref for ref in cov_refs + routed_refs}
+            topics_out.append({
+                'topic_id': topic['topic_id'],
+                'blocks': [
+                    dict(phase=ref['phase'], kind='paragraph', text=ref['quote'],
+                         evidence=[{key: ref[key] for key in ('phase', 'seq', 'segment_id', 'quote')}])
+                    for ref in unique.values()
+                ],
+            })
+        return schema.model_validate({'topics': topics_out})
     if 'include_other' in payload:
         return schema.model_validate({'candidates': [
             dict(rule_id='r', kind='statement', evidence=[cite('main', part)])
             for part in payload['segments'] if payload['rules'] and part['text'] == '岗位已确认。'
         ]})
     if 'coverage_evidence' in payload:
+        seg_map = {(p['phase'], p['seq']): p for p in payload.get('segments', [])}
         routed = payload.get('routed_seqs') or {}
         routed_refs = [
             cite(part['phase'], part)
             for part in payload.get('segments', [])
             if part['seq'] in routed.get(part['phase'], ())
         ]
-        refs = payload['coverage_evidence'] + routed_refs + [
+        cov_refs = []
+        for ref in payload['coverage_evidence']:
+            part = seg_map.get((ref['phase'], ref['seq']))
+            if part is not None:
+                cov_refs.append(cite(part['phase'], part))
+            else:
+                cov_refs.append({**ref, 'quote': ref.get('quote', ref.get('short_quote', ''))})
+        refs = cov_refs + routed_refs + [
             ref for item in payload.get('candidates', []) for ref in item['evidence']
         ]
         unique = {(ref['phase'], ref['segment_id'], ref['seq']): ref for ref in refs}
         return schema.model_validate({'blocks': [
             dict(phase=ref['phase'], kind='paragraph', text=ref['quote'],
-                 evidence=[{key: ref[key] for key in ('phase', 'seq', 'segment_id')}])
+                 evidence=[{key: ref[key] for key in ('phase', 'seq', 'segment_id', 'quote')}])
             for ref in unique.values()
         ]})
     raise AssertionError('Unexpected synthetic model call')

@@ -9,7 +9,6 @@ import pytest
 from sqlalchemy import event, select, text
 from sqlalchemy.exc import OperationalError
 
-from preflight_ai.app.sop_primary import LegacyMeetings
 from preflight_ai.app.v07_worker import Worker, review_coverage
 from preflight_ai.app.v08_sender import Sender
 from preflight_ai.modules.sop_review.v07_queue import Queue
@@ -155,24 +154,14 @@ def test_worker_complete_retries_transient_db_error_and_preserves_result(tmp_pat
         assert app.state.service.store.task(conn, tid)['status'] == 'succeeded'
 
 
-def test_worker_request_stop_cancels_active_tasks_and_calls_stop_once(tmp_path):
+def test_worker_request_stop_cancels_active_tasks(tmp_path):
     app = api(tmp_path)
-    stopped = []
-
-    class StoppableModel:
-        def __call__(self, *args, **kwargs):
-            return replay_model(*args, **kwargs)
-
-        def stop_once(self):
-            stopped.append(True)
-
-    worker = Worker(app.state.service, StoppableModel())
+    worker = Worker(app.state.service, replay_model)
     ev = Event()
     worker._active_cancels.add(ev)
     worker.request_stop()
     assert worker.stop_event.is_set()
     assert ev.is_set()
-    assert stopped == [True]
 
 
 @pytest.mark.parametrize('code', [200, 202, 204])
@@ -220,15 +209,6 @@ def test_sender_delivers_cross_meeting_concurrently(tmp_path):
     assert set(delivered) == {'slow-m', 'fast-m'}
 
 
-def test_legacy_meetings_empty_ids_skips_json_loads(monkeypatch):
-    def fail_loads(*args, **kwargs):
-        raise AssertionError('json.loads must not be called when LegacyMeetings.ids is empty')
-
-    monkeypatch.setattr('preflight_ai.app.sop_primary.json.loads', fail_loads)
-    legacy = LegacyMeetings(frozenset(), None)
-    assert legacy.matches('/api/v1/sop/transcripts', b'{"meeting_id":"m1"}') is False
-
-
 def test_api_task_id_identifier_limit_and_v08_minutes_retry(tmp_path):
     app = api(tmp_path, v08_final_reruns=0)
     worker = Worker(app.state.service, replay_model)
@@ -269,13 +249,12 @@ def test_windows_overlap_preserves_quote_spanning_midpoint_of_long_segment():
 
 def test_b2_kv_prefix_cache_order_and_b4_short_segment_quote_backfill():
     short_seg = segment(1, '已确认核对岗位。')
-    medium_seg = segment(2, '这是一段约一百二十字的中文短分句内容，' * 6 + '核心要点核对完成。')
-    assert 80 < len(medium_seg['text']) <= 240
-    overlong_seg = segment(3, '这是一段超过两百四十字符的长转写内容，' * 14 + '超长要点核对完成。')
-    assert len(overlong_seg['text']) > 240
-    rules = [rule('r1', ['核对岗位']), rule('r2', ['核心要点']), rule('r3', ['超长要点'])]
+    medium_seg = segment(2, '这是一段超过八十字符的中文转写内容，' * 6 + '核心要点核对完成。')
+    assert len(short_seg['text']) <= 80
+    assert len(medium_seg['text']) > 80
+    rules = [rule('r1', ['核对岗位']), rule('r2', ['核心要点'])]
 
-    # B4: presented segments <=240 chars may omit quote (backfilled verbatim from locked segment);
+    # Presented segments <=80 chars may omit quote (backfilled verbatim from locked segment);
     # uncovered may omit evidence/counterevidence.
     def slim_model(payload):
         assert list(payload.keys()).index('segments') < list(payload.keys()).index('rules')
@@ -288,35 +267,28 @@ def test_b2_kv_prefix_cache_order_and_b4_short_segment_quote_backfill():
                         'point_code': code, 'status': 'covered', 'explanation': '短段省略quote',
                         'evidence': [{'phase': 'main', 'seq': 1}],
                     })
-                elif pt['name'] == '核心要点':
-                    points.append({
-                        'point_code': code, 'status': 'covered', 'explanation': '中短段省略quote容差回填',
-                        'evidence': [{'phase': 'main', 'seq': 2}],
-                    })
                 else:
                     points.append({'point_code': code, 'status': 'uncovered', 'explanation': '未提及'})
         return {'points': points}
 
     rt = ModelDouble(slim_model)
-    res = review(runtime=rt, rules=rules, segments=[short_seg, medium_seg, overlong_seg],
-                 phase='main', through_seq=3, phase_seal=True)
+    res = review(runtime=rt, rules=rules, segments=[short_seg, medium_seg],
+                 phase='main', through_seq=2, phase_seal=True)
     assert res['rules'][0]['status'] == 'covered'
     assert res['rules'][0]['evidence'][0]['quote'] == short_seg['text']
-    assert res['rules'][1]['status'] == 'covered'
-    assert res['rules'][1]['evidence'][0]['quote'] == medium_seg['text']
-    assert res['rules'][2]['status'] == 'uncovered'
+    assert res['rules'][1]['status'] == 'uncovered'
 
-    # Overlong segment (>240 chars) MUST still reject omitted quote.
+    # Segments >80 chars MUST reject omitted quote (closes 240-char loophole).
     def bad_long_omit(payload):
         code = payload['rules'][0]['recognitionPoints'][0]['point_code']
         return {'points': [{
-            'point_code': code, 'status': 'covered', 'explanation': '超长段省略quote非法',
-            'evidence': [{'phase': 'main', 'seq': 3}],
+            'point_code': code, 'status': 'covered', 'explanation': '超过80字省略quote非法',
+            'evidence': [{'phase': 'main', 'seq': 2}],
         }]}
 
     with pytest.raises(ReviewError) as exc:
-        review(runtime=ModelDouble(bad_long_omit), rules=[rule('r3', ['超长要点'])],
-               segments=[short_seg, medium_seg, overlong_seg], phase='main', through_seq=3, phase_seal=True)
+        review(runtime=ModelDouble(bad_long_omit), rules=[rule('r2', ['核心要点'])],
+               segments=[short_seg, medium_seg], phase='main', through_seq=2, phase_seal=True)
     assert exc.value.code == 'INVALID_EVIDENCE'
 
 
@@ -625,13 +597,16 @@ def test_v101_sender_pump_clears_failed_future_on_transient_db_error(tmp_path):
 def test_v101_minutes_route_split_batches_use_distinct_verified_keys():
     from preflight_ai.modules.meeting_minutes.v07 import _verified_route_key
 
-    single_key = _verified_route_key('minutes/v09/aligned', 0, 0, [{'id': 'r1'}, {'id': 'r2'}], True, 1)
-    assert single_key == 'minutes/v09/aligned/verified/route/0/0'
+    single_key = _verified_route_key('minutes/v10/aligned', 0, 0, [{'id': 'r1'}, {'id': 'r2'}], True, 1)
+    assert single_key.startswith('minutes/v10/aligned/verified/route/0/0/')
 
-    split_a = _verified_route_key('minutes/v09/aligned', 0, 0, [{'id': 'r1'}], True, 2)
-    split_b = _verified_route_key('minutes/v09/aligned', 0, 0, [{'id': 'r1'}, {'id': 'r2'}], True, 2)
-    assert split_a != split_b
-    assert split_a.startswith('minutes/v09/aligned/verified/route/0/0/')
+    split_a = _verified_route_key('minutes/v10/aligned', 0, 0, [{'id': 'r1'}], True, 2)
+    split_b = _verified_route_key('minutes/v10/aligned', 0, 0, [{'id': 'r1'}, {'id': 'r2'}], True, 2)
+    assert split_a != split_b and split_a != single_key
+    assert split_a.startswith('minutes/v10/aligned/verified/route/0/0/')
+
+    gen1 = _verified_route_key('minutes/v10/aligned', 0, 0, [{'id': 'r1'}, {'id': 'r2'}], True, 1, retry_generation=1)
+    assert gen1 != single_key
 
 
 def test_v101_minutes_route_hallucinated_rule_id_never_leaks_transcript_to_logs(tmp_path, caplog):

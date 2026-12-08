@@ -47,7 +47,7 @@ def outcomes(store, task_id):
                             .order_by(attempts.c.started_at)).all()
 
 
-@pytest.mark.parametrize('protocol', ['0.7.0', '0.8.0'])
+@pytest.mark.parametrize('protocol', ['0.8.0'])
 def test_main_final_plans_with_120s_deadline_while_supplement_and_minutes_keep_theirs(tmp_path, protocol):
     app = create_app(
         Settings(_env_file=None, database_url=f'sqlite:///{tmp_path / "deadlines.db"}',

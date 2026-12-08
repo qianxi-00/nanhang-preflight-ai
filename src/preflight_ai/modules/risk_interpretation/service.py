@@ -33,7 +33,8 @@ _MIN_REPAIR_REMAINING_SECONDS = 5.0
 _AUDIT_BATCH_SIZE = 50
 _AUDIT_FLUSH_INTERVAL_SECONDS = 0.2
 _AUDIT_PRUNE_INTERVAL_SECONDS = 600.0
-_CACHE_KEY_VERSION = 'risk-v2'
+_AUDIT_QUEUE_MAX_BYTES = 32 * 1024 * 1024
+_CACHE_KEY_VERSION = 'risk-v3'
 
 SYSTEM_PROMPT = (
     '你是南航航前协作「AI 风险解读」助手。请参考航前风险卡片的极简业务风格，'
@@ -47,7 +48,8 @@ SYSTEM_PROMPT = (
     '   - risk_summary：务必极简直给，1 至 2 句（约 30–90 字，多因子叠加不超过 110 字），只写核心确认事实（号位/座位/设备/数值）与 1 句关键影响；不要展开写操作步骤（操作步骤全部放到 briefing_points）。\n'
     '   - briefing_points：单因子优先 2 至 3 条，多因子叠加严格不超过 5 条（1 至 5 条）；每条 1 句实操动作，明确岗位/环节/具体做法；同类事项合并，严禁重复凑数，严禁“航前会通报并明确分工”“发现异常及时报告”这类空洞套话。\n'
     '4. 手册出处严格溯源：\n'
-    '   - 若输入提供了非空 knowledge_content 且含手册名或章节条款号，须主动提取实际依据的 1 至 4 条出处填入 references（如《客舱乘务员手册》3.3.1.5），严禁留空，且每条须严格出自 knowledge_content 原文。\n'
+    '   - 若输入提供了非空 knowledge_content，须提取实际依据的 1 至 4 条出处填入 references（有手册名/条款号时优先写如《客舱乘务员手册》3.3.1.5，纯文本条款可直接摘录关键短句，不强求书名号），且每条须严格出自 knowledge_content 原文。\n'
+    '   - 若 knowledge_truncated 为 true，说明关联知识因长度上限已做相关度裁剪，仅可依据当前提供的 knowledge_content 片段作答，严禁推测或编造被裁剪省略的条款编号、数值或操作要求。\n'
     '   - 若输入未提供 knowledge_content 或其为空，references 必须为空数组 []，且正文与要点严禁出现任何手册名或多级条款号（如 3.3.1.5）。\n'
     '5. 仅输出符合目标 JSON Schema 的单个 JSON 对象，不要输出任何额外解释文本。'
 )
@@ -171,14 +173,24 @@ class RiskInterpretationService:
         self._audit_retention_days = max(0, int(getattr(settings, 'risk_interpretation_audit_retention_days', 30)))
         self._audit_max_rows = max(0, int(getattr(settings, 'risk_interpretation_audit_max_rows', 50_000)))
 
-        self._model_tag = f'{type(self._model).__name__}:{getattr(self._model, "model_name", "")}'
+        route = settings.capability_route('risk_interpretation') if hasattr(settings, 'capability_route') else None
+        resolved_model = (
+            getattr(self._model, 'model_name', '')
+            or (route.model_name if route is not None else '')
+            or getattr(settings, 'model_name', '')
+        )
+        resolved_backend = route.backend if route is not None else getattr(settings, 'model_backend', '')
+        resolved_thinking = (route.thinking if route is not None else None) or ''
+        self._model_tag = f'{type(self._model).__name__}:{resolved_backend}:{resolved_model}:{resolved_thinking}'
         self._cache: OrderedDict[str, tuple[float, _CachedRiskResult]] = OrderedDict()
 
         # Event-loop-bound primitives (rebound automatically across separate asyncio.run() calls in tests).
         self._bound_loop: asyncio.AbstractEventLoop | None = None
         self._semaphore: _FairAsyncSemaphore | None = None
         self._inflight: dict[str, asyncio.Future[_CachedRiskResult]] = {}
-        self._audit_queue: asyncio.Queue[dict[str, Any] | None] | None = None
+        self._audit_queue: asyncio.Queue[tuple[dict[str, Any], int] | None] | None = None
+        self._audit_queue_max_bytes: int = _AUDIT_QUEUE_MAX_BYTES
+        self._audit_queue_bytes: int = 0
         self._audit_task: asyncio.Task[None] | None = None
         self._last_audit_prune: float = 0.0
         self._audit_dropped_count: int = 0
@@ -190,10 +202,11 @@ class RiskInterpretationService:
             self._semaphore = _FairAsyncSemaphore(self._max_concurrency)
             self._inflight = {}
             self._audit_queue = None
+            self._audit_queue_bytes = 0
             self._audit_task = None
         return self._semaphore, self._inflight
 
-    def _ensure_audit_worker(self) -> asyncio.Queue[dict[str, Any] | None] | None:
+    def _ensure_audit_worker(self) -> asyncio.Queue[tuple[dict[str, Any], int] | None] | None:
         if self._run_store is None or not getattr(self.settings, 'risk_interpretation_record_history', True):
             return None
         loop = asyncio.get_running_loop()
@@ -201,9 +214,22 @@ class RiskInterpretationService:
             self._ensure_loop_state()
         if self._audit_queue is None:
             self._audit_queue = asyncio.Queue(maxsize=self._audit_queue_max_size)
+            self._audit_queue_bytes = 0
         if self._audit_task is None or self._audit_task.done():
             self._audit_task = loop.create_task(self._audit_writer_loop(self._audit_queue))
         return self._audit_queue
+
+    @staticmethod
+    def _estimate_audit_item_bytes(item: dict[str, Any]) -> int:
+        total = 512
+        for key in ('request_payload', 'response_payload'):
+            val = item.get(key)
+            if val is not None:
+                try:
+                    total += len(json.dumps(val, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+                except (TypeError, ValueError):
+                    total += 4096
+        return total
 
     def _cache_get(self, key: str) -> _CachedRiskResult | None:
         if self._cache_max_entries <= 0 or self._cache_ttl_seconds <= 0:
@@ -258,15 +284,15 @@ class RiskInterpretationService:
             except Exception as exc:
                 log.warning('risk_history_prune_failed error_type=%s', type(exc).__name__)
 
-    async def _audit_writer_loop(self, queue: asyncio.Queue[dict[str, Any] | None]) -> None:
+    async def _audit_writer_loop(self, queue: asyncio.Queue[tuple[dict[str, Any], int] | None]) -> None:
         batch: list[dict[str, Any]] = []
         stop = False
         while not stop:
             try:
                 if not batch:
-                    item = await queue.get()
+                    entry = await queue.get()
                 else:
-                    item = await asyncio.wait_for(queue.get(), timeout=_AUDIT_FLUSH_INTERVAL_SECONDS)
+                    entry = await asyncio.wait_for(queue.get(), timeout=_AUDIT_FLUSH_INTERVAL_SECONDS)
             except TimeoutError:
                 if batch:
                     await asyncio.to_thread(self._flush_audit_batch_sync, batch)
@@ -275,9 +301,11 @@ class RiskInterpretationService:
             except asyncio.CancelledError:
                 break
 
-            if item is None:
+            if entry is None:
                 stop = True
             else:
+                item, item_bytes = entry
+                self._audit_queue_bytes = max(0, self._audit_queue_bytes - item_bytes)
                 batch.append(item)
 
             while not stop and len(batch) < _AUDIT_BATCH_SIZE:
@@ -288,7 +316,9 @@ class RiskInterpretationService:
                 if nxt is None:
                     stop = True
                     break
-                batch.append(nxt)
+                nxt_item, nxt_bytes = nxt
+                self._audit_queue_bytes = max(0, self._audit_queue_bytes - nxt_bytes)
+                batch.append(nxt_item)
 
             if batch and (stop or len(batch) >= _AUDIT_BATCH_SIZE):
                 await asyncio.to_thread(self._flush_audit_batch_sync, batch)
@@ -301,12 +331,15 @@ class RiskInterpretationService:
             except asyncio.QueueEmpty:
                 break
             if rem is not None:
-                batch.append(rem)
+                rem_item, rem_bytes = rem
+                self._audit_queue_bytes = max(0, self._audit_queue_bytes - rem_bytes)
+                batch.append(rem_item)
                 if len(batch) >= _AUDIT_BATCH_SIZE:
                     await asyncio.to_thread(self._flush_audit_batch_sync, batch)
                     batch = []
         if batch:
             await asyncio.to_thread(self._flush_audit_batch_sync, batch)
+        self._audit_queue_bytes = 0
 
     async def record_run_best_effort(
         self,
@@ -346,8 +379,20 @@ class RiskInterpretationService:
             'response_payload': response_payload,
             'created_at': time(),
         }
+        item_bytes = self._estimate_audit_item_bytes(item)
+        if self._audit_queue_bytes + item_bytes > self._audit_queue_max_bytes:
+            self._audit_dropped_count += 1
+            if self._audit_dropped_count == 1 or self._audit_dropped_count % 100 == 0:
+                log.warning(
+                    'risk_history_queue_byte_limit_exceeded dropped_total=%d queued_bytes=%d max_bytes=%d',
+                    self._audit_dropped_count,
+                    self._audit_queue_bytes,
+                    self._audit_queue_max_bytes,
+                )
+            return
         try:
-            queue.put_nowait(item)
+            queue.put_nowait((item, item_bytes))
+            self._audit_queue_bytes += item_bytes
         except asyncio.QueueFull:
             self._audit_dropped_count += 1
             if self._audit_dropped_count == 1 or self._audit_dropped_count % 100 == 0:
@@ -375,7 +420,9 @@ class RiskInterpretationService:
                 queue.put_nowait(None)
             except asyncio.QueueFull:
                 try:
-                    queue.get_nowait()
+                    evicted = queue.get_nowait()
+                    if evicted is not None:
+                        self._audit_queue_bytes = max(0, self._audit_queue_bytes - evicted[1])
                 except asyncio.QueueEmpty:
                     pass
                 try:
@@ -391,6 +438,7 @@ class RiskInterpretationService:
                 pass
         self._audit_task = None
         self._audit_queue = None
+        self._audit_queue_bytes = 0
 
     async def aclose(self) -> None:
         await self.flush_audit_queue()

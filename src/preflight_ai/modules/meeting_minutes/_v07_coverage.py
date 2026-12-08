@@ -45,17 +45,12 @@ def review_anchors(rules: list[dict], sources: dict, through: dict, *,
     return required
 
 
-def final_contexts(main_baseline: dict, final_coverage: dict) -> dict[str, dict]:
-    """Expose the final disposition, including source changes hidden by the original omission filter."""
-    contexts = {}
-    for old, final in zip(main_baseline['rules'], final_coverage['rules']):
-        disputed = (any(ref['phase'] == 'supplement' for ref in final['evidence'])
-                    or any(ref not in final['evidence'] for ref in old['evidence'])
-                    or any(set(before['evidence_segment_ids']) - set(after['evidence_segment_ids'])
-                           for before, after in zip(old['point_results'], final['point_results'])))
-        contexts[final['rule_id']] = {key: final[key] for key in ('status', 'covered_by', 'missing_points')}
-        contexts[final['rule_id']]['main_source_disputed'] = disputed
-    return contexts
+def final_contexts(main_baseline: dict | None, final_coverage: dict) -> dict[str, dict]:
+    """Expose the final disposition for each rule."""
+    return {
+        final['rule_id']: {key: final[key] for key in ('status', 'covered_by', 'missing_points')}
+        for final in final_coverage['rules']
+    }
 
 
 def _check_coverage(rules: list[dict], sources: dict, last_seq: int, scope: str,

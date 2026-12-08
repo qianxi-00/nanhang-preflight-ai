@@ -56,6 +56,7 @@ def test_cached_minutes_failure_gets_a_bounded_fresh_attempt(
             block = paragraph(question)
             if not corrected[0]:
                 block['evidence'][0]['seq'] = 999
+                block['evidence'][0]['quote'] = '完全不存在的伪造锚点'
             return schema.model_validate({'blocks': [block]})
         return replay_model(key, prompt, payload, schema, **limits)
 
@@ -72,7 +73,7 @@ def test_cached_minutes_failure_gets_a_bounded_fresh_attempt(
         expired = []
         if failure_timing == 'deadline':
             save = store.save_artifact
-            target = sha256(b'minutes/v09/aligned/routed').hexdigest()
+            target = sha256(b'minutes/v10/aligned/routed').hexdigest()
 
             def save_then_expire(claim, key, value):
                 saved = save(claim, key, value)
@@ -169,18 +170,20 @@ def test_semantic_rerun_reuses_independently_valid_minutes_topics(minutes_app, r
             if ident == 'r1' and not corrected[0]:
                 bad = paragraph(question)
                 bad['evidence'][0]['seq'] = 999
+                bad['evidence'][0]['quote'] = '完全不存在的伪造锚点'
                 return schema.model_validate({'blocks': [bad]})
             if ident == 'r2' and retry_independent and payload['operation'] == 'minutes_draft':
                 bad = paragraph(statement)
                 bad['evidence'][0]['seq'] = 999
+                bad['evidence'][0]['quote'] = '完全不存在的伪造锚点'
                 return schema.model_validate({'blocks': [bad]})
             return schema.model_validate({'blocks': [paragraph(statement if ident == 'r2' else question)]})
         return replay_model(key, prompt, payload, schema, **limits)
 
     worker = Worker(app.state.service, model)
     with TestClient(app, headers=TOKEN) as client:
-        r1 = {**deepcopy(RULE), 'recognitionPoints': [{'name': '备用终端', 'description': '确认备用终端'}]}
-        r2 = {**deepcopy(RULE), 'id': 'r2', 'name': '资料清点',
+        r1 = {**deepcopy(RULE), 'sopStage': '阶段一', 'recognitionPoints': [{'name': '备用终端', 'description': '确认备用终端'}]}
+        r2 = {**deepcopy(RULE), 'id': 'r2', 'name': '资料清点', 'sopStage': '阶段二',
               'recognitionPoints': [{'name': '资料清点', 'description': '确认资料清点'}]}
         r_omitted = {**deepcopy(RULE), 'id': 'r_omitted', 'name': '未覆盖规则',
                      'recognitionPoints': [{'name': '未覆盖点', 'description': '未覆盖点'}]}
@@ -199,8 +202,9 @@ def test_semantic_rerun_reuses_independently_valid_minutes_topics(minutes_app, r
         assert Worker(app.state.service, model).run_one()
         terminal = client.get(f'{BASE}/tasks/{task_id}').json()
         assert terminal['status'] == 'succeeded', terminal
-        # Both Stage 1 route AND already-verified topic r2 are reused with 0 extra LLM calls!
-        assert len(routes) == routes_before and drafts.count('r2') == independent_calls
+        # Retry generation refreshes route cache (so stale routing cannot poison reruns),
+        # while already-verified topic r2 (same rule_id/anchors/segments) is reused with 0 extra LLM calls!
+        assert len(routes) == routes_before + 1 and drafts.count('r2') == independent_calls
         topics = [topic for section in terminal['result']['minutes']['sections'] for topic in section['topics']]
         assert any(topic['rule_id'] == 'r2' and topic['blocks'][0]['text'] == statement['text'] for topic in topics)
 
@@ -235,8 +239,9 @@ def test_semantic_rerun_reuses_valid_route_windows_and_rechecks_invalid_windows(
     corrected[0] = True
     result = generate(runtime=runtime, align_final_evidence=True, retry_generation=1, **inputs)
     assert result['sections'] and len(routed) > before
-    # Window (1, 2, 3) succeeded on attempt 0 and was reused from verified cache on retry_generation=1!
-    assert routed.count((1, 2, 3)) == 1
+    # Same-generation crash recovery reuses verified windows (see window-recovery test),
+    # whereas retry_generation=1 intentionally uses a distinct route key so bad routes never poison reruns.
+    assert routed.count((1, 2, 3)) == 2
 
 
 def test_completed_minutes_survive_deadline_rerun_unchanged(minutes_app, monkeypatch):
@@ -262,7 +267,7 @@ def test_completed_minutes_survive_deadline_rerun_unchanged(minutes_app, monkeyp
         assert worker.run_one()
         task_id = client.get(f"{BASE}/tasks/{receipt['review_task_id']}").json()['next_minutes_task_id']
         save = store.save_artifact
-        target = sha256(b'minutes/v09/aligned/document').hexdigest()
+        target = sha256(b'minutes/v10/aligned/document').hexdigest()
         completed = []
 
         def save_then_expire(claim, key, value):
@@ -324,11 +329,10 @@ def test_windowed_route_recovery_after_storage_disconnect_reuses_saved_window(mi
                               json={'supplement_used': False}).json()['task_id']
         interrupted = []
         save = store.save_artifact
-        target = sha256(b'minutes/v09/aligned/verified/route/0/0').hexdigest()
 
         def save_then_disconnect(claim, key, value):
             saved = save(claim, key, value)
-            if claim['id'] == task_id and key == target and not interrupted:
+            if claim['id'] == task_id and isinstance(value, dict) and 'routes' in value and not interrupted:
                 interrupted.append(True)
                 raise SQLAlchemyError('synthetic storage disconnect')
             return saved

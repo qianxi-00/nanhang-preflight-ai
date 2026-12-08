@@ -667,26 +667,6 @@ def test_v07_parent_lifespan_closes_owned_risk_model_and_sop_primary_does_not_le
         assert r.status_code == 200
     assert created[0].closed is True
 
-    # 2. sop_primary.create_app must NOT build a leaked risk model on its legacy V0.7 sub-app
-    from preflight_ai.app.sop_primary import create_app as create_primary_app
-
-    db_path = tmp_path / 'primary.db'
-    primary_settings = _settings(
-        database_url=f'sqlite:///{db_path}',
-        qa_enabled=False,
-        risk_interpretation_enabled=True,
-    )
-    # Initialize SQLite tables first so sop_primary can query meetings table
-    from preflight_ai.platform.sop_v07_store import Store
-
-    Store(primary_settings.database_url).setup()
-    created.clear()
-    primary_app = create_primary_app(primary_settings)
-    assert len(created) == 1  # only the primary 0.8 app creates a risk model, NOT the legacy 0.7 app
-    with TestClient(primary_app):
-        pass
-    assert created[0].closed is True
-
 
 def test_risk_api_returns_503_only_when_no_token_configured():
     app = create_risk_app(
@@ -863,10 +843,11 @@ def test_risk_validator_p1_fixes_and_budget_prefix_order():
     assert '12℃' in joined_date and '7kt' in joined_date
 
     # 4. ai_prompt example 12A / 2R must NOT leak into fact anchor whitelist; hyphenated 12A-99K catches 99K;
-    #    doors 1L / L6 / 2R, Chinese 3号位, 2-level clause 第4.1条, and short ref ["手册"] are all caught.
+    #    doors 1L / L6 / 2R, absent Chinese position 5号位 (while 3号位 maps to AT3), 2-level clause 第4.1条,
+    #    and short ref ["手册"] are all caught.
     bad_anchors = validate_risk_output(
         RiskModelOutput(
-            risk_summary='12A-99K 旅客邻近 1L 与 L6 门，由 3号位 依第4.1条处置。',
+            risk_summary='12A-99K 旅客邻近 1L 与 L6 门，由 5号位 依第4.1条处置。',
             briefing_points=['核对 2R 门状态。'],
             references=['手册'],
         ),
@@ -876,12 +857,12 @@ def test_risk_validator_p1_fixes_and_budget_prefix_order():
     assert not bad_anchors.ok
     j = ' '.join(bad_anchors.violations)
     assert '12A' in j and '99K' in j and '1L' in j and 'L6' in j and '2R' in j
-    assert '3号位' in j and '4.1' in j and '手册' in j
+    assert '5号位' in j and '4.1' in j and '手册' in j
 
-    # 5. Exempt aviation codes 3C / 4E / 1F & natural phrasing "避免触发旅客投诉风险"
+    # 5. Exempt aviation codes 3C / 4E / 1F, Chinese equivalent 3号位/左4门, & natural phrasing "避免触发旅客投诉风险"
     ok_natural = validate_risk_output(
         RiskModelOutput(
-            risk_summary='本班 AT3（L4 门 95 天）与 AT4（R4 门 70 天）需双人复核，注意 3C 认证充电宝与 4E 机场保障，避免触发旅客投诉风险。',
+            risk_summary='本班 3号位（左4门 95 天）与 AT4（R4 门 70 天）需双人复核，注意 3C 认证充电宝与 4E 机场保障，避免触发旅客投诉风险。',
             briefing_points=['1F 廊桥登机口与 L4 门区做好衔接，按流程交叉核对。'],
             references=['《客舱乘务员手册》3.3.1.5'],
         ),

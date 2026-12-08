@@ -124,19 +124,13 @@ def test_one_speed_uses_batch_start_and_seals_after_full_tail_without_waiting_fo
                for item in observed if item[1]['segments'])
 
 
-@pytest.mark.parametrize('backend', ['openai', 'dify_workflow'])
-def test_dual_model_seams_use_real_http_and_capture_probe_business_io_and_task(tmp_path, backend):
-    with gateway(tmp_path, tls=backend == 'openai') as (base, certificate, sent):
-        settings = Settings(_env_file=None, model_backend=backend, model_base_url=base, model_name='synthetic',
-                            model_api_key='secret-model-credential', dify_base_url=base,
-                            dify_api_key='secret-workflow-credential', dify_profile_id='synthetic-v1',
-                            dify_workflow_id='62a40000-d6e4-46ba-8647-0b655dc56965',
+def test_dual_model_seams_use_real_http_and_capture_probe_business_io_and_task(tmp_path):
+    with gateway(tmp_path, tls=True) as (base, certificate, sent):
+        settings = Settings(_env_file=None, model_backend='openai', model_base_url=base, model_name='synthetic',
+                            model_api_key='secret-model-credential',
                             v07_model_structure='json_mode', v07_model_unix_socket='')
-        evidence = Evidence(tmp_path / 'evidence', secrets=['secret-model-credential', 'secret-workflow-credential'])
-        model = create_recorded_model(settings, evidence, approved_base=base,
-                                      approved_workflow_id=settings.dify_workflow_id,
-                                      approved_profile_id=settings.dify_profile_id,
-                                      ca_file=str(certificate) if backend == 'openai' else None)
+        evidence = Evidence(tmp_path / 'evidence', secrets=['secret-model-credential'])
+        model = create_recorded_model(settings, evidence, approved_base=base, ca_file=str(certificate))
         from threading import Event
         token = model_task.set('task-synthetic')
         try:
@@ -158,9 +152,9 @@ def test_dual_model_seams_use_real_http_and_capture_probe_business_io_and_task(t
         assert business['usage']['total_tokens'] == 18
         assert business['raw_model_output'] == '{"items":[]}'
         assert business['system'] and business['user']
-        assert business['workflow_run_id'] is not None if backend == 'dify_workflow' else business['workflow_run_id'] is None
+        assert business['workflow_run_id'] is None
         assert 'secret-model-credential' not in (evidence.folder / 'report.html').read_text(encoding='utf-8')
-        assert 'secret-workflow-credential' not in (evidence.folder / 'evidence.json').read_text(encoding='utf-8')
+        assert 'secret-model-credential' not in (evidence.folder / 'evidence.json').read_text(encoding='utf-8')
 
 
 def test_transport_timeout_keeps_request_with_unknown_response_and_usage(tmp_path):

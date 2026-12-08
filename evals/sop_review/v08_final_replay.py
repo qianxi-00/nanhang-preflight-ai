@@ -159,9 +159,7 @@ def main():
             parser.error('Approved model configuration unavailable')
         samples = read_json(args.manifest)['samples']
         try:
-            transport = approved_model_client(settings, args.approved_model_base, args.model_ca,
-                                              approved_workflow_id=args.approved_workflow_id,
-                                              approved_profile_id=args.approved_profile_id)
+            transport = approved_model_client(settings, args.approved_model_base, args.model_ca)
         except (ValueError, OSError):
             parser.error('Approved model destination/binding or CA settings unavailable')
     else:
@@ -176,7 +174,7 @@ def main():
         model = oracle
         if args.approved_model:
             model = (create_structured_model(settings, http_client=client)
-                     if settings.model_backend == 'dify_workflow' else create_structured_model(
+                     if settings.model_backend == 'hiagent_workflow' else create_structured_model(
                          settings, http_client_factory=partial(approved_model_client, settings,
                              args.approved_model_base, args.model_ca, asynchronous=True)))
         rows = [dict(run_final(sample, settings, model, directory=args.scratch), repeat=i + 1)

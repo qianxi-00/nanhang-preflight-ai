@@ -1,7 +1,7 @@
 """Build the official image and run isolated, synthetic V0.8 Compose acceptance.
 
 Run with Python's standard library: python evals/sop_review/v08_synthetic_e2e.py
-Select --backend openai (default) or dify_workflow; both use the local fake gateway.
+Uses the local fake OpenAI gateway.
 Requires Docker Compose >=2.30.0, a local postgres:16-alpine image and OpenSSL.
 Only disposable internal networks are used, with no published host ports. Containers,
 networks, PostgreSQL volume and the unique image tag are removed even on failure.
@@ -25,8 +25,6 @@ from uuid import uuid4
 
 BASE = '/api/v1/sop'
 CALLBACK = '/api/v1/sop-provider/task-results'
-DIFY_WORKFLOW_ID = '00000000-0000-4000-8000-000000000008'
-DIFY_PROFILE_ID = 'synthetic-offline-v1'
 OUTPUT_TOKENS = 64_000
 DATABASE_AUDIT = '''import json,sys
 from sqlalchemy import select
@@ -87,11 +85,9 @@ def fingerprint(root):
 
 class Acceptance:
     def __init__(self, timeout, backend='openai'):
-        require(backend in ('openai', 'dify_workflow'), 'Unsupported synthetic backend')
+        require(backend == 'openai', 'Unsupported synthetic backend')
         self.backend = backend
-        self.model_binding = ({'backend': 'openai'} if backend == 'openai' else dict(
-            backend='dify_workflow', base='http://gateway:8080/v1', workflow_id=DIFY_WORKFLOW_ID,
-            profile_id=DIFY_PROFILE_ID, contract='nanhang-model-v1'))
+        self.model_binding = {'backend': 'openai'}
         self.root = Path(__file__).resolve().parents[2]
         self.project = 'sop-synthetic-' + datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S') + '-' + uuid4().hex[:8]
         self.runtime = self.root / '.runtime' / self.project
@@ -190,15 +186,11 @@ subjectAltName=DNS:api,DNS:receiver,IP:127.0.0.1
                        SOP_V08_DB_NETWORK=self.project + '_database', SOP_V08_BIND='127.0.0.1'))
         self.write_env('database.env', dict(DATABASE_URL=f'postgresql+psycopg://synthetic:{self.password}@db:5432/synthetic'))
         model_env = dict(MODEL_BACKEND=self.backend,
-                       MODEL_BASE_URL='http://gateway:8080/v1' if self.backend == 'openai' else '', MODEL_NAME='synthetic-offline',
+                       MODEL_BASE_URL='http://gateway:8080/v1', MODEL_NAME='synthetic-offline',
                        MODEL_API_KEY='', MODEL_TIMEOUT_SECONDS=10, WORKER_CONCURRENCY=1,
                        V07_MODEL_OUTPUT_TOKENS=OUTPUT_TOKENS,
                        V07_MODEL_STRUCTURE='auto', V07_MODEL_RETRIES=0, V07_LEASE_SECONDS=30,
                        V08_FINAL_RERUNS=1, V08_FINAL_RERUN_DELAY_SECONDS=15)
-        if self.backend == 'dify_workflow':
-            model_env.update(DIFY_BASE_URL='http://gateway:8080/v1', DIFY_API_KEY='offline-app-key',
-                             DIFY_WORKFLOW_ID=DIFY_WORKFLOW_ID, DIFY_PROFILE_ID=DIFY_PROFILE_ID,
-                             DIFY_USER='synthetic-compose', DIFY_CA_FILE='')
         self.write_env('model.env', model_env)
         self.write_env('api.env', dict(model_env, SERVICE_TOKEN=self.inbound, MAIN_REVIEW_MIN_SEGMENTS=20,
                        SUPPLEMENT_REVIEW_MIN_SEGMENTS=1, MAIN_REVIEW_MAX_WAIT_SECONDS=180,
@@ -558,7 +550,7 @@ volumes:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--backend', choices=('openai', 'dify_workflow'), default='openai',
+    parser.add_argument('--backend', choices=('openai',), default='openai',
                         help='Text protocol for the local disposable gateway (default: openai)')
     parser.add_argument('--timeout', type=float, default=120, help='Maximum seconds per readiness/event wait')
     arguments = parser.parse_args()

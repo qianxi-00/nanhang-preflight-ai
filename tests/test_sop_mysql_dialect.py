@@ -97,17 +97,24 @@ def test_store_init_dialect_flags_and_pools():
     finally:
         mysql_store.close()
 
-    pg_store = Store('postgresql://user:secret@127.0.0.1:5432/preflight')
     try:
-        assert pg_store.engine.url.drivername == 'postgresql+psycopg'
-        assert pg_store.postgres is True
-        assert pg_store.mysql is False
-        assert pg_store.sqlite is False
-        assert pg_store.server_db is True
-        assert pg_store.postgres_dsn == 'postgresql://user:secret@127.0.0.1:5432/preflight'
-        assert pg_store._health_engine is not None
-    finally:
-        pg_store.close()
+        import psycopg  # noqa: F401
+    except ImportError:
+        psycopg_available = False
+    else:
+        psycopg_available = True
+    if psycopg_available:
+        pg_store = Store('postgresql://user:secret@127.0.0.1:5432/preflight')
+        try:
+            assert pg_store.engine.url.drivername == 'postgresql+psycopg'
+            assert pg_store.postgres is True
+            assert pg_store.mysql is False
+            assert pg_store.sqlite is False
+            assert pg_store.server_db is True
+            assert pg_store.postgres_dsn == 'postgresql://user:secret@127.0.0.1:5432/preflight'
+            assert pg_store._health_engine is not None
+        finally:
+            pg_store.close()
 
     sqlite_store = Store('sqlite:///:memory:')
     try:
@@ -136,9 +143,15 @@ def test_store_setup_on_mysql_uses_schema_lock_and_optimal_composite_indexes(mon
         def execute(self, stmt, params=None):
             sql = str(stmt)
             executed.append(('execute', sql, params))
-            match = re.match(r'CREATE INDEX (\w+) ON (\w+)', sql)
+            match = re.match(r'CREATE INDEX (\w+) ON (\w+) \(([^)]+)\)', sql)
             if match:
-                existing_indexes.setdefault(match.group(2), []).append({'name': match.group(1)})
+                cols = [c.strip() for c in match.group(3).split(',')]
+                existing_indexes.setdefault(match.group(2), []).append({'name': match.group(1), 'column_names': cols})
+            drop = re.match(r'DROP INDEX (\w+) ON (\w+)', sql)
+            if drop:
+                existing_indexes[drop.group(2)] = [
+                    idx for idx in existing_indexes.get(drop.group(2), []) if idx['name'] != drop.group(1)
+                ]
 
     class FakeInspector:
         def get_indexes(self, table_name):
@@ -154,6 +167,7 @@ def test_store_setup_on_mysql_uses_schema_lock_and_optimal_composite_indexes(mon
     monkeypatch.setattr(store.engine, 'begin', fake_begin)
     monkeypatch.setattr(metadata, 'create_all', lambda conn: create_all_calls.append(conn))
     monkeypatch.setattr('preflight_ai.platform.db_compat.inspect', lambda _conn: FakeInspector())
+    monkeypatch.setattr('preflight_ai.platform.sop_v07_store.inspect', lambda _conn: FakeInspector())
 
     try:
         store.setup()
@@ -163,8 +177,8 @@ def test_store_setup_on_mysql_uses_schema_lock_and_optimal_composite_indexes(mon
         assert any('RELEASE_LOCK' in sql for sql in scalar_sqls)
         index_sqls = [sql for kind, sql, _ in executed if kind == 'execute']
         assert index_sqls == [
-            'CREATE INDEX ix_sop_v07_task_active_head ON sop_v07_tasks (meeting_id, status, position)',
-            'CREATE INDEX ix_sop_v08_outbox_unconfirmed ON sop_v08_outbox (meeting_id, status, event_seq)',
+            'CREATE INDEX ix_sop_v07_task_active_head ON sop_v07_tasks (status, meeting_id, position)',
+            'CREATE INDEX ix_sop_v08_outbox_unconfirmed ON sop_v08_outbox (meeting_id, event_seq, status)',
         ]
 
         # Second call is completely idempotent (no duplicate CREATE INDEX).
@@ -399,7 +413,7 @@ def test_worker_and_sender_non_pg_loops_use_adaptive_poll_and_stop_promptly(tmp_
             qa_enabled=False,
             risk_interpretation_enabled=False,
         )
-        # 1) Worker non-PG loop queries next_wakeup_delay(1.0) when idle and stops immediately on request_stop().
+        # 1) Worker non-PG loop uses AdaptivePoll capped by NON_PG_IDLE_POLL_SECONDS and stops immediately on request_stop().
         worker = Worker(SopService(store, settings), lambda *a, **kw: None)
         worker_delays = []
         orig_delay = worker.queue.next_wakeup_delay
@@ -415,7 +429,8 @@ def test_worker_and_sender_non_pg_loops_use_adaptive_poll_and_stop_promptly(tmp_
         deadline = monotonic() + 2.0
         while not worker_delays and monotonic() < deadline:
             pass
-        assert worker_delays and worker_delays[0] == (NON_PG_IDLE_POLL_SECONDS, NON_PG_IDLE_POLL_SECONDS)
+        assert worker_delays and 0.15 <= worker_delays[0][0] <= NON_PG_IDLE_POLL_SECONDS
+        assert worker_delays[0][1] == worker_delays[0][0]
         stop_started = monotonic()
         worker.request_stop()
         t_worker.join(timeout=2.0)
@@ -447,7 +462,7 @@ def test_worker_and_sender_non_pg_loops_use_adaptive_poll_and_stop_promptly(tmp_
         active_worker.run()
         assert active_waits == [0.2]
 
-        # 3) Sender non-PG loop queries _next_ready_delay(1.0) and calls _sleep(...), stopping promptly on request_stop().
+        # 3) Sender non-PG loop uses AdaptivePoll capped by SENDER_IDLE_POLL_SECONDS and stops promptly on request_stop().
         with httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(204))) as http:
             sender = Sender(store, http, 'https://receiver.test/results', 'tok')
             sender_sleeps = []
@@ -463,7 +478,7 @@ def test_worker_and_sender_non_pg_loops_use_adaptive_poll_and_stop_promptly(tmp_
             deadline = monotonic() + 2.0
             while not sender_sleeps and monotonic() < deadline:
                 pass
-            assert sender_sleeps and sender_sleeps[0] == SENDER_IDLE_POLL_SECONDS
+            assert sender_sleeps and 0.2 <= sender_sleeps[0] <= SENDER_IDLE_POLL_SECONDS
             stop_started = monotonic()
             sender.request_stop()
             t_sender.join(timeout=2.0)
@@ -546,11 +561,11 @@ def test_worker_non_pg_storage_backoff_skips_next_wakeup_delay(tmp_path, monkeyp
         worker.run()
 
         assert wakeup_calls == []
-        # 1st failure sets storage_retry_at=101.0 (remaining=1.0 -> 1.0s);
+        # 1st failure sets storage_retry_at=101.0 (remaining=1.0 -> min(1.0, NON_PG_IDLE_POLL_SECONDS)=1.0s);
         # 2nd tick at 100.99 has remaining=0.01 -> floored to 0.05s;
-        # 3rd tick at 101.49 fails again -> delay=2s -> capped at NON_PG_IDLE_POLL_SECONDS (1.0s).
+        # 3rd tick at 101.49 fails again -> delay=2s -> capped at NON_PG_IDLE_POLL_SECONDS (1.5s).
         assert len(waits) == 3
-        assert abs(waits[0] - NON_PG_IDLE_POLL_SECONDS) < 1e-6
+        assert abs(waits[0] - min(1.0, NON_PG_IDLE_POLL_SECONDS)) < 1e-6
         assert abs(waits[1] - 0.05) < 1e-6
         assert abs(waits[2] - NON_PG_IDLE_POLL_SECONDS) < 1e-6
     finally:

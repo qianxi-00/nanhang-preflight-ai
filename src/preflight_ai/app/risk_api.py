@@ -1,8 +1,6 @@
 from contextlib import asynccontextmanager
 import json
 import logging
-from secrets import compare_digest
-from time import monotonic
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Request
@@ -17,6 +15,7 @@ from preflight_ai.contracts.risk_interpretation import (
     RiskProblem,
 )
 from preflight_ai.modules.risk_interpretation.service import RiskInterpretationService, RiskServiceError
+from preflight_ai.platform.asgi_auth import BearerAuthMiddleware
 
 
 PREFIX = '/api/v1/risk'
@@ -62,62 +61,24 @@ def _request_id_for(request: Request) -> str:
     return generated
 
 
-class _Ingress:
-    def __init__(self, app, settings):
-        self.app = app
-        self.auth_disabled = bool(getattr(settings, 'auth_disabled', False))
-        explicit_risk = settings.risk_service_token.get_secret_value().encode()
-        self.sop_token = settings.service_token.get_secret_value().encode()
-        self.qa_token = settings.qa_service_token.get_secret_value().encode()
-        self.token = explicit_risk or self.sop_token
+def _risk_auth_error(status_code: int, _reason: str, request_id: str) -> JSONResponse:
+    if status_code == 503:
+        return _problem(503, 'SERVICE_UNAVAILABLE', request_id, retryable=True)
+    if status_code == 403:
+        return _problem(403, 'FORBIDDEN', request_id, retryable=False)
+    return _problem(401, 'UNAUTHENTICATED', request_id, retryable=False)
 
-    async def __call__(self, scope, receive, send):
-        if scope['type'] != 'http':
-            await self.app(scope, receive, send)
-            return
 
-        state = scope.setdefault('state', {})
-        request_id = state.get('request_id')
-        if not isinstance(request_id, str) or not request_id.strip():
-            request_id = f'req-{uuid4().hex}'
-            state['request_id'] = request_id
-
-        started = monotonic()
-        status = 500
-        method = scope.get('method', '-')
-        path = scope.get('path', '-')
-
-        async def record_status(message):
-            nonlocal status
-            if message['type'] == 'http.response.start':
-                status = message['status']
-            await send(message)
-
-        try:
-            if self.auth_disabled:
-                await self.app(scope, receive, record_status)
-                return
-            auth = [value for name, value in scope['headers'] if name == b'authorization']
-            if not self.token:
-                log.warning('risk_auth_rejected request_id=%s path=%s status=503 reason=token_unconfigured', request_id, path)
-                response = _problem(503, 'SERVICE_UNAVAILABLE', request_id, retryable=True)
-            elif len(auth) == 1 and compare_digest(auth[0], b'Bearer ' + self.token):
-                await self.app(scope, receive, record_status)
-                return
-            elif len(auth) == 1 and (
-                (bool(self.sop_token) and compare_digest(auth[0], b'Bearer ' + self.sop_token))
-                or (bool(self.qa_token) and compare_digest(auth[0], b'Bearer ' + self.qa_token))
-            ):
-                log.warning('risk_auth_rejected request_id=%s path=%s status=403 reason=wrong_module_token', request_id, path)
-                response = _problem(403, 'FORBIDDEN', request_id, retryable=False)
-            else:
-                log.warning('risk_auth_rejected request_id=%s path=%s status=401 reason=invalid_token', request_id, path)
-                response = _problem(401, 'UNAUTHENTICATED', request_id, retryable=False)
-            await response(scope, receive, record_status)
-        finally:
-            final_req_id = scope.get('state', {}).get('request_id') or request_id
-            log.info('risk_api_access method=%s path=%s status=%s request_id=%s duration_ms=%.1f',
-                     method, path, status, final_req_id, (monotonic() - started) * 1000)
+def _risk_access_log(scope: dict, status: int, elapsed_ms: float, request_id: str) -> None:
+    final_req_id = scope.get('state', {}).get('request_id') or request_id
+    log.info(
+        'risk_api_access method=%s path=%s status=%s request_id=%s duration_ms=%.1f',
+        scope.get('method', '-'),
+        scope.get('path', '-'),
+        status,
+        final_req_id,
+        elapsed_ms,
+    )
 
 
 async def shutdown_risk_service(service_or_app: RiskInterpretationService | FastAPI | None) -> None:
@@ -161,7 +122,23 @@ def create_risk_app(
 
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.risk_service = active_service
-    app.add_middleware(_Ingress, settings=settings)
+
+    explicit_risk = settings.risk_service_token.get_secret_value().encode()
+    sop_token = settings.service_token.get_secret_value().encode()
+    qa_token = settings.qa_service_token.get_secret_value().encode()
+    expected_token = explicit_risk or sop_token
+    forbidden_tokens = tuple(tok for tok in (sop_token, qa_token) if tok and tok != expected_token)
+    app.add_middleware(
+        BearerAuthMiddleware,
+        expected_token=expected_token,
+        auth_disabled=bool(getattr(settings, 'auth_disabled', False)),
+        forbidden_tokens=forbidden_tokens,
+        exempt_paths=frozenset(),
+        error_response=_risk_auth_error,
+        logger=log,
+        log_prefix='risk',
+        access_log_fn=_risk_access_log,
+    )
 
     @app.exception_handler(RiskServiceError)
     async def known_error(request: Request, exc: RiskServiceError):

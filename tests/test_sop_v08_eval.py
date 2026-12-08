@@ -111,7 +111,7 @@ def test_stage_summary_separates_trials_without_scoring_and_counts_failed_routes
 ])
 def test_manifest_model_requires_an_approved_https_base(base, approved):
     with pytest.raises(ValueError, match='approved HTTPS'):
-        approved_model_client(Settings(_env_file=None, model_base_url=base, v07_model_unix_socket=''), approved)
+        approved_model_client(Settings(_env_file=None, model_backend='openai', model_base_url=base, v07_model_unix_socket=''), approved)
 
 
 @pytest.mark.parametrize('asynchronous', [False, True])
@@ -119,7 +119,7 @@ def test_manifest_model_cannot_send_to_another_origin(asynchronous):
     import asyncio
     import httpx
 
-    settings = Settings(_env_file=None, model_base_url='https://model.invalid/v1', v07_model_unix_socket='')
+    settings = Settings(_env_file=None, model_backend='openai', model_base_url='https://model.invalid/v1', v07_model_unix_socket='')
     client = approved_model_client(settings, settings.model_base_url, asynchronous=asynchronous)
 
     def check_options():

@@ -38,8 +38,7 @@ from evals.integration.call_report import (
 )
 from evals.sop_review.v08_eval import add_model_approval_arguments, approved_model_client
 from evals.sop_review.v08_receiver import create_isolated_app
-from v07_smoke import BASE, check_evidence
-from v07_vad_replay import validate_coverage
+from evals.sop_review.v08_replay import BASE, check_evidence, validate_coverage
 from preflight_ai.app.v07_api import create_app
 from preflight_ai.app.v07_worker import Worker, init_db
 from preflight_ai.app.v08_sender import Sender
@@ -49,7 +48,7 @@ from preflight_ai.platform.sop_v07_store import artifacts, attempts, batches, me
 
 
 DATABASE_ENV = 'NANHANG_HTTP_DATABASE_URL'
-MANIFEST = Path('runtime/Dify真实主会补验-20261202/00-素材与测试边界.json')
+MANIFEST = Path('runtime/真实主会回放素材/00-素材与测试边界.json')
 RULES_REVISION = '0abd922138c54fa5ceecd7815591246d414fbf83'
 
 
@@ -214,12 +213,10 @@ def _parse_approved_list(raw):
     return tuple(item.split('=', 1)[1].strip() if '=' in item else item for item in items)
 
 
-def create_recorded_model(settings, evidence, *, approved_base, approved_workflow_id=None,
-                          approved_workflow_ids=None, approved_profile_id=None, approved_profile_ids=None,
-                          ca_file=None):
+def create_recorded_model(settings, evidence, *, approved_base, ca_file=None):
     evidence.protect([value.get_secret_value() for value in settings.__dict__.values()
                       if hasattr(value, 'get_secret_value')])
-    ca = ca_file or (settings.dify_ca_file if settings.model_backend == 'dify_workflow' else None)
+    ca = ca_file or (settings.hiagent_ca_file if settings.model_backend == 'hiagent_workflow' else None)
     verify = ssl.create_default_context(cafile=ca or None)
     if settings.model_backend == 'openai':
         def factory():
@@ -229,11 +226,7 @@ def create_recorded_model(settings, evidence, *, approved_base, approved_workflo
         model = create_structured_model(settings, http_client_factory=factory)
     else:
         transport = RecordingTransport(httpx.HTTPTransport(verify=verify, trust_env=False), evidence, role='model')
-        client = approved_model_client(settings, approved_base, ca, approved_workflow_id=approved_workflow_id,
-                                       approved_workflow_ids=_parse_approved_list(approved_workflow_ids),
-                                       approved_profile_id=approved_profile_id,
-                                       approved_profile_ids=_parse_approved_list(approved_profile_ids),
-                                       http_transport=transport)
+        client = approved_model_client(settings, approved_base, ca, http_transport=transport)
         try:
             model = create_structured_model(settings, http_client=client)
         except BaseException:
@@ -373,7 +366,7 @@ def run(args):
         'parameters': parameters,
         'binding': model_binding(settings), 'database': target, 'started_at': timestamp(),
         'expected_model_identity': settings.model_name,
-        'identity_note': 'Settings model identity is not proof of the published Dify node model; retain external preflight evidence.',
+        'identity_note': 'Settings model identity is not proof of the published workflow node model; retain external preflight evidence.',
         'provenance': 'existing confirmed real main ASR, existing synthetic supplement, no new ASR'})
     evidence.write('inputs.json', inputs)
     started = time.perf_counter()
@@ -394,7 +387,7 @@ def run(args):
     try:
         with ExitStack() as stack:
             for name in ('sop.v07.api', 'sop.v07.model', 'sop.v07.runtime', 'sop.v07.worker',
-                         'sop.v08.sender', 'preflight.dify'):
+                         'sop.v08.sender', 'preflight.hiagent'):
                 logger = logging.getLogger(name)
                 original = logger.level, logger.propagate, list(logger.handlers)
                 stack.callback(lambda logger=logger, original=original:
@@ -429,10 +422,6 @@ def run(args):
                 timeout=10, headers={'Authorization': 'Bearer ' + ingress},
                 transport=RecordingTransport(httpx.HTTPTransport(verify=tls, trust_env=False), evidence, role='api')))
             model = create_recorded_model(settings, evidence, approved_base=args.approved_model_base,
-                approved_workflow_id=args.approved_workflow_id,
-                approved_workflow_ids=getattr(args, 'approved_workflow_ids', None),
-                approved_profile_id=args.approved_profile_id,
-                approved_profile_ids=getattr(args, 'approved_profile_ids', None),
                 ca_file=args.model_ca)
             stack.callback(model.close)
 
@@ -650,8 +639,8 @@ def main():
     parser.epilog = ('OpenAI model destinations require HTTPS even on loopback. Use an approved same-origin TLS '
                      'forwarder or an actual HTTPS endpoint; the public evaluation guard is unchanged. '
                      'Set NANHANG_HTTP_DATABASE_URL only in the process environment. Repeat --env-file for '
-                     'the repository .env and runtime/dify-local/client.env. Output must be a fresh runtime directory.')
-    parser.add_argument('--backend', choices=('openai', 'dify_workflow'), required=True)
+                     'the repository .env and workflow client env. Output must be a fresh runtime directory.')
+    parser.add_argument('--backend', choices=('openai', 'hiagent_workflow'), required=True)
     parser.add_argument('--source-root', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--env-file', type=Path, action='append', default=[], help='Repeat in increasing precedence order')

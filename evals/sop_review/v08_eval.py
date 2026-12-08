@@ -10,7 +10,7 @@ import ssl
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from unittest.mock import patch
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import httpx
 from fastapi.testclient import TestClient
@@ -29,10 +29,6 @@ STAGES = ('main.final', 'supplement.final', 'minutes.final')
 
 def add_model_approval_arguments(parser, *, default_base=None):
     parser.add_argument('--approved-model-base', default=os.environ.get('SOP_EVAL_APPROVED_MODEL_BASE', default_base))
-    parser.add_argument('--approved-workflow-id', default=os.environ.get('SOP_EVAL_APPROVED_DIFY_WORKFLOW_ID'))
-    parser.add_argument('--approved-workflow-ids', default=os.environ.get('SOP_EVAL_APPROVED_DIFY_WORKFLOW_IDS'))
-    parser.add_argument('--approved-profile-id', default=os.environ.get('SOP_EVAL_APPROVED_DIFY_PROFILE_ID'))
-    parser.add_argument('--approved-profile-ids', default=os.environ.get('SOP_EVAL_APPROVED_DIFY_PROFILE_IDS'))
     parser.add_argument('--model-ca', default=os.environ.get('SOP_EVAL_MODEL_CA'))
 
 
@@ -40,41 +36,22 @@ def digest(value):
     return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def approved_model_client(settings, approved, ca_file=None, *, approved_workflow_id=None,
-                          approved_workflow_ids=None, approved_profile_id=None, approved_profile_ids=None,
+def approved_model_client(settings, approved, ca_file=None, *,
                           http_transport=None, asynchronous=False):
     frozen = model_binding(settings)
-    if settings.model_backend == 'dify_workflow':
-        base_value = frozen['base']
-        allowed_workflows = {item for item in (approved_workflow_ids or ()) if item}
-        if approved_workflow_id:
-            allowed_workflows.add(approved_workflow_id)
-        allowed_profiles = {item for item in (approved_profile_ids or ()) if item}
-        if approved_profile_id:
-            allowed_profiles.add(approved_profile_id)
-        bindings = []
-        if settings.dify_workflow_id:
-            bindings.append((settings.dify_workflow_id, settings.dify_profile_id))
-        for info in settings.configured_workflow_routes().values():
-            bindings.append((info['workflow_id'], info['profile_id']))
-        valid_routes = bool(base_value and base_value == (approved or '').rstrip('/') and bindings)
-        if valid_routes:
-            for wf_id, profile in bindings:
-                try:
-                    is_uuid = str(UUID(wf_id)) == wf_id
-                except ValueError:
-                    is_uuid = False
-                if (not is_uuid or wf_id not in allowed_workflows
-                        or not profile or profile.startswith('__') or profile not in allowed_profiles):
-                    valid_routes = False
-                    break
-        if not valid_routes:
-            raise ValueError('Manifest replay requires the exact approved Dify base, workflow and profile')
-        endpoints = {('GET', httpx.URL(base_value + suffix)) for suffix in ('/info', '/parameters')}
-        for wf_id in allowed_workflows:
-            endpoints.add(('POST', httpx.URL(base_value + f'/workflows/{wf_id}/run')))
+    if settings.model_backend == 'hiagent_workflow':
+        base_value = settings.hiagent_base_url.rstrip('/')
+        base = urlsplit(base_value)
+        if (not base_value or base_value != (approved or '').rstrip('/')
+                or base.scheme not in ('http', 'https') or not base.hostname
+                or base.username is not None or base.password is not None or '?' in base_value or '#' in base_value):
+            raise ValueError('Manifest replay requires the exact approved HiAgent base URL')
+        endpoints = {
+            ('POST', httpx.URL(base_value + suffix))
+            for suffix in ('/run_app_workflow', '/sync_run_app_workflow', '/query_run_app_process', '/stop_run_app_workflow')
+        }
         if ca_file is None:
-            ca_file = settings.dify_ca_file or None
+            ca_file = settings.hiagent_ca_file or None
     else:
         base_value = settings.model_base_url.rstrip('/')
         base = urlsplit(base_value)
@@ -85,19 +62,6 @@ def approved_model_client(settings, approved, ca_file=None, *, approved_workflow
 
     def check_destination(request):
         valid = (model_binding(settings) == frozen and (request.method, request.url) in endpoints)
-        if valid and frozen['backend'] == 'dify_workflow' and request.method == 'POST':
-            try:
-                body = json.loads(request.content)
-                valid = (isinstance(body, dict) and set(body) == {'inputs', 'response_mode', 'user'}
-                         and isinstance(body['inputs'], dict)
-                         and set(body['inputs']) == {'system_prompt', 'user_content', 'output_tokens'}
-                         and isinstance(body['inputs']['system_prompt'], str)
-                         and isinstance(body['inputs']['user_content'], str)
-                         and type(body['inputs']['output_tokens']) is int and body['inputs']['output_tokens'] > 0
-                         and body['response_mode'] == settings.dify_transport_mode
-                         and body['user'] == settings.dify_user)
-            except (ValueError, TypeError):
-                valid = False
         if not valid:
             raise httpx.RequestError('Model request is outside the approved endpoint', request=request)
 
@@ -282,9 +246,7 @@ def main():
         if args.manifest:
             settings = Settings()
             try:
-                transport = approved_model_client(settings, args.approved_model_base, args.model_ca,
-                                                  approved_workflow_id=args.approved_workflow_id,
-                                                  approved_profile_id=args.approved_profile_id)
+                transport = approved_model_client(settings, args.approved_model_base, args.model_ca)
             except (ValueError, OSError):
                 parser.error('Manifest replay requires the exact approved model destination/binding and valid CA settings')
             provenance = 'approved_model'
@@ -294,7 +256,7 @@ def main():
             if args.manifest:
                 manifest = read_json(args.manifest)
                 model = (create_structured_model(settings, http_client=client)
-                         if settings.model_backend == 'dify_workflow' else create_structured_model(
+                         if settings.model_backend == 'hiagent_workflow' else create_structured_model(
                              settings, http_client_factory=partial(approved_model_client, settings,
                                  args.approved_model_base, args.model_ca, asynchronous=True)))
             else:

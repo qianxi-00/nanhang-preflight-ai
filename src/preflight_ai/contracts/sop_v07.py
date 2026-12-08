@@ -78,16 +78,10 @@ class TranscriptBatch(Payload):
     segments: list[TranscriptSegment] = Field(max_length=20)
 
     @model_validator(mode='after')
-    def final_only_for_supplement(self):
-        if self.is_final and self.phase != 'supplement':
-            raise ValueError('only supplement can send a final batch')
+    def non_empty_ordinary_batch(self):
         if not self.is_final and not self.segments:
             raise ValueError('ordinary batches must contain segments')
         return self
-
-
-class MainEnd(Payload):
-    last_seq: int = Field(ge=0)
 
 
 class StartMeetingInfo(Payload):
@@ -118,11 +112,7 @@ class PhaseMeetingStart(MeetingStart):
 
 
 class PhaseBatch(TranscriptBatch):
-    @model_validator(mode='after')
-    def final_only_for_supplement(self):
-        if not self.is_final and not self.segments:
-            raise ValueError('ordinary batches must contain segments')
-        return self
+    pass
 
 
 class SkipSupplement(Payload):
@@ -133,7 +123,3 @@ class SkipSupplement(Payload):
         if self.supplement_used:
             raise ValueError('manual generation requires explicit skip')
         return self
-
-
-class GenerateMinutes(Payload):
-    meeting_info: MeetingInfo

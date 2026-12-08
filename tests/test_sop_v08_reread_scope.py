@@ -87,12 +87,9 @@ def test_v08_work_and_checkpoint_do_not_reuse_previous_indexed_policy():
     runtime = CheckpointDouble(lambda p: answer_each(p, lambda _: judgment(
         [ref(parts[0])], status='needs_context' if p['operation'] == 'scan' else 'covered')))
     kwargs = dict(runtime=runtime, rules=[rule('r', ['装备'])], segments=parts, through_seq=1, phase='final')
-    review(**kwargs)
-    legacy_keys = set(runtime.artifacts)
-    runtime.calls.clear()
     result = review(**kwargs, phase_seal=True)
     assert [p['operation'] for _, p in runtime.calls] == ['scan', 'reread']
-    assert legacy_keys < set(runtime.artifacts)
+    assert runtime.artifacts
     runtime.calls.clear()
     assert review(**kwargs, phase_seal=True) == result
     assert runtime.calls == []

@@ -2,10 +2,9 @@ import logging
 from time import monotonic
 from uuid import uuid4
 
-from sqlalchemy import and_, func, insert, or_, select, text, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import and_, func, insert, or_, select, update
 
-from preflight_ai.modules.sop_review.v07_service import ACTIVE, MAIN_FINAL, MINUTES, MAIN_LIVE, active_tasks
+from preflight_ai.modules.sop_review.v07_service import ACTIVE, MAIN_FINAL, MAIN_LIVE, MINUTES, active_tasks
 from preflight_ai.platform.sop_v07_model import model_binding
 from preflight_ai.platform.sop_v07_store import attempts, outbox, tasks
 
@@ -51,19 +50,18 @@ class Queue:
             else:
                 deadline = settings.v07_review_deadline_seconds
             meeting_info = None
-        phase_seal = state.get('protocol') == '0.8.0'
         main_scope = task['target'] if phase == 'main' else state['main']['sealed']
         return {
-            'protocol': state.get('protocol', '0.7.0'),
+            'protocol': '0.8.0',
             'snapshot_id': meeting['snapshot_id'], 'previous': state[phase]['latest'] if phase != 'final' else None,
             'reviewed_seq': state[phase]['reviewed'] if phase != 'final' else 0,
             'main_baseline': state['main_baseline'] if phase != 'main' else None,
             'supplement_baseline': state['supplement']['latest'] if phase == 'final' else None,
-            'main': 0 if phase_seal and phase == 'supplement' else main_scope,
+            'main': 0 if phase == 'supplement' else main_scope,
             'supplement': (task['target'] if phase == 'supplement' else state['supplement']['sealed'] or 0)
             if phase != 'main' else 0,
             'deadline_seconds': deadline, 'meeting_info': meeting_info,
-            'model': settings.model_name, 'model_binding': model_binding(settings), 'output_version': 'v07-demo-1',
+            'model': settings.model_name, 'model_binding': model_binding(settings), 'output_version': 'v08-2.0',
             'limits': {
                 'context': settings.v07_model_context_tokens, 'output': settings.v07_model_output_tokens,
                 'calls': settings.v07_model_max_calls, 'tokens': None,
@@ -131,7 +129,7 @@ class Queue:
             if is_main
             else self.settings.v08_final_rerun_delay_seconds
         )
-        if (not retryable or not task['phase_final'] or plan.get('protocol') != '0.8.0'
+        if (not retryable or not task['phase_final']
                 or code == 'TASK_LEASE_EXHAUSTED' or len(done) >= max_reruns):
             return False
         self._end_attempt(conn, task, now, code)
@@ -189,7 +187,7 @@ class Queue:
         status = 'failed' if error_code else 'succeeded'
         self.store.save_task(conn, task_id, status=status, ended_at=now, lease=None, lease_until=None,
                              result=result, error_code=error_code, retryable=int(retryable))
-        published = state.get('protocol') == '0.8.0' and task['kind'] != MAIN_LIVE
+        published = task['kind'] != MAIN_LIVE
         queued_successor = False
         if published:
             queued_successor = self._publish(conn, state, task, now)
@@ -221,14 +219,10 @@ class Queue:
         return created_successor
 
     def _notify_published(self, published):
-        # Called only after settlement commits; the sender scans the outbox if this wakeup fails.
-        if not published or not self.store.postgres:
+        # Called only after settlement commits; wakes sender via UDP (<1ms) and PG NOTIFY when enabled.
+        if not published:
             return
-        try:
-            with self.store.engine.begin() as conn:
-                conn.execute(text("SELECT pg_notify('sop_v08_result', '')"))
-        except SQLAlchemyError as exc:
-            log.warning('outbox_notify_failed error=%s', type(exc).__name__)
+        self.store.notify('sop_v08_result')
 
     def next_wakeup_delay(self, max_wait: float = 30.0) -> float:
         """Return seconds until the earliest queued/expired task becomes eligible (bounded by max_wait)."""
@@ -242,24 +236,34 @@ class Queue:
         return max(0.05, min(max_wait, min(targets) - now))
 
     def complete(self, claim, result):
+        reran = False
         with self.store.fenced_meeting(claim, allow_deadline=True) as (conn, meeting, task, now):
             if now >= task['started_at'] + task['plan']['deadline_seconds']:
                 if self._rerun(conn, task, now, 'TASK_DEADLINE', True):
-                    return
-                published, notify_task = self._finish(conn, meeting, task, now, error_code='TASK_DEADLINE', retryable=True)
+                    reran = True
+                else:
+                    published, notify_task = self._finish(conn, meeting, task, now, error_code='TASK_DEADLINE', retryable=True)
             elif not self.model_matches(task['plan']):
                 published, notify_task = self._finish(conn, meeting, task, now, error_code='MODEL_CONFIGURATION_CHANGED', retryable=True)
             else:
                 published, notify_task = self._finish(conn, meeting, task, now, result=result)
+        if reran:
+            self.store.notify('sop_v07_task')
+            return
         self._notify_published(published)
         if notify_task:
             self.store.notify('sop_v07_task')
 
     def fail(self, claim, code, retryable):
+        reran = False
         with self.store.fenced_meeting(claim) as (conn, meeting, task, now):
             if self._rerun(conn, task, now, code, retryable):
-                return
-            published, notify_task = self._finish(conn, meeting, task, now, error_code=code, retryable=retryable)
+                reran = True
+            else:
+                published, notify_task = self._finish(conn, meeting, task, now, error_code=code, retryable=retryable)
+        if reran:
+            self.store.notify('sop_v07_task')
+            return
         self._notify_published(published)
         if notify_task:
             self.store.notify('sop_v07_task')

@@ -19,6 +19,7 @@ from preflight_ai.platform.config import Settings
 from preflight_ai.platform.db_compat import db_error_types
 from preflight_ai.platform.logging_setup import configure_logging
 from preflight_ai.platform.sop_v07_store import Store, outbox, tasks
+from preflight_ai.platform.wakeup import AdaptivePoll, TOPIC_SOP_OUTBOX, WakeupBus
 
 
 _DB_ERRORS = db_error_types()
@@ -27,7 +28,8 @@ _DB_ERRORS = db_error_types()
 log = logging.getLogger('sop.v08.sender')
 DEFAULT_SUCCESS_CODES = frozenset(range(200, 300))
 DEFAULT_PG_LISTEN_FALLBACK_SECONDS = 30.0
-NON_PG_IDLE_POLL_SECONDS = 1.0
+NON_PG_IDLE_POLL_SECONDS = 1.5
+UDP_IDLE_POLL_SECONDS = 5.0
 DEFAULT_SENDER_CONCURRENCY = 16
 _REAL_SLEEP = sleep
 
@@ -61,7 +63,8 @@ def backlog(store):
 
 class Sender:
     def __init__(self, store, client, url, token, *, allow_http_urls=None, success_codes=None,
-                 max_concurrency: int = DEFAULT_SENDER_CONCURRENCY, stop_event: Event | None = None):
+                 max_concurrency: int = DEFAULT_SENDER_CONCURRENCY, stop_event: Event | None = None,
+                 wakeup_bus: WakeupBus | None = None):
         parsed = urlsplit(url)
         allowed_http = (
             frozenset(allow_http_urls) if allow_http_urls is not None
@@ -78,9 +81,24 @@ class Sender:
         self.max_concurrency = max(1, int(max_concurrency))
         self.stop_event = stop_event or Event()
         self.next_backlog_report = 0
+        self._wakeup_bus = wakeup_bus or WakeupBus()
+        self._owns_wakeup_bus = wakeup_bus is None
+        self._poll = AdaptivePoll(
+            initial=0.25,
+            max_interval=NON_PG_IDLE_POLL_SECONDS,
+            factor=1.5,
+            active_interval=0.05,
+            stop_event=self.stop_event,
+        )
 
     def request_stop(self) -> None:
         self.stop_event.set()
+        self._poll.wake()
+
+    def close(self) -> None:
+        self.request_stop()
+        if self._owns_wakeup_bus:
+            self._wakeup_bus.close()
 
     def claim(self):
         earlier = outbox.alias('earlier')
@@ -161,7 +179,7 @@ class Sender:
         if sleep is not _REAL_SLEEP:
             sleep(seconds)
             return
-        self.stop_event.wait(seconds)
+        self._poll.wait(seconds, stop_event=self.stop_event)
 
     def _pump(self, executor: ThreadPoolExecutor | None, active: set) -> bool:
         if executor is None or 'once' in self.__dict__:
@@ -184,20 +202,28 @@ class Sender:
             work = self.claim()
             if work is None:
                 break
-            active.add(executor.submit(self._deliver, *work))
+            fut = executor.submit(self._deliver, *work)
+            fut.add_done_callback(lambda _f: self._poll.wake())
+            active.add(fut)
             dispatched = True
         return dispatched or bool(finished)
 
     def replay(self, event_id):
         with self.store.transaction() as conn:
-            return conn.execute(update(outbox).where(outbox.c.id == event_id, outbox.c.status == 'quarantined').values(
+            ok = conn.execute(update(outbox).where(outbox.c.id == event_id, outbox.c.status == 'quarantined').values(
                 status='pending', ready_at=self.store.now(conn), lease=None)).rowcount == 1
+        if ok:
+            self.store.notify('sop_v08_result')
+        return ok
 
     def replay_meeting(self, meeting_id):
         with self.store.transaction() as conn:
-            return conn.execute(update(outbox).where(
+            count = conn.execute(update(outbox).where(
                 outbox.c.meeting_id == meeting_id, outbox.c.status == 'quarantined',
             ).values(status='pending', ready_at=self.store.now(conn), lease=None)).rowcount
+        if count:
+            self.store.notify('sop_v08_result')
+        return count
 
     def status(self):
         return backlog(self.store)
@@ -217,35 +243,57 @@ class Sender:
         executor = ThreadPoolExecutor(max_workers=self.max_concurrency, thread_name_prefix='sender') if use_pool else None
         active: set = set()
         try:
+            if not self.store.postgres:
+                with self._wakeup_bus.listen(TOPIC_SOP_OUTBOX, on_wakeup=lambda _p: self._poll.wake()) as listener:
+                    idle_cap = UDP_IDLE_POLL_SECONDS if listener.active else NON_PG_IDLE_POLL_SECONDS
+                    self._poll.max_interval = idle_cap
+                    while not self.stop_event.is_set():
+                        try:
+                            self.report_backlog()
+                            if self._pump(executor, active):
+                                self._poll.mark_busy()
+                            else:
+                                if active:
+                                    wait_for = 0.2
+                                else:
+                                    db_delay = self._next_ready_delay(idle_cap)
+                                    wait_for = db_delay if listener.active else min(db_delay, self._poll.interval)
+                                self._sleep(wait_for)
+                            failures = 0
+                        except _DB_ERRORS as exc:
+                            failures = min(failures + 1, 6)
+                            delay = min(30, 2 ** (failures - 1))
+                            log.error('sender_storage_error error=%s delay=%s', type(exc).__name__, delay)
+                            self._sleep(delay)
+                        except Exception as exc:
+                            failures = min(failures + 1, 6)
+                            delay = min(30, 2 ** (failures - 1))
+                            log.error('sender_unexpected_error error=%s delay=%s', type(exc).__name__, delay)
+                            self._sleep(delay)
+                return
+
+            import psycopg
             while not self.stop_event.is_set():
                 try:
-                    if self.store.postgres:
-                        import psycopg
-                        with psycopg.connect(self.store.postgres_dsn, autocommit=True, connect_timeout=5) as db:
-                            db.execute('LISTEN sop_v08_result')
-                            while not self.stop_event.is_set():
-                                self.report_backlog()
-                                if not self._pump(executor, active):
-                                    wait_for = 0.2 if active else self._next_ready_delay(DEFAULT_PG_LISTEN_FALLBACK_SECONDS)
-                                    # Wait in short slices when long idle so SIGTERM exits promptly.
-                                    deadline = monotonic() + wait_for
-                                    while not self.stop_event.is_set():
-                                        remaining = deadline - monotonic()
-                                        if remaining <= 0:
-                                            break
-                                        notified = False
-                                        for _ in db.notifies(timeout=min(1.0, remaining), stop_after=1):
-                                            notified = True
-                                            break
-                                        if notified or any(f.done() for f in active):
-                                            break
-                                failures = 0
-                    else:
-                        self.report_backlog()
-                        if not self._pump(executor, active):
-                            wait_for = 0.2 if active else self._next_ready_delay(NON_PG_IDLE_POLL_SECONDS)
-                            self._sleep(wait_for)
-                        failures = 0
+                    with psycopg.connect(self.store.postgres_dsn, autocommit=True, connect_timeout=5) as db:
+                        db.execute('LISTEN sop_v08_result')
+                        while not self.stop_event.is_set():
+                            self.report_backlog()
+                            if not self._pump(executor, active):
+                                wait_for = 0.2 if active else self._next_ready_delay(DEFAULT_PG_LISTEN_FALLBACK_SECONDS)
+                                # Wait in short slices when long idle so SIGTERM exits promptly.
+                                deadline = monotonic() + wait_for
+                                while not self.stop_event.is_set():
+                                    remaining = deadline - monotonic()
+                                    if remaining <= 0:
+                                        break
+                                    notified = False
+                                    for _ in db.notifies(timeout=min(1.0, remaining), stop_after=1):
+                                        notified = True
+                                        break
+                                    if notified or any(f.done() for f in active):
+                                        break
+                            failures = 0
                 except _DB_ERRORS as exc:
                     failures = min(failures + 1, 6)
                     delay = min(30, 2 ** (failures - 1))
@@ -270,7 +318,11 @@ def main():
     args = parser.parse_args()
     settings = Settings()
     if args.status:
-        print(json.dumps(backlog(Store(settings.database_url)), ensure_ascii=False))
+        store = Store(settings.database_url, role='sender')
+        try:
+            print(json.dumps(backlog(store), ensure_ascii=False))
+        finally:
+            store.close()
         return
     configure_logging('sender')
     log.info('sender_boot url=%s', settings.sop_result_url or '-')
@@ -279,7 +331,8 @@ def main():
         parser.error('Use independent inbound and receiver credentials')
     context = ssl.create_default_context(cafile=settings.sop_result_ca_file or None)
     limits = httpx.Limits(max_connections=64, max_keepalive_connections=32)
-    store = Store(settings.database_url)
+    store = Store(settings.database_url, role='sender')
+    sender = None
     try:
         with httpx.Client(verify=context, trust_env=False, limits=limits) as client:
             sender = Sender(store, client, settings.sop_result_url, token)
@@ -303,6 +356,8 @@ def main():
             else:
                 sender.run()
     finally:
+        if sender is not None:
+            sender.close()
         store.close()
 
 

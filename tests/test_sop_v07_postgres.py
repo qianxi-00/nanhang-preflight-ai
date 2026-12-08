@@ -6,10 +6,8 @@ from queue import Empty
 from time import monotonic, sleep
 from uuid import uuid4
 
-import psycopg
 import pytest
 from fastapi.testclient import TestClient
-from psycopg import sql
 from pydantic import Field, SecretStr, ValidationError
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -45,13 +43,15 @@ def _connection_urls(schema):
 def postgres_store():
     if not environ.get('SOP_V07_TEST_POSTGRES'):
         pytest.skip('set SOP_V07_TEST_POSTGRES to opt in')
+    psycopg = pytest.importorskip('psycopg')
+    from psycopg import sql
     schema = f'sop_v07_test_{uuid4().hex}'
     admin_dsn, isolated_dsn = _connection_urls(schema)
     try:
         settings = _TestSettings(
             _env_file=None, database_url=isolated_dsn.get_secret_value(),
             service_token='integration-token', model_name='postgres-recovery-replay', model_api_key='',
-            sop_protocol='0.7.0',
+            sop_protocol='0.8.0',
             main_review_min_segments=2, v07_lease_seconds=5, v07_max_recoveries=1,
         )
         with psycopg.connect(admin_dsn.get_secret_value(), autocommit=True, connect_timeout=5) as conn:

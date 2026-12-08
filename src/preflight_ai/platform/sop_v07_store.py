@@ -7,7 +7,7 @@ from threading import Lock
 
 from sqlalchemy import (
     JSON, Column, ForeignKey, Index, Integer, MetaData, String, Table, UniqueConstraint,
-    create_engine, insert, select, text, update,
+    insert, inspect, select, text, update,
 )
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -17,12 +17,20 @@ from preflight_ai.platform.db_compat import (
     dialect_flags,
     ensure_index,
     normalize_database_url,
+    release_shared_engine,
     schema_lock,
-    server_engine_kwargs,
+    shared_server_engine,
 )
+from preflight_ai.platform.wakeup import TOPIC_SOP_OUTBOX, TOPIC_SOP_TASK, notify_wakeup
 
 
 log = logging.getLogger('sop.v07.store')
+_CHANNEL_TO_TOPIC = {
+    'sop_v07_task': TOPIC_SOP_TASK,
+    TOPIC_SOP_TASK: TOPIC_SOP_TASK,
+    'sop_v08_result': TOPIC_SOP_OUTBOX,
+    TOPIC_SOP_OUTBOX: TOPIC_SOP_OUTBOX,
+}
 
 
 class LeaseLost(Exception):
@@ -93,15 +101,33 @@ outbox = Table(
 Index('ix_sop_v08_outbox_ready', outbox.c.status, outbox.c.ready_at)
 
 
+def _drop_stale_mysql_index(conn, table_name: str, index_name: str, desired_cols: tuple[str, ...]) -> None:
+    """Drop an existing MySQL index only if its inspected column order differs from desired_cols."""
+    if getattr(getattr(conn, 'dialect', None), 'name', '') != 'mysql':
+        return
+    try:
+        indexes = inspect(conn).get_indexes(table_name)
+    except Exception:
+        return
+    target_lower = index_name.lower()
+    desired_lower = tuple(col.lower() for col in desired_cols)
+    for idx in indexes:
+        if str(idx.get('name') or '').lower() == target_lower:
+            cols = idx.get('column_names')
+            if cols and tuple(str(c).lower() for c in cols) != desired_lower:
+                conn.execute(text(f'DROP INDEX {index_name} ON {table_name}'))
+            break
+
+
 class Store:
-    def __init__(self, url, *, clock=None, artifact_cache_size: int = 2048):
+    def __init__(self, url, *, clock=None, artifact_cache_size: int = 2048, role: str = 'default'):
         normalized = normalize_database_url(url)
-        engine_kwargs = server_engine_kwargs(normalized, pool_size=10, max_overflow=20)
-        self.engine = create_engine(normalized, **engine_kwargs)
+        self.role = role
+        self.engine = shared_server_engine(normalized, role=role)
         self.postgres, self.mysql, self.sqlite = dialect_flags(self.engine)
         self.server_db = self.postgres or self.mysql
         self._health_engine = (
-            create_engine(normalized, **server_engine_kwargs(normalized, pool_size=1, max_overflow=0))
+            shared_server_engine(normalized, role='health')
             if self.server_db else None
         )
         self.postgres_dsn = (self.engine.url.set(drivername='postgresql').render_as_string(hide_password=False)
@@ -137,26 +163,31 @@ class Store:
         with self.engine.begin() as conn:
             with schema_lock(conn, 'preflight_sop_schema', 1176505606):
                 metadata.create_all(conn)
-                # Ensure hot-path indexes exist idempotently across PostgreSQL, MySQL/OceanBase, and SQLite.
+                # Ensure hot-path indexes exist with optimal leading columns on MySQL/OceanBase, PG, and SQLite.
+                _drop_stale_mysql_index(conn, tasks.name, 'ix_sop_v07_task_active_head', ('status', 'meeting_id', 'position'))
                 ensure_index(
                     conn,
                     tasks.name,
                     'ix_sop_v07_task_active_head',
                     'meeting_id, position',
                     where_sql="status IN ('queued', 'running')",
-                    mysql_columns_sql='meeting_id, status, position',
+                    mysql_columns_sql='status, meeting_id, position',
                 )
+                _drop_stale_mysql_index(conn, outbox.name, 'ix_sop_v08_outbox_unconfirmed', ('meeting_id', 'event_seq', 'status'))
                 ensure_index(
                     conn,
                     outbox.name,
                     'ix_sop_v08_outbox_unconfirmed',
                     'meeting_id, event_seq',
                     where_sql="status != 'confirmed'",
-                    mysql_columns_sql='meeting_id, status, event_seq',
+                    mysql_columns_sql='meeting_id, event_seq, status',
                 )
 
     def notify(self, channel: str, payload: str = '') -> None:
-        """Send a lightweight PostgreSQL NOTIFY wakeup; safe no-op on MySQL/SQLite."""
+        """Trigger loopback UDP wakeup (<1ms in allinone) and optional PostgreSQL NOTIFY."""
+        topic = _CHANNEL_TO_TOPIC.get(channel)
+        if topic is not None:
+            notify_wakeup(topic, payload)
         if not self.postgres:
             return
         try:
@@ -182,8 +213,8 @@ class Store:
 
     def close(self):
         if self._health_engine is not None:
-            self._health_engine.dispose()
-        self.engine.dispose()
+            release_shared_engine(self._health_engine)
+        release_shared_engine(self.engine)
 
     @contextmanager
     def transaction(self):
