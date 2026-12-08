@@ -583,11 +583,12 @@ def test_budget_expiry_and_stop_failure_swallowed(caplog):
         ({'output': '```json\n{"decision":"revoke"}\n```'}, Choice, Choice(decision='revoke')),
         ({'text': '{"count":1,"labels":["a"]}'}, Tally, Tally(count=1, labels=['a'])),
         (json.dumps('{"decision":"retain"}'), Choice, Choice(decision='retain')),
+        ('结果：{"decision":"retain"}', Choice, Choice(decision='retain')),
     ],
     ids=[
         'raw-json', 'qwen3-think', 'qwen3-think-fenced', 'fenced-json', 'fenced-plain', 'dict',
         'wrapped-raw-output-think', 'wrapped-raw-output-str', 'nested-output-raw-output',
-        'wrapped-json-str', 'wrapped-fenced', 'wrapped-text', 'double-encoded',
+        'wrapped-json-str', 'wrapped-fenced', 'wrapped-text', 'double-encoded', 'prose-prefix',
     ],
 )
 def test_json_output_parsing_variants(raw_output, schema, expected):
@@ -607,8 +608,30 @@ def test_json_output_parsing_variants(raw_output, schema, expected):
 
 @pytest.mark.parametrize(
     'bad_output',
-    ['', '{"decision":"retain"', '["retain"]', '{"decision":"unknown"}', '结果：{"decision":"retain"}', {'output': 'not-json'}],
-    ids=['empty', 'truncated', 'array', 'bad-enum', 'prose-around', 'wrapped-bad'],
+    [
+        '',
+        '{"decision":"retain"',
+        '["retain"]',
+        '[{"decision":"retain"}]',
+        '{"decision":"unknown"}',
+        '结果：无法输出合法结构',
+        '{"decision":"retain"} 或 {"decision":"revoke"}',
+        '{}',
+        '{"unrelated":"value"}',
+        {'output': 'not-json'},
+    ],
+    ids=[
+        'empty',
+        'truncated',
+        'array',
+        'array-of-objects',
+        'bad-enum',
+        'prose-no-json',
+        'ambiguous-multi-object',
+        'empty-object',
+        'unrelated-object',
+        'wrapped-bad',
+    ],
 )
 def test_invalid_output_raises_retryable_model_invalid_output(bad_output):
     outputs = [PROBE_JSON, bad_output]
@@ -963,3 +986,314 @@ def test_hiagent_native_async_ainvoke_cancel_and_sync_fallback():
         assert 'stopped-async' in stop_called
 
     asyncio.run(run_scenario())
+
+
+def test_balanced_brace_extraction_and_trailing_comma_recovery():
+    long_lead = '根据本次航前协作会议完整转写及逐条规则定义进行逐项核对分析，下面输出最终结构化审查结果，' * 2
+    long_tail = '以上为全部审查结论，请业务系统按字段直接消费并完成后续入库和界面展示。' * 2
+    assert len(long_lead) > 80 and len(long_tail) > 40
+
+    cases = [
+        # Long prose >80 chars before & >40 chars after unfenced JSON with escaped quotes, backslashes, inner braces & commas
+        (
+            f'{long_lead}\n{{"count": 2, "labels": ["她说\\"保留,}}\\"且路径C:\\\\", "第二项, ]",],}}\n{long_tail}',
+            Tally,
+            Tally(count=2, labels=['她说"保留,}"且路径C:\\', '第二项, ]']),
+        ),
+        # Long prose around fenced JSON with trailing comma
+        (
+            f'{long_lead}\n```json\n{{"count": 3, "labels": ["x",],}}\n```\n{long_tail}',
+            Tally,
+            Tally(count=3, labels=['x']),
+        ),
+        # Stray non-JSON {placeholder} in prose before the real JSON object
+        (
+            '说明：占位符 {示例} 仅作提示，正式结果如下：{"decision":"revoke",}',
+            Choice,
+            Choice(decision='revoke'),
+        ),
+        # Unclosed stray '{' in prose before valid JSON object
+        (
+            '提示 { 见下：\n{"decision":"retain"}',
+            Choice,
+            Choice(decision='retain'),
+        ),
+        # Double-encoded JSON string with trailing comma
+        (
+            json.dumps('{"count": 5, "labels": ["ok",],}'),
+            Tally,
+            Tally(count=5, labels=['ok']),
+        ),
+    ]
+
+    for raw_output, schema, expected in cases:
+        outputs = [PROBE_JSON, raw_output]
+
+        def respond(_request, _outputs=outputs):
+            out = _outputs.pop(0) if len(_outputs) > 1 else _outputs[0]
+            return httpx.Response(200, json={'runId': 'r', 'status': 'success', 'output': out})
+
+        http = httpx.Client(transport=httpx.MockTransport(respond))
+        model = HiAgentStructuredModel(_settings('https://hiagent.example.test', hiagent_transport_mode='sync'), http_client=http)
+        try:
+            assert model('k', '判断', {}, schema, timeout=3, output_tokens=256) == expected
+        finally:
+            model.close()
+
+
+def test_schema_guided_coercion_recovers_benign_format_drift_and_rejects_invalid():
+    from preflight_ai.modules.meeting_minutes._v07_content import DraftOutput, RouteOutput
+    from preflight_ai.modules.qa.turns import _Answer
+    from preflight_ai.modules.sop_review.v07_review import _StrictFindings
+    from preflight_ai.platform.hiagent_model import _validate_output
+
+    # 1. SOP _StrictFindings: extra keys (rule_id/point_name/reasoning), string seq, null counterevidence,
+    #    padded Literal, empty/null optional strings — including wrapped in raw_output with trailing comma.
+    sop_wrapped = {
+        'raw_output': json.dumps(
+            {
+                'reasoning': '模型附带解释',
+                'points': [
+                    {
+                        'point_code': 'P01',
+                        'rule_id': 'R1',
+                        'point_name': '证照检查',
+                        'status': ' covered ',
+                        'explanation': '已确认带齐证照',
+                        'evidence': [
+                            {
+                                'phase': ' main\n',
+                                'seq': '12',
+                                'quote': '',
+                                'segment_id': 'null',
+                                'speaker': '乘务长',
+                            }
+                        ],
+                        'counterevidence': None,
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+    sop_parsed = _validate_output(sop_wrapped, _StrictFindings, capability='sop_final_review')
+    assert len(sop_parsed.points) == 1
+    pt = sop_parsed.points[0]
+    assert (pt.point_code, pt.status, pt.counterevidence) == ('P01', 'covered', [])
+    assert (pt.evidence[0].phase, pt.evidence[0].seq, pt.evidence[0].quote, pt.evidence[0].segment_id) == (
+        'main',
+        12,
+        None,
+        None,
+    )
+
+    # 2. Minutes RouteOutput: string ints in list[int], null list -> [], rule_id="null" -> None,
+    #    notes: str | None = '' preserves empty string "".
+    route_raw = {
+        'routes': [
+            {
+                'rule_id': 'null',
+                'main_seqs': ['1', ' 2 '],
+                'supplement_seqs': None,
+                'notes': '',
+                'extra_topic': 'ignored',
+            }
+        ]
+    }
+    route_parsed = _validate_output(route_raw, RouteOutput, capability='minutes_route')
+    assert route_parsed.routes[0].rule_id is None
+    assert route_parsed.routes[0].main_seqs == [1, 2]
+    assert route_parsed.routes[0].supplement_seqs == []
+    assert route_parsed.routes[0].notes == ''
+
+    # 3. Minutes DraftOutput: nullable list fields (turns: None, source_mode: "null") MUST stay None (not []).
+    draft_raw = {
+        'blocks': [
+            {
+                'phase': ' main ',
+                'kind': 'paragraph ',
+                'text': '会上明确分工。',
+                'evidence': [{'phase': 'main', 'seq': '3'}],
+                'turns': None,
+                'source_mode': 'null',
+                'extra': True,
+            }
+        ]
+    }
+    draft_parsed = _validate_output(draft_raw, DraftOutput, capability='minutes_compose')
+    assert draft_parsed.blocks[0].turns is None
+    assert draft_parsed.blocks[0].source_mode is None
+    assert draft_parsed.blocks[0].evidence[0].seq == 3
+
+    # 4. QA _Answer: non-nullable list fields uncovered=null, citations=null -> [], search_query="" -> None.
+    qa_raw = {
+        'paragraphs': [{'text': '按规定携带证件。', 'citations': None}],
+        'uncovered': None,
+        'search_query': '   ',
+        'extra_note': 'x',
+    }
+    qa_parsed = _validate_output(qa_raw, _Answer, capability='qa')
+    assert qa_parsed.paragraphs[0].citations == []
+    assert qa_parsed.uncovered == []
+    assert qa_parsed.search_query is None
+
+    # 5. Strict rejections preserved:
+    #    - bool MUST NOT be coerced to int
+    with pytest.raises(ExecutionError) as bool_err:
+        _validate_output({'count': True, 'labels': ['a']}, Tally)
+    assert bool_err.value.code == 'MODEL_INVALID_OUTPUT'
+
+    #    - float string MUST NOT be coerced to int
+    with pytest.raises(ExecutionError):
+        _validate_output({'count': '12.5', 'labels': ['a']}, Tally)
+
+    #    - missing required field MUST NOT be fabricated
+    with pytest.raises(ExecutionError):
+        _validate_output({'labels': ['a']}, Tally)
+    with pytest.raises(ExecutionError):
+        _validate_output({}, ProbeResult)
+
+    #    - completely unrelated JSON object MUST NOT be stripped to {} for all-default RouteOutput
+    with pytest.raises(ExecutionError):
+        _validate_output({'unrelated_key': 'unrelated_val'}, RouteOutput)
+
+    #    - required non-empty string (explanation: min_length=1) MUST NOT be turned into None or accepted
+    with pytest.raises(ExecutionError):
+        _validate_output(
+            {'points': [{'point_code': 'P01', 'status': 'uncovered', 'explanation': ''}]},
+            _StrictFindings,
+        )
+
+
+def test_invalid_output_logs_sanitized_diagnostics_without_leaking_content_or_secrets(caplog):
+    caplog.set_level(logging.WARNING, logger='preflight.hiagent')
+    secret_key = 'hi-secret-diag-999'
+    sensitive_text = '机密会议转写原文CZ9999不可入日志'
+
+    # Case 1: json_parse failure (truncated output containing sensitive text)
+    outputs = [PROBE_JSON, f'{{"decision": "{sensitive_text}"']
+
+    def respond(_request):
+        out = outputs.pop(0) if len(outputs) > 1 else outputs[0]
+        return httpx.Response(200, json={'runId': 'r-diag-1', 'status': 'success', 'output': out})
+
+    http = httpx.Client(transport=httpx.MockTransport(respond))
+    model = HiAgentStructuredModel(
+        _settings('https://hiagent.example.test', hiagent_transport_mode='sync', hiagent_api_key=secret_key),
+        http_client=http,
+    )
+    try:
+        with pytest.raises(ExecutionError) as err1:
+            model('k1', '判断', {}, Choice, timeout=3, output_tokens=256, capability='sop_final_review')
+        assert err1.value.code == 'MODEL_INVALID_OUTPUT'
+    finally:
+        model.close()
+
+    assert 'hiagent_invalid_output' in caplog.text
+    assert 'capability=sop_final_review' in caplog.text
+    assert 'schema=Choice' in caplog.text
+    assert 'stage=json_parse' in caplog.text
+    assert 'raw_len=' in caplog.text
+
+    # Case 2: schema_validate failure with sensitive value AND sensitive non-ASCII extra key
+    caplog.clear()
+    outputs2 = [PROBE_JSON, json.dumps({'decision': sensitive_text, sensitive_text: 'bad'}, ensure_ascii=False)]
+
+    def respond2(_request):
+        out = outputs2.pop(0) if len(outputs2) > 1 else outputs2[0]
+        return httpx.Response(200, json={'runId': 'r-diag-2', 'status': 'success', 'output': out})
+
+    http2 = httpx.Client(transport=httpx.MockTransport(respond2))
+    model2 = HiAgentStructuredModel(
+        _settings('https://hiagent.example.test', hiagent_transport_mode='sync', hiagent_api_key=secret_key),
+        http_client=http2,
+    )
+    try:
+        with pytest.raises(ExecutionError) as err2:
+            model2('k2', '判断', {}, Choice, timeout=3, output_tokens=256, capability='sop_review')
+        assert err2.value.code == 'MODEL_INVALID_OUTPUT'
+    finally:
+        model2.close()
+
+    assert 'hiagent_invalid_output' in caplog.text
+    assert 'capability=sop_review' in caplog.text
+    assert 'schema=Choice' in caplog.text
+    assert 'stage=schema_validate' in caplog.text
+    assert 'decision:literal_error' in caplog.text
+    logged = caplog.text + ''.join(repr(vars(r)) for r in caplog.records)
+    assert sensitive_text not in logged
+    assert secret_key not in logged
+
+
+def test_output_format_json_dict_and_str_across_sync_and_async_paths():
+    import asyncio
+
+    # Verify both direct dict output and JSON str output (and wrapped dict) work on sync and async paths
+    def sync_handler(req: httpx.Request) -> httpx.Response:
+        data = json.loads(json.loads(req.content.decode('utf-8'))['InputData'])
+        if '结构化能力探测' in data['system_prompt']:
+            return httpx.Response(200, json={'runId': 'p', 'status': 'success', 'output': {'items': [{'status': 'ok'}]}})
+        return httpx.Response(
+            200,
+            json={'runId': 'c', 'status': 'success', 'output': {'raw_output': {'count': '7', 'labels': ['a'], 'extra': 1}}},
+        )
+
+    http = httpx.Client(transport=httpx.MockTransport(sync_handler))
+    model = HiAgentStructuredModel(_settings('https://hiagent.example.test', hiagent_transport_mode='sync'), http_client=http)
+    try:
+        res = model('k-sync', '判断', {}, Tally, timeout=3, output_tokens=256, capability='sop_review')
+        assert res == Tally(count=7, labels=['a'])
+    finally:
+        model.close()
+
+    async def run_async():
+        async def async_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith('/run_app_workflow'):
+                data = json.loads(json.loads(req.content.decode('utf-8'))['InputData'])
+                rid = 'probe-run' if '结构化能力探测' in data['system_prompt'] else 'call-run'
+                return httpx.Response(200, json={'runId': rid})
+            if req.url.path.endswith('/query_run_app_process'):
+                rid = json.loads(req.content.decode('utf-8'))['RunID']
+                if rid == 'probe-run':
+                    return httpx.Response(200, json={'runId': rid, 'status': 'success', 'output': {'items': [{'status': 'ok'}]}})
+                return httpx.Response(
+                    200,
+                    json={'runId': rid, 'status': 'success', 'output': '{"output": "{\\"count\\": \\"9\\", \\"labels\\": [\\"b\\",], \\"extra\\": 1}"}'},
+                )
+            return httpx.Response(404, json={})
+
+        async_http = httpx.AsyncClient(transport=httpx.MockTransport(async_handler))
+        amodel = HiAgentStructuredModel(
+            _settings('https://hiagent.example.test', hiagent_transport_mode='async', hiagent_poll_initial_interval_seconds=0.01),
+            async_http_client=async_http,
+        )
+        try:
+            ares = await amodel.ainvoke('k-async', '判断', {}, Tally, timeout=3, output_tokens=256, capability='sop_final_review')
+            assert ares == Tally(count=9, labels=['b'])
+        finally:
+            await amodel.aclose()
+
+    asyncio.run(run_async())
+
+
+def test_hiagent_dsl_yaml_uses_json_output_format_and_documents_minutes_route():
+    from pathlib import Path
+    import yaml
+
+    dsl_path = Path(__file__).resolve().parents[1] / 'docs' / '生产HiAgentDSL' / '南航航前协作.yaml'
+    raw_text = dsl_path.read_text(encoding='utf-8')
+    assert '生产' not in raw_text
+    assert '内网' not in raw_text
+    doc = yaml.safe_load(raw_text)
+    assert 'minutes_route' in doc['Desc']
+    nodes = {node['Type']: node for node in doc['Nodes']}
+    cap_in = next(item for item in nodes['Start']['Configs']['Start']['InputSchema'] if item['Name'] == 'capability')
+    cap_out = next(item for item in nodes['Start']['Configs']['Start']['OutputSchema'] if item['Name'] == 'capability')
+    assert 'minutes_route' in cap_in['Desc']
+    assert 'minutes_route' in cap_out['Desc']
+    llm_cfg = nodes['LLM']['Configs']['LLM']
+    assert llm_cfg['OutputFormat'] == 'json'
+    assert llm_cfg['OutputSchema'] == [{'Name': 'raw_output', 'Type': 0}]
+    assert llm_cfg['Temperature'] == 0
+    assert llm_cfg['MaxTokens'] == 32768
+    assert llm_cfg['TimeoutSeconds'] == 180

@@ -14,7 +14,7 @@ try:
     import numpy as np
 except ImportError:
     np = None
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 _dot = getattr(math, 'sumprod', lambda a, b: sum(x * y for x, y in zip(a, b)))
 from sqlalchemy.exc import SQLAlchemyError
@@ -304,12 +304,36 @@ class _Paragraph(_ModelResult):
 
 class _Answer(_ModelResult):
     paragraphs: list[_Paragraph]
-    uncovered: list[str]
+    uncovered: list[str] = Field(default_factory=list)
     search_query: str | None = None
 
 
 class _TurnFailure(Exception):
-    pass
+    def __init__(self, code: str, detail: str = ''):
+        super().__init__(code)
+        self.code = code
+        self.detail = detail
+
+
+_SAFE_LOG_TOKEN = re.compile(r'^[A-Za-z0-9_.-]{1,40}$')
+
+
+def _safe_log_loc_part(part) -> str:
+    if isinstance(part, int) and not isinstance(part, bool):
+        return str(part)
+    text = str(part)
+    return text if _SAFE_LOG_TOKEN.fullmatch(text) else '<key>'
+
+
+def _validation_error_summary(exc: ValidationError) -> str:
+    parts = []
+    for err in exc.errors(include_url=False, include_input=False)[:4]:
+        loc = '.'.join(_safe_log_loc_part(p) for p in err.get('loc', ())) or 'root'
+        raw_type = str(err.get('type') or 'invalid')
+        err_type = raw_type if _SAFE_LOG_TOKEN.fullmatch(raw_type) else 'invalid'
+        parts.append(f'{loc}:{err_type}')
+    summary = ','.join(parts) or 'invalid'
+    return summary[:200]
 
 
 def _trim_history_answer(answer: str, budget: int) -> str:
@@ -385,8 +409,9 @@ def _ground_quote(original, cited):
     orig_alnum = ''.join(alnum_chars)
     cited_alnum = ''.join(_ALNUM_CHAR.findall(normalize('NFKC', cited).casefold()))
     min_alnum = 2 if len(orig_alnum) <= 20 else 4
-    if len(cited_alnum) < min(min_alnum, len(orig_alnum)):
-        raise _TurnFailure('SOURCE_VALIDATION_FAILED')
+    min_alnum_eff = min(min_alnum, len(orig_alnum))
+    if not orig_alnum or len(cited_alnum) < min_alnum_eff:
+        raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'quote_too_short')
 
     positions = [pos for pos, ch in enumerate(original) if not ch.isspace()]
     compact = ''.join(original[pos] for pos in positions)
@@ -395,7 +420,7 @@ def _ground_quote(original, cited):
     if start >= 0:
         return original[positions[start]:positions[start + len(excerpt) - 1] + 1]
 
-    if len(cited_alnum) >= min_alnum:
+    if len(cited_alnum) >= min_alnum_eff:
         alnum_start = orig_alnum.find(cited_alnum)
         if alnum_start >= 0:
             orig_start = alnum_positions[alnum_start]
@@ -410,7 +435,7 @@ def _ground_quote(original, cited):
 
     cited_tokens = _quote_tokens(cited)
     if len(cited_tokens) < 2:
-        raise _TurnFailure('SOURCE_VALIDATION_FAILED')
+        raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'quote_tokens_too_few')
     best = None
     best_text = None
     for win_start, win_end in _sentence_windows(original):
@@ -438,27 +463,28 @@ def _ground_quote(original, cited):
             best = rank
             best_text = candidate
     if best_text is None:
-        raise _TurnFailure('SOURCE_VALIDATION_FAILED')
+        raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'quote_ungrounded')
     return best_text
 
 
 def _public_chunk(citation, chunks):
-    chunk = chunks.get(citation.chunk_id)
+    chunk_id = citation.chunk_id.strip() if isinstance(citation.chunk_id, str) else ''
+    chunk = chunks.get(chunk_id)
     if chunk is None or not _text(chunk.get('quote')) or not _text(citation.quote):
-        raise _TurnFailure('SOURCE_VALIDATION_FAILED')
+        raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'chunk_missing_or_empty')
     _ground_quote(chunk['quote'], citation.quote)
 
     locator = chunk.get('locator')
     if not isinstance(locator, dict) or locator.get('format') not in ('pdf', 'txt', 'md', 'docx', 'doc'):
-        raise _TurnFailure('SOURCE_VALIDATION_FAILED')
+        raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'invalid_locator_format')
     if not _matches(_IDENTIFIER, chunk.get('document_id')) or not _matches(_DOC_VERSION, chunk.get('version')):
-        raise _TurnFailure('SOURCE_VALIDATION_FAILED')
+        raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'invalid_doc_id_or_version')
     if not _text(chunk.get('file_name')) or not _text(chunk.get('preview_url')):
-        raise _TurnFailure('SOURCE_VALIDATION_FAILED')
+        raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'invalid_file_meta')
     try:
         http_url(chunk['preview_url'])
     except ProviderError:
-        raise _TurnFailure('SOURCE_VALIDATION_FAILED') from None
+        raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'invalid_preview_url') from None
 
     source = {
         'type': 'document', 'document_id': chunk['document_id'], 'version': chunk['version'],
@@ -468,18 +494,18 @@ def _public_chunk(citation, chunks):
     required = {'pdf': {'page'}, 'txt': {'start_line', 'end_line'}, 'md': {'start_line', 'end_line'}}
     fields = required.get(locator['format'], set())
     if fields != {'page', 'start_line', 'end_line'} & locator.keys():
-        raise _TurnFailure('SOURCE_VALIDATION_FAILED')
+        raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'invalid_locator_fields')
     for field in fields:
         value = locator[field]
         if type(value) is not int or value <= 0:
-            raise _TurnFailure('SOURCE_VALIDATION_FAILED')
+            raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'invalid_locator_value')
         source[field] = value
     if fields == {'start_line', 'end_line'} and source['start_line'] > source['end_line']:
-        raise _TurnFailure('SOURCE_VALIDATION_FAILED')
+        raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'reversed_line_range')
     for field in ('section', 'clause'):
         if field in locator:
             if not _text(locator[field]):
-                raise _TurnFailure('SOURCE_VALIDATION_FAILED')
+                raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'invalid_locator_section_clause')
             source[field] = locator[field]
     return source
 
@@ -492,17 +518,18 @@ def _document_answer(request_id, result, chunks):
     deltas = []
     for paragraph in result.paragraphs:
         if not paragraph.citations:
-            raise _TurnFailure('SOURCE_VALIDATION_FAILED')
+            raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'paragraph_missing_citations')
         cleaned_text = _CITATION_MARK.sub('', paragraph.text).strip() if isinstance(paragraph.text, str) else ''
         if not _text(cleaned_text):
-            raise _TurnFailure('GENERATION_FAILED')
+            raise _TurnFailure('GENERATION_FAILED', 'paragraph_empty_text')
         numbers = []
         for citation in paragraph.citations:
+            chunk_id = citation.chunk_id.strip() if isinstance(citation.chunk_id, str) else ''
             source = _public_chunk(citation, chunks)
-            if citation.chunk_id not in chunk_numbers:
+            if chunk_id not in chunk_numbers:
                 sources.append(source)
-                chunk_numbers[citation.chunk_id] = len(sources)
-            number = chunk_numbers[citation.chunk_id]
+                chunk_numbers[chunk_id] = len(sources)
+            number = chunk_numbers[chunk_id]
             if number not in numbers:
                 numbers.append(number)
         prefix = '\n\n' if deltas else ''
@@ -625,9 +652,11 @@ class Turns:
                     try:
                         frames = self._process(claim)
                     except _TurnFailure as failure:
-                        log.warning('qa_turn_failed session_id=%s request_id=%s code=%s duration_ms=%.1f',
-                                    session_id, request_id, str(failure), (monotonic() - started) * 1000)
-                        frames = [_failure(claim['request_id'], str(failure))]
+                        log.warning(
+                            'qa_turn_failed session_id=%s request_id=%s code=%s detail=%s duration_ms=%.1f',
+                            session_id, request_id, failure.code, failure.detail or '-', (monotonic() - started) * 1000,
+                        )
+                        frames = [_failure(claim['request_id'], failure.code)]
                     self.store.finish(claim, frames)
                     done_payload = next((data for name, data in reversed(frames) if name == 'done' and isinstance(data, dict)), {})
                     log.info('qa_turn_done session_id=%s request_id=%s status=%s sources=%d duration_ms=%.1f',
@@ -679,8 +708,12 @@ class Turns:
             if isinstance(value, BaseModel):
                 value = value.model_dump()
             return schema.model_validate(value)
-        except Exception:
-            raise _TurnFailure(error) from None
+        except ValidationError as exc:
+            raise _TurnFailure(error, f'{operation}:schema_validate:{_validation_error_summary(exc)}') from None
+        except Exception as exc:
+            err_code = getattr(exc, 'code', None)
+            detail = f'{operation}:{type(exc).__name__}:{err_code}' if err_code else f'{operation}:{type(exc).__name__}'
+            raise _TurnFailure(error, detail) from None
 
     def _faq_max_cosine(self, faq_etag, question, faqs):
         embed = getattr(self.knowledge, 'embed', None)
@@ -752,7 +785,7 @@ class Turns:
         question = claim['question']
         faqs, recent = self.store.inputs(claim, history_limit=_HISTORY_TURNS)
         if faqs is None:
-            raise _TurnFailure('KNOWLEDGE_NOT_READY')
+            raise _TurnFailure('KNOWLEDGE_NOT_READY', 'faq_snapshot_missing')
         history = _successful_history(recent)
         context = {'question': question, 'history': history}
         document_started = ['progress', {'stage': 'document_search'}] in claim['events']
@@ -771,9 +804,9 @@ class Turns:
                         return _faq_answer(request_id, matched)
                 self.store.progress(claim, 'document_search')
             if 'error' in pinned:
-                raise _TurnFailure(pinned['error'])
+                raise _TurnFailure(pinned['error'], 'pinned_scope_error')
             if pinned['scope'] is None:
-                raise _TurnFailure('KNOWLEDGE_NOT_READY')
+                raise _TurnFailure('KNOWLEDGE_NOT_READY', 'pinned_scope_missing')
             return self._answer(claim, pinned['scope'], context, fused_query=fused_query, prefetched=prefetched)
         finally:
             if prefetched is not None:
@@ -804,12 +837,15 @@ class Turns:
             if spec_pool is not None:
                 spec_pool.shutdown(wait=False, cancel_futures=True)
             raise
-        if result.faq_id is not None:
+        raw_faq_id = result.faq_id.strip() if isinstance(result.faq_id, str) else None
+        if raw_faq_id and raw_faq_id.lower() in ('null', 'none'):
+            raw_faq_id = None
+        if raw_faq_id:
             if spec_pool is not None:
                 spec_pool.shutdown(wait=False, cancel_futures=True)
-            chosen = next((item for item in candidates if item['faq_id'] == result.faq_id), None)
+            chosen = next((item for item in candidates if item['faq_id'] == raw_faq_id), None)
             if chosen is None:
-                raise _TurnFailure('FAQ_MATCH_FAILED')
+                raise _TurnFailure('FAQ_MATCH_FAILED', 'faq_id_not_in_candidates')
             normalized = _normal_question(chosen['question'])
             if sum(_normal_question(item['question']) == normalized for item in faqs) != 1:
                 return None, None, None
@@ -822,8 +858,8 @@ class Turns:
 
     def _rewrite(self, context):
         result = self._call('rewrite', context, _Rewrite, 'RETRIEVAL_FAILED')
-        if not _text(result.query) or len(result.query) > 2000:
-            raise _TurnFailure('RETRIEVAL_FAILED')
+        if not _text(result.query) or len(result.query.strip()) > 2000:
+            raise _TurnFailure('RETRIEVAL_FAILED', 'empty_or_oversize_rewrite_query')
         return result.query.strip()
 
     @staticmethod
@@ -841,16 +877,16 @@ class Turns:
             _, future, pool = prefetched
             try:
                 return self._validate_evidence(future.result())
-            except Exception:
-                raise _TurnFailure('RETRIEVAL_FAILED') from None
+            except Exception as exc:
+                raise _TurnFailure('RETRIEVAL_FAILED', f'spec_search:{type(exc).__name__}') from None
             finally:
                 pool.shutdown(wait=False)
         elif prefetched is not None:
             prefetched[2].shutdown(wait=False, cancel_futures=True)
         try:
             return self._validate_evidence(self.knowledge.search(scope, query))
-        except Exception:
-            raise _TurnFailure('RETRIEVAL_FAILED') from None
+        except Exception as exc:
+            raise _TurnFailure('RETRIEVAL_FAILED', f'search:{type(exc).__name__}') from None
 
     def _draft(self, context, evidence):
         # The source registry owns URLs and locators. The model only needs quotable text and IDs.
@@ -879,7 +915,8 @@ class Turns:
         self.store.progress(claim, 'answer_generation')
         chunks = {chunk['chunk_id']: chunk for chunk in evidence}
         result = self._draft(context, evidence)
-        if (not supplemented and _text(result.search_query) and (not result.paragraphs or result.uncovered)
+        has_uncovered = any(item.strip().rstrip(_POINT_ENDINGS).rstrip() for item in result.uncovered)
+        if (not supplemented and _text(result.search_query) and (not result.paragraphs or has_uncovered)
                 and result.search_query.strip() != query):
             round1_frames = None
             if result.paragraphs:

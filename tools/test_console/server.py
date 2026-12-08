@@ -1832,7 +1832,7 @@ def create_app(
             )
             status_code = resp.status_code
             response_body = _decode_response_body(resp)
-            if status_code >= 500 or status_code in (401, 403, 404):
+            if status_code >= 400:
                 storage.delete_key(stored.key)
         except httpx.HTTPError as exc:
             storage.delete_key(stored.key)

@@ -223,6 +223,8 @@ def main():
                          help='为可检索但缺少当前向量的已完成版本补算向量后退出，不改切片、解析状态和回调。')
     actions.add_argument('--embedding-status', action='store_true',
                          help='只读统计缺少当前模型向量的已完成内容版本数量，不调用模型。')
+    parser.add_argument('--bootstrap-empty-faq', action='store_true',
+                        help='仅在全新空库从未发布过任何 FAQ 快照时自动发布首版快照，避免 KNOWLEDGE_NOT_READY。')
     args = parser.parse_args()
     configure_logging('qa-worker')
     settings = Settings()
@@ -234,6 +236,8 @@ def main():
         if args.init_db:
             turn_store.initialize()
             index_store.initialize()
+            if args.bootstrap_empty_faq and turn_store.ensure_fresh_faq_ready():
+                log.info('qa_fresh_faq_bootstrapped')
             return
         if args.embedding_status:
             print(json.dumps({'versions': index_store.embedding_backlog_count(_embedding_id(settings))}))
@@ -264,6 +268,8 @@ def main():
             http_origin(settings.qa_provider_base_url)
             http_origins(settings.qa_file_origin)
             turn_store.ensure_schema()
+            if args.bootstrap_empty_faq and turn_store.ensure_fresh_faq_ready():
+                log.info('qa_fresh_faq_bootstrapped')
             index_store.ensure_schema()
             reranker = _reranker(settings)
             provider = QaProvider(settings)

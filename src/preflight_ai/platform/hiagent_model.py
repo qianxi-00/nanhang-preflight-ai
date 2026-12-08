@@ -10,9 +10,11 @@ import re
 import ssl
 from threading import Event, Lock
 from time import monotonic, perf_counter, sleep
+from types import UnionType
+from typing import Annotated, Literal, Union, get_args, get_origin
 
 import httpx
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from preflight_ai.platform.sop_v07_model import (
     CallCancelled,
@@ -36,6 +38,9 @@ _THINK_BLOCK = re.compile(r'<think>.*?</think>', re.S)
 _FENCE = re.compile(r'```(?:json)?\s*(.*?)\s*```', re.S)
 _WRAPPER_KEYS = ('raw_output', 'output', 'text', 'result', 'data')
 _SAFE_ID = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
+_SAFE_LOC_PART = re.compile(r'^[A-Za-z0-9_.-]{1,40}$')
+_INT_STR = re.compile(r'^[+-]?\d+$')
+_PARSE_FAILED = object()
 _DEFAULT_HTTP_LIMITS = httpx.Limits(
     max_connections=128,
     max_keepalive_connections=64,
@@ -258,35 +263,313 @@ async def _async_wait_cancel(delay: float, cancel_event) -> bool:
         await asyncio.sleep(min(0.05, rem))
 
 
-def _parse_json_dict(value):
+def _strip_trailing_commas(text: str) -> str:
+    """Remove trailing commas immediately before '}' or ']' outside JSON string literals."""
+    out: list[str] = []
+    n = len(text)
+    in_string = False
+    escaped = False
+    for i, ch in enumerate(text):
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            continue
+        if ch == ',':
+            j = i + 1
+            while j < n and text[j] in ' \t\r\n':
+                j += 1
+            if j < n and text[j] in '}]':
+                continue
+        out.append(ch)
+    return ''.join(out)
+
+
+def _iter_balanced_objects(text: str):
+    """Yield top-level balanced {...} slices while respecting JSON strings and escapes."""
+    last_close = text.rfind('}')
+    if last_close == -1:
+        return
+    n = last_close + 1
+    i = 0
+    unclosed_attempts = 0
+    while i < n:
+        start = text.find('{', i, n)
+        if start == -1:
+            break
+        depth = 0
+        in_string = False
+        escaped = False
+        end = -1
+        for j in range(start, n):
+            ch = text[j]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == '\\':
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+            else:
+                if ch == '"':
+                    in_string = True
+                elif ch == '{':
+                    depth += 1
+                elif ch == '}':
+                    depth -= 1
+                    if depth == 0:
+                        end = j
+                        break
+        if end != -1:
+            yield text[start:end + 1]
+            i = end + 1
+        else:
+            unclosed_attempts += 1
+            if unclosed_attempts >= 16:
+                break
+            i = start + 1
+
+
+def _try_json_loads(text: str):
+    try:
+        return json.loads(text, strict=False)
+    except (ValueError, RecursionError):
+        return _PARSE_FAILED
+
+
+def _try_json_loads_with_trailing_comma(text: str):
+    parsed = _try_json_loads(text)
+    if parsed is not _PARSE_FAILED:
+        return parsed
+    cleaned = _strip_trailing_commas(text)
+    if cleaned != text:
+        return _try_json_loads(cleaned)
+    return _PARSE_FAILED
+
+
+def _parse_json_dict_with_reason(value, *, _depth: int = 0) -> tuple[dict | None, str]:
     if isinstance(value, dict):
-        return value
+        return value, 'ok'
     if not isinstance(value, str):
-        return None
+        return None, 'not_str_or_dict'
     cleaned = _strip_fence(value)
     if not cleaned:
-        return None
-    try:
-        parsed = json.loads(cleaned, strict=False)
-    except (ValueError, RecursionError):
-        return None
-    if isinstance(parsed, str):
-        nested = _strip_fence(parsed)
-        try:
-            parsed = json.loads(nested, strict=False)
-        except (ValueError, RecursionError):
+        return None, 'empty'
+
+    parsed = _try_json_loads_with_trailing_comma(cleaned)
+    if parsed is not _PARSE_FAILED:
+        if isinstance(parsed, dict):
+            return parsed, 'ok'
+        if isinstance(parsed, str) and _depth == 0:
+            return _parse_json_dict_with_reason(parsed, _depth=1)
+        return None, 'not_json_object'
+
+    # Handle single fenced JSON block even when surrounding prose exceeds _strip_fence lead/tail limits.
+    fence_matches = list(_FENCE.finditer(cleaned))
+    if len(fence_matches) == 1:
+        inner = fence_matches[0].group(1).strip()
+        if inner and inner != cleaned:
+            parsed = _try_json_loads_with_trailing_comma(inner)
+            if parsed is not _PARSE_FAILED:
+                if isinstance(parsed, dict):
+                    return parsed, 'ok'
+                if isinstance(parsed, str) and _depth == 0:
+                    return _parse_json_dict_with_reason(parsed, _depth=1)
+                return None, 'not_json_object'
+
+    # Fallback: scan balanced {...} object(s) in prose, accepting only an unambiguous single JSON object.
+    valid_dicts: list[dict] = []
+    for snippet in _iter_balanced_objects(cleaned):
+        parsed = _try_json_loads_with_trailing_comma(snippet)
+        if isinstance(parsed, dict):
+            valid_dicts.append(parsed)
+            if len(valid_dicts) > 1:
+                return None, 'multiple_objects'
+    if len(valid_dicts) == 1:
+        return valid_dicts[0], 'ok'
+    return None, 'json_decode_error'
+
+
+def _parse_json_dict(value):
+    parsed, _ = _parse_json_dict_with_reason(value)
+    return parsed
+
+
+def _unwrap_annotated(annotation):
+    while get_origin(annotation) is Annotated:
+        args = get_args(annotation)
+        if not args:
+            break
+        annotation = args[0]
+    return annotation
+
+
+def _split_union(annotation) -> tuple[list, bool]:
+    unwrapped = _unwrap_annotated(annotation)
+    if get_origin(unwrapped) in (Union, UnionType):
+        branches = []
+        allows_none = False
+        for arg in get_args(unwrapped):
+            inner = _unwrap_annotated(arg)
+            if inner is type(None):
+                allows_none = True
+            else:
+                branches.append(inner)
+        return branches, allows_none
+    return [unwrapped], False
+
+
+def _coerce_value(value, annotation, *, default_is_empty_str: bool = False):
+    branches, allows_none = _split_union(annotation)
+
+    if value is None:
+        if allows_none:
             return None
-    return parsed if isinstance(parsed, dict) else None
+        if len(branches) == 1 and get_origin(branches[0]) is list:
+            return []
+        return None
+
+    str_literals: set[str] = set()
+    for branch in branches:
+        if get_origin(branch) is Literal:
+            for item in get_args(branch):
+                if isinstance(item, str):
+                    str_literals.add(item)
+
+    if isinstance(value, str):
+        if allows_none and value not in str_literals:
+            stripped = value.strip()
+            if stripped.lower() in ('null', 'none') and stripped not in str_literals:
+                return None
+            if stripped == '' and not default_is_empty_str and '' not in str_literals:
+                return None
+        if str_literals:
+            if value in str_literals:
+                return value
+            stripped = value.strip()
+            if stripped in str_literals:
+                return stripped
+        if int in branches:
+            stripped = value.strip()
+            if _INT_STR.fullmatch(stripped):
+                return int(stripped)
+        return value
+
+    if isinstance(value, bool):
+        return value
+
+    if isinstance(value, list):
+        for branch in branches:
+            if get_origin(branch) is list:
+                elem_args = get_args(branch)
+                if elem_args:
+                    return [_coerce_value(item, elem_args[0]) for item in value]
+                return value
+        return value
+
+    if isinstance(value, dict):
+        for branch in branches:
+            if isinstance(branch, type) and issubclass(branch, BaseModel):
+                return _coerce_for_schema(value, branch)
+        return value
+
+    return value
 
 
-def _validate_output(output, schema):
-    candidate = _parse_json_dict(output)
+def _coerce_for_schema(data, schema):
+    """Best-effort benign format normalization guided by a Pydantic BaseModel schema.
+
+    Caller must still validate the returned value with schema.model_validate().
+    Never fabricates missing required fields, never coerces bool to int, and never
+    strips an unrelated non-empty dict down to {} when zero keys match the schema.
+    """
+    if not isinstance(data, dict) or not (isinstance(schema, type) and issubclass(schema, BaseModel)):
+        return data
+
+    allow_extra = schema.model_config.get('extra') == 'allow'
+    declared: dict[str, object] = {}
+    for name, field_info in schema.model_fields.items():
+        declared[name] = field_info
+        if isinstance(field_info.alias, str):
+            declared[field_info.alias] = field_info
+        if isinstance(field_info.validation_alias, str):
+            declared[field_info.validation_alias] = field_info
+
+    if not allow_extra and data and not any(key in declared for key in data):
+        return data
+
+    coerced = {}
+    for key, val in data.items():
+        if key in declared:
+            field_info = declared[key]
+            default_is_empty = isinstance(field_info.default, str) and field_info.default == ''
+            coerced[key] = _coerce_value(
+                val,
+                field_info.annotation,
+                default_is_empty_str=default_is_empty,
+            )
+        elif allow_extra:
+            coerced[key] = val
+    return coerced
+
+
+def _raw_output_len(output) -> int:
+    if isinstance(output, str):
+        return len(output)
+    if isinstance(output, dict):
+        try:
+            return len(json.dumps(output, ensure_ascii=False))
+        except (TypeError, ValueError):
+            return len(output)
+    return 0
+
+
+def _format_validation_detail(exc: Exception | None) -> str:
+    if isinstance(exc, ValidationError):
+        items: list[str] = []
+        errors = exc.errors(include_url=False, include_input=False)
+        for err in errors[:8]:
+            loc_parts = []
+            for part in err.get('loc', ()):
+                if isinstance(part, int):
+                    loc_parts.append(str(part))
+                elif isinstance(part, str) and _SAFE_LOC_PART.fullmatch(part):
+                    loc_parts.append(part)
+                else:
+                    loc_parts.append('<key>')
+            loc = '.'.join(loc_parts) or '<root>'
+            err_type = str(err.get('type') or 'invalid')[:40]
+            items.append(f'{loc}:{err_type}')
+        if len(errors) > 8:
+            items.append(f'+{len(errors) - 8}')
+        detail = ','.join(items)
+        return detail[:240] if detail else 'validation_error'
+    if exc is not None:
+        return type(exc).__name__
+    return 'validation_error'
+
+
+def _validate_structured_output(output, schema):
+    """Validate structured output, returning (parsed, None, None) or (None, stage, detail)."""
+    candidate, parse_reason = _parse_json_dict_with_reason(output)
     if candidate is None:
-        raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
+        return None, 'json_parse', parse_reason
+
+    candidates = [candidate]
+    last_err: Exception | None = None
     try:
-        return schema.model_validate(candidate)
-    except (ValidationError, TypeError, ValueError):
-        pass
+        return schema.model_validate(candidate), None, None
+    except (ValidationError, TypeError, ValueError) as exc:
+        last_err = exc
+
     frontier = [candidate]
     for _ in range(2):
         next_frontier = []
@@ -295,13 +578,40 @@ def _validate_output(output, schema):
                 if key in current:
                     unwrapped = _parse_json_dict(current[key])
                     if unwrapped is not None:
+                        candidates.append(unwrapped)
                         try:
-                            return schema.model_validate(unwrapped)
-                        except (ValidationError, TypeError, ValueError):
+                            return schema.model_validate(unwrapped), None, None
+                        except (ValidationError, TypeError, ValueError) as exc:
+                            last_err = exc
                             next_frontier.append(unwrapped)
         if not next_frontier:
             break
         frontier = next_frontier
+
+    coerced_err: Exception | None = None
+    for item in reversed(candidates):
+        coerced = _coerce_for_schema(item, schema)
+        try:
+            return schema.model_validate(coerced), None, None
+        except (ValidationError, TypeError, ValueError) as exc:
+            if coerced_err is None:
+                coerced_err = exc
+
+    return None, 'schema_validate', _format_validation_detail(coerced_err or last_err)
+
+
+def _validate_output(output, schema, *, capability: str | None = None):
+    parsed, stage, detail = _validate_structured_output(output, schema)
+    if parsed is not None:
+        return parsed
+    log.warning(
+        'hiagent_invalid_output capability=%s schema=%s stage=%s detail=%s raw_len=%d',
+        capability or '-',
+        getattr(schema, '__name__', type(schema).__name__),
+        stage,
+        detail,
+        _raw_output_len(output),
+    )
     raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
 
 
@@ -1138,14 +1448,14 @@ class HiAgentStructuredModel:
     def _invoke(self, prompt, payload, schema, budget: _Budget, output_tokens: int, *, route=None, cancel_event=None):
         (_, system), (_, human) = StructuredModel.messages(prompt, payload, schema, 'json_mode')
         completion = self.client._run(system, human, budget, output_tokens, route=route, cancel_event=cancel_event)
-        result = _validate_output(completion.output, schema)
+        result = _validate_output(completion.output, schema, capability=route.capability if route else None)
         budget.remaining()
         return result
 
     async def _ainvoke(self, prompt, payload, schema, budget: _Budget, output_tokens: int, *, route=None, cancel_event=None):
         (_, system), (_, human) = StructuredModel.messages(prompt, payload, schema, 'json_mode')
         completion = await self.client._arun(system, human, budget, output_tokens, route=route, cancel_event=cancel_event)
-        result = _validate_output(completion.output, schema)
+        result = _validate_output(completion.output, schema, capability=route.capability if route else None)
         budget.remaining()
         return result
 

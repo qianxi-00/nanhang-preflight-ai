@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 import json
 import logging
+from math import isfinite
 import socket
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -62,7 +63,35 @@ def _retry_after(response):
         seconds = float(response.headers.get('retry-after', ''))
     except ValueError:
         return None
-    return min(seconds, 30.0) if seconds >= 0 else None
+    return min(seconds, 30.0) if isfinite(seconds) and seconds >= 0 else None
+
+
+def _extract_raw_output(raw_message, method: str):
+    if raw_message is None:
+        return None
+    if method == 'function_calling':
+        tool_calls = getattr(raw_message, 'tool_calls', None)
+        if isinstance(tool_calls, list) and tool_calls and isinstance(tool_calls[0], dict):
+            args = tool_calls[0].get('args')
+            if isinstance(args, (dict, str)):
+                return args
+        invalid_calls = getattr(raw_message, 'invalid_tool_calls', None)
+        if isinstance(invalid_calls, list) and invalid_calls and isinstance(invalid_calls[0], dict):
+            args = invalid_calls[0].get('args')
+            if isinstance(args, str):
+                return args
+    content = getattr(raw_message, 'content', None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            part.get('text', '') if isinstance(part, dict) else part
+            for part in content
+            if isinstance(part, str) or (isinstance(part, dict) and isinstance(part.get('text'), str))
+        ]
+        if parts:
+            return ''.join(parts)
+    return None
 
 
 def _remaining(deadline):
@@ -361,9 +390,32 @@ class StructuredModel:
                 reasoning_tokens=out_details.get('reasoning'),
             )
             _remaining(deadline)
-            if result['raw'].response_metadata.get('finish_reason') == 'length':
+            raw_msg = result['raw']
+            if (getattr(raw_msg, 'response_metadata', None) or {}).get('finish_reason') == 'length':
                 raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True)
             if result['parsing_error'] or not isinstance(result['parsed'], schema):
+                from preflight_ai.platform.hiagent_model import (
+                    _format_validation_detail,
+                    _raw_output_len,
+                    _validate_structured_output,
+                )
+
+                raw_output = _extract_raw_output(raw_msg, method)
+                recovered, stage, detail = _validate_structured_output(raw_output, schema)
+                if recovered is not None:
+                    return recovered
+                if detail == 'not_str_or_dict' and result['parsing_error'] is not None:
+                    detail = _format_validation_detail(result['parsing_error'])
+                log.warning(
+                    'model_invalid_output task_id=%s capability=%s method=%s schema=%s stage=%s detail=%s raw_len=%d',
+                    model_task.get(),
+                    capability or '-',
+                    method,
+                    getattr(schema, '__name__', type(schema).__name__),
+                    stage,
+                    detail,
+                    _raw_output_len(raw_output),
+                )
                 raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
             return result['parsed']
         except LengthFinishReasonError as exc:
@@ -398,7 +450,20 @@ class StructuredModel:
                                 model_task.get(), fields['type'], fields['code'], fields['param'])
                 raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED') from None
             raise ExecutionError('MODEL_REQUEST_REJECTED') from None
-        except (ValidationError, json.JSONDecodeError):
+        except (ValidationError, json.JSONDecodeError) as exc:
+            from preflight_ai.platform.hiagent_model import _format_validation_detail
+
+            stage = 'json_parse' if isinstance(exc, json.JSONDecodeError) else 'schema_validate'
+            detail = 'json_decode_error' if isinstance(exc, json.JSONDecodeError) else _format_validation_detail(exc)
+            log.warning(
+                'model_invalid_output task_id=%s capability=%s method=%s schema=%s stage=%s detail=%s raw_len=-1',
+                model_task.get(),
+                capability or '-',
+                method,
+                getattr(schema, '__name__', type(schema).__name__),
+                stage,
+                detail,
+            )
             raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True) from None
 
     def _request(self, method, prompt, payload, schema, timeout, output_tokens, metrics,

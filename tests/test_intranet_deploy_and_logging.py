@@ -159,3 +159,215 @@ def test_intranet_compose_double_container_and_no_exposed_pg_port():
     assert any('18117' in p and ':8443' in p for p in app_ports)
     assert any('18118' in p and ':18118' in p for p in app_ports)
     assert any('/var/log/preflight-ai' in v for v in services['app']['volumes'])
+
+
+def test_fresh_db_ensure_fresh_faq_ready_allows_immediate_qa_and_preserves_003_cutover(tmp_path):
+    from preflight_ai.modules.qa.turns import Turns
+    from preflight_ai.platform.qa_turn_store import TurnStore
+
+    # 1. Brand-new empty DB -> ensure_fresh_faq_ready() publishes empty snapshot once and unblocks QA
+    fresh_url = f'sqlite:///{(tmp_path / "fresh_qa.db").as_posix()}'
+    fresh_store = TurnStore(fresh_url, initialize=True)
+    try:
+        assert fresh_store.current_faq() is None
+        assert fresh_store.ensure_fresh_faq_ready() is True
+        assert fresh_store.ensure_fresh_faq_ready() is False  # idempotent
+        assert fresh_store.current_faq() == []
+
+        class DocOnlyKnowledge:
+            def snapshot(self):
+                return [['doc-1', 1, '手册.txt']]
+
+            def search(self, scope, query):
+                return [{
+                    'chunk_id': 'doc-1/v1/1',
+                    'document_id': 'doc-1',
+                    'version': 'v1',
+                    'file_name': '手册.txt',
+                    'preview_url': 'https://files.example.com/manual.txt',
+                    'quote': '乘务员须在起飞前两小时完成航前准备。',
+                    'locator': {'format': 'txt', 'start_line': 1, 'end_line': 1},
+                }]
+
+        def model(operation, payload, schema):
+            assert operation == 'answer'
+            return schema(
+                paragraphs=[{
+                    'text': '乘务员须在起飞前两小时完成航前准备。',
+                    'citations': [{'chunk_id': 'doc-1/v1/1', 'quote': '乘务员须在起飞前两小时完成航前准备'}],
+                }],
+                uncovered=[],
+            )
+
+        turns = Turns(fresh_store, knowledge=DocOnlyKnowledge(), model=model)
+        assert turns.suggest('航前') == {'items': []}
+        turns.submit({
+            'session_id': 'c2dabdf0-42fb-4e77-8edf-31100da5d800',
+            'request_id': 'fresh-ask-1',
+            'question': '航前准备时间要求是什么？',
+        })
+        assert turns.once() is True
+        done = turns.events('c2dabdf0-42fb-4e77-8edf-31100da5d800', 'fresh-ask-1')[-1][1]
+        assert done['status'] == 'supported'
+    finally:
+        fresh_store.close()
+
+    # 2. Stuck v1.0.0 fresh DB with pushed enabled FAQ but zero snapshots -> self-heals on upgrade
+    stuck_url = f'sqlite:///{(tmp_path / "stuck_qa.db").as_posix()}'
+    stuck_store = TurnStore(stuck_url, initialize=True)
+    try:
+        assert stuck_store.sync_item({
+            'faq_id': 'faq-1', 'version': 'v1', 'operation': 'create',
+            'question': '如何检查氧气瓶？', 'answer': '核对压力表处于绿色区域。',
+        })['result'] == 'ok'
+        assert stuck_store.sync_item({'faq_id': 'faq-1', 'version': 'v2', 'operation': 'enable'})['result'] == 'ok'
+        assert stuck_store.current_faq() is None
+        assert stuck_store.ensure_fresh_faq_ready() is True
+        items = stuck_store.current_faq()
+        assert len(items) == 1 and items[0]['faq_id'] == 'faq-1'
+    finally:
+        stuck_store.close()
+
+    # 3. Legacy DB undergoing 003 cutover (begin_faq_sync) must NEVER be prematurely published
+    legacy_url = f'sqlite:///{(tmp_path / "legacy_qa.db").as_posix()}'
+    legacy_store = TurnStore(legacy_url, initialize=True)
+    try:
+        assert legacy_store.replace_faq(0, '"legacy-v1"', [{
+            'faq_id': 'old-1', 'version': 'v1', 'question': '旧问题？', 'answer': '旧答案。',
+        }]) is True
+        legacy_store.begin_faq_sync()
+        assert legacy_store.current_faq() is None
+        assert legacy_store.ensure_fresh_faq_ready() is False
+        assert legacy_store.current_faq() is None
+    finally:
+        legacy_store.close()
+
+
+def test_qa_worker_bootstrap_flag_and_allinone_migrations_cmd(tmp_path, monkeypatch, caplog):
+    import sys
+    from types import SimpleNamespace
+
+    from preflight_ai.app import allinone, qa_worker
+    from preflight_ai.platform.qa_turn_store import TurnStore
+
+    # Verify allinone.run_migrations passes --bootstrap-empty-faq to qa-migrate
+    recorded_cmds = []
+
+    def fake_run(cmd, check=False):
+        recorded_cmds.append(cmd)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(allinone.subprocess, 'run', fake_run)
+    allinone.run_migrations(qa_enabled=True, python_bin='python3')
+    assert recorded_cmds == [
+        ['python3', '-m', 'preflight_ai.app.v07_worker', '--init-db'],
+        ['python3', '-m', 'preflight_ai.app.qa_worker', '--init-db', '--bootstrap-empty-faq'],
+    ]
+
+    # Verify qa_worker --init-db --bootstrap-empty-faq initializes DB, publishes empty FAQ, and logs event
+    db_url = f'sqlite:///{(tmp_path / "worker_boot.db").as_posix()}'
+    monkeypatch.setenv('DATABASE_URL', db_url)
+    monkeypatch.delenv('QA_DATABASE_URL', raising=False)
+    monkeypatch.setattr(qa_worker, 'configure_logging', lambda *a, **k: None)
+    monkeypatch.setattr(sys, 'argv', ['qa_worker', '--init-db', '--bootstrap-empty-faq'])
+    with caplog.at_level(logging.INFO, logger='preflight_ai.app.qa_worker'):
+        qa_worker.main()
+    assert any('qa_fresh_faq_bootstrapped' in rec.message for rec in caplog.records)
+
+    store = TurnStore(db_url)
+    try:
+        assert store.current_faq() == []
+    finally:
+        store.close()
+
+
+def test_allinone_supervise_non_critical_worker_backoff_and_recovery(monkeypatch):
+    from preflight_ai.app import allinone
+
+    now = [100.0]
+    monkeypatch.setattr(allinone, 'monotonic', lambda: now[0])
+
+    class FakeProc:
+        def __init__(self, pid, rc_seq):
+            self.pid = pid
+            self._rc_seq = list(rc_seq)
+            self.terminated = False
+
+        def poll(self):
+            if self.terminated:
+                return 0
+            if len(self._rc_seq) > 1:
+                return self._rc_seq.pop(0)
+            return self._rc_seq[0]
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.terminated = True
+
+    worker_starts = [0]
+    api_proc = FakeProc(101, [None])
+    signal_handler = {}
+
+    def fake_signal(sig, handler):
+        signal_handler[sig] = handler
+
+    def fake_popen(cmd):
+        if cmd == ['api']:
+            return api_proc
+        worker_starts[0] += 1
+        if worker_starts[0] == 1:
+            raise OSError('transient spawn failure')
+        if worker_starts[0] == 2:
+            return FakeProc(202, [1])
+        return FakeProc(203, [None])
+
+    ticks = [0]
+
+    def fake_sleep(dt):
+        now[0] += 5.0
+        ticks[0] += 1
+        if ticks[0] >= 16:
+            # Stop cleanly after worker has recovered and run >60s
+            signal_handler[allinone.signal.SIGTERM](allinone.signal.SIGTERM, None)
+
+    monkeypatch.setattr(allinone.signal, 'signal', fake_signal)
+    monkeypatch.setattr(allinone.subprocess, 'Popen', fake_popen)
+    monkeypatch.setattr(allinone, 'sleep', fake_sleep)
+
+    specs = [
+        allinone.ManagedProcess(name='api', cmd=['api'], critical=True),
+        allinone.ManagedProcess(name='worker', cmd=['worker'], critical=False),
+    ]
+    rc = allinone.supervise(specs, grace_seconds=1.0)
+    assert rc == 0
+    assert worker_starts[0] == 3
+    assert specs[1].consecutive_failures == 0  # Reset after staying healthy >= 60s
+    assert api_proc.terminated is True
+
+
+def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
+    deploy_sh = REPO_ROOT / 'deploy' / 'intranet' / 'deploy.sh'
+    pack_sh = REPO_ROOT / 'deploy' / 'intranet' / 'pack_offline.sh'
+    doc_md = REPO_ROOT / 'docs' / 'deployment' / 'intranet-production-deploy.md'
+
+    for script in (deploy_sh, pack_sh):
+        raw = script.read_bytes()
+        assert b'\r\n' not in raw, f'{script.name} must use LF line endings for Linux bash'
+
+    deploy_text = deploy_sh.read_text(encoding='utf-8')
+    assert 'bash deploy.sh' in deploy_text
+    assert 'rm -f "${ENV_FILE}.bak"' in deploy_text
+    assert 'elif [[ -d "$target" ]]; then' in deploy_text
+    assert '"${target}/images/"*.tar' not in deploy_text
+    assert 'if [[ ${#candidates[@]} -gt 1 ]]; then' in deploy_text
+
+    pack_text = pack_sh.read_text(encoding='utf-8')
+    assert 'chmod 0755 "${STAGE_DIR}/deploy.sh"' in pack_text
+    assert 'if [[ "$APP_ONLY" -eq 0 ]]; then' in pack_text
+
+    doc_text = doc_md.read_text(encoding='utf-8')
+    assert 'bash deploy.sh --no-mkdir up' in doc_text
+    assert 'bash deploy.sh --no-mkdir upgrade' in doc_text
+    assert './deploy.sh' not in doc_text

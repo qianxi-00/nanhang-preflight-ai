@@ -961,7 +961,7 @@ class IndexStore:
         ranked = _bm25_rank(
             rows, doc_count, total_chars, active_terms, query_text=query_text, clause_refs=clause_refs,
         )
-        return ranked[:limit]
+        return [_public_row(r) for r in ranked[:limit]]
 
     def has_vectors(self, scope, embedding_id):
         query = select(versions.c.version).where(

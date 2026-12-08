@@ -722,3 +722,120 @@ def test_pgvector_sql_guards_against_json_null_embeddings():
         assert 'THEN json_array_length(embedding::json) ELSE 0 END) > 0' in src
 
 
+def test_qa_json_mode_edge_cases_and_sanitized_failure_detail_logging(tmp_path, caplog):
+    import logging
+
+    store = TurnStore(f'sqlite:///{(tmp_path / "json_edge.db").as_posix()}', initialize=True)
+    idx_store = IndexStore(f'sqlite:///{(tmp_path / "json_edge_idx.db").as_posix()}', initialize=True)
+    try:
+        # 1. _Answer omitting `uncovered` defaults cleanly; empty-only `uncovered` does not trigger round 2;
+        #    _FaqMatch with blank / "null" faq_id falls through cleanly to document search.
+        search_queries = []
+        model_calls = []
+
+        class CountingKnowledge(StubKnowledge):
+            def search(self, scope, query):
+                search_queries.append(query)
+                return [EVIDENCE]
+
+        def model_benign_json(operation, payload, schema):
+            model_calls.append(operation)
+            if operation == 'faq_match':
+                return {'faq_id': '  null  ', 'rewritten_query': '   '}
+            assert operation == 'answer'
+            return {
+                'paragraphs': [{
+                    'text': '进入演示记录页即可查看。',
+                    'citations': [{'chunk_id': ' chunk-01 ', 'quote': '进入演示记录页即可查看'}],
+                }],
+                'uncovered': ['', '  ', '。'],
+                'search_query': '不应触发二次检索',
+            }
+
+        turns = Turns(store, knowledge=CountingKnowledge(['v1'], [EVIDENCE]), model=model_benign_json)
+        turns.refresh_faq(snapshot(FAQ))
+        turns.submit(ask('json-1', '怎么查看演示手册里的记录？'))
+        assert turns.once() is True
+        done = turns.events(SESSION, 'json-1')[-1][1]
+        assert done['status'] == 'supported'
+        assert done['uncovered'] == []
+        assert len(search_queries) == 1  # No redundant round-2 search!
+        assert model_calls == ['faq_match', 'answer']
+
+        # Omitted `uncovered` field also validates cleanly
+        parsed_ans = qa_turns._Answer.model_validate({
+            'paragraphs': [{
+                'text': '进入演示记录页即可查看。',
+                'citations': [{'chunk_id': 'chunk-01', 'quote': '进入演示记录页即可查看'}],
+            }],
+        })
+        assert parsed_ans.uncovered == []
+
+        # 2. _ground_quote handles 1-char CJK chunk with punctuation difference and rejects empty-alnum quotes
+        assert qa_turns._ground_quote('是。', '是.') == '是。'
+        with pytest.raises(qa_turns._TurnFailure) as short_fail:
+            qa_turns._ground_quote('……', '……')
+        assert short_fail.value.code == 'SOURCE_VALIDATION_FAILED'
+        assert short_fail.value.detail == 'quote_too_short'
+
+        # 3. qa_turn_failed logs sanitized detail without leaking question/document text
+        secret_question = '演示记录里的绝密航班号CZ9999怎么处理？'
+
+        def failing_model(operation, payload, schema):
+            if operation == 'faq_match':
+                return {'faq_id': None}
+            return {'paragraphs': 'not-a-list'}
+
+        t_fail = Turns(store, knowledge=StubKnowledge(['v1'], [EVIDENCE]), model=failing_model)
+        t_fail.submit(ask('json-fail-1', secret_question))
+        with caplog.at_level(logging.WARNING, logger='preflight_ai.modules.qa.turns'):
+            assert t_fail.once() is True
+        fail_logs = [rec.message for rec in caplog.records if 'qa_turn_failed' in rec.message]
+        assert fail_logs
+        assert 'code=GENERATION_FAILED' in fail_logs[-1]
+        assert 'detail=answer:schema_validate:' in fail_logs[-1]
+        assert 'CZ9999' not in fail_logs[-1]
+        assert '绝密' not in fail_logs[-1]
+
+        # Extra untrusted Chinese/newline JSON key must be masked to <key> (no leak or log injection)
+        caplog.clear()
+
+        def extra_key_model(operation, payload, schema):
+            if operation == 'faq_match':
+                return {'faq_id': None}
+            return {'paragraphs': [], '绝密客舱手册原文\nFAKE_LOG=1': 'x'}
+
+        t_extra = Turns(store, knowledge=StubKnowledge(['v1'], [EVIDENCE]), model=extra_key_model)
+        t_extra.submit(ask('json-fail-extra', '演示记录测试？'))
+        with caplog.at_level(logging.WARNING, logger='preflight_ai.modules.qa.turns'):
+            assert t_extra.once() is True
+        extra_logs = [rec.message for rec in caplog.records if 'qa_turn_failed' in rec.message]
+        assert extra_logs
+        assert 'detail=answer:schema_validate:<key>:extra_forbidden' in extra_logs[-1]
+        assert '绝密客舱手册原文' not in extra_logs[-1]
+        assert 'FAKE_LOG' not in extra_logs[-1]
+        assert '\n' not in extra_logs[-1]
+
+        # 4. IndexStore.lexical() SQL fallback path returns clean _public_row dicts (no internal `terms`)
+        class P:
+            def file(self, url):
+                return '锂电池 应急处置规范内容'.encode('utf-8')
+
+            def document_status(self, payload):
+                pass
+
+        k = Knowledge(idx_store, provider=P(), parser=DocReader(''))
+        assert k.sync_item({
+            'document_id': 'doc-sql', 'operation': 'create', 'version': 'v1',
+            'file_name': 'a.txt', 'file_url': 'https://files.example/a.txt', 'category': 'c',
+        })['result'] == 'ok'
+        assert k.once() is True
+        rows = idx_store.lexical([['doc-sql', 1]], ['锂电池 应急'], 5)
+        assert isinstance(rows, list)
+        for row in rows:
+            assert 'terms' not in row
+    finally:
+        store.close()
+        idx_store.close()
+
+

@@ -139,7 +139,10 @@ def run_migrations(*, qa_enabled: bool, python_bin: str = sys.executable) -> Non
         ('sop-migrate', [python_bin, '-m', 'preflight_ai.app.v07_worker', '--init-db']),
     ]
     if qa_enabled:
-        steps.append(('qa-migrate', [python_bin, '-m', 'preflight_ai.app.qa_worker', '--init-db']))
+        steps.append((
+            'qa-migrate',
+            [python_bin, '-m', 'preflight_ai.app.qa_worker', '--init-db', '--bootstrap-empty-faq'],
+        ))
     for label, cmd in steps:
         started = monotonic()
         log.info('migration_start step=%s', label)
@@ -216,7 +219,22 @@ def supervise(specs: list[ManagedProcess], *, grace_seconds: float = 25.0) -> in
             for item in specs:
                 if item.proc is None:
                     if now >= item.next_start_at:
-                        item.proc = subprocess.Popen(item.cmd)
+                        try:
+                            item.proc = subprocess.Popen(item.cmd)
+                        except OSError as exc:
+                            log.error('process_spawn_failed name=%s error=%s', item.name, type(exc).__name__)
+                            item.consecutive_failures += 1
+                            item.restarts.append(now)
+                            while item.restarts and now - item.restarts[0] > 120.0:
+                                item.restarts.popleft()
+                            if item.critical and len(item.restarts) >= 5:
+                                log.error('critical_process_crash_loop name=%s restarts_120s=%d', item.name, len(item.restarts))
+                                return 1
+                            max_backoff = 15.0 if item.critical else 60.0
+                            backoff = min(max_backoff, float(2 ** min(item.consecutive_failures - 1, 6)))
+                            item.next_start_at = now + backoff
+                            log.warning('process_restart_scheduled name=%s delay_s=%.1f', item.name, backoff)
+                            continue
                         item.started_at = now
                         log.info('process_started name=%s pid=%d', item.name, item.proc.pid)
                     continue
@@ -234,7 +252,8 @@ def supervise(specs: list[ManagedProcess], *, grace_seconds: float = 25.0) -> in
                 if item.critical and len(item.restarts) >= 5:
                     log.error('critical_process_crash_loop name=%s restarts_120s=%d', item.name, len(item.restarts))
                     return 1
-                backoff = min(15.0, float(2 ** min(item.consecutive_failures - 1, 4)))
+                max_backoff = 15.0 if item.critical else 60.0
+                backoff = min(max_backoff, float(2 ** min(item.consecutive_failures - 1, 6)))
                 item.next_start_at = now + backoff
                 log.warning('process_restart_scheduled name=%s delay_s=%.1f', item.name, backoff)
             sleep(0.5)

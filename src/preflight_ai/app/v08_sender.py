@@ -160,14 +160,18 @@ class Sender:
         if executor is None or 'once' in self.__dict__:
             return self.once()
         finished = {fut for fut in active if fut.done()}
+        active -= finished
+        db_error = None
         for fut in finished:
             try:
                 fut.result()
-            except (SQLAlchemyError, psycopg.Error):
-                raise
+            except (SQLAlchemyError, psycopg.Error) as exc:
+                if db_error is None:
+                    db_error = exc
             except Exception as exc:
                 log.error('sender_delivery_future_error error=%s', type(exc).__name__)
-        active -= finished
+        if db_error is not None:
+            raise db_error
         dispatched = False
         while len(active) < self.max_concurrency and not self.stop_event.is_set():
             work = self.claim()
@@ -225,7 +229,7 @@ class Sender:
                                         for _ in db.notifies(timeout=min(1.0, remaining), stop_after=1):
                                             notified = True
                                             break
-                                        if notified:
+                                        if notified or any(f.done() for f in active):
                                             break
                                 failures = 0
                     else:

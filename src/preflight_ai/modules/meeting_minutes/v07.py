@@ -188,7 +188,7 @@ def _validate_route_output(output: RouteOutput, allowed: set[str | None], includ
         if entry.rule_id in ignored_rule_ids:
             continue
         if entry.rule_id not in allowed:
-            errors.append(('MODEL_INVALID_OUTPUT', f'未知或越界 rule_id: {entry.rule_id!r}'))
+            errors.append(('MODEL_INVALID_OUTPUT', '存在未知或越界 rule_id（仅允许输入 rules[*].id）'))
             continue
         good_main = [seq for seq in entry.main_seqs if seq in valid_main]
         bad_main = [seq for seq in entry.main_seqs if seq not in valid_main]
@@ -243,6 +243,8 @@ def _route_window(runtime, work_key: str, rules: list[dict], include_other: bool
         except Exception as exc:
             if not isinstance(exc, ValidationError) and getattr(exc, 'code', None) != 'MODEL_INVALID_OUTPUT':
                 raise
+            log.warning('minutes_route_invalid_output work_key=%s error_type=%s code=%s',
+                        call_key, type(exc).__name__, getattr(exc, 'code', None))
             return [], [('MODEL_INVALID_OUTPUT', '模型输出不符合 RouteOutput JSON 结构规范')]
         return _validate_route_output(
             output, allowed, include_other, valid_main, valid_supp,
@@ -379,6 +381,8 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
         except Exception as exc:
             if not isinstance(exc, ValidationError) and getattr(exc, 'code', None) != 'MODEL_INVALID_OUTPUT':
                 raise
+            log.warning('minutes_draft_invalid_output work_key=%s topic=%s error_type=%s code=%s',
+                        call_key, topic_label, type(exc).__name__, getattr(exc, 'code', None))
             return [], [('MODEL_INVALID_OUTPUT', '模型输出不符合 DraftOutput JSON 结构规范')], None
         valid, errors = _validate_draft_output(
             output, call_presented, required=win_required, supplement_required=supplement_required,
@@ -528,6 +532,14 @@ def _prepare_inputs(segments: list[dict]) -> tuple[list[dict], dict[tuple[str, i
     return inputs, by_position
 
 
+def _verified_route_key(base_prefix: str, group: int, index: int, batch: list[dict],
+                        include_other: bool, total_plans: int) -> str:
+    if total_plans == 1:
+        return f'{base_prefix}/verified/route/{group}/{index}'
+    deps = json.dumps([[r['id'] for r in batch], include_other], ensure_ascii=True, separators=(',', ':'))
+    return f'{base_prefix}/verified/route/{group}/{index}/{sha256(deps.encode()).hexdigest()[:16]}'
+
+
 def pre_route_meeting(*, runtime, rules: list[dict], segments: list[dict], supplement_used: bool,
                       align_final_evidence: bool = False, retry_generation: int = 0,
                       asr_glossary: dict[str, str] | None = None) -> dict:
@@ -552,7 +564,7 @@ def pre_route_meeting(*, runtime, rules: list[dict], segments: list[dict], suppl
     def run_window(item):
         group, index, batch, include_other, window = item
         window_key = f'{prefix}/route/{group}/{index}'
-        verified_key = f'{base_prefix}/verified/route/{group}/{index}'
+        verified_key = _verified_route_key(base_prefix, group, index, batch, include_other, len(plans))
 
         def execute_window():
             try:
@@ -659,7 +671,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                     def run_window(item):
                         group, index, batch, include_other, window = item
                         window_key = f'{prefix}/route/{group}/{index}'
-                        verified_key = f'{base_prefix}/verified/route/{group}/{index}'
+                        verified_key = _verified_route_key(base_prefix, group, index, batch, include_other, len(plans))
 
                         def execute_window():
                             try:

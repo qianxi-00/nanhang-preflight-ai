@@ -540,6 +540,7 @@ def test_latest_unified_non_thinking_hiagent_dsl_valid():
     doc = yaml.safe_load(raw_text)
     assert doc['DLVersion'] == 'v2'
     assert doc['DisplayName'] == '南航航前协作'
+    assert 'minutes_route' in doc['Desc']
     assert 'risk_interpretation' in doc['Desc']
     assert doc['Depends']['ModelMap']['dbcpb1u47fn8ljdcthtg']['Name'] == 'DeepSeek-V4-1-Flash-1017-Non-Thinking'
 
@@ -550,13 +551,14 @@ def test_latest_unified_non_thinking_hiagent_dsl_valid():
     assert [item['Name'] for item in start_inputs] == ['system_prompt', 'user_content', 'capability', 'thinking']
     assert all(item['Type'] == 0 for item in start_inputs)
     cap_input = next(item for item in start_inputs if item['Name'] == 'capability')
+    assert 'minutes_route' in cap_input['Desc']
     assert 'risk_interpretation' in cap_input['Desc']
 
     llm_node = nodes['LLM']
     llm_cfg = llm_node['Configs']['LLM']
     assert llm_cfg['ModelID'] == 'dbcpb1u47fn8ljdcthtg'
     assert llm_cfg['ModelName'] == 'DeepSeek-V4-1-Flash-1017-Non-Thinking'
-    assert llm_cfg['OutputFormat'] == 'text'
+    assert llm_cfg['OutputFormat'] == 'json'
     assert llm_cfg['OutputSchema'] == [{'Name': 'raw_output', 'Type': 0}]
     assert llm_cfg['ReasoningMode'] is None
     assert llm_cfg['MaxTokens'] == 32768

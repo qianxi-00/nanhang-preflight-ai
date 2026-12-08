@@ -9,6 +9,8 @@ from time import monotonic, time
 from typing import Any
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from preflight_ai.contracts.risk_interpretation import (
     RiskErrorCode,
     RiskInterpretRequest,
@@ -359,6 +361,14 @@ class RiskInterpretationService:
         queue = self._audit_queue
         if task is None or queue is None:
             return
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if self._bound_loop is not None and current_loop is not None and self._bound_loop is not current_loop:
+            self._audit_task = None
+            self._audit_queue = None
+            return
         if not task.done():
             try:
                 queue.put_nowait(None)
@@ -504,7 +514,10 @@ class RiskInterpretationService:
         if isinstance(result, RiskModelOutput):
             return result
         if isinstance(result, dict):
-            return RiskModelOutput.model_validate(result)
+            try:
+                return RiskModelOutput.model_validate(result)
+            except ValidationError:
+                raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True) from None
         raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
 
     def _build_response(
@@ -724,6 +737,13 @@ class RiskInterpretationService:
                             }
                             continue
 
+                        log.warning(
+                            'risk_validation_failed request_id=%s rule_id=%s attempts=%d violations=%d',
+                            req_id,
+                            request.rule.rule_id,
+                            attempts,
+                            len(violations),
+                        )
                         raise RiskServiceError(
                             502,
                             'VALIDATION_FAILED',
@@ -739,6 +759,19 @@ class RiskInterpretationService:
                 self._cache_put(cache_key, result_obj)
                 if not leader_future.done():
                     leader_future.set_result(result_obj)
+            except asyncio.CancelledError:
+                if not leader_future.done():
+                    leader_future.set_exception(
+                        RiskServiceError(
+                            503,
+                            'SERVICE_UNAVAILABLE',
+                            '并发风险解读请求已取消，请稍后重试。',
+                            retryable=True,
+                        )
+                    )
+                    # Retrieve exception once to silence "Future exception was never retrieved" when unshared.
+                    leader_future.exception()
+                raise
             except BaseException as exc:
                 if not leader_future.done():
                     leader_future.set_exception(exc)

@@ -293,6 +293,26 @@ class TurnStore:
         with self._transaction() as conn:
             complete_faq_sync(conn)
 
+    def ensure_fresh_faq_ready(self) -> bool:
+        """Bootstrap an initial pushed FAQ snapshot only on a fresh DB with zero snapshots and no non-NULL head ETag.
+
+        Legacy databases undergoing 003 cutover already contain legacy snapshots or a non-NULL head ETag, so
+        ``begin_faq_sync()`` isolation semantics remain untouched.
+        """
+        with self._transaction() as conn:
+            if self.postgres:
+                conn.exec_driver_sql('SELECT pg_advisory_xact_lock(1176505607)')
+            if not inspect(conn).has_table(faq_current.name):
+                return False
+            has_snapshot = conn.scalar(select(faq_snapshots.c.etag).limit(1)) is not None
+            has_head_etag = conn.scalar(
+                select(faq_head.c.etag).where(faq_head.c.etag.is_not(None)).limit(1)
+            ) is not None
+            if has_snapshot or has_head_etag:
+                return False
+            complete_faq_sync(conn)
+            return True
+
     def faq_head(self):
         with self._memory_lock, self.engine.connect() as conn:
             return conn.execute(_active_head(faq_head.c.etag, faq_head.c.revision)).one()

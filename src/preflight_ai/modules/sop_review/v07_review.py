@@ -2,6 +2,7 @@ from collections import defaultdict
 from hashlib import sha256
 import inspect
 import json
+import logging
 from typing import Annotated, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -15,12 +16,27 @@ from preflight_ai.platform.sop_v07_model import ExecutionError
 from .v07_windows import WindowBudgetError, transcript_windows
 
 
+log = logging.getLogger('sop.v07.review')
 Phase = Literal['main', 'supplement']
 _DEFAULT_GROUP_MAX_POINTS = 6
 _DEFAULT_FINAL_GROUP_MAX_POINTS = 6
 _DEFAULT_MAIN_OVERLAP_SEGMENTS = 10
 _DEFAULT_SUPPLEMENT_OVERLAP_SEGMENTS = 2
 _SHORT_SEGMENT_QUOTE_CHARS = 80
+_SHORT_SEGMENT_BACKFILL_MAX_CHARS = 240
+_PUNCT_EQUIV = str.maketrans({
+    '，': ',',
+    '：': ':',
+    '；': ';',
+    '？': '?',
+    '！': '!',
+    '（': '(',
+    '）': ')',
+    '“': '"',
+    '”': '"',
+    '‘': "'",
+    '’': "'",
+})
 
 
 class ReviewError(ValueError):
@@ -429,6 +445,32 @@ def _model_result(runtime, key: str, prompt: str, payload: dict, schema: type[_M
         raise _invalid_output('Model returned malformed structured review output') from None
 
 
+def _align_verbatim_quote(quote: str, source_text: str) -> str | None:
+    """Align a quote to a unique verbatim substring of source_text allowing only full/half-width punctuation and whitespace differences."""
+    if not _valid_text(quote) or not _valid_text(source_text):
+        return None
+    if quote in source_text:
+        return quote
+    norm_quote = ''.join(ch for ch in quote.translate(_PUNCT_EQUIV) if not ch.isspace())
+    if not norm_quote:
+        return None
+    norm_chars: list[str] = []
+    orig_indices: list[int] = []
+    for idx, ch in enumerate(source_text):
+        if ch.isspace():
+            continue
+        norm_chars.append(ch.translate(_PUNCT_EQUIV))
+        orig_indices.append(idx)
+    norm_source = ''.join(norm_chars)
+    first = norm_source.find(norm_quote)
+    if first < 0 or norm_source.find(norm_quote, first + 1) >= 0:
+        return None
+    start = orig_indices[first]
+    end = orig_indices[first + len(norm_quote) - 1] + 1
+    aligned = source_text[start:end]
+    return aligned if aligned and aligned in source_text else None
+
+
 def _visible_refs(refs: list[_Quote], segments: list[dict], index: dict) -> list[dict]:
     parts = defaultdict(list)
     by_pos = {}
@@ -447,14 +489,19 @@ def _visible_refs(refs: list[_Quote], segments: list[dict], index: dict) -> list
         quote = ref.quote
         if quote is None or quote == '':
             if (segment is None or not _valid_text(segment.get('text'))
-                    or len(segment['text']) > _SHORT_SEGMENT_QUOTE_CHARS
+                    or len(segment['text']) > _SHORT_SEGMENT_BACKFILL_MAX_CHARS
                     or segment['text'] not in parts.get(address, [])):
                 raise ReviewError(
                     'INVALID_EVIDENCE',
-                    'Quote may only be omitted for presented short segments (<=80 chars)',
+                    f'Quote may only be omitted for presented short segments (<={_SHORT_SEGMENT_BACKFILL_MAX_CHARS} chars)',
                     retryable=True,
                 )
             quote = segment['text']
+        elif (segment is not None and _valid_text(segment.get('text'))
+              and _valid_text(quote) and quote not in segment['text']):
+            aligned = _align_verbatim_quote(quote, segment['text'])
+            if aligned is not None:
+                quote = aligned
         evidence = _evidence(segment, *address, quote)
         if not any(quote in part for part in parts.get(address, [])):
             raise ReviewError('INVALID_EVIDENCE', 'Quote does not occur in supplied original context', retryable=True)
@@ -539,22 +586,27 @@ def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, v08
         try:
             if not runtime.fits(prompt, payload, schema):
                 raise WindowBudgetError('Review request does not fit its frozen model budget')
-            reserve()
-            result = _model_result(runtime, f'{key}:model', prompt, payload, schema, capability=capability)
         except WindowBudgetError:
             if point_contexts:
                 child = split()
                 if child is not None:
                     return child
             raise
+        reserve()
+        try:
+            result = _model_result(runtime, f'{key}:model', prompt, payload, schema, capability=capability)
         except (ReviewError, ExecutionError) as exc:
-            if point_contexts and exc.code in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT'):
+            if len(expected) > 1 and exc.code in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT'):
+                log.warning('sop_review_split_recovery operation=%s points=%d code=%s',
+                            operation, len(expected), exc.code)
                 child = split()
                 if child is not None:
                     return child
-            if retry and retry_malformed and exc.code == 'MODEL_INVALID_OUTPUT':
-                reminder = '\n只返回一个合法要点判断，逐字复制 point_code 与原文引文。'
+            if retry and (retry_malformed or len(expected) == 1) and exc.code == 'MODEL_INVALID_OUTPUT':
+                reminder = '\n请严格输出合法 JSON，只返回一个要点判断，逐字复制 point_code 与原文引文。'
                 if runtime.fits(prompt + reminder, payload, schema):
+                    log.warning('sop_review_malformed_retry operation=%s points=%d code=%s',
+                                operation, len(expected), exc.code)
                     return _findings(runtime, f'{key}:malformed', prompt + reminder, payload, index, v08=v08,
                                      retry=False, quota=quota, quota_prefix=quota_prefix,
                                      full_segments=full_segments, contexts=point_contexts or None,

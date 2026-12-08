@@ -2,11 +2,11 @@
 # 南航航前协作 AI 平台 — 内网生产双容器运维辅助脚本
 # 所有目录路径均支持通过命令行参数或 .env 由运维自主决定，默认不强行写死系统路径。
 # 用法示例：
-#   ./deploy.sh --data-dir /data/preflight --log-dir /var/log/preflight check
-#   ./deploy.sh --no-mkdir up
-#   ./deploy.sh upgrade ./images/nanhang-preflight-ai-v1.1.0.tar v1.1.0
-#   ./deploy.sh backup
-#   ./deploy.sh logs api
+#   bash deploy.sh --data-dir /data/preflight --log-dir /var/log/preflight check
+#   bash deploy.sh --no-mkdir up
+#   bash deploy.sh --no-mkdir upgrade ./images/nanhang-preflight-ai-v1.0.1.tar v1.0.1
+#   bash deploy.sh backup
+#   bash deploy.sh logs api
 
 set -euo pipefail
 
@@ -20,7 +20,7 @@ NO_MKDIR=0
 
 usage() {
   cat <<'EOF'
-用法: ./deploy.sh [全局参数] <命令> [命令参数]
+用法: bash deploy.sh [全局参数] <命令> [命令参数]
 
 全局参数（均可选，用于覆盖 .env 中的目录设置）:
   --env-file <路径>      指定 .env 文件路径（默认：脚本同目录 .env）
@@ -33,7 +33,7 @@ usage() {
   check                  部署前环境、配置、端口与目录权限预检（只读，不做改动）
   load [镜像目录或tar]    加载离线 Docker 镜像包（默认加载 ./images/*.tar）
   up                     启动双容器（postgres + app）并等待健康检查通过
-  upgrade <tar> [版本]   无损升级应用：先热备 PG -> 加载新镜像 -> 仅重建 app -> 健康检查
+  upgrade <tar或目录> [版本]  无损升级应用：先热备 PG -> 加载新镜像 -> 仅重建 app -> 健康检查
   backup                 立即热备份内置 PostgreSQL 到 BACKUP_DIR
   restore <sql.gz>       从备份文件恢复内置 PostgreSQL（会先停止 app 防写入冲突）
   status                 查看双容器状态、端口映射、资源占用与 /healthz
@@ -158,8 +158,8 @@ wait_healthy() {
     elapsed=$((elapsed + 3))
   done
   echo "[ERROR] 等待超时（pg=${pg_status:-unknown}, app=${app_status:-unknown}），请检查日志：" >&2
-  echo "        ./deploy.sh logs supervisor" >&2
-  echo "        ./deploy.sh logs docker" >&2
+  echo "        bash deploy.sh logs supervisor" >&2
+  echo "        bash deploy.sh logs docker" >&2
   exit 1
 }
 
@@ -230,7 +230,11 @@ cmd_backup() {
   ts="$(date +%Y%m%d-%H%M%S)"
   outfile="${BACKUP_DIR}/pg-${POSTGRES_DB}-${ts}.sql.gz"
   echo "[INFO] 正在热备份 PostgreSQL -> ${outfile} ..."
-  docker exec "$pg_cid" pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists | gzip > "$outfile"
+  if ! (docker exec "$pg_cid" pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists | gzip > "$outfile"); then
+    rm -f "$outfile"
+    echo "[ERROR] PostgreSQL 备份失败，已清理不完整文件: ${outfile}" >&2
+    exit 1
+  fi
   gzip -t "$outfile"
   local size
   size="$(du -h "$outfile" | awk '{print $1}')"
@@ -248,10 +252,29 @@ cmd_up() {
 }
 
 cmd_upgrade() {
-  local tar_file="${1:-}"
+  local target="${1:-}"
   local new_version="${2:-}"
+  local tar_file=""
+  if [[ -f "$target" ]]; then
+    tar_file="$target"
+  elif [[ -d "$target" ]]; then
+    shopt -s nullglob
+    local candidates=("${target}/images/${APP_IMAGE}-"*.tar "${target}/${APP_IMAGE}-"*.tar)
+    shopt -u nullglob
+    if [[ ${#candidates[@]} -eq 0 ]]; then
+      echo "[ERROR] 目录中未找到匹配 ${APP_IMAGE}-*.tar 的应用镜像包: ${target}" >&2
+      exit 1
+    fi
+    if [[ ${#candidates[@]} -gt 1 ]]; then
+      echo "[ERROR] 目录中存在多个匹配 ${APP_IMAGE}-*.tar 的镜像包，请显式指定目标 .tar 文件路径:" >&2
+      printf '        - %s\n' "${candidates[@]}" >&2
+      exit 1
+    fi
+    tar_file="${candidates[0]}"
+    echo "[INFO] 自动定位到增量包镜像: ${tar_file}"
+  fi
   if [[ -z "$tar_file" || ! -f "$tar_file" ]]; then
-    echo "[ERROR] 用法: ./deploy.sh upgrade <新镜像.tar> [新版本号]" >&2
+    echo "[ERROR] 用法: bash deploy.sh [--no-mkdir] upgrade <新镜像.tar或增量包目录> [新版本号]" >&2
     exit 1
   fi
   echo "=== 步骤 1/4: 升级前自动备份内置 PostgreSQL ==="
@@ -267,9 +290,11 @@ cmd_upgrade() {
     echo "=== 步骤 3/4: 更新 ${ENV_FILE} 中 APP_VERSION=${new_version} 并仅重建 app 容器（不动 postgres） ==="
     if grep -q '^APP_VERSION=' "$ENV_FILE"; then
       sed -i.bak "s|^APP_VERSION=.*|APP_VERSION=${new_version}|" "$ENV_FILE"
+      rm -f "${ENV_FILE}.bak"
     else
       echo "APP_VERSION=${new_version}" >> "$ENV_FILE"
     fi
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
     export APP_VERSION="$new_version"
   else
     echo "=== 步骤 3/4: 仅重建 app 容器（不动 postgres） ==="
@@ -282,7 +307,7 @@ cmd_upgrade() {
 cmd_restore() {
   local backup_file="${1:-}"
   if [[ -z "$backup_file" || ! -f "$backup_file" ]]; then
-    echo "[ERROR] 用法: ./deploy.sh restore <备份文件.sql.gz>" >&2
+    echo "[ERROR] 用法: bash deploy.sh restore <备份文件.sql.gz>" >&2
     exit 1
   fi
   gzip -t "$backup_file"

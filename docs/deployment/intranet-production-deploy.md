@@ -84,8 +84,8 @@ docker load -i images/nanhang-preflight-ai-v1.0.0.tar
 # 方式 A：直接使用 docker compose（完全由运维控制目录）
 docker compose --env-file .env -f docker-compose.yaml up -d
 
-# 方式 B：使用附带脚本（--no-mkdir 表示不自动建目录，仅校验运维建好的目录并等待健康）
-./deploy.sh --no-mkdir up
+# 方式 B：使用附带脚本（--no-mkdir 表示不自动建目录，仅校验运维建好的目录并等待健康；推荐用 bash 执行避免拷贝丢执行权限）
+bash deploy.sh --no-mkdir up
 ```
 
 ### 步骤 5：确认启动正常
@@ -138,29 +138,35 @@ docker compose --env-file .env -f docker-compose.yaml exec app \
 
 常用排查命令：
 ```bash
-./deploy.sh logs api                         # 实时看 api.log（可选 worker / qa-worker / sender / console / supervisor）
+bash deploy.sh logs api                      # 实时看 api.log（可选 worker / qa-worker / sender / console / supervisor）
 grep -rn "ERROR\|WARNING" /你的日志目录/      # 查全部告警与报错
 grep -rn "req-xxx" /你的日志目录/             # 按 request_id / meeting_id / session_id 串联追踪
 ```
 
 ### 6.2 无损升级（零数据丢失）
+> 提示：增量升级包（`--app-only`）不含 `.env`，请先解压到临时目录（切勿覆盖线上已有 `.env`），然后在**原部署目录**执行升级命令：
 ```bash
-# 脚本方式：自动先热备数据库 -> 加载新镜像 -> 仅重建 app 容器（不动 postgres）
-./deploy.sh --no-mkdir upgrade ./nanhang-preflight-ai-v1.0.1.tar v1.0.1
+# 1. 解压增量升级包到临时目录（如 /tmp）
+tar -xzf nanhang-preflight-ai-v1.0.1-offline.tar.gz -C /tmp/
+
+# 2. 回到原部署目录，执行一步无损升级（自动热备 PG -> 导入新镜像 -> 更新 APP_VERSION -> 仅重建 app -> 健康检查）
+cd /opt/nanhang-preflight-ai-v1.0.0-offline
+bash deploy.sh --no-mkdir upgrade /tmp/nanhang-preflight-ai-v1.0.1-offline/images/nanhang-preflight-ai-v1.0.1.tar v1.0.1
+# 也支持直接传入解压目录：bash deploy.sh --no-mkdir upgrade /tmp/nanhang-preflight-ai-v1.0.1-offline v1.0.1
 ```
 或手工执行：
 ```bash
-./deploy.sh --no-mkdir backup                                      # 1. 热备数据库
-docker load -i ./nanhang-preflight-ai-v1.0.1.tar                   # 2. 导入新应用镜像
+bash deploy.sh --no-mkdir backup                                   # 1. 热备数据库
+docker load -i /tmp/nanhang-preflight-ai-v1.0.1-offline/images/nanhang-preflight-ai-v1.0.1.tar  # 2. 导入新应用镜像
 # 3. 修改 .env 中的 APP_VERSION=v1.0.1 后仅重建 app 容器：
 docker compose --env-file .env -f docker-compose.yaml up -d --no-deps --force-recreate app
 ```
 
 ### 6.3 备份、回滚与启停
 ```bash
-./deploy.sh --no-mkdir backup                                      # 手动热备 PG 到 BACKUP_DIR
-./deploy.sh --no-mkdir restore /你的备份目录/pg-preflight-xxx.sql.gz # 按备份恢复数据库
-./deploy.sh --no-mkdir restart                                     # 仅重启 app（不动数据库）
-./deploy.sh --no-mkdir down                                        # 停止容器（绝不删除数据目录）
+bash deploy.sh --no-mkdir backup                                      # 手动热备 PG 到 BACKUP_DIR
+bash deploy.sh --no-mkdir restore /你的备份目录/pg-preflight-xxx.sql.gz # 按备份恢复数据库
+bash deploy.sh --no-mkdir restart                                     # 仅重启 app（不动数据库）
+bash deploy.sh --no-mkdir down                                        # 停止容器（绝不删除数据目录）
 ```
 > **重要**：日常启停请勿使用 `docker compose down -v`，以免误删容器卷；宿主机 `${DATA_DIR}/pgdata` 请纳入常规备份计划。

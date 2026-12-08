@@ -269,10 +269,14 @@ def test_windows_overlap_preserves_quote_spanning_midpoint_of_long_segment():
 
 def test_b2_kv_prefix_cache_order_and_b4_short_segment_quote_backfill():
     short_seg = segment(1, '已确认核对岗位。')
-    long_seg = segment(2, '这是一段超过八十字的长转写内容，' * 7 + '核心要点核对完成。')
-    rules = [rule('r1', ['核对岗位']), rule('r2', ['核心要点'])]
+    medium_seg = segment(2, '这是一段约一百二十字的中文短分句内容，' * 6 + '核心要点核对完成。')
+    assert 80 < len(medium_seg['text']) <= 240
+    overlong_seg = segment(3, '这是一段超过两百四十字符的长转写内容，' * 14 + '超长要点核对完成。')
+    assert len(overlong_seg['text']) > 240
+    rules = [rule('r1', ['核对岗位']), rule('r2', ['核心要点']), rule('r3', ['超长要点'])]
 
-    # B4: short segment (<=80 chars) may omit quote, uncovered may omit evidence/counterevidence.
+    # B4: presented segments <=240 chars may omit quote (backfilled verbatim from locked segment);
+    # uncovered may omit evidence/counterevidence.
     def slim_model(payload):
         assert list(payload.keys()).index('segments') < list(payload.keys()).index('rules')
         points = []
@@ -284,27 +288,35 @@ def test_b2_kv_prefix_cache_order_and_b4_short_segment_quote_backfill():
                         'point_code': code, 'status': 'covered', 'explanation': '短段省略quote',
                         'evidence': [{'phase': 'main', 'seq': 1}],
                     })
+                elif pt['name'] == '核心要点':
+                    points.append({
+                        'point_code': code, 'status': 'covered', 'explanation': '中短段省略quote容差回填',
+                        'evidence': [{'phase': 'main', 'seq': 2}],
+                    })
                 else:
                     points.append({'point_code': code, 'status': 'uncovered', 'explanation': '未提及'})
         return {'points': points}
 
     rt = ModelDouble(slim_model)
-    res = review(runtime=rt, rules=rules, segments=[short_seg, long_seg], phase='main', through_seq=2, phase_seal=True)
+    res = review(runtime=rt, rules=rules, segments=[short_seg, medium_seg, overlong_seg],
+                 phase='main', through_seq=3, phase_seal=True)
     assert res['rules'][0]['status'] == 'covered'
     assert res['rules'][0]['evidence'][0]['quote'] == short_seg['text']
-    assert res['rules'][1]['status'] == 'uncovered'
+    assert res['rules'][1]['status'] == 'covered'
+    assert res['rules'][1]['evidence'][0]['quote'] == medium_seg['text']
+    assert res['rules'][2]['status'] == 'uncovered'
 
-    # Long segment (>80 chars) MUST still reject omitted quote.
+    # Overlong segment (>240 chars) MUST still reject omitted quote.
     def bad_long_omit(payload):
         code = payload['rules'][0]['recognitionPoints'][0]['point_code']
         return {'points': [{
-            'point_code': code, 'status': 'covered', 'explanation': '长段省略quote非法',
-            'evidence': [{'phase': 'main', 'seq': 2}],
+            'point_code': code, 'status': 'covered', 'explanation': '超长段省略quote非法',
+            'evidence': [{'phase': 'main', 'seq': 3}],
         }]}
 
     with pytest.raises(ReviewError) as exc:
-        review(runtime=ModelDouble(bad_long_omit), rules=[rule('r2', ['核心要点'])],
-               segments=[short_seg, long_seg], phase='main', through_seq=2, phase_seal=True)
+        review(runtime=ModelDouble(bad_long_omit), rules=[rule('r3', ['超长要点'])],
+               segments=[short_seg, medium_seg, overlong_seg], phase='main', through_seq=3, phase_seal=True)
     assert exc.value.code == 'INVALID_EVIDENCE'
 
 
@@ -447,4 +459,208 @@ def test_deep_verify_uncovered_falls_back_to_transcript_windows_for_long_meeting
     assert resolved[('r-long', '特殊旅客')]['evidence'][0]['seq'] == 6
     assert len(rt.calls) >= 2
     assert all(cap == 'sop_final_review' for cap in rt.capabilities)
+
+
+@pytest.mark.parametrize('error_code', ['MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT'])
+def test_v101_scan_stage_bisects_on_invalid_output_or_output_limit_and_recovers(error_code):
+    from preflight_ai.platform.sop_v07_model import ExecutionError
+
+    rules = [rule('r1', ['装备', '清单', '分工', '资料'], mode='all')]
+    segs = [segment(1, '装备、清单、分工、资料均已逐项核对确认。')]
+    sizes = []
+
+    def answer(payload):
+        pts = [pt for r in payload['rules'] for pt in r['recognitionPoints']]
+        sizes.append(len(pts))
+        if len(pts) == 4:
+            raise ExecutionError(error_code, retryable=True)
+        return answer_each(payload, lambda name: judgment([ref(segs[0], name)]))
+
+    rt = ModelDouble(answer)
+    res = review(runtime=rt, rules=rules, segments=segs, phase='main', through_seq=1, phase_final=True, phase_seal=True)
+    assert res['coverage_rate'] == 1.0
+    assert [ev['quote'] for ev in res['rules'][0]['evidence']] == ['装备', '清单', '分工', '资料']
+    assert sizes == [4, 2, 2]
+
+
+@pytest.mark.parametrize('always_fail', [False, True])
+def test_v101_single_point_scan_retries_once_on_model_invalid_output(always_fail):
+    from preflight_ai.platform.sop_v07_model import ExecutionError
+
+    segs = [segment(1, '装备已核对确认。')]
+    rules = [rule('r1', ['装备'])]
+    attempts = 0
+
+    def answer(payload):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1 or always_fail:
+            raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
+        return answer_each(payload, lambda name: judgment([ref(segs[0], name)]))
+
+    rt = ModelDouble(answer)
+    if always_fail:
+        with pytest.raises(ExecutionError) as exc:
+            review(runtime=rt, rules=rules, segments=segs, phase='main', through_seq=1, phase_final=True, phase_seal=True)
+        assert exc.value.code == 'MODEL_INVALID_OUTPUT'
+        assert attempts == 2  # Strictly bounded by repair quota (1 initial + 1 retry)
+    else:
+        res = review(runtime=rt, rules=rules, segments=segs, phase='main', through_seq=1, phase_final=True, phase_seal=True)
+        assert res['coverage_rate'] == 1.0
+        assert attempts == 2
+
+
+def test_v101_visible_refs_aligns_full_half_width_punctuation_and_whitespace_strictly():
+    from preflight_ai.modules.sop_review.v07_review import _Quote, _locked_segments, _visible_refs
+
+    seg1 = segment(1, '今天重点核对：一（1）号位，“充电宝”请确认，是否有疑问？务必落实！')
+    seg2 = segment(2, '确认，完成。再次确认，完成。')
+    segs = [seg1, seg2]
+    index, _ = _locked_segments(segs)
+
+    # Full/half-width punctuation + whitespace variation uniquely aligns back to exact verbatim substring.
+    aligned = _visible_refs(
+        [_Quote(phase='main', seq=1, quote='重点核对: 一(1)号位, "充电宝" 请确认, 是否有疑问? 务必落实!')],
+        segs,
+        index,
+    )
+    expected_verbatim = '重点核对：一（1）号位，“充电宝”请确认，是否有疑问？务必落实！'
+    assert aligned[0]['quote'] == expected_verbatim
+    assert aligned[0]['quote'] in seg1['text']
+
+    # Dropped punctuation MUST still be rejected (zero relaxation of literal fidelity).
+    with pytest.raises(ReviewError) as exc_drop:
+        _visible_refs([_Quote(phase='main', seq=1, quote='重点核对一1号位')], segs, index)
+    assert exc_drop.value.code == 'INVALID_EVIDENCE'
+
+    # Altered character MUST still be rejected.
+    with pytest.raises(ReviewError) as exc_alt:
+        _visible_refs([_Quote(phase='main', seq=1, quote='重点核查: 一(1)号位')], segs, index)
+    assert exc_alt.value.code == 'INVALID_EVIDENCE'
+
+    # Non-unique match in segment MUST be rejected.
+    with pytest.raises(ReviewError) as exc_ambig:
+        _visible_refs([_Quote(phase='main', seq=2, quote='确认, 完成')], segs, index)
+    assert exc_ambig.value.code == 'INVALID_EVIDENCE'
+
+
+def test_v101_worker_task_failure_logs_safe_detail_without_transcript(tmp_path, caplog):
+    from preflight_ai.platform.sop_v07_model import ExecutionError
+
+    app = api(tmp_path, v08_final_reruns=0)
+    secret_transcript = 'SECRET_TRANSCRIPT_SHOULD_NEVER_BE_LOGGED_核对岗位'
+
+    def failing_model(key, prompt, payload, schema, **limits):
+        raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
+
+    worker = Worker(app.state.service, failing_model)
+    with TestClient(app, headers=TOKEN) as client:
+        open_meeting(client, 'fail-log')
+        ingest(client, 'fail-log', [], final=True, segments=[source(1, secret_transcript)])
+    with caplog.at_level('WARNING', logger='sop.v07.worker'):
+        assert worker.run_one()
+    failure_logs = [rec.getMessage() for rec in caplog.records if 'task_failure' in rec.getMessage()]
+    assert len(failure_logs) == 1
+    assert 'code=MODEL_INVALID_OUTPUT' in failure_logs[0]
+    assert 'detail=' in failure_logs[0]
+    assert 'ExecutionError:MODEL_INVALID_OUTPUT' in failure_logs[0]
+    assert secret_transcript not in failure_logs[0]
+
+
+def test_v101_partial_split_rule_does_not_fire_on_rule_confirmed_and_deep_verify_degrades(tmp_path, caplog):
+    from preflight_ai.platform.sop_v07_model import ExecutionError
+
+    # Rule r_split has 2 points; group_max_points=1 splits it across two groups.
+    # Rule r_uncov is uncovered in both prior & fast-scan; its deep verify hits MODEL_INVALID_OUTPUT and must degrade cleanly.
+    rules = [
+        rule('r_split', ['要点甲', '要点乙'], mode='all'),
+        rule('r_uncov', ['未提要点'], mode='all'),
+    ]
+    segs = [segment(1, '已确认要点甲和要点乙。')]
+    prior = review(
+        runtime=ModelDouble(lambda p: answer_each(
+            p, lambda n: judgment([ref(segs[0], n)]) if n in ('要点甲', '要点乙') else judgment()
+        )),
+        rules=rules, segments=segs, phase='main', through_seq=1, phase_final=True, phase_seal=True,
+    )
+    confirmed = []
+
+    class SplitRuntime(ModelDouble):
+        def call(self, key, prompt, payload, schema, **kwargs):
+            if kwargs.get('capability') == 'sop_final_review':
+                raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
+            return super().call(key, prompt, payload, schema, **kwargs)
+
+    rt = SplitRuntime(lambda p: answer_each(
+        p, lambda n: judgment([ref(segs[0], n)]) if n in ('要点甲', '要点乙') else judgment()
+    ))
+    with caplog.at_level('WARNING', logger='sop.v07.worker'):
+        res = review_coverage(
+            runtime=rt, rules=rules, segments=segs, phase='final', through_seq=1,
+            main_baseline=prior, phase_final=True, phase_seal=True, group_max_points=1,
+            on_rule_confirmed=lambda r, findings: confirmed.append(r['id']),
+        )
+    assert res['covered_rule_count'] == 1
+    assert res['omitted_rule_ids'] == ['r_uncov']
+    # Partial split rule must NOT trigger premature on_rule_confirmed.
+    assert 'r_split' not in confirmed
+    assert any('final_deep_verify_degraded' in rec.getMessage() for rec in caplog.records)
+
+
+def test_v101_sender_pump_clears_failed_future_on_transient_db_error(tmp_path):
+    from concurrent.futures import Future
+
+    app = api(tmp_path, v08_final_reruns=0)
+    with httpx.Client(transport=httpx.MockTransport(lambda _req: httpx.Response(204))) as http:
+        sender = Sender(app.state.service.store, http, 'https://receiver.test/results', 'tok', max_concurrency=2)
+        bad_fut = Future()
+        bad_fut.set_exception(OperationalError('transient db blip', {}, RuntimeError('lost conn')))
+        active = {bad_fut}
+        with pytest.raises(OperationalError):
+            sender._pump(object(), active)
+        # Failed future MUST be removed from active so Sender.run() recovers on next tick instead of looping forever.
+        assert active == set()
+
+
+def test_v101_minutes_route_split_batches_use_distinct_verified_keys():
+    from preflight_ai.modules.meeting_minutes.v07 import _verified_route_key
+
+    single_key = _verified_route_key('minutes/v09/aligned', 0, 0, [{'id': 'r1'}, {'id': 'r2'}], True, 1)
+    assert single_key == 'minutes/v09/aligned/verified/route/0/0'
+
+    split_a = _verified_route_key('minutes/v09/aligned', 0, 0, [{'id': 'r1'}], True, 2)
+    split_b = _verified_route_key('minutes/v09/aligned', 0, 0, [{'id': 'r1'}, {'id': 'r2'}], True, 2)
+    assert split_a != split_b
+    assert split_a.startswith('minutes/v09/aligned/verified/route/0/0/')
+
+
+def test_v101_minutes_route_hallucinated_rule_id_never_leaks_transcript_to_logs(tmp_path, caplog):
+    app = api(tmp_path, v08_final_reruns=0)
+    secret_cn = '机密转写原文绝不可入日志'
+    secret_ascii = 'SECRET_RAW_TRANSCRIPT_TOKEN_999'
+
+    def bad_route_model(key, prompt, payload, schema, **limits):
+        if payload.get('operation') == 'minutes_route':
+            return schema.model_validate({'routes': [
+                {'rule_id': f'{secret_cn}_{secret_ascii}', 'main_seqs': [1], 'supplement_seqs': [], 'notes': ''},
+            ]})
+        return replay_model(key, prompt, payload, schema, **limits)
+
+    worker = Worker(app.state.service, bad_route_model)
+    with TestClient(app, headers=TOKEN) as client:
+        open_meeting(client, 'route-leak')
+        ingest(client, 'route-leak', [], final=True, segments=[source(1, f'已核对岗位。{secret_cn}{secret_ascii}')])
+        assert worker.run_one()
+    with caplog.at_level('WARNING'):
+        assert worker.run_one()
+    failure_logs = [rec.getMessage() for rec in caplog.records if 'task_failure' in rec.getMessage()]
+    assert len(failure_logs) == 1
+    assert 'code=MODEL_INVALID_OUTPUT' in failure_logs[0]
+    assert "detail='MinutesError:MODEL_INVALID_OUTPUT'" in failure_logs[0]
+    for rec in caplog.records:
+        msg = rec.getMessage()
+        assert secret_cn not in msg
+        assert secret_ascii not in msg
+
+
 

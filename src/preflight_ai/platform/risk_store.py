@@ -72,15 +72,15 @@ def _prepare_row(
     resolved_run_id = run_id or f'risk-{uuid4().hex[:16]}'
     ts = time() if created_at is None else float(created_at)
     return {
-        'run_id': resolved_run_id[:64],
-        'request_id': (request_id or '-')[:128],
-        'rule_id': (rule_id or '-')[:128],
-        'rule_name': (rule_name or '')[:200],
-        'flight_no': (flight_no or '')[:64],
-        'flight_date': (flight_date or '')[:32],
-        'status': status[:16],
+        'run_id': str(resolved_run_id)[:64],
+        'request_id': str(request_id or '-')[:128],
+        'rule_id': str(rule_id or '-')[:128],
+        'rule_name': str(rule_name or '')[:200],
+        'flight_no': str(flight_no or '')[:64],
+        'flight_date': str(flight_date or '')[:32],
+        'status': str(status or 'unknown')[:16],
         'http_status': int(http_status),
-        'error_code': error_code[:64] if error_code else None,
+        'error_code': str(error_code)[:64] if error_code else None,
         'retryable': retryable,
         'knowledge_truncated': bool(knowledge_truncated),
         'processing_duration_ms': (
@@ -112,8 +112,10 @@ class RiskRunStore:
             self._owns_engine = False
 
     def setup(self) -> None:
-        metadata.create_all(self.engine)
         with self.engine.begin() as conn:
+            if self.engine.dialect.name == 'postgresql':
+                conn.exec_driver_sql('SELECT pg_advisory_xact_lock(1176505609)')
+            metadata.create_all(conn)
             conn.execute(
                 text(
                     'CREATE INDEX IF NOT EXISTS ix_risk_runs_rule_created '
@@ -179,14 +181,16 @@ class RiskRunStore:
         retention_days: int = 30,
         max_rows: int = 50_000,
         batch_size: int = 500,
+        max_batches: int = 20,
     ) -> int:
         """Delete expired or excess historical risk runs in bounded short transactions."""
         step = max(1, min(1000, int(batch_size)))
+        batch_cap = max(1, int(max_batches))
         deleted = 0
 
         if retention_days > 0:
             cutoff = time() - float(retention_days) * 86_400.0
-            while True:
+            for _ in range(batch_cap):
                 with self.engine.begin() as conn:
                     old_ids = [
                         str(r[0])
@@ -199,12 +203,13 @@ class RiskRunStore:
                     ]
                     if not old_ids:
                         break
-                    deleted += conn.execute(delete(risk_runs).where(risk_runs.c.run_id.in_(old_ids))).rowcount
+                    res = conn.execute(delete(risk_runs).where(risk_runs.c.run_id.in_(old_ids)))
+                    deleted += max(0, int(res.rowcount or 0))
                 if len(old_ids) < step:
                     break
 
         if max_rows > 0:
-            while True:
+            for _ in range(batch_cap):
                 with self.engine.begin() as conn:
                     excess_ids = [
                         str(r[0])
@@ -217,7 +222,8 @@ class RiskRunStore:
                     ]
                     if not excess_ids:
                         break
-                    deleted += conn.execute(delete(risk_runs).where(risk_runs.c.run_id.in_(excess_ids))).rowcount
+                    res = conn.execute(delete(risk_runs).where(risk_runs.c.run_id.in_(excess_ids)))
+                    deleted += max(0, int(res.rowcount or 0))
                 if len(excess_ids) < step:
                     break
 

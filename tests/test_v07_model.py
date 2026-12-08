@@ -177,3 +177,60 @@ def test_type_error_not_masked_as_retryable_model_invalid_output(monkeypatch):
             model('k', 'Return JSON', {}, ProbeResult, timeout=3, output_tokens=256)
     finally:
         model.close()
+
+
+def test_structured_model_recovers_trailing_comma_extra_keys_and_logs_sanitized_invalid_output(caplog):
+    import logging
+    from pydantic import BaseModel, ConfigDict
+
+    class _StrictCount(BaseModel):
+        model_config = ConfigDict(extra='forbid', strict=True)
+        count: int
+        labels: list[str]
+
+    caplog.set_level(logging.WARNING, logger='sop.v07.model')
+    secret_key = 'sk-secret-v07-diag'
+    sensitive_text = '敏感航前会议转写CZ8888不可外泄'
+    responses = [
+        # Recoverable: prose + trailing comma + extra key + string int
+        '说明如下：\n{"count": "4", "labels": ["ok",], "reasoning": "extra",}',
+        # Unrecoverable: wrong type containing sensitive text
+        json.dumps({'count': sensitive_text, 'labels': ['a']}, ensure_ascii=False),
+    ]
+
+    def handler(_body):
+        content = responses.pop(0)
+        return 200, {
+            'id': 'synthetic',
+            'model': 'test-model',
+            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': content}}],
+            'usage': {'prompt_tokens': 10, 'completion_tokens': 8, 'total_tokens': 18},
+        }
+
+    with _LoopbackOpenAIServer(handler) as srv:
+        settings = Settings(
+            _env_file=None,
+            model_base_url=srv.base_url,
+            model_name='test-model',
+            model_api_key=secret_key,
+            v07_model_structure='json_mode',
+        )
+        model = StructuredModel(settings)
+        model.method = 'json_mode'
+        try:
+            recovered = model('k-ok', 'Return JSON', {}, _StrictCount, timeout=5, output_tokens=256, capability='sop_review')
+            assert recovered == _StrictCount(count=4, labels=['ok'])
+
+            with pytest.raises(ExecutionError) as err:
+                model('k-bad', 'Return JSON', {}, _StrictCount, timeout=5, output_tokens=256, capability='sop_final_review')
+            assert (err.value.code, err.value.retryable) == ('MODEL_INVALID_OUTPUT', True)
+        finally:
+            model.close()
+
+    assert 'model_invalid_output' in caplog.text
+    assert 'capability=sop_final_review' in caplog.text
+    assert 'stage=schema_validate' in caplog.text
+    assert 'count:int_type' in caplog.text
+    logged = caplog.text + ''.join(repr(vars(r)) for r in caplog.records)
+    assert sensitive_text not in logged
+    assert secret_key not in logged

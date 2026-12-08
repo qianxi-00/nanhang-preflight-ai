@@ -80,14 +80,16 @@ cp "${SCRIPT_DIR}/docker-compose.yaml" "${STAGE_DIR}/docker-compose.yaml"
 cp "${SCRIPT_DIR}/config.prod.yaml" "${STAGE_DIR}/config.prod.yaml"
 cp "${SCRIPT_DIR}/.env.example" "${STAGE_DIR}/.env.example"
 cp "${SCRIPT_DIR}/deploy.sh" "${STAGE_DIR}/deploy.sh"
-chmod +x "${STAGE_DIR}/deploy.sh"
+chmod 0755 "${STAGE_DIR}/deploy.sh"
 if [[ -f "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" ]]; then
   cp "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" "${STAGE_DIR}/DEPLOY_README.md"
 fi
 
-# 生成开箱即用且带完整中文注释的 .env（仅留在离线产物中，不进 Git）
-KEY_VALUE="${HIAGENT_API_KEY:-REPLACE_WITH_YOUR_HIAGENT_API_KEY}"
-cat > "${STAGE_DIR}/.env" <<EOF
+if [[ "$APP_ONLY" -eq 0 ]]; then
+  # 全量首次交付包生成开箱即用且带完整中文注释的 .env（仅留在离线产物中，不进 Git）
+  # --app-only 增量升级包故意不打包 .env，避免运维解压或同步时误覆盖线上已有 .env
+  KEY_VALUE="${HIAGENT_API_KEY:-REPLACE_WITH_YOUR_HIAGENT_API_KEY}"
+  cat > "${STAGE_DIR}/.env" <<EOF
 # =============================================================================
 # 南航航前协作 AI 平台 — 内网生产环境配置文件
 # 说明：常规部署只需核对【一、对外端口】与【二、宿主机持久化目录】，其余项默认已配置。
@@ -148,10 +150,13 @@ SOP_RESULT_TOKEN=
 # 若 SOP_RESULT_URL 为内网 HTTP 地址，需将同一地址填入此项放行
 SOP_RESULT_ALLOW_HTTP_URLS=
 EOF
-chmod 600 "${STAGE_DIR}/.env"
+  chmod 600 "${STAGE_DIR}/.env"
 
-if [[ "$KEY_VALUE" == "REPLACE_WITH_YOUR_HIAGENT_API_KEY" ]]; then
-  echo "[WARN] 环境变量 HIAGENT_API_KEY 未设置，交付包内 .env 中仍为占位值，请部署前手动填写。"
+  if [[ "$KEY_VALUE" == "REPLACE_WITH_YOUR_HIAGENT_API_KEY" ]]; then
+    echo "[WARN] 环境变量 HIAGENT_API_KEY 未设置，交付包内 .env 中仍为占位值，请部署前手动填写。"
+  fi
+else
+  echo "[INFO] (--app-only) 增量升级包不生成 .env，升级时请直接沿用线上部署目录中的既有 .env。"
 fi
 
 echo "=== 5. 生成校验和并打包压缩 ==="

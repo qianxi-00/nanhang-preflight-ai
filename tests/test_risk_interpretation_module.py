@@ -995,3 +995,68 @@ def test_risk_store_setup_creates_composite_index_on_existing_table(tmp_path):
     idx_names = {idx['name'] for idx in inspect(engine).get_indexes('risk_interpretation_runs')}
     assert 'ix_risk_runs_rule_created' in idx_names
     engine.dispose()
+
+
+def test_risk_singleflight_leader_cancel_preserves_follower_and_invalid_dict_retries():
+    req_dict = _sample_request_dict(with_knowledge=False)
+    req_leader = RiskInterpretRequest.model_validate({**req_dict, 'request_id': 'req-cancel-leader'})
+    req_follower = RiskInterpretRequest.model_validate({**req_dict, 'request_id': 'req-cancel-follower'})
+    req_after = RiskInterpretRequest.model_validate({**req_dict, 'request_id': 'req-cancel-after'})
+
+    started = asyncio.Event()
+    calls = {'n': 0}
+
+    class SlowThenGoodModel:
+        async def ainvoke(self, key, prompt, payload, schema, *, timeout, output_tokens, capability=None, cancel_event=None):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                started.set()
+                await asyncio.sleep(5.0)
+            return _valid_output(with_knowledge=False)
+
+    svc = RiskInterpretationService(
+        _settings(risk_interpretation_cache_max_entries=32, risk_interpretation_cache_ttl_seconds=60.0),
+        model=SlowThenGoodModel(),
+    )
+
+    async def _run_cancel_scenario():
+        leader_task = asyncio.create_task(svc.interpret(req_leader))
+        await started.wait()
+        follower_task = asyncio.create_task(svc.interpret(req_follower))
+        await asyncio.sleep(0.02)
+        leader_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader_task
+        # Follower must receive a clean retryable RiskServiceError (NOT CancelledError)
+        with pytest.raises(RiskServiceError) as follower_err:
+            await follower_task
+        assert follower_err.value.status == 503
+        assert follower_err.value.code == 'SERVICE_UNAVAILABLE'
+        assert follower_err.value.retryable is True
+        assert follower_err.value.request_id == 'req-cancel-follower'
+        # Singleflight map is cleaned up, so next request succeeds cleanly
+        ok_resp = await svc.interpret(req_after)
+        assert ok_resp.request_id == 'req-cancel-after'
+
+    asyncio.run(_run_cancel_scenario())
+
+    # Also verify malformed dict output triggers repair retry loop instead of uncaught ValidationError
+    retry_calls = {'n': 0}
+
+    def flaky_dict_model(key, prompt, payload, schema, *, timeout, output_tokens, capability=None, cancel_event=None):
+        retry_calls['n'] += 1
+        if retry_calls['n'] == 1:
+            return {'risk_summary': 12345, 'briefing_points': 'invalid-type'}
+        assert 'previous_output' in payload and 'violations' in payload
+        return _valid_output(with_knowledge=False).model_dump(mode='json')
+
+    svc_retry = RiskInterpretationService(
+        _settings(risk_interpretation_validation_retries=1),
+        model=flaky_dict_model,
+    )
+    resp = asyncio.run(svc_retry.interpret(req_after))
+    assert retry_calls['n'] == 2
+    assert resp.risk_summary
+
+    # Foreign-loop flush_audit_queue must not raise RuntimeError
+    asyncio.run(svc_retry.flush_audit_queue())

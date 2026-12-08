@@ -322,7 +322,7 @@ def test_dify_worker_runs_sop_final_adjudication_and_minutes_with_the_existing_c
     ('timeout', 'MODEL_TIMEOUT', 5),
     ('unavailable', 'MODEL_UNAVAILABLE', 5),
     ('profile', 'MODEL_CONFIGURATION_CHANGED', 1),
-    ('invalid_schema', 'MODEL_INVALID_OUTPUT', 1),
+    ('invalid_schema', 'MODEL_INVALID_OUTPUT', 2),
 ])
 def test_failed_dify_results_are_not_cached_and_verified_results_resume_after_lease_recovery(
         tmp_path, monkeypatch, failure, code, attempts):
