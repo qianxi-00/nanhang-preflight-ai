@@ -332,8 +332,8 @@ def test_shared_server_engine_refcounting_roles_and_mysql_timeouts():
         assert e1.pool.size() == 12
         assert e1.pool._max_overflow == 12
         assert e_worker.pool.size() == 6
-        assert e_health.pool.size() == 1
-        assert e_health.pool._max_overflow == 0
+        assert e_health.pool.size() == 2
+        assert e_health.pool._max_overflow == 2
 
         # Releasing one ref keeps shared engine alive; second ref disposes it
         assert db_compat.release_shared_engine(e1) is False

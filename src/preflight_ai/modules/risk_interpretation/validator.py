@@ -677,8 +677,8 @@ def validate_risk_output(
         digit = _CN_DIGIT_MAP.get(raw_num, raw_num)
         canon = f'{"L" if side == "左" else "R"}{digit}'
         label = match.group(0)
-        if canon not in input_doors and label not in seen_bad_doors:
-            seen_bad_doors.add(label)
+        if canon not in input_doors and canon not in seen_bad_doors:
+            seen_bad_doors.add(canon)
             violations.append(f'事实锚点越界：舱门编号「{label}」未出现在航班或因子源数据中。')
 
     # Crew positions: bidirectional equivalence between AT2/PS1/HA3/C02 and 2号位/二号位.

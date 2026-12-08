@@ -507,25 +507,38 @@ class TurnStore:
 
     def claim(self, lease_seconds, timeout_frame):
         timed_out_key = None
+        inline_mysql_now = self.mysql and type(self)._now is TurnStore._now and '_now' not in self.__dict__
         with self._transaction() as conn:
-            now = self._now(conn)
             # Walk ix_qa_turns_active_queue in pure index order (status, deadline, lease_until) without filesort.
             # Expired turns (deadline <= now) naturally sort ahead of live turns (deadline > now).
-            row = conn.execute(select(turns).where(
-                turns.c.status.is_(None), or_(turns.c.lease_until.is_(None), turns.c.lease_until <= now),
-            ).order_by(turns.c.deadline)
-                .limit(1).with_for_update(skip_locked=True)).mappings().one_or_none()
-            if row is None:
-                return None
-            if row['deadline'] <= now:
-                self._complete(conn, row, [timeout_frame(row['request_id'])])
-                timed_out_key = f"{row['session_id']}:{row['request_id']}"
+            if inline_mysql_now:
+                now_expr = func.unix_timestamp(func.now(6))
+                row = conn.execute(select(turns, now_expr.label('_db_now')).where(
+                    turns.c.status.is_(None), or_(turns.c.lease_until.is_(None), turns.c.lease_until <= now_expr),
+                ).order_by(turns.c.deadline)
+                    .limit(1).with_for_update(skip_locked=True)).mappings().one_or_none()
+                if row is None:
+                    return None
+                now = float(row['_db_now'])
+                row_data = {k: v for k, v in row.items() if k != '_db_now'}
+            else:
+                now = self._now(conn)
+                row = conn.execute(select(turns).where(
+                    turns.c.status.is_(None), or_(turns.c.lease_until.is_(None), turns.c.lease_until <= now),
+                ).order_by(turns.c.deadline)
+                    .limit(1).with_for_update(skip_locked=True)).mappings().one_or_none()
+                if row is None:
+                    return None
+                row_data = dict(row)
+            if row_data['deadline'] <= now:
+                self._complete(conn, row_data, [timeout_frame(row_data['request_id'])])
+                timed_out_key = f"{row_data['session_id']}:{row_data['request_id']}"
                 claim = {}
             else:
-                claim = dict(row, lease=uuid4().hex, remaining=row['deadline'] - now,
-                             inputs=self._resolve_inputs(conn, row['inputs']))
-                lease_until = min(now + lease_seconds, row['deadline'])
-                conn.execute(update(turns).where(self._key(row['session_id'], row['request_id'])).values(
+                claim = dict(row_data, lease=uuid4().hex, remaining=row_data['deadline'] - now,
+                             inputs=self._resolve_inputs(conn, row_data['inputs']))
+                lease_until = min(now + lease_seconds, row_data['deadline'])
+                conn.execute(update(turns).where(self._key(row_data['session_id'], row_data['request_id'])).values(
                     lease=claim['lease'], lease_until=lease_until,
                 ))
         if timed_out_key is not None:

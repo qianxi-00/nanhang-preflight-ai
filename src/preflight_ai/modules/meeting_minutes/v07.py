@@ -575,8 +575,11 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
         return {'blocks': valid}
 
     # Up to 3 targeted rewrite retries for this window with explicit validation feedback and bounded backoff.
+    seen_context_violation = False
     retry_keys = (retry_key, f'{retry_key}:2', f'{retry_key}:3')
     for retry_idx, current_retry_key in enumerate(retry_keys):
+        if any('未提供给本议题的可引用段址' in msg or 'context_segments' in msg for _, msg in errors):
+            seen_context_violation = True
         missing_anchors = _missing_required_anchors(valid, win_required)
         retry_base = {
             **win_base,
@@ -589,7 +592,7 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
             retry_base['previous_output'] = prev_output.model_dump(exclude_none=True)
 
         retry_payload = {**retry_base, 'segments': _llm_segments(win_citable)}
-        if context_segments:
+        if context_segments and not (retry_idx >= 1 and seen_context_violation):
             retry_payload['context_segments'] = _llm_segments(context_segments)
         if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput) and 'context_segments' in retry_payload:
             retry_payload = {k: v for k, v in retry_payload.items() if k != 'context_segments'}

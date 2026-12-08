@@ -18,6 +18,7 @@ from preflight_ai.modules.meeting_minutes._v07_content import (
 )
 from preflight_ai.modules.meeting_minutes.v07 import (
     MinutesError,
+    _COMPLEX_QA_STAGE,
     _PREFIX as _MINUTES_PREFIX,
     _compact_rule,
     _draft_topic,
@@ -619,6 +620,10 @@ class Worker:
         compact_by_id = {r['id']: _compact_rule(r) for r in rules}
         all_rule_names = {r['id']: r['name'] for r in rules}
         main_omitted = set(main.get('omitted_rule_ids', ())) if isinstance(main, dict) else set()
+        prior_covered_ids = (
+            {r['rule_id'] for r in prior.get('rules', ()) if r.get('status') == 'covered'}
+            if isinstance(prior, dict) else set()
+        )
         confirmed_order: list[str] = []
         confirmed_set: set[str] = set()
         prelaunched_drafts: dict = {}
@@ -653,8 +658,12 @@ class Worker:
             except Exception:
                 return
             compact_rule = compact_by_id.get(ident)
-            if compact_rule is None or _is_macro_overview_rule(compact_rule):
-                # Macro overview rules undergo cross-rule anchor arbitration in generate(); skip speculative draft.
+            if (
+                compact_rule is None
+                or _is_macro_overview_rule(compact_rule)
+                or compact_rule.get('sopStage') == _COMPLEX_QA_STAGE
+            ):
+                # Macro overview and complex Q&A stages need complete cross-rule context; skip speculative draft.
                 return
 
             # Build exact required anchors & route entry for this confirmed rule.
@@ -712,8 +721,9 @@ class Worker:
             safe_id = sha256(ident.encode('utf-8')).hexdigest()[:12]
             draft_key = f'{prefix}/draft/{safe_id}'
             retry_key = f'{prefix}/draft-retry/{safe_id}'
-            # Only expose rules already confirmed covered — never unconfirmed/uncovered rules.
-            siblings = [all_rule_names[rid] for rid in confirmed_snapshot if rid != ident and rid in all_rule_names]
+            # Include prior-covered and newly confirmed rules while excluding double-uncovered rules.
+            sibling_ids = (prior_covered_ids | set(confirmed_snapshot)) - {ident}
+            siblings = [all_rule_names[r['id']] for r in rules if r['id'] in sibling_ids]
             spec_cancel = _ScopedCancelEvent(cancel_event)
             spec_runtime = _derive_runtime(runtime, spec_cancel)
 
@@ -947,12 +957,15 @@ class Worker:
                             # All slots busy: rely on future done_callback instead of 5 QPS DB polling.
                             self._invoke_wait(idle_cap, exact=True)
                             continue
-                        try:
-                            db_delay = self.queue.next_wakeup_delay(idle_cap)
-                        except _DB_ERRORS:
-                            db_delay = NON_PG_IDLE_POLL_SECONDS
-                        wait_for = db_delay if listener.active else min(db_delay, self._poll.interval)
-                        self._invoke_wait(wait_for, exact=listener.active)
+                        if listener.active:
+                            try:
+                                wait_for = self.queue.next_wakeup_delay(idle_cap)
+                            except _DB_ERRORS:
+                                wait_for = NON_PG_IDLE_POLL_SECONDS
+                            self._invoke_wait(wait_for, exact=True)
+                        else:
+                            # Without UDP wakeup, AdaptivePoll already caps idle sleep at 1.5s; skip extra DB query.
+                            self._invoke_wait(self._poll.interval, exact=False)
                 return
 
             import psycopg

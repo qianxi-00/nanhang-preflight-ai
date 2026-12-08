@@ -68,7 +68,7 @@ FLUSH PRIVILEGES;
 OceanBase 用户名通常包含租户与集群标识（格式 `user@tenant#cluster`），写入 SQLAlchemy `DATABASE_URL` 时**必须进行 URL 编码**：
 - 用户名中的 `@` → **`%40`**
 - 用户名中的 `#` → **`%23`**
-- 密码中若含 `@`、`#`、`:`、`/`、`%`、`$` 等特殊字符，同样必须先做 URL 编码（如 `$` → **`%24`**），并在 `.env` 中用**单引号**包裹该值（如 `DATABASE_URL='...'`），防止 `deploy.sh` 加载 `.env` 时误触发 Shell 变量展开。
+- 密码中若含 `@`、`#`、`:`、`/`、`%`、`$` 等特殊字符，同样必须先做 URL 编码（如 `$` → **`%24`**），并在 `.env` 中用**单引号**包裹该值（如 `DATABASE_URL='...'`），防止 `deploy.sh` 加载 `.env` 时误触发 Shell 变量展开；注意密钥或密码本身请避免包含单引号 `'`（Docker Compose `.env` 解析器不支持单引号内拼接转义）。
 
 连接串对照示例：
 ```ini
@@ -112,7 +112,7 @@ DATABASE_URL='mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:3306/preflight?ch
 | `HIAGENT_API_KEY` | 见交付包 | 首次核对 | HiAgent 工作流访问密钥；也支持按能力单独设 `HIAGENT_{SOP_REVIEW,SOP_FINAL_REVIEW,MINUTES_ROUTE,MINUTES_COMPOSE,QA,RISK_INTERPRETATION}_API_KEY` |
 | `HIAGENT_USER_ID` | `nanhang-preflight-ai` | 一般不改 | HiAgent 调用方标识（保持既有默认不变） |
 | `HIAGENT_CA_FILE` | 留空 | 自签 HTTPS 填 | HiAgent 自签证书 CA 容器内路径（如 `/var/lib/test-console/certs/ca.pem`） |
-| `HIAGENT_TRANSPORT_MODE` / `HIAGENT_PREFER_SYNC_CAPABILITIES` | `async` / 3 项同步优先 | 一般不改 | 传输模式与同步优先能力（默认 `risk_interpretation`/`minutes_route`/`qa`；覆写列表须使用 JSON 数组格式，如 `'["risk_interpretation","qa"]'`，切勿写空串） |
+| `HIAGENT_TRANSPORT_MODE` / `HIAGENT_PREFER_SYNC_CAPABILITIES` | `async` / 3 项同步优先 | 一般不改 | 传输模式与同步优先能力（`docker-compose.yaml` 已带默认值，如需调整请在 `.env` 中覆盖而非仅改 `config.prod.yaml`；默认 `risk_interpretation`/`minutes_route`/`qa`，覆写列表须使用 JSON 数组格式如 `'["risk_interpretation","qa"]'`，切勿写空串） |
 | `QA_CHUNK_MAX_CHARS` / `QA_CHUNK_OVERLAP_CHARS` | `600` / `80` | 一般不改 | 知识库文档单切片最大字符数与重叠字符数（测试控制台动态同步该阈值） |
 | `APP_IMAGE` / `APP_VERSION` | `nanhang-preflight-ai` / `v2.0.0` | 升级时改 | 应用镜像名与版本号 |
 | `LOG_LEVEL` | `INFO` | 排障时改 | 日志级别；排查问题可临时改 `DEBUG` 并 `restart` |

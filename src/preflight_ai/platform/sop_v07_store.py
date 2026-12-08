@@ -3,13 +3,14 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
 import logging
-from threading import Lock
+from threading import Event, Lock
+from time import monotonic
 
 from sqlalchemy import (
     JSON, Column, ForeignKey, Index, Integer, MetaData, String, Table, UniqueConstraint,
     insert, inspect, select, text, update,
 )
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from preflight_ai.platform.db_compat import (
     EPOCH_FLOAT,
@@ -152,6 +153,10 @@ class Store:
         self._artifact_cache_max = max(0, int(artifact_cache_size))
         self._close_lock = Lock()
         self._closed = False
+        self._health_lock = Lock()
+        self._health_ok_until = 0.0
+        self._health_inflight: list | None = None
+        self._health_cache_seconds = 1.0
 
     def _cache_get(self, task_id: str, key: str):
         if self._artifact_cache_max <= 0:
@@ -221,11 +226,61 @@ class Store:
         with self.engine.connect() as conn:
             conn.execute(select(tasks.c.id).limit(1))
 
-    def health_check(self):
-        """Lightweight DB probe isolated from the main business connection pool on server databases."""
+    def _probe_health_once(self) -> None:
         engine = self._health_engine if self._health_engine is not None else self.engine
-        with engine.connect() as conn:
-            conn.execute(text('SELECT 1'))
+        for attempt in range(2):
+            try:
+                with engine.connect() as conn:
+                    try:
+                        conn.execute(text('SELECT 1'))
+                    except OperationalError:
+                        conn.invalidate()
+                        raise
+                return
+            except OperationalError:
+                if attempt == 1:
+                    raise
+
+    def health_check(self):
+        """Lightweight DB probe with 1.0s success-only singleflight coalescing on server databases."""
+        if not self.server_db:
+            with self.engine.connect() as conn:
+                conn.execute(text('SELECT 1'))
+            return
+        while True:
+            now = monotonic()
+            with self._health_lock:
+                if now < self._health_ok_until:
+                    return
+                flight = self._health_inflight
+                if flight is None:
+                    flight = [Event(), None]
+                    self._health_inflight = flight
+                    is_leader = True
+                else:
+                    is_leader = False
+            if not is_leader:
+                flight[0].wait()
+                if flight[1] is not None:
+                    raise flight[1]
+                return
+            err: BaseException | None = None
+            try:
+                self._probe_health_once()
+            except BaseException as exc:
+                err = exc
+                raise
+            finally:
+                flight[1] = err
+                with self._health_lock:
+                    if err is None:
+                        self._health_ok_until = monotonic() + self._health_cache_seconds
+                    else:
+                        self._health_ok_until = 0.0
+                    if self._health_inflight is flight:
+                        self._health_inflight = None
+                flight[0].set()
+            return
 
     def close(self):
         with self._close_lock:

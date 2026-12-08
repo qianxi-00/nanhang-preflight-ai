@@ -25,8 +25,8 @@ services:
       - default
       - hiagent_net
     healthcheck:
-      test: [CMD, python, -c, 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:18118/healthz", timeout=3)']
-      interval: 5s
+      test: [CMD, python, -c, 'import http.client, sys; c = http.client.HTTPConnection("127.0.0.1", 18118, timeout=3); c.request("GET", "/healthz"); r = c.getresponse(); r.read(); c.close(); sys.exit(0 if r.status == 200 else 1)']
+      interval: 15s
       timeout: 4s
       retries: 10
 

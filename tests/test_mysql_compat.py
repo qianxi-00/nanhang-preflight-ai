@@ -1834,7 +1834,8 @@ def test_mysql_qa_postings_full_lifecycle_and_legacy_backfill(mysql_url: str) ->
             if l2_hits:
                 assert len(chunk_sqls) >= 1
                 assert any('qa_index_chunks.position' in sql for sql in chunk_sqls)
-                # v2.0.0: successful cold L2 hit immediately warms up L1 _lex_cache.
+                # v2.0.0: successful cold L2 hit schedules async L1 _lex_cache warm-up.
+                assert index_store.wait_lexical_warmup(timeout=5.0) is True
                 assert ('doc-postings-a', 1) in index_store._lex_cache or ('doc-postings-b', 1) in index_store._lex_cache
             else:
                 assert chunk_sqls == []
@@ -2270,6 +2271,7 @@ def test_mysql_v200_indexes_batch_case_embeddings_events_batch_and_l2_l1_warmup(
         )
         assert cold_hits
         assert cold_hits[0]['locator']['clause'] == '3.2.134'
+        assert index_store.wait_lexical_warmup(timeout=5.0) is True
         assert ('doc-v200-batch1024', 1) in index_store._lex_cache
 
         warm_sqls: list[str] = []
@@ -2291,6 +2293,41 @@ def test_mysql_v200_indexes_batch_case_embeddings_events_batch_and_l2_l1_warmup(
 
         assert warm_hits == cold_hits
         assert not any('qa_index_postings' in s or 'qa_index_chunks' in s for s in warm_sqls)
+
+        # 11.5 Verify MySQL inline unix_timestamp(now(6)) skips standalone SELECT UNIX_TIMESTAMP(NOW(6)) on idle polls.
+        poll_sqls: list[str] = []
+
+        def _spy_poll(conn, cursor, statement, parameters, context, executemany):
+            poll_sqls.append(statement.strip().lower())
+
+        from preflight_ai.modules.sop_review.v07_queue import Queue
+        from preflight_ai.modules.sop_review.v07_service import SopService
+        from preflight_ai.app.v08_sender import Sender
+        import httpx
+
+        sop_svc = SopService(sop_store, Settings(_env_file=None, database_url=mysql_url, service_token='tok'))
+        sop_queue = Queue(sop_svc)
+        for eng in (sop_store.engine, turn_store.engine, index_store.engine):
+            event.listen(eng, 'before_cursor_execute', _spy_poll)
+        try:
+            assert sop_queue.candidates(limit=8) == []
+            with httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(204))) as http:
+                sender = Sender(sop_store, http, 'https://receiver.test/results', 'tok')
+                assert sender.claim() is None
+            assert index_store.claim(30) is None
+            # Drain existing document notices from 11.2, verifying inline unix_timestamp(now(6)) works on both hit & idle!
+            while index_store.claim_notice(30) is not None:
+                pass
+            assert index_store.claim_notice(30) is None
+            # Drain remaining turns from 11.3, then verify idle TurnStore.claim() uses inline unix_timestamp(now(6)).
+            while turn_store.claim(30.0, _timeout_frame) is not None:
+                pass
+            assert turn_store.claim(30.0, _timeout_frame) is None
+        finally:
+            for eng in (sop_store.engine, turn_store.engine, index_store.engine):
+                event.remove(eng, 'before_cursor_execute', _spy_poll)
+        assert not any(s == 'select unix_timestamp(now(6))' for s in poll_sqls), poll_sqls
+        assert any('unix_timestamp(now(' in s for s in poll_sqls), poll_sqls
     finally:
         index_store.close()
         turn_store.close()

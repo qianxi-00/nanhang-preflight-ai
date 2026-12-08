@@ -191,51 +191,13 @@ def _quote_cjk_token_stats(norm_quote: str) -> tuple[dict[str, int], dict[str, i
     return exact_counts, subword_counts
 
 
-def _quote_cjk_positions(norm_quote: str, target_words: set[str]) -> dict[str, list[tuple[int, int]]]:
-    """Compute character spans on demand only for matched CJK proximity terms (avoids keeping huge position dicts in L1)."""
-    positions: dict[str, list[tuple[int, int]]] = {}
-    if not target_words or not norm_quote or not _CJK_RUN_RE.search(norm_quote):
-        return positions
-    from preflight_ai.modules.qa.knowledge import _STOPWORDS
-
-    tokenizer = _get_cjk_tokenizer()
-    for match in _CJK_RUN_RE.finditer(norm_quote):
-        run = match.group(0)
-        base = match.start()
-        singles: list[tuple[str, int, int]] = []
-        for word, s, e in tokenizer.tokenize(run, mode='default', HMM=True):
-            if word in target_words:
-                positions.setdefault(word, []).append((base + s, base + e))
-            if len(word) >= 4:
-                for sub in tokenizer.cut_for_search(word):
-                    if sub != word and len(sub) >= 2 and sub in target_words:
-                        sub_off = word.find(sub)
-                        if sub_off >= 0:
-                            positions.setdefault(sub, []).append((base + s + sub_off, base + s + sub_off + len(sub)))
-            elif len(word) == 1 and word not in _STOPWORDS:
-                singles.append((word, s, e))
-        for idx in range(len(singles) - 1):
-            w1, s1, e1 = singles[idx]
-            w2, s2, e2 = singles[idx + 1]
-            if e1 == s2:
-                gram = w1 + w2
-                if gram in target_words and gram not in _STOPWORDS:
-                    positions.setdefault(gram, []).append((base + s1, base + e2))
-    return positions
-
-
 def _term_spans(
     word: str,
     is_cjk: bool,
     pattern,
     norm_quote: str,
-    positions: dict[str, list[tuple[int, int]]],
 ) -> list[tuple[int, int]]:
     if is_cjk:
-        spans = positions.get(word)
-        if spans:
-            return spans
-        # Fallback for compound/unsegmented phrase lookups when present verbatim in quote.
         found: list[tuple[int, int]] = []
         start = 0
         wlen = len(word)
@@ -285,11 +247,15 @@ def _bm25_rank(
     clause_refs=(),
     term_weights=None,
     fallback_parents=None,
+    limit: int | None = None,
+    return_scores: bool = False,
+    capped_terms=(),
 ):
     avg_chars = max(total_chars / max(doc_count, 1), 1.0)
     weights_map = term_weights or {}
     parents_map = fallback_parents or {}
     active_word_set = {word for word, _ in active_terms}
+    capped_terms_set = frozenset(capped_terms) if capped_terms else ()
 
     primary_specs = []
     fallback_specs = []
@@ -304,15 +270,16 @@ def _bm25_rank(
         mult = float(weights_map.get(word, 1.0))
         weight = base_weight * mult
         pattern = None if is_cjk else _alnum_pattern(word)
+        padded = f' {word} '
         spec_by_word[word] = (is_cjk, pattern)
         parent = parents_map.get(word)
         if parent and parent in active_word_set:
-            fallback_specs.append((word, is_cjk, pattern, idf, weight, parent))
+            fallback_specs.append((word, is_cjk, pattern, idf, weight, parent, padded))
         elif parent:
             # Parent not present anywhere in corpus -> fallback carries reduced credit under parent concept.
-            fallback_specs.append((word, is_cjk, pattern, idf, weight, parent))
+            fallback_specs.append((word, is_cjk, pattern, idf, weight, parent, padded))
         else:
-            primary_specs.append((word, is_cjk, pattern, idf, weight))
+            primary_specs.append((word, is_cjk, pattern, idf, weight, padded))
 
     norm_query = normalize('NFKC', query_text).casefold() if query_text else ''
     if not clause_refs:
@@ -324,7 +291,7 @@ def _bm25_rank(
     # Build adjacent primary concept pairs for exact phrase & proximity (<= 20 chars) boosting.
     primary_words = [spec[0] for spec in primary_specs]
     concept_words = [w for w in primary_words if (not _is_cjk(w) or len(w) >= 2)]
-    concept_total = len(concept_words) + len({p for *_, p in fallback_specs if p not in active_word_set})
+    concept_total = len(concept_words) + len({p for *_, p, _ in fallback_specs if p not in active_word_set})
     if concept_total <= 0:
         concept_total = len(primary_specs)
 
@@ -343,11 +310,16 @@ def _bm25_rank(
         norm_quote = row.get('_norm_quote')
         if norm_quote is None:
             norm_quote = normalize('NFKC', quote).casefold()
-        cjk_counts = row.get('_cjk_counts')
-        cjk_sub_counts = row.get('_cjk_sub_counts')
-        if cjk_counts is None or cjk_sub_counts is None:
-            cjk_counts, cjk_sub_counts = _quote_cjk_token_stats(norm_quote)
+        posting_tf = row.get('_posting_tf')
+        cjk_counts = None
+        cjk_sub_counts = None
+        if posting_tf is None:
+            cjk_counts = row.get('_cjk_counts')
+            cjk_sub_counts = row.get('_cjk_sub_counts')
+            if cjk_counts is None or cjk_sub_counts is None:
+                cjk_counts, cjk_sub_counts = _quote_cjk_token_stats(norm_quote)
 
+        terms_set = row.get('_terms_set')
         terms_str = row['terms']
         dl_norm = _BM25_K1 * (1.0 - _BM25_B + _BM25_B * (max(len(quote), 1) / avg_chars))
         norm_section = row.get('_norm_section')
@@ -366,17 +338,37 @@ def _bm25_rank(
         matched_primaries: set[str] = set()
         matched_concepts = 0.0
 
-        for word, is_cjk, pattern, idf, weight in primary_specs:
-            if f' {word} ' not in terms_str:
-                continue
-            if is_cjk:
-                tf = cjk_counts.get(word, 0)
-                if tf == 0:
-                    tf = cjk_sub_counts.get(word, 0)
+        for word, is_cjk, pattern, idf, weight, padded in primary_specs:
+            if posting_tf is not None:
+                raw_tf = posting_tf.get(word)
+                if raw_tf is None:
+                    if not capped_terms_set or word not in capped_terms_set or padded not in terms_str:
+                        continue
+                    tf = norm_quote.count(word) if is_cjk else len(pattern.findall(norm_quote))
+                    in_quote = tf > 0
+                    eff_tf = tf if in_quote else 1
+                else:
+                    eff_tf = raw_tf if raw_tf > 1 else 1
+                    if raw_tf > 1:
+                        in_quote = True
+                    elif (is_cjk and len(word) >= 3) or (not is_cjk and len(word) >= 4):
+                        in_quote = (word in norm_quote) if is_cjk else bool(pattern.search(norm_quote))
+                    else:
+                        in_quote = False
             else:
-                tf = len(pattern.findall(norm_quote))
-            in_quote = tf > 0
-            eff_tf = tf if in_quote else 1
+                if terms_set is not None:
+                    if word not in terms_set:
+                        continue
+                elif padded not in terms_str:
+                    continue
+                if is_cjk:
+                    tf = cjk_counts.get(word, 0)
+                    if tf == 0:
+                        tf = cjk_sub_counts.get(word, 0)
+                else:
+                    tf = len(pattern.findall(norm_quote))
+                in_quote = tf > 0
+                eff_tf = tf if in_quote else 1
             bm25_core += weight * idf * (((eff_tf * (_BM25_K1 + 1.0)) / (eff_tf + dl_norm)) + _BM25_DELTA)
             matched_primaries.add(word)
             if not is_cjk or len(word) >= 2:
@@ -395,23 +387,42 @@ def _bm25_rank(
 
         # Evaluate fallback subwords ONLY when their parent concept did not match (prevents 5x span stacking).
         # Take the highest-scoring matching subword per parent so a low-IDF subword never shadows a high-IDF one.
-        best_fallback_by_parent: dict[str, float] = {}
-        for word, is_cjk, pattern, idf, weight, parent in fallback_specs:
+        best_fallback_by_parent: dict[str, tuple[float, float]] = {}
+        for word, is_cjk, pattern, idf, weight, parent, padded in fallback_specs:
             if parent in matched_primaries:
                 continue
-            if f' {word} ' not in terms_str:
-                continue
-            if is_cjk:
-                tf = cjk_counts.get(word, 0) or cjk_sub_counts.get(word, 0)
+            if posting_tf is not None:
+                raw_tf = posting_tf.get(word)
+                if raw_tf is None:
+                    if not capped_terms_set or word not in capped_terms_set or padded not in terms_str:
+                        continue
+                    tf = norm_quote.count(word) if is_cjk else len(pattern.findall(norm_quote))
+                    eff_tf = tf if tf > 0 else 1
+                else:
+                    eff_tf = raw_tf if raw_tf > 1 else 1
             else:
-                tf = len(pattern.findall(norm_quote))
-            eff_tf = tf if tf > 0 else 1
+                if terms_set is not None:
+                    if word not in terms_set:
+                        continue
+                elif padded not in terms_str:
+                    continue
+                if is_cjk:
+                    tf = cjk_counts.get(word, 0) or cjk_sub_counts.get(word, 0)
+                else:
+                    tf = len(pattern.findall(norm_quote))
+                eff_tf = tf if tf > 0 else 1
             sub_score = weight * idf * (((eff_tf * (_BM25_K1 + 1.0)) / (eff_tf + dl_norm)) + _BM25_DELTA)
+            sub_field = 0.0
+            if (not is_cjk or len(word) >= 2) and norm_section:
+                in_section = (word in norm_section) if is_cjk else bool(pattern.search(norm_section))
+                if in_section:
+                    sub_field = 0.75 * idf
             prev_best = best_fallback_by_parent.get(parent)
-            if prev_best is None or sub_score > prev_best:
-                best_fallback_by_parent[parent] = sub_score
-        for sub_score in best_fallback_by_parent.values():
+            if prev_best is None or (sub_score + sub_field) > (prev_best[0] + prev_best[1]):
+                best_fallback_by_parent[parent] = (sub_score, sub_field)
+        for sub_score, sub_field in best_fallback_by_parent.values():
             bm25_core += sub_score
+            field_boost += sub_field
             matched_concepts += 0.5
 
         # Query Coordination Factor: reward chunks covering more distinct query concepts over single-term spam.
@@ -434,32 +445,46 @@ def _bm25_rank(
 
         scored.append((score, row, norm_quote, matched_primaries))
 
-    # Proximity & adjacent phrase boost computed on demand only for top candidates matching >= 1 phrase pair.
+    scored.sort(key=lambda item: (-item[0], item[1]['document_id'], item[1]['version'], item[1]['position']))
+
+    # Proximity & adjacent phrase boost: pure-C span lookup (zero jieba!) with exact upper-bound pruning.
     if phrase_pairs and scored:
-        prox_limit = 500
-        if len(scored) > prox_limit:
-            scored.sort(key=lambda item: (-item[0], item[1]['document_id'], item[1]['version'], item[1]['position']))
+        max_prox = sum(1.5 * pair[6] for pair in phrase_pairs)
+        if limit is not None and limit > 0:
+            prox_limit = max(limit * 4, 48)
+            cutoff = scored[limit - 1][0] if len(scored) >= limit else float('-inf')
+        else:
+            prox_limit = 500
+            cutoff = float('-inf')
         limit_idx = min(len(scored), prox_limit)
+        boosted = False
         for i in range(limit_idx):
             score, row, norm_quote, matched_primaries = scored[i]
+            if score + max_prox < cutoff:
+                break
             active_pairs = [
                 pair for pair in phrase_pairs
                 if pair[0] in matched_primaries and pair[3] in matched_primaries
             ]
             if not active_pairs:
                 continue
-            needed_cjk = {
-                w for w1, is_cjk1, _, w2, is_cjk2, _, _ in active_pairs
-                for w, flag in ((w1, is_cjk1), (w2, is_cjk2))
-                if flag
-            }
-            cjk_positions = _quote_cjk_positions(norm_quote, needed_cjk) if needed_cjk else {}
+            if cutoff != float('-inf'):
+                row_max_prox = sum(1.5 * pair[6] for pair in active_pairs)
+                if score + row_max_prox < cutoff:
+                    continue
+            span_cache: dict[str, list[tuple[int, int]]] = {}
             prox_bonus = 0.0
             for w1, is_cjk1, pat1, w2, is_cjk2, pat2, pair_idf in active_pairs:
-                spans1 = _term_spans(w1, is_cjk1, pat1, norm_quote, cjk_positions)
+                spans1 = span_cache.get(w1)
+                if spans1 is None:
+                    spans1 = _term_spans(w1, is_cjk1, pat1, norm_quote)
+                    span_cache[w1] = spans1
                 if not spans1:
                     continue
-                spans2 = _term_spans(w2, is_cjk2, pat2, norm_quote, cjk_positions)
+                spans2 = span_cache.get(w2)
+                if spans2 is None:
+                    spans2 = _term_spans(w2, is_cjk2, pat2, norm_quote)
+                    span_cache[w2] = spans2
                 if not spans2:
                     continue
                 min_gap, ordered = _min_span_gap(spans1, spans2)
@@ -471,8 +496,12 @@ def _bm25_rank(
                         prox_bonus += order_factor * pair_idf * max(0.15, 1.0 - min_gap / 24.0)
             if prox_bonus:
                 scored[i] = (score + prox_bonus, row, norm_quote, matched_primaries)
+                boosted = True
+        if boosted:
+            scored.sort(key=lambda item: (-item[0], item[1]['document_id'], item[1]['version'], item[1]['position']))
 
-    scored.sort(key=lambda item: (-item[0], item[1]['document_id'], item[1]['version'], item[1]['position']))
+    if return_scores:
+        return [(item[0], item[1]) for item in scored]
     return [item[1] for item in scored]
 
 
@@ -602,6 +631,7 @@ def _build_lexical_version(raw_rows):
         body = row['body'] or {}
         norm_quote = normalize('NFKC', quote).casefold()
         cjk_counts, cjk_sub_counts = _quote_cjk_token_stats(norm_quote)
+        terms_set = frozenset(row['terms'].split())
         entry = {
             'document_id': row['document_id'],
             'version': row['version'],
@@ -610,6 +640,7 @@ def _build_lexical_version(raw_rows):
             'locator': row['locator'],
             'body': row['body'],
             'terms': row['terms'],
+            '_terms_set': terms_set,
             '_norm_quote': norm_quote,
             '_norm_section': normalize('NFKC', str(locator.get('section') or '')).casefold(),
             '_norm_clause': normalize('NFKC', str(locator.get('clause') or '')).strip().casefold(),
@@ -618,7 +649,7 @@ def _build_lexical_version(raw_rows):
             '_cjk_sub_counts': cjk_sub_counts,
         }
         entries.append(entry)
-        for token in set(row['terms'].split()):
+        for token in terms_set:
             postings_map.setdefault(token, []).append(idx)
     return {
         'count': len(entries),
@@ -705,6 +736,9 @@ class IndexStore:
             self._vec_cache_floats = 0
             self._lex_cache = OrderedDict()
             self._lex_cache_chunks = 0
+            self._lex_epoch: dict[tuple[str, int], int] = {}
+        if not hasattr(self, '_lex_epoch'):
+            self._lex_epoch = {}
         if not hasattr(self, '_load_locks_guard'):
             self._load_locks_guard = Lock()
             self._load_locks: dict[tuple, Lock] = {}
@@ -948,27 +982,36 @@ class IndexStore:
             self._lex_cache_chunks = 0
         self._prune_idle_load_locks()
 
-    def _invalidate_version_cache(self, document_id, version):
+    def _invalidate_version_cache(self, document_id, version, *, expected_pre_epoch: int | None = None):
         self._init_runtime_state()
+        key = (document_id, version)
         with self._lex_warm_lock:
-            self._lex_warm_pending.pop((document_id, version), None)
+            self._lex_warm_pending.pop(key, None)
         with self._cache_lock:
-            for key in [k for k in self._vec_cache if k[0] == document_id and k[1] == version]:
-                _, _, num_floats = self._vec_cache.pop(key)
+            prev_epoch = self._lex_epoch.get(key, 0)
+            new_epoch = prev_epoch + 1
+            self._lex_epoch[key] = new_epoch
+            for vkey in [k for k in self._vec_cache if k[0] == document_id and k[1] == version]:
+                _, _, num_floats = self._vec_cache.pop(vkey)
                 self._vec_cache_floats -= num_floats
-            lex = self._lex_cache.pop((document_id, version), None)
+            lex = self._lex_cache.pop(key, None)
             if lex is not None:
                 self._lex_cache_chunks -= lex['count']
         self._prune_idle_load_locks(
             lambda k: len(k) >= 3 and k[1] == document_id and k[2] == version
         )
+        if expected_pre_epoch is not None and prev_epoch != expected_pre_epoch:
+            return None
+        return new_epoch
 
     def _invalidate_lexical_cache(self, document_id, version):
         self._init_runtime_state()
+        key = (document_id, version)
         with self._lex_warm_lock:
-            self._lex_warm_pending.pop((document_id, version), None)
+            self._lex_warm_pending.pop(key, None)
         with self._cache_lock:
-            lex = self._lex_cache.pop((document_id, version), None)
+            self._lex_epoch[key] = self._lex_epoch.get(key, 0) + 1
+            lex = self._lex_cache.pop(key, None)
             if lex is not None:
                 self._lex_cache_chunks -= lex['count']
         self._prune_idle_load_locks(
@@ -992,6 +1035,32 @@ class IndexStore:
             self._lex_warm_thread = thread
             thread.start()
 
+    def _warm_one_lexical_version(self, key: tuple[str, int], *, stop: Event | None = None) -> bool:
+        """Load and populate L1 lexical cache for one version with epoch-guarded stale-write protection."""
+        with self._version_load_lock(('lex', key[0], key[1])):
+            if self._lex_warm_stop.is_set() or (stop is not None and stop.is_set()):
+                return False
+            with self._cache_lock:
+                if key in self._lex_cache:
+                    return False
+                epoch = self._lex_epoch.get(key, 0)
+            with self._connection_lock, self.engine.connect() as conn:
+                q = (
+                    select(
+                        chunks.c.document_id, chunks.c.version, chunks.c.position,
+                        chunks.c.quote, chunks.c.locator, versions.c.body,
+                        versions.c.display_name, chunks.c.terms,
+                    )
+                    .join(versions)
+                    .where(*_key(chunks, key[0], key[1]), versions.c.status == 'completed')
+                    .order_by(chunks.c.position)
+                )
+                raw_rows = [dict(r) for r in conn.execute(q).mappings()]
+            if not raw_rows or self._lex_warm_stop.is_set() or (stop is not None and stop.is_set()):
+                return False
+            built = _build_lexical_version(raw_rows)
+            return self._put_lexical_cache(key, built, expected_epoch=epoch)
+
     def _run_lex_warmup(self) -> None:
         while not self._lex_warm_stop.is_set():
             with self._lex_warm_lock:
@@ -1003,31 +1072,60 @@ class IndexStore:
                 if key in self._lex_cache:
                     continue
             try:
-                with self._version_load_lock(('lex', key[0], key[1])):
-                    if self._lex_warm_stop.is_set():
-                        return
-                    with self._cache_lock:
-                        if key in self._lex_cache:
-                            continue
-                    with self._connection_lock, self.engine.connect() as conn:
-                        q = (
-                            select(
-                                chunks.c.document_id, chunks.c.version, chunks.c.position,
-                                chunks.c.quote, chunks.c.locator, versions.c.body,
-                                versions.c.display_name, chunks.c.terms,
-                            )
-                            .join(versions)
-                            .where(*_key(chunks, key[0], key[1]), versions.c.status == 'completed')
-                            .order_by(chunks.c.position)
-                        )
-                        raw_rows = [dict(r) for r in conn.execute(q).mappings()]
-                    if not self._lex_warm_stop.is_set() and raw_rows:
-                        built = _build_lexical_version(raw_rows)
-                        self._put_lexical_cache(key, built)
+                self._warm_one_lexical_version(key)
             except Exception as exc:
                 _log.debug('qa_lex_warmup_error key=%s error=%s', key, type(exc).__name__)
                 if self._lex_warm_stop.is_set():
                     return
+
+    def warm_active_lexical_cache(self, *, stop: Event | None = None) -> int:
+        """Warm L1 lexical cache for currently active completed documents up to _LEX_CACHE_MAX_CHUNKS."""
+        self._init_runtime_state()
+        if self._lex_warm_stop.is_set() or (stop is not None and stop.is_set()):
+            return 0
+        with self._connection_lock, self.engine.connect() as conn:
+            caps = self._caps(conn)
+            cols = [versions.c.document_id, versions.c.version]
+            if caps.get('stats'):
+                cols.append(column('chunk_count'))
+            q = (
+                select(*cols)
+                .select_from(versions.join(documents))
+                .where(
+                    documents.c.active_version == versions.c.version,
+                    documents.c.enabled,
+                    ~documents.c.deleted,
+                    versions.c.status == 'completed',
+                )
+                .order_by(versions.c.document_id)
+            )
+            rows = conn.execute(q).all()
+        to_warm: list[tuple[str, int]] = []
+        planned_chunks = 0
+        with self._cache_lock:
+            existing_chunks = self._lex_cache_chunks
+            cached_keys = set(self._lex_cache.keys())
+        for row in rows:
+            key = (row[0], row[1])
+            if key in cached_keys:
+                continue
+            cnt = int(row[2]) if len(row) > 2 and row[2] is not None else 0
+            if cnt > _LEX_CACHE_MAX_CHUNKS:
+                continue
+            if cnt and existing_chunks + planned_chunks + cnt > _LEX_CACHE_MAX_CHUNKS:
+                continue
+            to_warm.append(key)
+            planned_chunks += cnt
+        warmed = 0
+        for key in to_warm:
+            if self._lex_warm_stop.is_set() or (stop is not None and stop.is_set()):
+                break
+            try:
+                if self._warm_one_lexical_version(key, stop=stop):
+                    warmed += 1
+            except Exception as exc:
+                _log.debug('qa_startup_lex_warmup_error key=%s error=%s', key, type(exc).__name__)
+        return warmed
 
     def wait_lexical_warmup(self, timeout: float = 5.0) -> bool:
         """Wait for any pending asynchronous L1 lexical warm-up to finish (primarily for deterministic tests)."""
@@ -1039,11 +1137,13 @@ class IndexStore:
         thread.join(timeout=timeout)
         return not thread.is_alive()
 
-    def _put_lexical_cache(self, key, built):
+    def _put_lexical_cache(self, key, built, *, expected_epoch: int | None = None) -> bool:
         self._init_runtime_state()
         if built['count'] > _LEX_CACHE_MAX_CHUNKS:
-            return
+            return False
         with self._cache_lock:
+            if expected_epoch is not None and self._lex_epoch.get(key, 0) != expected_epoch:
+                return False
             if key in self._lex_cache:
                 self._lex_cache_chunks -= self._lex_cache[key]['count']
             self._lex_cache[key] = built
@@ -1052,6 +1152,7 @@ class IndexStore:
             while self._lex_cache_chunks > _LEX_CACHE_MAX_CHUNKS and len(self._lex_cache) > 1:
                 _, evicted = self._lex_cache.popitem(last=False)
                 self._lex_cache_chunks -= evicted['count']
+        return True
 
     def _now(self, conn):
         return db_now(conn)
@@ -1221,23 +1322,36 @@ class IndexStore:
 
     def _claim(self, table, ready, order, lease_seconds):
         woke_callback = False
+        inline_mysql_now = self.mysql and type(self)._now is IndexStore._now and '_now' not in self.__dict__
         with self._transaction() as conn:
-            now = self._now(conn)
-            row = conn.execute(select(table).where(
-                ready(now), or_(table.c.lease_until.is_(None), table.c.lease_until <= now),
-            ).order_by(order, table.c.document_id, table.c.version).limit(1)
-                .with_for_update(skip_locked=True)).mappings().first()
-            if row is None:
-                return None
+            if inline_mysql_now:
+                now_expr = func.unix_timestamp(func.now(6))
+                row = conn.execute(select(table, now_expr.label('_db_now')).where(
+                    ready(now_expr), or_(table.c.lease_until.is_(None), table.c.lease_until <= now_expr),
+                ).order_by(order, table.c.document_id, table.c.version).limit(1)
+                    .with_for_update(skip_locked=True)).mappings().first()
+                if row is None:
+                    return None
+                now = float(row['_db_now'])
+                row_data = {k: v for k, v in row.items() if k != '_db_now'}
+            else:
+                now = self._now(conn)
+                row = conn.execute(select(table).where(
+                    ready(now), or_(table.c.lease_until.is_(None), table.c.lease_until <= now),
+                ).order_by(order, table.c.document_id, table.c.version).limit(1)
+                    .with_for_update(skip_locked=True)).mappings().first()
+                if row is None:
+                    return None
+                row_data = dict(row)
             lease = uuid4().hex
             values = {'lease': lease, 'lease_until': now + lease_seconds}
             if table is versions:
                 values['status'] = 'processing'
-                if row['category'] is not None:  # Legacy submissions expect only a terminal notification.
-                    self._queue_notice(conn, row, 'processing', now)
+                if row_data['category'] is not None:  # Legacy submissions expect only a terminal notification.
+                    self._queue_notice(conn, row_data, 'processing', now)
                     woke_callback = True
-            conn.execute(update(table).where(*_version_key(table, row)).values(**values))
-            claimed = dict(row, **values)
+            conn.execute(update(table).where(*_version_key(table, row_data)).values(**values))
+            claimed = dict(row_data, **values)
         if woke_callback:
             notify_wakeup(TOPIC_QA_WORK, 'callback')
         return claimed
@@ -1340,6 +1454,9 @@ class IndexStore:
         version_display_name = None
         aborted_stale = False
         woke_callback = False
+        self._init_runtime_state()
+        with self._cache_lock:
+            pre_epoch = self._lex_epoch.get((document_id, version), 0)
         with self._transaction() as conn:
             head = self._document(conn, document_id)
             row, now = self._leased_row(conn, versions, claim)
@@ -1400,12 +1517,12 @@ class IndexStore:
                 woke_callback = True
                 version_body = row['body']
                 version_display_name = row['display_name']
-        self._invalidate_version_cache(document_id, version)
+        put_epoch = self._invalidate_version_cache(document_id, version, expected_pre_epoch=pre_epoch)
         if woke_callback:
             notify_wakeup(TOPIC_QA_WORK, 'callback')
         if aborted_stale:
             return False
-        if not error and len(records) <= _LEX_CACHE_MAX_CHUNKS:
+        if not error and put_epoch is not None and len(records) <= _LEX_CACHE_MAX_CHUNKS:
             cached_body = deepcopy(version_body)
             raw_rows = [
                 {
@@ -1420,7 +1537,7 @@ class IndexStore:
                 }
                 for pos, rec in enumerate(records)
             ]
-            self._put_lexical_cache((document_id, version), _build_lexical_version(raw_rows))
+            self._put_lexical_cache((document_id, version), _build_lexical_version(raw_rows), expected_epoch=put_epoch)
         return True
 
     def release(self, claim, *, delay, error):
@@ -1497,6 +1614,7 @@ class IndexStore:
                 for key in sorted_missing:
                     stack.enter_context(self._version_load_lock(('lex', key[0], key[1])))
                 still_missing = []
+                epochs: dict[tuple[str, int], int] = {}
                 with self._cache_lock:
                     for key in sorted_missing:
                         cached = self._lex_cache.get(key)
@@ -1505,6 +1623,7 @@ class IndexStore:
                             loaded[key] = cached
                         else:
                             still_missing.append(key)
+                            epochs[key] = self._lex_epoch.get(key, 0)
                 if still_missing:
                     q = (
                         select(
@@ -1523,7 +1642,7 @@ class IndexStore:
                     for key, raw_rows in grouped.items():
                         built = _build_lexical_version(raw_rows)
                         loaded[key] = built
-                        self._put_lexical_cache(key, built)
+                        self._put_lexical_cache(key, built, expected_epoch=epochs[key])
         return [loaded[key] for key in eligible if key in loaded]
 
     def _get_lexical_versions(self, scope):
@@ -1554,6 +1673,7 @@ class IndexStore:
         clause_refs=(),
         term_weights=None,
         fallback_parents=None,
+        include_scores: bool = False,
     ):
         doc_count = sum(block['count'] for block in version_blocks)
         if doc_count <= 0:
@@ -1581,7 +1701,7 @@ class IndexStore:
                     candidate_scores[pair] = candidate_scores.get(pair, 0.0) + idf * w_mult
                     if is_clause:
                         forced_pairs.add(pair)
-        candidate_limit = max(limit * 50, 500)
+        candidate_limit = max(limit * 15, 150)
         if len(candidate_scores) > candidate_limit:
             top_pairs = nsmallest(
                 candidate_limit,
@@ -1606,32 +1726,23 @@ class IndexStore:
             clause_refs=clause_refs,
             term_weights=term_weights,
             fallback_parents=fallback_parents,
+            limit=limit,
+            return_scores=include_scores,
         )
+        if include_scores:
+            out = []
+            for score, r in ranked[:limit]:
+                pub = _public_row(r)
+                pub['_score'] = float(score)
+                out.append(pub)
+            return out
         return [_public_row(r) for r in ranked[:limit]]
 
-    def _lexical_via_postings(
-        self,
-        conn,
-        eligible,
-        words,
-        limit,
-        *,
-        query_text=None,
-        clause_refs=(),
-        term_weights=None,
-        fallback_parents=None,
-        missing=None,
-    ):
-        """L2 persistent B-Tree inverted-index search with clause_refs force-inclusion, DF guard, and L1 warm-up."""
+    def _postings_version_meta(self, conn, eligible):
+        """Fetch per-version stats/readiness metadata for L2 postings search (reusable across batch sub-queries)."""
         caps = self._caps(conn)
         if not (caps.get('postings') and caps.get('stats')):
             return None
-        all_query_words = list(dict.fromkeys([w for w in words if w] + [c for c in clause_refs if c]))
-        if not all_query_words:
-            return []
-        if any(' ' in w or len(w) > _MAX_POSTING_TERM_LEN for w in all_query_words):
-            return None
-
         ver_rows = []
         for offset in range(0, len(eligible), _PK_FETCH_BATCH):
             scope_batch = eligible[offset:offset + _PK_FETCH_BATCH]
@@ -1655,10 +1766,59 @@ class IndexStore:
         ):
             return None
         doc_count = sum(int(r['chunk_count']) for r in ver_rows)
-        if doc_count <= 0:
-            return []
         total_chars = sum(int(r['total_chars']) for r in ver_rows)
         ver_chunk_counts = {(r['document_id'], r['version']): int(r['chunk_count']) for r in ver_rows}
+        return doc_count, total_chars, ver_chunk_counts
+
+    def _schedule_missing_warmup(self, public_hits, missing, ver_chunk_counts) -> None:
+        if not public_hits or not missing:
+            return
+        missing_set = set(missing)
+        hit_versions = [
+            k for k in dict.fromkeys((h['document_id'], h['version']) for h in public_hits)
+            if k in missing_set
+        ]
+        ordered_candidates = hit_versions + [k for k in missing if k not in set(hit_versions)]
+        to_warm: list[tuple[str, int]] = []
+        warm_chunks = 0
+        for k in ordered_candidates:
+            cnt = ver_chunk_counts.get(k, _LEX_CACHE_MAX_CHUNKS + 1)
+            if cnt <= _LEX_CACHE_MAX_CHUNKS and warm_chunks + cnt <= _LEX_CACHE_MAX_CHUNKS:
+                to_warm.append(k)
+                warm_chunks += cnt
+        if to_warm:
+            self._schedule_lex_warmup(to_warm)
+
+    def _lexical_via_postings(
+        self,
+        conn,
+        eligible,
+        words,
+        limit,
+        *,
+        query_text=None,
+        clause_refs=(),
+        term_weights=None,
+        fallback_parents=None,
+        missing=None,
+        include_scores: bool = False,
+        schedule_warmup: bool = True,
+        version_meta=None,
+    ):
+        """L2 persistent B-Tree inverted-index search with posting TF passthrough, DF guard, and async L1 warm-up."""
+        if version_meta is None:
+            version_meta = self._postings_version_meta(conn, eligible)
+            if version_meta is None:
+                return None
+        all_query_words = list(dict.fromkeys([w for w in words if w] + [c for c in clause_refs if c]))
+        if not all_query_words:
+            return []
+        if any(' ' in w or len(w) > _MAX_POSTING_TERM_LEN for w in all_query_words):
+            return None
+
+        doc_count, total_chars, ver_chunk_counts = version_meta
+        if doc_count <= 0:
+            return []
 
         clause_ref_set = set(clause_refs)
         true_df: dict[str, int] = {}
@@ -1765,7 +1925,7 @@ class IndexStore:
                     forced_keys.add(key)
                 candidate_scores[key] = candidate_scores.get(key, 0.0) + term_score
 
-        candidate_limit = max(limit * 50, 500)
+        candidate_limit = max(limit * 10, 120)
         if len(candidate_scores) > candidate_limit:
             top_items = nsmallest(
                 candidate_limit,
@@ -1775,6 +1935,14 @@ class IndexStore:
             top_keys = list(dict.fromkeys([key for key, _ in top_items] + sorted(forced_keys)))
         else:
             top_keys = list(candidate_scores.keys())
+
+        top_key_set = set(top_keys)
+        tf_by_chunk: dict[tuple[str, int, int], dict[str, int]] = {}
+        for word, _ in active_terms:
+            for doc_id, ver, pos, tf, _ in by_term[word]:
+                key = (doc_id, ver, pos)
+                if key in top_key_set:
+                    tf_by_chunk.setdefault(key, {})[word] = tf
 
         rows = []
         for offset in range(0, len(top_keys), _PK_FETCH_BATCH):
@@ -1788,7 +1956,10 @@ class IndexStore:
                 .join(versions)
                 .where(tuple_(chunks.c.document_id, chunks.c.version, chunks.c.position).in_(key_batch))
             )
-            rows.extend(dict(r) for r in conn.execute(chunk_q).mappings())
+            for r in conn.execute(chunk_q).mappings():
+                row = dict(r)
+                row['_posting_tf'] = tf_by_chunk.get((row['document_id'], row['version'], row['position']), {})
+                rows.append(row)
 
         ranked = _bm25_rank(
             rows,
@@ -1799,26 +1970,21 @@ class IndexStore:
             clause_refs=clause_refs,
             term_weights=term_weights,
             fallback_parents=fallback_parents,
+            limit=limit,
+            return_scores=include_scores,
+            capped_terms=high_df_terms,
         )
-        public_hits = [_public_row(r) for r in ranked[:limit]]
+        if include_scores:
+            public_hits = []
+            for score, r in ranked[:limit]:
+                pub = _public_row(r)
+                pub['_score'] = float(score)
+                public_hits.append(pub)
+        else:
+            public_hits = [_public_row(r) for r in ranked[:limit]]
 
-        # Never synchronously pre-warm L1 on the request thread; schedule async background warming instead.
-        if public_hits and missing:
-            missing_set = set(missing)
-            hit_versions = [
-                k for k in dict.fromkeys((h['document_id'], h['version']) for h in public_hits)
-                if k in missing_set
-            ]
-            ordered_candidates = hit_versions + [k for k in missing if k not in set(hit_versions)]
-            to_warm: list[tuple[str, int]] = []
-            warm_chunks = 0
-            for k in ordered_candidates:
-                cnt = ver_chunk_counts.get(k, _LEX_CACHE_MAX_CHUNKS + 1)
-                if cnt <= _LEX_CACHE_MAX_CHUNKS and warm_chunks + cnt <= _LEX_CACHE_MAX_CHUNKS:
-                    to_warm.append(k)
-                    warm_chunks += cnt
-            if to_warm:
-                self._schedule_lex_warmup(to_warm)
+        if schedule_warmup and public_hits and missing:
+            self._schedule_missing_warmup(public_hits, missing, ver_chunk_counts)
 
         return public_hits
 
@@ -1832,6 +1998,7 @@ class IndexStore:
         clause_refs=(),
         term_weights=None,
         fallback_parents=None,
+        include_scores: bool = False,
     ):
         if not scope or (not words and not clause_refs) or limit <= 0:
             return []
@@ -1863,6 +2030,7 @@ class IndexStore:
                     term_weights=term_weights,
                     fallback_parents=fallback_parents,
                     missing=missing,
+                    include_scores=include_scores,
                 )
                 if l2_hits is not None:
                     return l2_hits
@@ -1877,7 +2045,228 @@ class IndexStore:
             clause_refs=clause_refs,
             term_weights=term_weights,
             fallback_parents=fallback_parents,
+            include_scores=include_scores,
         )
+
+    def lexical_batch(
+        self,
+        scope,
+        queries,
+        limit,
+        *,
+        include_scores: bool = False,
+    ) -> list[list[dict]]:
+        """Execute multiple lexical sub-queries sharing a single _eligible_versions round-trip and L1/L2 setup."""
+        if not queries:
+            return []
+        if not scope or limit <= 0:
+            return [[] for _ in queries]
+        self._init_runtime_state()
+        results: list[list[dict] | None] = [None] * len(queries)
+        version_blocks = None
+        pending_indices: list[int] = []
+        with self._connection_lock, self.engine.connect() as conn:
+            eligible = self._eligible_versions(conn, scope)
+            if not eligible:
+                return [[] for _ in queries]
+            loaded = {}
+            missing = []
+            with self._cache_lock:
+                for key in eligible:
+                    cached = self._lex_cache.get(key)
+                    if cached is not None:
+                        self._lex_cache.move_to_end(key)
+                        loaded[key] = cached
+                    else:
+                        missing.append(key)
+            if not missing:
+                version_blocks = [loaded[key] for key in eligible]
+                pending_indices = list(range(len(queries)))
+            else:
+                version_meta = self._postings_version_meta(conn, eligible)
+                all_l2_hits: list[dict] = []
+                if version_meta is not None:
+                    for idx, spec in enumerate(queries):
+                        words = spec.get('words') or ()
+                        clause_refs = spec.get('clause_refs') or ()
+                        if not words and not clause_refs:
+                            results[idx] = []
+                            continue
+                        hits = self._lexical_via_postings(
+                            conn,
+                            eligible,
+                            words,
+                            limit,
+                            query_text=spec.get('query_text'),
+                            clause_refs=clause_refs,
+                            term_weights=spec.get('term_weights'),
+                            fallback_parents=spec.get('fallback_parents'),
+                            missing=missing,
+                            include_scores=include_scores,
+                            schedule_warmup=False,
+                            version_meta=version_meta,
+                        )
+                        if hits is None:
+                            pending_indices.append(idx)
+                        else:
+                            results[idx] = hits
+                            if hits:
+                                all_l2_hits.extend(hits)
+                    if not pending_indices:
+                        if all_l2_hits:
+                            self._schedule_missing_warmup(all_l2_hits, missing, version_meta[2])
+                        return [r or [] for r in results]
+                else:
+                    pending_indices = list(range(len(queries)))
+                version_blocks = self._load_lexical_versions(conn, eligible, loaded, missing)
+
+        if version_blocks:
+            for idx in pending_indices:
+                spec = queries[idx]
+                words = spec.get('words') or ()
+                clause_refs = spec.get('clause_refs') or ()
+                if not words and not clause_refs:
+                    results[idx] = []
+                    continue
+                results[idx] = self._rank_lexical_blocks(
+                    version_blocks,
+                    words,
+                    limit,
+                    query_text=spec.get('query_text'),
+                    clause_refs=clause_refs,
+                    term_weights=spec.get('term_weights'),
+                    fallback_parents=spec.get('fallback_parents'),
+                    include_scores=include_scores,
+                )
+        return [r or [] for r in results]
+
+    def section_neighbors(
+        self,
+        seeds: list[dict],
+        *,
+        exclude_keys: set[tuple[str, int, int]],
+        max_extra: int,
+        window: int = 6,
+    ) -> list[dict]:
+        """Return adjacent/same-parent-clause chunks from L1 cache or narrow PK lookup for pure-lexical backfill."""
+        if not seeds or max_extra <= 0:
+            return []
+        self._init_runtime_state()
+
+        def _parent_clause(clause_val: str | None) -> str | None:
+            if not clause_val:
+                return None
+            first = clause_val.split(',', 1)[0].strip()
+            parts = first.split('.')
+            if len(parts) >= 4:
+                return '.'.join(parts[:3])
+            if len(parts) == 3:
+                return '.'.join(parts[:2])
+            return None
+
+        def _row_matches_seed(cand_row: dict, seed_pos: int, seed_section: str, seed_parent: str | None) -> bool:
+            loc = cand_row.get('locator') or {}
+            cand_clause = str(loc.get('clause') or '').strip()
+            cand_section = str(loc.get('section') or '').strip()
+            if seed_parent and cand_clause:
+                cand_parts = [c.strip() for c in cand_clause.split(',') if c.strip()]
+                if any(c == seed_parent or c.startswith(seed_parent + '.') for c in cand_parts):
+                    return True
+            if abs(cand_row['position'] - seed_pos) == 1 and seed_section and cand_section == seed_section:
+                return True
+            return False
+
+        # Group seeds by (doc_id, ver) and collect candidate rows from L1 cache first; DB PK fetch only for cold docs.
+        cold_keys_needed: set[tuple[str, int, int]] = set()
+        cached_blocks: dict[tuple[str, int], dict] = {}
+        seed_specs: list[tuple[tuple[str, int], int, str, str | None]] = []
+        with self._cache_lock:
+            for seed in seeds:
+                loc = seed.get('locator') or {}
+                seed_section = str(loc.get('section') or '').strip()
+                seed_parent = _parent_clause(loc.get('clause'))
+                if not seed_section and not seed_parent:
+                    continue
+                ver_key = (seed['document_id'], seed['version'])
+                seed_pos = int(seed['position'])
+                seed_specs.append((ver_key, seed_pos, seed_section, seed_parent))
+                block = self._lex_cache.get(ver_key)
+                if block is not None:
+                    cached_blocks[ver_key] = block
+                else:
+                    span = window if seed_parent else 1
+                    for pos in range(max(0, seed_pos - span), seed_pos + span + 1):
+                        if pos != seed_pos and (ver_key[0], ver_key[1], pos) not in exclude_keys:
+                            cold_keys_needed.add((ver_key[0], ver_key[1], pos))
+
+        if not seed_specs:
+            return []
+
+        cold_by_key: dict[tuple[str, int, int], dict] = {}
+        if cold_keys_needed:
+            sorted_cold = sorted(cold_keys_needed)
+            with self._connection_lock, self.engine.connect() as conn:
+                for offset in range(0, len(sorted_cold), _PK_FETCH_BATCH):
+                    batch = sorted_cold[offset:offset + _PK_FETCH_BATCH]
+                    q = (
+                        select(
+                            chunks.c.document_id, chunks.c.version, chunks.c.position,
+                            chunks.c.quote, chunks.c.locator, versions.c.body,
+                        )
+                        .join(versions)
+                        .where(
+                            tuple_(chunks.c.document_id, chunks.c.version, chunks.c.position).in_(batch),
+                            versions.c.status == 'completed',
+                        )
+                    )
+                    for r in conn.execute(q).mappings():
+                        row = dict(r)
+                        cold_by_key[(row['document_id'], row['version'], row['position'])] = row
+
+        extras: list[dict] = []
+        seen = set(exclude_keys)
+        for ver_key, seed_pos, seed_section, seed_parent in seed_specs:
+            if len(extras) >= max_extra:
+                break
+            span = window if seed_parent else 1
+            offsets = []
+            for d in range(1, span + 1):
+                offsets.append(-d)
+                offsets.append(d)
+            block = cached_blocks.get(ver_key)
+            if block is not None:
+                rows_tuple = block['rows']
+                total = len(rows_tuple)
+                for d in offsets:
+                    if len(extras) >= max_extra:
+                        break
+                    pos = seed_pos + d
+                    if pos < 0 or pos >= total:
+                        continue
+                    cand = rows_tuple[pos]
+                    if cand['position'] != pos:
+                        continue
+                    ckey = (ver_key[0], ver_key[1], pos)
+                    if ckey in seen:
+                        continue
+                    if _row_matches_seed(cand, seed_pos, seed_section, seed_parent):
+                        seen.add(ckey)
+                        extras.append(_public_row(cand))
+            else:
+                for d in offsets:
+                    if len(extras) >= max_extra:
+                        break
+                    pos = seed_pos + d
+                    if pos < 0:
+                        continue
+                    ckey = (ver_key[0], ver_key[1], pos)
+                    if ckey in seen:
+                        continue
+                    cand = cold_by_key.get(ckey)
+                    if cand is not None and _row_matches_seed(cand, seed_pos, seed_section, seed_parent):
+                        seen.add(ckey)
+                        extras.append(_public_row(cand))
+        return extras
 
     def has_vectors(self, scope, embedding_id):
         query = select(versions.c.version).where(

@@ -10,6 +10,13 @@ from preflight_ai.platform.sop_v07_store import attempts, outbox, tasks
 
 
 log = logging.getLogger('sop.v08.queue')
+_FAST_RERUN_ERROR_CODES = frozenset({
+    'INVALID_EVIDENCE',
+    'MODEL_INVALID_OUTPUT',
+    'MODEL_OUTPUT_LIMIT',
+    'MODEL_CONFIGURATION_CHANGED',
+})
+_FAST_RERUN_DELAY_SECONDS = 3.0
 
 
 class Queue:
@@ -23,7 +30,11 @@ class Queue:
             tasks.c.status.in_(ACTIVE),
         ).group_by(tasks.c.meeting_id).subquery()
         with self.store.engine.connect() as conn:
-            now = self.store.now(conn)
+            now = (
+                func.unix_timestamp(func.now(6))
+                if (self.store.mysql and self.store.clock is None)
+                else self.store.now(conn)
+            )
             return conn.scalars(select(tasks.c.meeting_id).join(head, and_(
                 tasks.c.meeting_id == head.c.meeting_id, tasks.c.position == head.c.position,
             )).where(or_(
@@ -129,6 +140,8 @@ class Queue:
             if is_main
             else self.settings.v08_final_rerun_delay_seconds
         )
+        if code in _FAST_RERUN_ERROR_CODES:
+            delay = min(delay, _FAST_RERUN_DELAY_SECONDS)
         if (not retryable or not task['phase_final']
                 or code == 'TASK_LEASE_EXHAUSTED' or len(done) >= max_reruns):
             return False
@@ -227,9 +240,17 @@ class Queue:
     def next_wakeup_delay(self, max_wait: float = 30.0) -> float:
         """Return seconds until the earliest queued/expired task becomes eligible (bounded by max_wait)."""
         with self.store.engine.connect() as conn:
-            now = self.store.now(conn)
-            next_ready = conn.scalar(select(func.min(tasks.c.ready_at)).where(tasks.c.status == 'queued'))
-            next_lease = conn.scalar(select(func.min(tasks.c.lease_until)).where(tasks.c.status == 'running'))
+            if self.store.mysql and self.store.clock is None:
+                next_ready, now_val = conn.execute(select(
+                    func.min(tasks.c.ready_at),
+                    func.unix_timestamp(func.now(6)),
+                ).where(tasks.c.status == 'queued')).one()
+                next_lease = conn.scalar(select(func.min(tasks.c.lease_until)).where(tasks.c.status == 'running'))
+                now = float(now_val)
+            else:
+                now = self.store.now(conn)
+                next_ready = conn.scalar(select(func.min(tasks.c.ready_at)).where(tasks.c.status == 'queued'))
+                next_lease = conn.scalar(select(func.min(tasks.c.lease_until)).where(tasks.c.status == 'running'))
         targets = [float(t) for t in (next_ready, next_lease) if t is not None]
         if not targets:
             return max_wait

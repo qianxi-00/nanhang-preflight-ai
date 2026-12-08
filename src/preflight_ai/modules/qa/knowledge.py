@@ -365,7 +365,7 @@ def _terms(text, *, query=False):
 
 
 def query_terms_with_weights(query: str, *, max_terms: int = _MAX_QUERY_TERMS) -> tuple[list[str], dict[str, float], dict[str, str]]:
-    """Extract primary query concept terms (weight=1.0) plus deduplicated OOV/long-word fallback subwords (weight=0.25)."""
+    """Extract primary query concept terms (weight=1.0) plus deduplicated OOV/long-word fallback subwords (weight=0.40)."""
     normalized = normalize('NFKC', query).casefold()
     tokenizer = _tokenizer()
     primary: list[str] = []
@@ -399,7 +399,7 @@ def query_terms_with_weights(query: str, *, max_terms: int = _MAX_QUERY_TERMS) -
         if sub in primary_set or sub in fallback_parents:
             continue
         words.append(sub)
-        term_weights[sub] = 0.25
+        term_weights[sub] = 0.40
         fallback_parents[sub] = parent
 
     return words, term_weights, fallback_parents
@@ -914,9 +914,20 @@ class Knowledge:
     def snapshot(self):
         return self.store.snapshot()
 
-    def _lexical_one(self, scope, sub_query: str, depth: int, *, supports_weights: bool):
+    def _lexical_one(
+        self,
+        scope,
+        sub_query: str,
+        depth: int,
+        *,
+        supports_weights: bool,
+        include_scores: bool = False,
+    ):
         words, term_weights, fallback_parents = query_terms_with_weights(sub_query)
         clause_refs = _clause_refs(sub_query)
+        extra = {}
+        if include_scores and _supports_kwarg(self.store.lexical, 'include_scores'):
+            extra['include_scores'] = True
         if supports_weights:
             return self.store.lexical(
                 scope,
@@ -926,31 +937,152 @@ class Knowledge:
                 clause_refs=clause_refs,
                 term_weights=term_weights,
                 fallback_parents=fallback_parents,
+                **extra,
             )
-        return self.store.lexical(scope, words, depth, query_text=sub_query, clause_refs=clause_refs)
+        return self.store.lexical(scope, words, depth, query_text=sub_query, clause_refs=clause_refs, **extra)
 
-    def _lexical_search(self, scope, query: str, depth: int) -> list[dict]:
+    def _lexical_search(self, scope, query: str, depth: int, *, include_scores: bool = False) -> list[dict]:
         sub_queries = _split_sub_queries(query)
         supports_weights = _supports_kwarg(self.store.lexical, 'term_weights')
         if len(sub_queries) <= 1:
-            return self._lexical_one(scope, query, depth, supports_weights=supports_weights)
+            return self._lexical_one(
+                scope, query, depth, supports_weights=supports_weights, include_scores=include_scores,
+            )
 
         sub_lists: list[list[dict]] = []
         sub_weights: list[float] = []
-        for idx, sub_q in enumerate(sub_queries):
-            hits = self._lexical_one(scope, sub_q, depth, supports_weights=supports_weights)
-            if hits:
-                sub_lists.append(hits)
-                sub_weights.append(1.2 if idx == 0 else 1.0)
+        batch_fn = getattr(self.store, 'lexical_batch', None)
+        if supports_weights and callable(batch_fn):
+            specs = []
+            for sub_q in sub_queries:
+                words, term_weights, fallback_parents = query_terms_with_weights(sub_q)
+                specs.append({
+                    'words': words,
+                    'query_text': sub_q,
+                    'clause_refs': _clause_refs(sub_q),
+                    'term_weights': term_weights,
+                    'fallback_parents': fallback_parents,
+                })
+            batch_kwargs = {'include_scores': True} if (include_scores and _supports_kwarg(batch_fn, 'include_scores')) else {}
+            raw_lists = batch_fn(scope, specs, depth, **batch_kwargs)
+            for idx, hits in enumerate(raw_lists):
+                if hits:
+                    sub_lists.append(hits)
+                    sub_weights.append(1.2 if idx == 0 else 1.0)
+        else:
+            for idx, sub_q in enumerate(sub_queries):
+                hits = self._lexical_one(
+                    scope, sub_q, depth, supports_weights=supports_weights, include_scores=include_scores,
+                )
+                if hits:
+                    sub_lists.append(hits)
+                    sub_weights.append(1.2 if idx == 0 else 1.0)
         if not sub_lists:
             return []
         if len(sub_lists) == 1:
             return sub_lists[0][:depth]
 
-        by_key = {_chunk_key(row): row for hits in sub_lists for row in hits}
+        by_key: dict = {}
+        for hits in sub_lists:
+            for row in hits:
+                key = _chunk_key(row)
+                prev = by_key.get(key)
+                if prev is None or (include_scores and row.get('_score', 0.0) > prev.get('_score', 0.0)):
+                    by_key[key] = row
         floor = min(3, max(1, depth // len(sub_lists)))
         merged_keys = _fused(sub_lists, depth, weights=sub_weights, floor_per_list=floor)
         return [by_key[k] for k in merged_keys]
+
+    def _diversify_and_backfill_lexical(
+        self,
+        keys: list[tuple],
+        lex_rows: list[dict],
+        found: dict,
+        *,
+        top_k: int,
+        multi_doc: bool,
+    ) -> list[tuple]:
+        """Pure-lexical cross-manual quota (>=2 slots if dominant doc >70% and other doc >=0.35*top1) + neighbor backfill."""
+        selected = list(keys[:top_k])
+        if not selected:
+            return selected
+
+        # 1. Cross-document quota when one manual dominates >70% of top_k while another has strong hits (>=0.35*top1).
+        if multi_doc and len(selected) >= 3 and lex_rows:
+            top1_score = max((float(r.get('_score', 0.0)) for r in lex_rows), default=0.0)
+            if top1_score > 0.0:
+                doc_counts: dict[tuple, int] = {}
+                for k in selected:
+                    dk = (k[0], k[1])
+                    doc_counts[dk] = doc_counts.get(dk, 0) + 1
+                dom_doc, dom_cnt = max(doc_counts.items(), key=lambda kv: kv[1])
+                if dom_cnt > 0.70 * len(selected):
+                    threshold = 0.35 * top1_score
+                    strong_by_other: dict[tuple, list[dict]] = {}
+                    for r in lex_rows:
+                        dk = (r['document_id'], r['version'])
+                        if dk == dom_doc:
+                            continue
+                        if float(r.get('_score', 0.0)) >= threshold:
+                            strong_by_other.setdefault(dk, []).append(r)
+                    selected_set = set(selected)
+                    neighbor_fn = getattr(self.store, 'section_neighbors', None)
+                    for other_doc, cand_rows in sorted(
+                        strong_by_other.items(),
+                        key=lambda kv: -max(float(r.get('_score', 0.0)) for r in kv[1]),
+                    ):
+                        have = doc_counts.get(other_doc, 0)
+                        if have >= 2:
+                            continue
+                        need = 2 - have
+                        to_insert: list[tuple] = []
+                        for r in cand_rows:
+                            if len(to_insert) >= need:
+                                break
+                            k = _chunk_key(r)
+                            if k not in selected_set:
+                                found[k] = r
+                                to_insert.append(k)
+                                selected_set.add(k)
+                        if len(to_insert) < need and callable(neighbor_fn):
+                            seeds = [found[k] for k in selected if (k[0], k[1]) == other_doc] + [
+                                found[k] for k in to_insert
+                            ]
+                            extras = neighbor_fn(
+                                seeds, exclude_keys=selected_set, max_extra=need - len(to_insert),
+                            )
+                            for r in extras:
+                                k = _chunk_key(r)
+                                if k not in selected_set:
+                                    found[k] = r
+                                    to_insert.append(k)
+                                    selected_set.add(k)
+                        for ins_key in to_insert:
+                            if dom_cnt <= 2:
+                                break
+                            for idx in range(len(selected) - 1, 0, -1):
+                                if (selected[idx][0], selected[idx][1]) == dom_doc:
+                                    selected_set.discard(selected[idx])
+                                    selected[idx] = ins_key
+                                    dom_cnt -= 1
+                                    doc_counts[dom_doc] = dom_cnt
+                                    doc_counts[other_doc] = doc_counts.get(other_doc, 0) + 1
+                                    break
+
+        # 2. Fill any remaining empty slots (< top_k) via same-parent-clause / position±1 section neighbors.
+        if len(selected) < top_k:
+            neighbor_fn = getattr(self.store, 'section_neighbors', None)
+            if callable(neighbor_fn):
+                selected_set = set(selected)
+                seeds = [found[k] for k in selected]
+                extras = neighbor_fn(seeds, exclude_keys=selected_set, max_extra=top_k - len(selected))
+                for r in extras:
+                    k = _chunk_key(r)
+                    if k not in selected_set:
+                        found[k] = r
+                        selected.append(k)
+                        selected_set.add(k)
+        return selected[:top_k]
 
     def search(self, scope, query):
         if not scope or not query.strip():
@@ -965,6 +1097,7 @@ class Knowledge:
 
         use_vec = self.embed is not None and self.store.has_vectors(scope, self.embedding_id)
         lists: list[list[dict]] = []
+        pure_lex_rows: list[dict] = []
         if use_vec:
             # Overlap query embedding HTTP RTT with local/DB lexical retrieval using a persistent small thread pool.
             vec_future = _get_query_embed_pool().submit(copy_context().run, self._embed_query_vector, query)
@@ -992,7 +1125,9 @@ class Knowledge:
                                          key=lambda hit: (-hit[0], _chunk_key(hit[1])))
                     lists.append([row for _, row in hits])
         else:
-            lists.append(self._lexical_search(scope, query, depth))
+            lex_depth = max(depth, min(top_k * 3, 30)) if (len(scope) > 1 and self.rerank is None) else depth
+            pure_lex_rows = self._lexical_search(scope, query, lex_depth, include_scores=(len(scope) > 1))
+            lists.append(pure_lex_rows)
 
         found = {_chunk_key(row): row for results in lists for row in results}
         keys = _fused(lists, top_k)
@@ -1007,6 +1142,10 @@ class Knowledge:
                         'qa_search reranker unavailable error=%s status=%s; using fused ranks',
                         type(exc).__name__, status if status is not None else '-',
                     )
+        elif not use_vec:
+            keys = self._diversify_and_backfill_lexical(
+                keys, pure_lex_rows, found, top_k=top_k, multi_doc=len(scope) > 1,
+            )
         return [_evidence(found[key], titles) for key in keys]
 
     def _reranked(self, query, pool, found, titles=None):

@@ -57,7 +57,7 @@ ROLE_POOL_QUOTAS: dict[str, tuple[int, int]] = {
     'qa_worker': (8, 8),
     'sender': (4, 4),
     'console': (3, 3),
-    'health': (1, 0),
+    'health': (2, 2),
 }
 
 _IDENT_RE = re.compile(r'^[A-Za-z0-9_]+$')
@@ -200,6 +200,8 @@ def shared_server_engine(
         write_timeout=write_timeout,
         json_serializer=effective_serializer,
     )
+    if role == 'health' and 'pool_pre_ping' not in overrides:
+        kwargs['pool_pre_ping'] = False
     if overrides:
         kwargs.update(overrides)
 

@@ -56,8 +56,8 @@ services:
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: [CMD, python, -c, 'import ssl, urllib.request; urllib.request.urlopen("https://127.0.0.1:8443/healthz", context=ssl.create_default_context(cafile="/run/tls/ca.crt"), timeout=3)']
-      interval: 5s
+      test: [CMD, python, -c, 'import http.client, ssl, sys; c = http.client.HTTPSConnection("127.0.0.1", 8443, timeout=3, context=ssl.create_default_context(cafile="/run/tls/ca.crt")); c.request("GET", "/healthz"); r = c.getresponse(); r.read(); c.close(); sys.exit(0 if r.status == 200 else 1)']
+      interval: 15s
       timeout: 4s
       retries: 8
   worker:

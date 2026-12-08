@@ -411,7 +411,7 @@ def _text_chunks(data, fmt, *, max_chars=_DEFAULT_CHUNK_MAX_CHARS, overlap=_DEFA
                         del md_stack[k]
                 md_stack[lvl] = heading_text
                 sec_path = _format_section(md_stack)
-                h_clause = _detect_clause(heading_text)
+                h_clause = _detect_clause(heading_text) or _nearest_stack_clause(md_stack)
                 if line == 0:
                     sections[0] = (line, sec_path, h_clause)
                 else:
@@ -432,10 +432,11 @@ def _text_chunks(data, fmt, *, max_chars=_DEFAULT_CHUNK_MAX_CHARS, overlap=_DEFA
                         del txt_stack[k]
                 txt_stack[level] = sec_title
                 sec_path = _format_section(txt_stack)
+                eff_clause = h_clause or _nearest_stack_clause(txt_stack)
                 if line == 0:
-                    sections[0] = (line, sec_path, h_clause)
+                    sections[0] = (line, sec_path, eff_clause)
                 else:
-                    sections.append((line, sec_path, h_clause))
+                    sections.append((line, sec_path, eff_clause))
 
     # Coalesce consecutive heading-only sections in MD/TXT so nested headings never emit orphan heading-only chunks.
     coalesced: list[tuple[int, int, str | None, str | None]] = []
@@ -911,6 +912,15 @@ def _parent_clause_heading(stack: dict[int, str]) -> str | None:
         title = (stack[lvl] or '').strip()
         if title and not _SUBITEM_BOUNDARY_RE.match(title) and len(title) <= 60:
             return title
+    return None
+
+
+def _nearest_stack_clause(stack: dict[int, str]) -> str | None:
+    """Return the deepest ancestor clause identifier currently in `stack` (inherits across unnumbered subheadings)."""
+    for lvl in sorted(stack, reverse=True):
+        clause = _detect_clause(stack[lvl] or '')
+        if clause:
+            return clause
     return None
 
 
@@ -2045,7 +2055,7 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                     if lvl >= level:
                         del section_stack[lvl]
                 section_stack[level] = sec_title
-                current_clause = h_clause
+                current_clause = h_clause or _nearest_stack_clause(section_stack)
                 structural_blocks.append({
                     'text': text,
                     'page': page_num,
@@ -2836,7 +2846,7 @@ def _parse_docx_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                 if lvl >= level:
                     del section_stack[lvl]
             section_stack[level] = sec_title
-            current_clause = h_clause
+            current_clause = h_clause or _nearest_stack_clause(section_stack)
             structural_blocks.append({
                 'text': text,
                 'page': None,

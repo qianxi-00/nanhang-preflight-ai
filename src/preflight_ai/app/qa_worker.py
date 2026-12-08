@@ -36,6 +36,9 @@ _PG_FALLBACK_POLL_SECONDS = 30.0
 _EMBED_BACKFILL_INTERVAL_SECONDS = 30.0
 _TURN_POLL_MAX_SECONDS = 1.5
 _INDEX_POLL_MAX_SECONDS = 3.0
+_UDP_TURN_POLL_MAX_SECONDS = 5.0
+_UDP_INDEX_POLL_MAX_SECONDS = 10.0
+_UDP_CALLBACK_POLL_MAX_SECONDS = 10.0
 _DEFAULT_INDEX_THREADS = 2
 _MAX_INDEX_THREADS = 4
 
@@ -397,6 +400,31 @@ def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads
     owns_bus = wakeup_bus is None
     bus = WakeupBus() if owns_bus else wakeup_bus
     udp_listener = bus.listen(TOPIC_QA_WORK, on_wakeup=_on_udp_wakeup)
+    if udp_listener.active:
+        turn_poll.max_interval = max(base_poll, _UDP_TURN_POLL_MAX_SECONDS)
+        index_poll.max_interval = max(base_poll, _UDP_INDEX_POLL_MAX_SECONDS)
+        callback_poll.max_interval = max(base_poll, _UDP_CALLBACK_POLL_MAX_SECONDS)
+
+    def _startup_warmup() -> None:
+        if stop.is_set():
+            return
+        try:
+            from preflight_ai.modules.qa.knowledge import _tokenizer
+
+            _tokenizer()
+        except Exception as exc:
+            log.debug('qa_startup_tokenizer_warmup_error error=%s', type(exc).__name__)
+        if stop.is_set():
+            return
+        store = getattr(knowledge, 'store', None)
+        warm_fn = getattr(store, 'warm_active_lexical_cache', None)
+        if callable(warm_fn):
+            try:
+                warmed = warm_fn(stop=stop)
+                if warmed:
+                    log.info('qa_startup_lex_warmup_done versions=%d', warmed)
+            except Exception as exc:
+                log.debug('qa_startup_lex_warmup_error error=%s', type(exc).__name__)
 
     def _index_step():
         started = monotonic()
@@ -475,7 +503,11 @@ def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads
                 errors.append(exc)
             stop.set()
 
+    warmup_thread: Thread | None = None
     try:
+        if not stop.is_set():
+            warmup_thread = Thread(target=_startup_warmup, name='qa-startup-warmup', daemon=True)
+            warmup_thread.start()
         for thread_name, fn in dispatchers:
             thread = Thread(target=_run_dispatcher, args=(fn,), name=thread_name, daemon=True)
             thread.start()
@@ -485,6 +517,8 @@ def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads
         if errors:
             raise errors[0]
     finally:
+        if warmup_thread is not None and warmup_thread.is_alive():
+            warmup_thread.join(timeout=2.0)
         udp_listener.close()
         if owns_bus:
             bus.close()

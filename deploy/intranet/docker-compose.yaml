@@ -147,7 +147,7 @@ services:
       - '${LOG_DIR:-./logs}:/var/log/preflight-ai'
     healthcheck:
       test: ['CMD', 'python', '-m', 'preflight_ai.app.allinone', '--healthcheck']
-      interval: 10s
+      interval: 15s
       timeout: 5s
       retries: 12
       start_period: 25s

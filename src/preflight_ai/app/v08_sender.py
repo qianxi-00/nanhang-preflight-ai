@@ -102,19 +102,35 @@ class Sender:
 
     def claim(self):
         earlier = outbox.alias('earlier')
+        inline_mysql_now = self.store.mysql and self.store.clock is None
         with self.store.transaction() as conn:
-            now = self.store.now(conn)
-            stmt = select(outbox).where(
-                outbox.c.status.in_(('pending', 'sending')), outbox.c.ready_at <= now,
-                ~exists(select(earlier.c.id).where(earlier.c.meeting_id == outbox.c.meeting_id,
-                                                   earlier.c.event_seq < outbox.c.event_seq,
-                                                   earlier.c.status != 'confirmed')),
-            ).order_by(outbox.c.ready_at, outbox.c.id).limit(1)
-            if self.store.server_db:
-                stmt = stmt.with_for_update(skip_locked=True)
-            row = conn.execute(stmt).mappings().first()
-            if row is None:
-                return None
+            if inline_mysql_now:
+                now_expr = func.unix_timestamp(func.now(6))
+                stmt = select(outbox, now_expr.label('_db_now')).where(
+                    outbox.c.status.in_(('pending', 'sending')), outbox.c.ready_at <= now_expr,
+                    ~exists(select(earlier.c.id).where(earlier.c.meeting_id == outbox.c.meeting_id,
+                                                       earlier.c.event_seq < outbox.c.event_seq,
+                                                       earlier.c.status != 'confirmed')),
+                ).order_by(outbox.c.ready_at, outbox.c.id).limit(1)
+                if self.store.server_db:
+                    stmt = stmt.with_for_update(skip_locked=True)
+                row = conn.execute(stmt).mappings().first()
+                if row is None:
+                    return None
+                now = float(row['_db_now'])
+            else:
+                now = self.store.now(conn)
+                stmt = select(outbox).where(
+                    outbox.c.status.in_(('pending', 'sending')), outbox.c.ready_at <= now,
+                    ~exists(select(earlier.c.id).where(earlier.c.meeting_id == outbox.c.meeting_id,
+                                                       earlier.c.event_seq < outbox.c.event_seq,
+                                                       earlier.c.status != 'confirmed')),
+                ).order_by(outbox.c.ready_at, outbox.c.id).limit(1)
+                if self.store.server_db:
+                    stmt = stmt.with_for_update(skip_locked=True)
+                row = conn.execute(stmt).mappings().first()
+                if row is None:
+                    return None
             lease = uuid4().hex
             attempt = row['attempt_count'] + 1
             conn.execute(update(outbox).where(outbox.c.id == row['id']).values(
@@ -173,16 +189,24 @@ class Sender:
 
     def _next_ready_delay(self, max_wait: float = DEFAULT_PG_LISTEN_FALLBACK_SECONDS) -> float:
         earlier = outbox.alias('earlier')
+        ready_filter = (
+            outbox.c.status.in_(('pending', 'sending')),
+            ~exists(select(earlier.c.id).where(
+                earlier.c.meeting_id == outbox.c.meeting_id,
+                earlier.c.event_seq < outbox.c.event_seq,
+                earlier.c.status != 'confirmed',
+            )),
+        )
         with self.store.engine.connect() as conn:
-            now = self.store.now(conn)
-            soonest = conn.scalar(select(func.min(outbox.c.ready_at)).where(
-                outbox.c.status.in_(('pending', 'sending')),
-                ~exists(select(earlier.c.id).where(
-                    earlier.c.meeting_id == outbox.c.meeting_id,
-                    earlier.c.event_seq < outbox.c.event_seq,
-                    earlier.c.status != 'confirmed',
-                )),
-            ))
+            if self.store.mysql and self.store.clock is None:
+                soonest, now_val = conn.execute(select(
+                    func.min(outbox.c.ready_at),
+                    func.unix_timestamp(func.now(6)),
+                ).where(*ready_filter)).one()
+                now = float(now_val)
+            else:
+                now = self.store.now(conn)
+                soonest = conn.scalar(select(func.min(outbox.c.ready_at)).where(*ready_filter))
         if soonest is None:
             return max_wait
         return max(0.5, min(max_wait, float(soonest) - now))
@@ -281,10 +305,12 @@ class Sender:
                                 if active and len(active) >= self.max_concurrency:
                                     # All slots busy: wake via future done_callback instead of polling DB at 5 QPS.
                                     self._invoke_sleep(idle_cap, exact=True)
+                                elif listener.active:
+                                    wait_for = self._next_ready_delay(idle_cap)
+                                    self._invoke_sleep(wait_for, exact=True)
                                 else:
-                                    db_delay = self._next_ready_delay(idle_cap)
-                                    wait_for = db_delay if listener.active else min(db_delay, self._poll.interval)
-                                    self._invoke_sleep(wait_for, exact=listener.active)
+                                    # Without UDP wakeup, AdaptivePoll already caps idle sleep at 1.5s; skip extra DB query.
+                                    self._invoke_sleep(self._poll.interval, exact=False)
                             failures = 0
                         except _DB_ERRORS as exc:
                             failures = min(failures + 1, 6)

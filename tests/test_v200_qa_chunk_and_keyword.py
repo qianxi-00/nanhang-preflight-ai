@@ -427,7 +427,7 @@ def test_contextual_text_and_clean_tokenization_without_5x_subword_or_garbage_2g
     assert '员应' not in indexed
     assert '应核' not in indexed
 
-    # Query tokenization: primary concept '客舱乘务员' gets weight 1.0; fallback subwords get 0.25 with parent link.
+    # Query tokenization: primary concept '客舱乘务员' gets weight 1.0; fallback subwords get 0.40 with parent link.
     words, weights, parents = query_terms_with_weights('客舱乘务员的具体规定和要求有哪些？')
     assert '客舱乘务员' in words
     assert weights['客舱乘务员'] == 1.0
@@ -436,7 +436,7 @@ def test_contextual_text_and_clean_tokenization_without_5x_subword_or_garbage_2g
         assert stop not in words
     for sub in ('客舱', '乘务员'):
         if sub in words:
-            assert weights[sub] == 0.25
+            assert weights[sub] == 0.40
             assert parents[sub] == '客舱乘务员'
     # Plain _terms(..., query=True) produces exact primary concepts without 5x subword spam.
     q_terms = list(_terms('客舱乘务员防烟面罩怎么使用？', query=True))

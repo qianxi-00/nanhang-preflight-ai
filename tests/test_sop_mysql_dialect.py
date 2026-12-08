@@ -93,7 +93,7 @@ def test_store_init_dialect_flags_and_pools():
         assert mysql_store._health_engine is not None
         assert mysql_store.engine.pool._recycle == 1800
         assert mysql_store._health_engine.pool._recycle == 1800
-        assert mysql_store._health_engine.pool.size() == 1
+        assert mysql_store._health_engine.pool.size() == 2
     finally:
         mysql_store.close()
 
@@ -413,24 +413,29 @@ def test_worker_and_sender_non_pg_loops_use_adaptive_poll_and_stop_promptly(tmp_
             qa_enabled=False,
             risk_interpretation_enabled=False,
         )
-        # 1) Worker non-PG loop uses AdaptivePoll capped by NON_PG_IDLE_POLL_SECONDS and stops immediately on request_stop().
+        # 1) Worker non-PG loop without UDP uses AdaptivePoll (skipping extra next_wakeup_delay) and stops promptly.
         worker = Worker(SopService(store, settings), lambda *a, **kw: None)
-        worker_delays = []
-        orig_delay = worker.queue.next_wakeup_delay
+        worker_waits = []
+        worker_delay_calls = []
+        orig_wait = worker._wait
+
+        def track_wait(seconds):
+            worker_waits.append(seconds)
+            orig_wait(seconds)
 
         def track_delay(max_wait=30.0):
-            d = orig_delay(max_wait)
-            worker_delays.append((max_wait, d))
-            return d
+            worker_delay_calls.append(max_wait)
+            return max_wait
 
+        monkeypatch.setattr(worker, '_wait', track_wait)
         monkeypatch.setattr(worker.queue, 'next_wakeup_delay', track_delay)
         t_worker = Thread(target=worker.run, daemon=True)
         t_worker.start()
         deadline = monotonic() + 2.0
-        while not worker_delays and monotonic() < deadline:
+        while not worker_waits and monotonic() < deadline:
             pass
-        assert worker_delays and 0.15 <= worker_delays[0][0] <= NON_PG_IDLE_POLL_SECONDS
-        assert worker_delays[0][1] == worker_delays[0][0]
+        assert worker_waits and 0.15 <= worker_waits[0] <= NON_PG_IDLE_POLL_SECONDS
+        assert worker_delay_calls == []
         stop_started = monotonic()
         worker.request_stop()
         t_worker.join(timeout=2.0)

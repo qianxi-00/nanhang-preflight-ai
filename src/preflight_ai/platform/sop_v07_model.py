@@ -137,7 +137,7 @@ class StructuredModel:
         self._bg_in_flight = 0
         self._async_http: httpx.AsyncClient | None = None
         self._async_http_loop: asyncio.AbstractEventLoop | None = None
-        self._async_in_flight = 0
+        self._async_in_flight: dict[httpx.AsyncClient, int] = {}
         self._aprobe_lock_loop: asyncio.AbstractEventLoop | None = None
         self._aprobe_lock: asyncio.Lock | None = None
 
@@ -203,7 +203,7 @@ class StructuredModel:
                 if self._async_http is not None and (
                     self._async_http.is_closed or self._async_http_loop is not loop
                 ):
-                    if self._async_in_flight == 0 and not self._async_http.is_closed:
+                    if self._async_in_flight.get(self._async_http, 0) == 0 and not self._async_http.is_closed:
                         stale_to_close = self._async_http
                         stale_loop = self._async_http_loop
                     self._async_http = None
@@ -212,7 +212,7 @@ class StructuredModel:
                     self._async_http = self._new_async_client()
                     self._async_http_loop = loop
                 client = self._async_http
-                self._async_in_flight += 1
+                self._async_in_flight[client] = self._async_in_flight.get(client, 0) + 1
 
         if stale_to_close is not None and not stale_to_close.is_closed:
             try:
@@ -241,13 +241,17 @@ class StructuredModel:
                             self._loop = None
                             self._loop_thread = None
                 else:
-                    self._async_in_flight -= 1
+                    remaining = self._async_in_flight.get(client, 1) - 1
+                    if remaining <= 0:
+                        self._async_in_flight.pop(client, None)
+                    else:
+                        self._async_in_flight[client] = remaining
                     if self._async_http is client:
-                        if self.closed and self._async_in_flight == 0:
+                        if self.closed and remaining <= 0:
                             to_close = self._async_http
                             self._async_http = None
                             self._async_http_loop = None
-                    elif self._async_in_flight == 0:
+                    elif remaining <= 0:
                         to_close = client
             if to_close is not None and not to_close.is_closed:
                 try:
@@ -282,7 +286,7 @@ class StructuredModel:
                 self._loop = None
                 self._loop_thread = None
                 self._bg_async_http = None
-            if self._async_in_flight == 0 and self._async_http is not None:
+            if self._async_http is not None and self._async_in_flight.get(self._async_http, 0) == 0:
                 async_http = self._async_http
                 async_loop = self._async_http_loop
                 self._async_http = None
@@ -316,7 +320,7 @@ class StructuredModel:
         async_loop = None
         with self._state_lock:
             self.closed = True
-            if self._async_in_flight == 0 and self._async_http is not None:
+            if self._async_http is not None and self._async_in_flight.get(self._async_http, 0) == 0:
                 async_http = self._async_http
                 async_loop = self._async_http_loop
                 self._async_http = None

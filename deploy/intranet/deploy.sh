@@ -179,8 +179,14 @@ ensure_dirs() {
   if [[ "$(id -u)" -eq 0 ]]; then
     chown -R 10001:10001 "${DATA_DIR}/console" "${LOG_DIR}"
     chmod 0750 "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
-  elif command -v setfacl >/dev/null 2>&1 && setfacl -m u:10001:rwx "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null; then
+  elif command -v setfacl >/dev/null 2>&1; then
     chmod 0750 "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
+    if setfacl -R -m u:10001:rwx,m::rwx "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null; then
+      setfacl -d -m u:10001:rwx,m::rwx "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
+    else
+      chmod 0770 "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
+      echo "[WARN] 非 root 执行且 setfacl 不可用，已将 ${DATA_DIR}/console 与 ${LOG_DIR} 权限设为 0770；若容器 UID 10001 无写权限，请由管理员执行 chown -R 10001:10001 或使用 --no-mkdir 预配置。" >&2
+    fi
   else
     chmod 0770 "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
     echo "[WARN] 非 root 执行且未启用 setfacl，已将 ${DATA_DIR}/console 与 ${LOG_DIR} 权限设为 0770；若容器 UID 10001 无写权限，请由管理员执行 chown -R 10001:10001 或使用 --no-mkdir 预配置。" >&2
@@ -548,9 +554,9 @@ cmd_status() {
     docker stats --no-stream $cids
   fi
   echo "--- HTTP 探活 ---"
-  curl -fsS -m 3 "http://127.0.0.1:${API_PORT}/healthz" && echo "  [API :${API_PORT} OK]" || echo "  [API :${API_PORT} FAIL]"
+  curl --noproxy '*' -fsS -m 3 "http://127.0.0.1:${API_PORT}/healthz" && echo "  [API :${API_PORT} OK]" || echo "  [API :${API_PORT} FAIL]"
   if [[ "${CONSOLE_ENABLED}" == "true" ]]; then
-    curl -fsS -m 3 "http://127.0.0.1:${CONSOLE_PORT}/healthz" && echo "  [CONSOLE :${CONSOLE_PORT} OK]" || echo "  [CONSOLE :${CONSOLE_PORT} FAIL]"
+    curl --noproxy '*' -fsS -m 3 "http://127.0.0.1:${CONSOLE_PORT}/healthz" && echo "  [CONSOLE :${CONSOLE_PORT} OK]" || echo "  [CONSOLE :${CONSOLE_PORT} FAIL]"
   fi
 }
 

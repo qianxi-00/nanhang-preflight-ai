@@ -634,7 +634,7 @@ class HiAgentWorkflowClient:
         self.lock = Lock()
         self._closed = False
         self._sync_in_flight = 0
-        self._async_in_flight = 0
+        self._async_in_flight: dict[httpx.AsyncClient, int] = {}
         self._sync_unsupported_keys: set[str] = set()
         # Cached (raw_base_url, normalized_base_url) and (ca_file, ssl_verify) avoid per-poll stat/SSL rebuilds.
         self._cached_base: tuple[str, str | None] | None = None
@@ -659,7 +659,7 @@ class HiAgentWorkflowClient:
             if self._sync_in_flight == 0 and self.http is not None:
                 sync_to_close = self.http
                 self.http = None
-            if self._async_in_flight == 0 and self._async_http is not None:
+            if self._async_http is not None and self._async_in_flight.get(self._async_http, 0) == 0:
                 async_to_close = self._async_http
                 async_loop = self._async_http_loop
                 self._async_http = None
@@ -742,13 +742,15 @@ class HiAgentWorkflowClient:
         loop = asyncio.get_running_loop()
         verify = self._cached_ssl_verify() if self._async_http is None else None
         stale_to_close = None
+        stale_loop = None
         with self.lock:
             if self._closed:
                 raise TransportError('MODEL_UNAVAILABLE')
             if self._async_http is not None and self._owns_async_http:
                 if self._async_http.is_closed or self._async_http_loop is not loop:
-                    if self._async_in_flight == 0:
+                    if self._async_in_flight.get(self._async_http, 0) == 0 and not self._async_http.is_closed:
                         stale_to_close = self._async_http
+                        stale_loop = self._async_http_loop
                     self._async_http = None
                     self._async_http_loop = None
             if self._async_http is None:
@@ -760,10 +762,14 @@ class HiAgentWorkflowClient:
                 )
                 self._async_http_loop = loop
             client = self._async_http
-            self._async_in_flight += 1
+            self._async_in_flight[client] = self._async_in_flight.get(client, 0) + 1
         if stale_to_close is not None and not stale_to_close.is_closed:
             try:
-                await stale_to_close.aclose()
+                if stale_loop is not None and not stale_loop.is_closed() and stale_loop is not loop:
+                    if stale_loop.is_running():
+                        asyncio.run_coroutine_threadsafe(stale_to_close.aclose(), stale_loop)
+                else:
+                    await stale_to_close.aclose()
             except Exception:
                 pass
         try:
@@ -771,11 +777,18 @@ class HiAgentWorkflowClient:
         finally:
             to_close = None
             with self.lock:
-                self._async_in_flight -= 1
-                if self._closed and self._async_in_flight == 0 and self._async_http is not None:
-                    to_close = self._async_http
-                    self._async_http = None
-                    self._async_http_loop = None
+                remaining = self._async_in_flight.get(client, 1) - 1
+                if remaining <= 0:
+                    self._async_in_flight.pop(client, None)
+                else:
+                    self._async_in_flight[client] = remaining
+                if self._async_http is client:
+                    if self._closed and remaining <= 0:
+                        to_close = self._async_http
+                        self._async_http = None
+                        self._async_http_loop = None
+                elif self._owns_async_http and remaining <= 0:
+                    to_close = client
             if to_close is not None and not to_close.is_closed:
                 try:
                     await to_close.aclose()
