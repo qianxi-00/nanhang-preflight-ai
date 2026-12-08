@@ -255,6 +255,12 @@ if [[ -f "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" ]]; then
   cp "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" "${STAGE_DIR}/docs/intranet-production-deploy.md"
   cp "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" "${STAGE_DIR}/DEPLOY_README.md"
 fi
+if [[ -f "${REPO_ROOT}/docs/生产HiAgentDSL/南航航前协作.yaml" ]]; then
+  cp "${REPO_ROOT}/docs/生产HiAgentDSL/南航航前协作.yaml" "${STAGE_DIR}/docs/南航航前协作.yaml"
+fi
+if [[ -f "${REPO_ROOT}/docs/生产HiAgentDSL/生产导入与测试用例指南.md" ]]; then
+  cp "${REPO_ROOT}/docs/生产HiAgentDSL/生产导入与测试用例指南.md" "${STAGE_DIR}/docs/生产导入与测试用例指南.md"
+fi
 
 if [[ "$APP_ONLY" -eq 0 ]]; then
   # full / core 交付包生成开箱即用且带完整中文注释的 .env（仅留在离线产物中，不进 Git）
@@ -439,6 +445,11 @@ EOF
 echo "=== 5. 生成校验和并输出产物 ==="
 (
   cd "$STAGE_DIR"
-  sha256sum images/*.tar docker-compose.yaml config.prod.yaml .env.example deploy.sh README.txt > SHA256SUMS.txt
+  hash_files=(images/*.tar docker-compose.yaml config.prod.yaml .env.example deploy.sh README.txt)
+  [[ -f DEPLOY_README.md ]] && hash_files+=(DEPLOY_README.md)
+  while IFS= read -r docf; do
+    hash_files+=("${docf#./}")
+  done < <(find ./docs -maxdepth 2 -type f | LC_ALL=C sort)
+  sha256sum "${hash_files[@]}" > SHA256SUMS.txt
 )
 finalize_bundle_output "$STAGE_DIR" "$BUNDLE_NAME"
