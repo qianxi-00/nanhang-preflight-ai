@@ -328,6 +328,15 @@ export function getCallbacks(kind = 'sop') {
   });
 }
 
+// --- Lightweight History Counts ---
+
+export function getHistoryCounts({ record = false } = {}) {
+  return requestJson('GET', '/api/history/counts', {
+    module: 'system',
+    record,
+  });
+}
+
 // --- SOP History & Benchmarks ---
 
 export function listSopHistory(

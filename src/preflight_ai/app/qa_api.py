@@ -2,8 +2,10 @@ import asyncio
 from functools import partial
 import json
 from secrets import compare_digest
+from threading import Lock
 from time import monotonic
 from types import SimpleNamespace
+import weakref
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -15,9 +17,13 @@ from preflight_ai.modules.qa.sync import receive_item
 from preflight_ai.modules.qa.turns import TurnError
 from preflight_ai.platform.qa_migration import check_runtime_schema
 from preflight_ai.platform.qa_provider import ProviderError
+from preflight_ai.platform.qa_sync_ledger import PgListenHub, TURN_EVENTS_CHANNEL, postgres_dsn
+from preflight_ai.platform.qa_turn_store import sync_faq_item
 
 
 PREFIX = '/api/v1/qa'
+_SSE_HEARTBEAT_SECONDS = 10.0
+_SSE_FALLBACK_POLL_SECONDS = 30.0
 _MESSAGES = {
     'UNAUTHENTICATED': '服务凭证缺失或无效。',
     'FORBIDDEN': '服务凭证无权访问此接口。',
@@ -70,6 +76,31 @@ def create_qa_app(settings, turns, knowledge):
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.add_middleware(_Ingress, settings=settings)
     schema_check = getattr(turns, 'check_new_work', None)
+    turn_store = getattr(turns, 'store', None)
+    pg_dsn = postgres_dsn(getattr(turn_store, 'engine', None))
+    hub_lock = Lock()
+    hub_holder: list[PgListenHub | None] = [None]
+
+    def get_listen_hub() -> PgListenHub | None:
+        if pg_dsn is None:
+            return None
+        if hub_holder[0] is not None:
+            return hub_holder[0]
+        with hub_lock:
+            if hub_holder[0] is None:
+                hub = PgListenHub(pg_dsn, (TURN_EVENTS_CHANNEL,))
+                hub_holder[0] = hub
+                weakref.finalize(app, hub.close)
+            return hub_holder[0]
+
+    def close_listen_hub() -> None:
+        with hub_lock:
+            hub = hub_holder[0]
+            hub_holder[0] = None
+        if hub is not None:
+            hub.close()
+
+    app.state.close_qa_listener = close_listen_hub
 
     @app.exception_handler(TurnError)
     @app.exception_handler(KnowledgeError)
@@ -96,30 +127,69 @@ def create_qa_app(settings, turns, knowledge):
         return decoded
 
     @app.post('/ask')
-    def ask(body=Depends(json_body)):
+    def ask(request: Request, body=Depends(json_body)):
         if set(body) != {'session_id', 'request_id', 'question'} or any(type(value) is not str for value in body.values()):
             raise _error(422, 'INVALID_REQUEST')
         turns.submit(body)
+        session_id, request_id = body['session_id'], body['request_id']
+        notify_key = f'{session_id}:{request_id}'
 
         async def stream():
-            last = 0
-            heartbeat = monotonic()
-            while True:
-                try:
-                    events = await run_in_threadpool(turns.events, body['session_id'], body['request_id'])
-                except (SQLAlchemyError, TurnError):
-                    # A lost stream resumes from the persisted beginning on the same request ID.
-                    return
-                for name, data in events[last:]:
-                    last += 1
-                    heartbeat = monotonic()
-                    yield _sse(name, data)
-                    if name == 'done':
+            hub = get_listen_hub()
+            loop = asyncio.get_running_loop()
+            waiter = asyncio.Event() if hub is not None else None
+            if hub is not None and waiter is not None:
+                hub.register_async(TURN_EVENTS_CHANNEL, notify_key, loop, waiter)
+            try:
+                last = 0
+                heartbeat = monotonic()
+                last_db_check = 0.0
+                while True:
+                    if await request.is_disconnected():
                         return
-                if monotonic() - heartbeat >= 10:
-                    yield ': heartbeat\n\n'
-                    heartbeat = monotonic()
-                await asyncio.sleep(settings.qa_poll_seconds)
+                    if waiter is not None:
+                        waiter.clear()
+                    try:
+                        events = await run_in_threadpool(turns.events, session_id, request_id)
+                        last_db_check = monotonic()
+                    except (SQLAlchemyError, TurnError) as exc:
+                        code = exc.code if isinstance(exc, TurnError) else 'SERVICE_UNAVAILABLE'
+                        message = exc.message if isinstance(exc, TurnError) else _MESSAGES['SERVICE_UNAVAILABLE']
+                        yield _sse('error', {'code': code, 'message': message})
+                        return
+                    for name, data in events[last:]:
+                        last += 1
+                        heartbeat = monotonic()
+                        yield _sse(name, data)
+                        if name == 'done':
+                            return
+                    if await request.is_disconnected():
+                        return
+                    if hub is not None and hub.connected and waiter is not None:
+                        while True:
+                            now = monotonic()
+                            next_hb = max(0.05, _SSE_HEARTBEAT_SECONDS - (now - heartbeat))
+                            next_poll = max(0.05, _SSE_FALLBACK_POLL_SECONDS - (now - last_db_check))
+                            try:
+                                await asyncio.wait_for(waiter.wait(), timeout=min(next_hb, next_poll))
+                                break
+                            except asyncio.TimeoutError:
+                                if await request.is_disconnected():
+                                    return
+                                now = monotonic()
+                                if now - heartbeat >= _SSE_HEARTBEAT_SECONDS:
+                                    yield ': heartbeat\n\n'
+                                    heartbeat = now
+                                if now - last_db_check >= _SSE_FALLBACK_POLL_SECONDS or not hub.connected:
+                                    break
+                    else:
+                        if monotonic() - heartbeat >= _SSE_HEARTBEAT_SECONDS:
+                            yield ': heartbeat\n\n'
+                            heartbeat = monotonic()
+                        await asyncio.sleep(settings.qa_poll_seconds)
+            finally:
+                if hub is not None and waiter is not None:
+                    hub.unregister_async(TURN_EVENTS_CHANNEL, notify_key, loop, waiter)
 
         return StreamingResponse(stream(), media_type='text/event-stream',
                                  headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
@@ -145,7 +215,15 @@ def create_qa_app(settings, turns, knowledge):
     @app.post('/sync/faqs')
     def sync_faqs(body=Depends(json_body)):
         items = batch(body)
-        # Each enabled change would otherwise store a full copy of the inventory. Publish once per batch.
+        # Apply every FAQ change and publish the updated snapshot inside a single atomic transaction.
+        if hasattr(turns, 'sync_batch'):
+            receipts = turns.sync_batch(
+                items,
+                lambda conn, item: receive_item(
+                    'faq', item, SimpleNamespace(sync_item=partial(sync_faq_item, conn, publish=False)), None,
+                ),
+            )
+            return {'items': receipts}
         deferred = SimpleNamespace(sync_item=partial(turns.sync_item, publish=False))
         receipts = [receive_item('faq', item, deferred, None) for item in items]
         turns.publish_faq()
@@ -153,8 +231,19 @@ def create_qa_app(settings, turns, knowledge):
 
     @app.post('/sync/documents')
     def sync_documents(body=Depends(json_body)):
+        items = batch(body)
         try:
-            return {'items': [receive_item('document', item, knowledge, settings.qa_file_origin) for item in batch(body)]}
+            if hasattr(knowledge, 'sync_batch') and hasattr(getattr(knowledge, 'store', None), 'sync_item_in_tx'):
+                receipts = knowledge.sync_batch(
+                    items,
+                    lambda conn, item: receive_item(
+                        'document', item,
+                        SimpleNamespace(sync_item=partial(knowledge.store.sync_item_in_tx, conn)),
+                        settings.qa_file_origin,
+                    ),
+                )
+                return {'items': receipts}
+            return {'items': [receive_item('document', item, knowledge, settings.qa_file_origin) for item in items]}
         except ProviderError:
             raise _error(503, 'SERVICE_UNAVAILABLE') from None
 

@@ -280,7 +280,9 @@ async def parse_multipart_request(
                     field_buf.clear()
                     if current_filename is not None:
                         is_file_part = True
-                        tmp = NamedTemporaryFile(dir=staging_dir, prefix='.upload-', delete=False)
+                        tmp = await run_in_threadpool(
+                            lambda: NamedTemporaryFile(dir=staging_dir, prefix='.upload-', delete=False)
+                        )
                         file_stream = tmp
                         file_path = Path(tmp.name)
                         temp_paths.append(file_path)
@@ -376,3 +378,14 @@ class UploadStorage:
             raise UploadError(404, 'FILE_NOT_FOUND', '文件不存在。')
         ext = '.' + key.rsplit('.', 1)[-1].lower()
         return resolved, MEDIA_TYPES.get(ext, 'application/octet-stream')
+
+    def delete_key(self, key: str) -> bool:
+        try:
+            resolved, _ = self.resolve_key(key)
+        except UploadError:
+            return False
+        try:
+            resolved.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False

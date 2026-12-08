@@ -6,7 +6,7 @@ Depends:
   KnowledgeMap: {}
   ModelMap:
     dbcpb1u47fn8ljdcthtg:
-      Desc: 统一非思考模式（SOP审查/独立终审/纪要起草/智能问答）
+      Desc: 统一非思考模式（SOP审查/独立终审/纪要起草/智能问答/AI风险解读）
       ID: dbcpb1u47fn8ljdcthtg
       LogoPath: ""
       Name: DeepSeek-V4-1-Flash-1017-Non-Thinking
@@ -16,8 +16,8 @@ Depends:
   TermDatasetMap: {}
   ToolMap: {}
   WorkflowMap: {}
-Desc: 航前协作AI-统一非思考工作流（覆盖 sop_review / sop_final_review / minutes_compose / qa）
-DisplayName: 航前协作-统一非思考
+Desc: 南航航前协作AI统一工作流（覆盖 sop_live_review / sop_review / sop_final_review / minutes_compose / qa / risk_interpretation）
+DisplayName: 南航航前协作
 FlowType: Workflow
 ID: nhpf261206nt00000001
 LogoPath: ""
@@ -35,7 +35,7 @@ Nodes:
         Name: user_content
         Required: true
         Type: 0
-      - Desc: 能力标识（sop_review / sop_final_review / minutes_compose / qa）
+      - Desc: 能力标识（sop_live_review / sop_review / sop_final_review / minutes_compose / qa / risk_interpretation）
         Name: capability
         Required: false
         Type: 0
@@ -52,7 +52,7 @@ Nodes:
         Name: user_content
         Required: true
         Type: 0
-      - Desc: 能力标识（sop_review / sop_final_review / minutes_compose / qa）
+      - Desc: 能力标识（sop_live_review / sop_review / sop_final_review / minutes_compose / qa / risk_interpretation）
         Name: capability
         Required: false
         Type: 0

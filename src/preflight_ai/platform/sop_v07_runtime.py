@@ -3,14 +3,13 @@ from hashlib import sha256
 import inspect
 import logging
 import random
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from time import monotonic, sleep
 
 from langgraph.checkpoint.postgres import PostgresSaver
 from langsmith import tracing_context
 from preflight_ai.platform.sop_v07_model import CallCancelled, ExecutionError, TransportError, fit_input, model_task
 from preflight_ai.platform.sop_v07_store import LeaseLost
-import psycopg
 
 
 log = logging.getLogger('sop.v07.runtime')
@@ -23,53 +22,61 @@ class FencedSaver(PostgresSaver):
         self.claim = claim
 
     def put(self, config, checkpoint, metadata, new_versions):
-        with self.store.fenced(self.claim):
-            return super().put(config, checkpoint, metadata, new_versions)
+        self.store.assert_lease(self.claim)
+        return super().put(config, checkpoint, metadata, new_versions)
 
     def put_writes(self, config, writes, task_id, task_path=''):
-        with self.store.fenced(self.claim):
-            return super().put_writes(config, writes, task_id, task_path)
+        self.store.assert_lease(self.claim)
+        return super().put_writes(config, writes, task_id, task_path)
 
 
 class ModelSlots:
+    """In-process bounded concurrency slots (global + per-meeting) with zero PG connections."""
+
     def __init__(self, store, settings):
         self.store = store
-        self.per_meeting = settings.v07_model_per_meeting
-        self.total = settings.v07_model_global
+        self.per_meeting = max(1, int(settings.v07_model_per_meeting))
+        self.total = max(1, int(settings.v07_model_global))
         self.local = BoundedSemaphore(self.total)
+        self._lock = Lock()
+        self._meetings: dict[str, list] = {}
 
-    @staticmethod
-    def _pg_slot(conn, namespace, start, count):
-        for offset in range(count):
-            key = (start + offset, namespace)
-            if conn.execute('SELECT pg_try_advisory_lock(%s::int, %s::int)', key).fetchone()[0]:
-                return key
-        return None
+    def _acquire_meeting_sem(self, meeting_id: str) -> BoundedSemaphore:
+        with self._lock:
+            entry = self._meetings.get(meeting_id)
+            if entry is None:
+                entry = [BoundedSemaphore(self.per_meeting), 0]
+                self._meetings[meeting_id] = entry
+            entry[1] += 1
+            return entry[0]
+
+    def _release_meeting_ref(self, meeting_id: str) -> None:
+        with self._lock:
+            entry = self._meetings.get(meeting_id)
+            if entry is not None:
+                entry[1] -= 1
+                if entry[1] <= 0:
+                    self._meetings.pop(meeting_id, None)
 
     @contextmanager
     def take(self, meeting_id, remaining):
-        if not self.store.postgres:
-            while not self.local.acquire(timeout=min(0.1, remaining())):
-                pass
-            try:
-                yield
-            finally:
+        meeting_sem = self._acquire_meeting_sem(meeting_id)
+        acquired_meeting = False
+        acquired_global = False
+        try:
+            while not acquired_meeting:
+                timeout = min(0.1, remaining())
+                acquired_meeting = meeting_sem.acquire(timeout=timeout)
+            while not acquired_global:
+                timeout = min(0.1, remaining())
+                acquired_global = self.local.acquire(timeout=timeout)
+            yield
+        finally:
+            if acquired_global:
                 self.local.release()
-            return
-        # Both advisory lock namespaces are dedicated to this service and share the same DB.
-        first = int.from_bytes(sha256(meeting_id.encode()).digest()[:4], 'big') % (2**31 - 64)
-        with psycopg.connect(self.store.postgres_dsn, autocommit=True, connect_timeout=5) as conn:
-            delay = 0.05
-            while True:
-                remaining()
-                per_meeting = self._pg_slot(conn, 7810701, first, self.per_meeting)
-                if per_meeting:
-                    if self._pg_slot(conn, 7810702, 0, self.total):
-                        break
-                    conn.execute('SELECT pg_advisory_unlock(%s::int, %s::int)', per_meeting)
-                sleep(min(remaining(), random.uniform(0.05, delay)))
-                delay = min(0.5, delay * 2)
-            yield  # Closing the dedicated connection releases its locks, including after a worker exit.
+            if acquired_meeting:
+                meeting_sem.release()
+            self._release_meeting_ref(meeting_id)
 
 
 def _accepted_kwargs(model):
@@ -112,7 +119,12 @@ class TaskRuntime:
         value = self.store.artifact(self.claim, key)
         if value is not None:
             return value
-        self.remaining()
+        try:
+            self.remaining()
+        except ExecutionError:
+            # If the lease was already taken by another worker, LeaseLost takes precedence over local deadline.
+            self.store.assert_lease(self.claim)
+            raise
         value = compute()
         if cache_if is not None and not cache_if(value):
             return value
@@ -156,7 +168,11 @@ class TaskRuntime:
                 delay = min(delay, self.remaining())
                 log.warning('model_retry task_id=%s code=%s status=%s attempt=%d delay=%.1f',
                             self.claim.get('id'), exc.code, exc.status, attempt + 1, delay)
-                sleep(delay)
+                if self.cancel_event is not None:
+                    if self.cancel_event.wait(delay):
+                        raise LeaseLost from None
+                else:
+                    sleep(delay)
 
     def _run(self, name, builder, initial, saver=None):
         config = {'max_concurrency': self.slots.per_meeting,

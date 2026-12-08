@@ -16,6 +16,8 @@ class LegacyMeetings:
     app: FastAPI
 
     def matches(self, path, body):
+        if not self.ids:
+            return False
         if path in (PREFIX + '/meetings/start', PREFIX + '/transcripts'):
             try:
                 payload = json.loads(body)

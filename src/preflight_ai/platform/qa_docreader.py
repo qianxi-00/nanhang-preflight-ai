@@ -2,6 +2,7 @@ from collections import Counter
 from io import BytesIO
 import json
 import re
+from time import monotonic
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
@@ -65,10 +66,15 @@ _DEFAULT_CHUNK_OVERLAP_CHARS = 100
 _MAX_CHARS = _DEFAULT_CHUNK_MAX_CHARS
 _OVERLAP = _DEFAULT_CHUNK_OVERLAP_CHARS
 
-# ElementTree DOM memory is ~10x XML byte size, so 128 MiB caps peak DOM memory around ~1.3 GB.
+# Streaming XML parsing keeps peak memory <20 MB even for large documents; enforce strict zip-bomb & depth bounds.
 _DOCX_XML_MAX_BYTES = 128 * 1024 * 1024
+_DOCX_TOTAL_MAX_BYTES = 256 * 1024 * 1024
+_DOCX_MAX_ENTRIES = 10_000
 _DOCX_XML_MAX_RATIO = 200
 _DOCX_STREAM_CHUNK = 65536
+_DOCX_MAX_XML_DEPTH = 128
+_PDF_MAX_PAGES = 2000
+_PDF_DEFAULT_TIMEOUT = 120.0
 
 # Local structured parser & semantic chunker parameters.
 _SEMANTIC_MIN = 500
@@ -818,62 +824,73 @@ def _unit_contains_line(unit: dict, fragment: str) -> bool:
 
 
 def _absorb_short_units(units: list[dict], fmt: str, *, max_chars: int, short_limit: int = _SHORT_FRAGMENT_CHARS) -> list[dict]:
-    """Absorb orphan headings and <short_limit prose fragments into adjacent same-section units."""
+    """Absorb orphan headings and <short_limit prose fragments into adjacent same-section units in O(N)."""
     if len(units) <= 1:
         return units
 
-    result = list(units)
-    changed = True
-    while changed and len(result) > 1:
-        changed = False
-        idx = 0
-        while idx < len(result):
-            cur = result[idx]
-            cur_text = _unit_text(cur)
-            cur_len = len(cur_text)
-            is_orphan = (not cur['has_body']) or (not cur['is_table'] and cur_len < short_limit)
-            if not is_orphan:
-                idx += 1
+    def wrap(unit: dict) -> tuple[dict, str, int]:
+        text = _unit_text(unit)
+        return (unit, text, len(text))
+
+    def is_orphan(entry: tuple[dict, str, int]) -> bool:
+        unit, _, length = entry
+        return (not unit['has_body']) or (not unit['is_table'] and length < short_limit)
+
+    left: list[tuple[dict, str, int]] = []
+    right: list[tuple[dict, str, int]] = [wrap(u) for u in reversed(units)]
+
+    while right:
+        cur_entry = right.pop()
+        if not is_orphan(cur_entry):
+            left.append(cur_entry)
+            continue
+
+        cur, cur_text, cur_len = cur_entry
+        cur_needle = cur_text.strip()
+        prv_entry = left[-1] if left else None
+        nxt_entry = right[-1] if right else None
+
+        # Drop duplicate banner lines repeated verbatim inside an adjacent unit (e.g. table cross-page banners).
+        if cur_len < short_limit and cur_needle and (
+            (prv_entry is not None
+             and _same_absorption_scope(cur, prv_entry[0], fmt, require_same_major=False)
+             and cur_needle in prv_entry[1])
+            or (nxt_entry is not None
+                and _same_absorption_scope(cur, nxt_entry[0], fmt, require_same_major=False)
+                and cur_needle in nxt_entry[1])
+        ):
+            if left and is_orphan(left[-1]):
+                right.append(left.pop())
+            continue
+
+        # Prefer merging a heading-only or lead-in fragment forward into the following unit.
+        if nxt_entry is not None and _same_absorption_scope(cur, nxt_entry[0], fmt, require_same_major=cur['has_body']):
+            nxt, _, nxt_len = nxt_entry
+            can_prepend_to_table = nxt['is_table'] and cur_len <= max(120, max_chars // 3)
+            can_prepend_to_prose = (not nxt['is_table']) and (
+                not cur['has_body'] or (cur_len + 1 + nxt_len <= max_chars) or cur_len < short_limit
+            )
+            if can_prepend_to_table or can_prepend_to_prose:
+                right[-1] = wrap(_merge_two_units(nxt, cur, prepend=True))
+                if left and is_orphan(left[-1]):
+                    right.append(left.pop())
                 continue
 
-            nxt = result[idx + 1] if idx + 1 < len(result) else None
-            prv = result[idx - 1] if idx - 1 >= 0 else None
-
-            # Drop duplicate banner lines repeated verbatim inside an adjacent unit (e.g. table cross-page banners).
-            if cur_len < short_limit and (
-                (prv is not None and _same_absorption_scope(cur, prv, fmt, require_same_major=False) and _unit_contains_line(prv, cur_text))
-                or (nxt is not None and _same_absorption_scope(cur, nxt, fmt, require_same_major=False) and _unit_contains_line(nxt, cur_text))
+        # Otherwise attach backward to the previous same-page/same-section unit if it fits.
+        if prv_entry is not None and _same_absorption_scope(cur, prv_entry[0], fmt, require_same_major=True):
+            prv, _, prv_len = prv_entry
+            if (not prv['is_table'] and prv_len + 1 + cur_len <= max_chars) or (
+                prv['is_table'] and cur_len < short_limit
             ):
-                result.pop(idx)
-                changed = True
-                break
+                merged = wrap(_merge_two_units(prv, cur, prepend=False))
+                left[-1] = merged
+                if is_orphan(merged):
+                    right.append(left.pop())
+                continue
 
-            # Prefer merging a heading-only or lead-in fragment forward into the following unit.
-            if nxt is not None and _same_absorption_scope(cur, nxt, fmt, require_same_major=cur['has_body']):
-                nxt_len = len(_unit_text(nxt))
-                can_prepend_to_table = nxt['is_table'] and cur_len <= max(120, max_chars // 3)
-                can_prepend_to_prose = (not nxt['is_table']) and (
-                    not cur['has_body'] or (cur_len + 1 + nxt_len <= max_chars) or cur_len < short_limit
-                )
-                if can_prepend_to_table or can_prepend_to_prose:
-                    result[idx + 1] = _merge_two_units(nxt, cur, prepend=True)
-                    result.pop(idx)
-                    changed = True
-                    break
+        left.append(cur_entry)
 
-            # Otherwise attach backward to the previous same-page/same-section unit if it fits.
-            if prv is not None and _same_absorption_scope(cur, prv, fmt, require_same_major=True):
-                prv_len = len(_unit_text(prv))
-                if (not prv['is_table'] and prv_len + 1 + cur_len <= max_chars) or (
-                    prv['is_table'] and cur_len < short_limit
-                ):
-                    result[idx - 1] = _merge_two_units(prv, cur, prepend=False)
-                    result.pop(idx)
-                    changed = True
-                    break
-
-            idx += 1
-    return result
+    return [entry[0] for entry in left]
 
 
 def _group_subitem_lines(lines: list[str]) -> list[str]:
@@ -1221,8 +1238,47 @@ def _chunk_blocks(blocks: list[dict], fmt: str, *,
     return chunks
 
 
+def _page_may_have_table(page) -> bool:
+    """Cheap vector-drawing pre-check to skip expensive find_tables() on pure prose PDF pages."""
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        return True
+    if not drawings:
+        return False
+    horiz = 0
+    vert = 0
+    rects = 0
+    for d in drawings:
+        for item in d.get('items') or ():
+            kind = item[0]
+            if kind == 'l' and len(item) >= 3:
+                p1, p2 = item[1], item[2]
+                dx = abs(p1.x - p2.x)
+                dy = abs(p1.y - p2.y)
+                if dy <= 2.0 and dx >= 12.0:
+                    horiz += 1
+                elif dx <= 2.0 and dy >= 6.0:
+                    vert += 1
+            elif kind == 're' and len(item) >= 2:
+                rect = item[1]
+                if rect.width >= 10.0 and rect.height >= 6.0:
+                    rects += 1
+                    horiz += 2
+                    vert += 2
+            elif kind == 'qu' and len(item) >= 2:
+                rects += 1
+                horiz += 2
+                vert += 2
+            if horiz >= 2 or (horiz >= 1 and vert >= 1) or rects >= 2:
+                return True
+    return False
+
+
 def _extract_pdf_tables(page) -> list[tuple[float, float, float, float, str]]:
     """Detect structured tables on a PyMuPDF page and convert them to Markdown pipe tables."""
+    if not _page_may_have_table(page):
+        return []
     try:
         finder = page.find_tables()
         tables = getattr(finder, 'tables', None) or []
@@ -1289,7 +1345,9 @@ def _block_covered_by_tables(x0: float, y0: float, x1: float, y1: float,
 
 
 def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
-                     overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS) -> list[dict]:
+                     overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS,
+                     max_pages: int = _PDF_MAX_PAGES,
+                     timeout_seconds: float | None = _PDF_DEFAULT_TIMEOUT) -> list[dict]:
     try:
         doc = pymupdf.open(stream=data, filetype='pdf')
     except Exception:
@@ -1297,8 +1355,13 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
 
     raw_pages: list[tuple[int, float, list[tuple[float, float, float, float, str]], list[tuple[float, float, float, float, str]]]] = []
     total_non_ws = 0
+    deadline = (monotonic() + timeout_seconds) if (timeout_seconds is not None and timeout_seconds > 0) else None
     try:
+        if len(doc) > max_pages:
+            raise ParseError(f'PDF 页数超过上限（{max_pages} 页），请拆分文档后上传。')
         for idx, page in enumerate(doc):
+            if deadline is not None and monotonic() > deadline:
+                raise ParseError('PDF 解析超时，请拆分文档后上传。')
             height = float(page.rect.height) if page.rect and page.rect.height else 1.0
             table_items = _extract_pdf_tables(page)
             page_blocks = []
@@ -1472,8 +1535,70 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
     return chunks
 
 
-def _extract_docx_paragraph(p_el: ET.Element) -> tuple[str, int | None]:
+def check_docx_archive(zf: ZipFile, *, max_total_bytes: int = _DOCX_TOTAL_MAX_BYTES,
+                       max_entries: int = _DOCX_MAX_ENTRIES,
+                       max_ratio: int = _DOCX_XML_MAX_RATIO) -> None:
+    """Validate cumulative ZIP archive size, entry count, and per-entry header ratios before extraction."""
+    infos = zf.infolist()
+    if len(infos) > max_entries:
+        raise ParseError('DOCX 压缩包条目过多，无法解析。')
+    total_size = 0
+    for item in infos:
+        if item.file_size < 0 or item.compress_size < 0:
+            raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
+        total_size += item.file_size
+        if total_size > max_total_bytes:
+            raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
+        if item.compress_size > 0 and item.file_size / item.compress_size > max_ratio:
+            raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
+
+
+class _BoundedZipStream:
+    """Streaming file wrapper that enforces actual decompressed byte count and compression ratio."""
+
+    def __init__(self, stream, *, compress_size: int, max_bytes: int, max_ratio: int):
+        self._stream = stream
+        self._compress_size = max(int(compress_size or 0), 1)
+        self._max_bytes = max_bytes
+        self._max_ratio = max_ratio
+        self.bytes_read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        to_read = _DOCX_STREAM_CHUNK if (size is None or size < 0) else min(size, _DOCX_STREAM_CHUNK)
+        chunk = self._stream.read(to_read)
+        if not chunk:
+            return b''
+        self.bytes_read += len(chunk)
+        if self.bytes_read > self._max_bytes:
+            raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
+        # Enforce actual decompression ratio even if ZIP central-directory headers were spoofed.
+        if self.bytes_read > 65536 and self.bytes_read / self._compress_size > self._max_ratio:
+            raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
+        return chunk
+
+
+def read_zip_member_bounded(zf: ZipFile, name: str, *, max_bytes: int = _DOCX_XML_MAX_BYTES,
+                            max_ratio: int = _DOCX_XML_MAX_RATIO) -> bytes:
+    """Read a ZIP member with header + actual streaming byte and ratio enforcement."""
+    info = zf.getinfo(name)
+    if info.file_size > max_bytes or (info.compress_size > 0 and info.file_size / info.compress_size > max_ratio):
+        raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
+    buf = bytearray()
+    with zf.open(info) as raw_stream:
+        bounded = _BoundedZipStream(raw_stream, compress_size=info.compress_size,
+                                    max_bytes=max_bytes, max_ratio=max_ratio)
+        while True:
+            chunk = bounded.read(_DOCX_STREAM_CHUNK)
+            if not chunk:
+                break
+            buf.extend(chunk)
+    return bytes(buf)
+
+
+def _extract_docx_paragraph(p_el: ET.Element, *, _depth: int = 0) -> tuple[str, int | None]:
     """Extract cleaned text and optional heading level from a <w:p> element, skipping deletions & Fallbacks."""
+    if _depth > _DOCX_MAX_XML_DEPTH:
+        raise ParseError('DOCX 正文 XML 嵌套层级过深，无法解析。')
     style_level: int | None = None
     ppr = p_el.find(f'{_W_TAG}pPr')
     if ppr is not None:
@@ -1490,10 +1615,13 @@ def _extract_docx_paragraph(p_el: ET.Element) -> tuple[str, int | None]:
                     style_level = int(raw_lvl) + 1
 
     parts: list[str] = []
+    skip_tags = (_MC_FALLBACK, f'{_W_TAG}del', f'{_W_TAG}drawing', f'{_W_TAG}pict', f'{_W_TAG}object', f'{_W_TAG}instrText')
 
-    def walk(node: ET.Element):
+    def walk(node: ET.Element, depth: int):
+        if depth > _DOCX_MAX_XML_DEPTH:
+            raise ParseError('DOCX 正文 XML 嵌套层级过深，无法解析。')
         tag = node.tag
-        if tag in (_MC_FALLBACK, f'{_W_TAG}del', f'{_W_TAG}drawing', f'{_W_TAG}pict', f'{_W_TAG}object', f'{_W_TAG}instrText'):
+        if tag in skip_tags:
             return
         if tag == f'{_W_TAG}t':
             if node.text:
@@ -1506,9 +1634,9 @@ def _extract_docx_paragraph(p_el: ET.Element) -> tuple[str, int | None]:
             parts.append('\t')
             return
         for child in node:
-            walk(child)
+            walk(child, depth + 1)
 
-    walk(p_el)
+    walk(p_el, _depth)
     text = _repair_inline_wraps(''.join(parts))
     return text, style_level
 
@@ -1517,12 +1645,14 @@ def _escape_md_cell(text: str) -> str:
     return text.replace('|', '\\|').replace('\n', ' ').strip()
 
 
-def _extract_docx_nested_table_lines(tbl_el: ET.Element) -> list[str]:
+def _extract_docx_nested_table_lines(tbl_el: ET.Element, *, _depth: int = 0) -> list[str]:
+    if _depth > _DOCX_MAX_XML_DEPTH:
+        raise ParseError('DOCX 正文 XML 嵌套层级过深，无法解析。')
     lines: list[str] = []
     for tr in tbl_el.findall(f'{_W_TAG}tr'):
         nested_cells: list[str] = []
         for tc in tr.findall(f'{_W_TAG}tc'):
-            cell_text = _extract_docx_cell_text(tc)
+            cell_text = _extract_docx_cell_text(tc, _depth=_depth + 1)
             if cell_text:
                 nested_cells.append(cell_text.replace('\n', ' '))
         if nested_cells:
@@ -1530,25 +1660,29 @@ def _extract_docx_nested_table_lines(tbl_el: ET.Element) -> list[str]:
     return lines
 
 
-def _extract_docx_cell_text(tc_el: ET.Element) -> str:
+def _extract_docx_cell_text(tc_el: ET.Element, *, _depth: int = 0) -> str:
+    if _depth > _DOCX_MAX_XML_DEPTH:
+        raise ParseError('DOCX 正文 XML 嵌套层级过深，无法解析。')
     parts: list[str] = []
-    for child in _iter_docx_body_children(tc_el):
+    for child in _iter_docx_body_children(tc_el, _depth=_depth + 1):
         if child.tag == f'{_W_TAG}p':
-            pt, _ = _extract_docx_paragraph(child)
+            pt, _ = _extract_docx_paragraph(child, _depth=_depth + 1)
             if pt:
                 parts.append(pt)
         elif child.tag == f'{_W_TAG}tbl':
-            parts.extend(_extract_docx_nested_table_lines(child))
+            parts.extend(_extract_docx_nested_table_lines(child, _depth=_depth + 1))
     return '\n'.join(parts).strip()
 
 
-def _extract_docx_table_items(tbl_el: ET.Element) -> list[tuple[str, bool]]:
+def _extract_docx_table_items(tbl_el: ET.Element, *, _depth: int = 0) -> list[tuple[str, bool]]:
     """Extract a <w:tbl> into clean prose (for 1-col layout boxes) and Markdown pipe tables (for >=2-col grids)."""
+    if _depth > _DOCX_MAX_XML_DEPTH:
+        raise ParseError('DOCX 正文 XML 嵌套层级过深，无法解析。')
     rows: list[list[str]] = []
     for tr in tbl_el.findall(f'{_W_TAG}tr'):
         cells: list[str] = []
         for tc in tr.findall(f'{_W_TAG}tc'):
-            cells.append(_extract_docx_cell_text(tc))
+            cells.append(_extract_docx_cell_text(tc, _depth=_depth + 1))
         if any(c for c in cells):
             rows.append(cells)
 
@@ -1590,67 +1724,111 @@ def _extract_docx_table_items(tbl_el: ET.Element) -> list[tuple[str, bool]]:
     return items
 
 
-def _iter_docx_body_children(container: ET.Element):
+def _iter_docx_body_children(container: ET.Element, *, _depth: int = 0):
+    if _depth > _DOCX_MAX_XML_DEPTH:
+        raise ParseError('DOCX 正文 XML 嵌套层级过深，无法解析。')
     for child in container:
         if child.tag in (f'{_W_TAG}p', f'{_W_TAG}tbl'):
             yield child
         elif child.tag == f'{_W_TAG}sdt':
             content = child.find(f'{_W_TAG}sdtContent')
             if content is not None:
-                yield from _iter_docx_body_children(content)
+                yield from _iter_docx_body_children(content, _depth=_depth + 1)
+
+
+def _is_logical_body_container(ancestors: list[str]) -> bool:
+    """True iff the tag chain from <w:body> down to a child is empty or pairs of (<w:sdt>, <w:sdtContent>)."""
+    if not ancestors:
+        return True
+    if len(ancestors) % 2 != 0:
+        return False
+    sdt = f'{_W_TAG}sdt'
+    sdt_content = f'{_W_TAG}sdtContent'
+    for i in range(0, len(ancestors), 2):
+        if ancestors[i] != sdt or ancestors[i + 1] != sdt_content:
+            return False
+    return True
 
 
 def _parse_docx_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                       overlap: int = _DEFAULT_CHUNK_OVERLAP_CHARS) -> list[dict]:
+    # Pass 1: Stream word/document.xml with ET.iterparse + elem.clear() so peak RAM stays <20 MB.
+    raw_elements: list[dict] = []
+    body_found = False
+    body_tag = f'{_W_TAG}body'
+    p_tag = f'{_W_TAG}p'
+    tbl_tag = f'{_W_TAG}tbl'
+
     try:
         with ZipFile(BytesIO(data)) as zf:
+            check_docx_archive(zf)
             info = zf.getinfo('word/document.xml')
             if info.file_size > _DOCX_XML_MAX_BYTES or (
                     info.compress_size > 0 and info.file_size / info.compress_size > _DOCX_XML_MAX_RATIO):
                 raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
-            chunks_buf = bytearray()
-            with zf.open(info) as stream:
-                while True:
-                    chunk = stream.read(_DOCX_STREAM_CHUNK)
-                    if not chunk:
-                        break
-                    if len(chunks_buf) + len(chunk) > _DOCX_XML_MAX_BYTES:
-                        raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
-                    chunks_buf.extend(chunk)
-            xml_bytes = bytes(chunks_buf)
+            with zf.open(info) as raw_stream:
+                bounded = _BoundedZipStream(raw_stream, compress_size=info.compress_size,
+                                            max_bytes=_DOCX_XML_MAX_BYTES, max_ratio=_DOCX_XML_MAX_RATIO)
+                elem_stack: list[ET.Element] = []
+                body_idx: int | None = None
+                active_top_elem: ET.Element | None = None
+                for event, elem in ET.iterparse(bounded, events=('start', 'end')):
+                    if event == 'start':
+                        elem_stack.append(elem)
+                        if len(elem_stack) > _DOCX_MAX_XML_DEPTH:
+                            raise ParseError('DOCX 正文 XML 嵌套层级过深，无法解析。')
+                        if body_idx is None and elem.tag == body_tag:
+                            body_idx = len(elem_stack) - 1
+                            body_found = True
+                        elif body_idx is not None and active_top_elem is None and elem.tag in (p_tag, tbl_tag):
+                            ancestors = [e.tag for e in elem_stack[body_idx + 1:-1]]
+                            if _is_logical_body_container(ancestors):
+                                active_top_elem = elem
+                    else:
+                        if elem_stack:
+                            elem_stack.pop()
+                        parent = elem_stack[-1] if elem_stack else None
+                        if active_top_elem is elem:
+                            if elem.tag == p_tag:
+                                text, style_level = _extract_docx_paragraph(elem)
+                                if text:
+                                    # Merge split paragraphs from PDF-to-Word conversion.
+                                    if (raw_elements and not raw_elements[-1]['is_table'] and style_level is None
+                                            and _should_merge_wrapped(raw_elements[-1]['text'], text, min_prev_len=18)):
+                                        raw_elements[-1]['text'] = _join_wrapped(raw_elements[-1]['text'], text)
+                                    else:
+                                        raw_elements.append({'text': text, 'style_level': style_level, 'is_table': False})
+                            elif elem.tag == tbl_tag:
+                                for tbl_text, is_table in _extract_docx_table_items(elem):
+                                    if tbl_text:
+                                        raw_elements.append({'text': tbl_text, 'style_level': None, 'is_table': is_table})
+                            active_top_elem = None
+                            elem.clear()
+                            if parent is not None:
+                                try:
+                                    parent.remove(elem)
+                                except ValueError:
+                                    pass
+                        elif body_idx is not None and len(elem_stack) == body_idx:
+                            body_idx = None
+                            elem.clear()
+                        elif active_top_elem is None and body_idx is not None:
+                            # Free non-content sibling subtrees (e.g. sectPr, sdtPr) immediately.
+                            if elem.tag not in (f'{_W_TAG}sdt', f'{_W_TAG}sdtContent'):
+                                elem.clear()
+                                if parent is not None:
+                                    try:
+                                        parent.remove(elem)
+                                    except ValueError:
+                                        pass
     except ParseError:
         raise
+    except ET.ParseError:
+        raise ParseError('DOCX 正文 XML 格式异常，无法解析。') from None
     except (BadZipFile, KeyError, OSError):
         raise ParseError('DOCX 文件损坏或缺少正文内容。') from None
 
-    try:
-        root = ET.fromstring(xml_bytes)
-    except ET.ParseError:
-        raise ParseError('DOCX 正文 XML 格式异常，无法解析。') from None
-
-    body = root.find(f'{_W_TAG}body')
-    if body is None:
-        raise ParseError('未能从 DOCX 文件读取可用正文。')
-
-    # Pass 1: Extract ordered raw elements (paragraphs + tables), repairing PDF-to-Word split paragraphs.
-    raw_elements: list[dict] = []
-    for child in _iter_docx_body_children(body):
-        if child.tag == f'{_W_TAG}p':
-            text, style_level = _extract_docx_paragraph(child)
-            if not text:
-                continue
-            # Merge split paragraphs from PDF-to-Word conversion (e.g. "...涉及公" + "司及国家机密...").
-            if (raw_elements and not raw_elements[-1]['is_table'] and style_level is None
-                    and _should_merge_wrapped(raw_elements[-1]['text'], text, min_prev_len=18)):
-                raw_elements[-1]['text'] = _join_wrapped(raw_elements[-1]['text'], text)
-                continue
-            raw_elements.append({'text': text, 'style_level': style_level, 'is_table': False})
-        elif child.tag == f'{_W_TAG}tbl':
-            for tbl_text, is_table in _extract_docx_table_items(child):
-                if tbl_text:
-                    raw_elements.append({'text': tbl_text, 'style_level': None, 'is_table': is_table})
-
-    if not raw_elements:
+    if not body_found or not raw_elements:
         raise ParseError('未能从 DOCX 文件读取可用正文。')
 
     # Pass 2: Track heading hierarchy & clause numbers.
@@ -1769,7 +1947,8 @@ class DocReader:
         if not data.startswith(signatures[fmt]):
             raise ParseError('原件格式不正确。')
         if fmt == 'pdf':
-            return _parse_pdf_local(data, max_chars=self.chunk_max_chars, overlap=self.chunk_overlap_chars)
+            return _parse_pdf_local(data, max_chars=self.chunk_max_chars, overlap=self.chunk_overlap_chars,
+                                    timeout_seconds=self.timeout)
         return _parse_docx_local(data, max_chars=self.chunk_max_chars, overlap=self.chunk_overlap_chars)
 
     def _read_remote(self, name, data, fmt):

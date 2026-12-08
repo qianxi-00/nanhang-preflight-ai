@@ -248,7 +248,7 @@ def test_two_stage_map_reduce_reconciles_main_supplement_and_other_matters():
     # Single Stage 1 route call + 3 active Stage 2 draft calls (record/extra skipped!).
     assert [key for key, _ in replay.calls if '/route/' in key] == ['minutes/v09/route/0/0']
     assert len([key for key, _ in replay.calls if '/draft/' in key]) == 3
-    assert all(cap == 'minutes_compose' for cap in replay.capabilities)
+    assert replay.capabilities == ['minutes_route', 'minutes_compose', 'minutes_compose', 'minutes_compose']
 
 
 def test_stage1_windows_only_when_exceeding_context_budget_and_merges_routes():

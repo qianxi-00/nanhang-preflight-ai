@@ -67,7 +67,7 @@ Excel 共梳理 `18` 个单因子，其中 `14` 个为一期有效因子，`4` �
 本模块沿用仓库统一模型中间层（`Platform / StructuredModel`），生产环境走 **HiAgent 2.6 Workflow**，本地与测试环境经独立 `hiagent_mock_proxy.py` 转发，具体调用约定：
 
 - 新增能力标识：`capability = "risk_interpretation"`；
-- 思考模式开关：强制 `thinking = "disabled"`，直接复用现有统一非思考工作流模板（[生产导入-航前协作统一非思考工作流.yaml](../../生产HiAgentDSL/生产导入-航前协作统一非思考工作流.yaml)），**无需在 HiAgent 平台另建独立工作流**；
+- 思考模式开关：强制 `thinking = "disabled"`，直接复用现有统一非思考工作流模板（[南航航前协作.yaml](../../生产HiAgentDSL/南航航前协作.yaml)），**无需在 HiAgent 平台另建独立工作流**；
 - 结构化输出：优先采用 `StructuredModel`（支持 `json_schema` / `json_mode` 自动探测与严谨 JSON 提取）。
 
 ### 3.2 32k 上下文精细配额与裁剪规则

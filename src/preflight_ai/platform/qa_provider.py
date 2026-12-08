@@ -1,8 +1,10 @@
+import ipaddress
 import json
 import re
 import ssl
 from hashlib import sha256
 from time import monotonic
+from urllib.parse import unquote
 
 import httpx
 
@@ -11,6 +13,13 @@ _STRONG_ETAG = re.compile(r'"[!\x23-\x7e]+"')
 _SNAPSHOT_MAX_BYTES = 8_000_000
 # After these statuses the same request may succeed, as after a gateway restart or rate limiting.
 _TEMPORARY_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+_BLOCKED_METADATA_HOSTS = frozenset({
+    'metadata.google.internal',
+    'metadata.goog',
+    'instance-data',
+    '169.254.169.254',
+    '100.100.100.200',
+})
 
 
 class ProviderError(RuntimeError):
@@ -25,12 +34,42 @@ class ProviderUnavailable(ProviderError, TemporaryError):
     pass
 
 
+def _is_forbidden_host(host: str) -> bool:
+    normalized = host.strip().rstrip('.').lower()
+    if not normalized or normalized in _BLOCKED_METADATA_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    # Block cloud metadata / link-local / unspecified / multicast literals; allow explicit LAN/loopback allowlists.
+    return ip.is_link_local or ip.is_unspecified or ip.is_multicast
+
+
+def _has_unsafe_path(raw_url: str) -> bool:
+    if not raw_url:
+        return False
+    # Inspect the raw path before httpx.URL normalizes away dot-segments like /../../etc/passwd.
+    after_scheme = raw_url.split('://', 1)[-1]
+    slash_idx = after_scheme.find('/')
+    if slash_idx < 0:
+        return False
+    path_only = after_scheme[slash_idx:].split('?', 1)[0]
+    decoded = unquote(path_only)
+    if '\x00' in decoded or '\\' in decoded:
+        return True
+    return any(segment == '..' for segment in decoded.split('/'))
+
+
 def http_url(value: str) -> httpx.URL:
     # Reject ambiguous spellings before httpx normalizes the URL.
     if re.fullmatch(r'https?://[^/?#@\\\s\x00-\x1f\x7f]+(?:[/?][^#\\\s\x00-\x1f\x7f]*)?', value):
+        if _has_unsafe_path(value):
+            raise ProviderError('需要有效的 HTTP 或 HTTPS 地址。')
         try:
             url = httpx.URL(value)
-            if url.host and (url.port is None or 0 < url.port <= 65535):
+            if (url.host and not _is_forbidden_host(url.host)
+                    and (url.port is None or 0 < url.port <= 65535)):
                 return url
         except (httpx.InvalidURL, ValueError):
             pass
@@ -56,10 +95,15 @@ def http_origins(value: str) -> tuple[httpx.URL, ...]:
     return tuple(origins)
 
 
+def _origin_key(url: httpx.URL) -> tuple[str, str, int | None]:
+    return (url.scheme, url.host, url.port)
+
+
 def file_url(value: str, allowed_origin: str) -> httpx.URL:
     url = http_url(value)
     origins = http_origins(allowed_origin)
-    if not any((url.scheme, url.host, url.port) == (origin.scheme, origin.host, origin.port) for origin in origins):
+    target_key = _origin_key(url)
+    if not any(target_key == _origin_key(origin) for origin in origins):
         raise ProviderError('原件不在配置的文件服务范围内。')
     return url
 
@@ -130,13 +174,17 @@ class QaProvider:
 
     def file(self, url, digest=None):
         """Fetch a fixed version. The optional digest supports migration callers."""
+        origins = http_origins(self.settings.qa_file_origin)
         url = file_url(url, self.settings.qa_file_origin)
         token = self.settings.qa_file_token.get_secret_value()
-        headers = {'Authorization': 'Bearer ' + token} if token else {}
+        # Isolate the file bearer token to the primary configured origin only; never leak it to secondary origins.
+        headers = {'Authorization': 'Bearer ' + token} if token and _origin_key(url) == _origin_key(origins[0]) else {}
         timeout = self.settings.qa_file_timeout_seconds
         deadline = monotonic() + timeout
         try:
             with self.client.stream('GET', url, headers=headers, timeout=timeout, follow_redirects=False) as response:
+                if _origin_key(response.url) != _origin_key(url):
+                    raise ProviderError('原件不在配置的文件服务范围内。')
                 if response.status_code != 200:
                     temporary = response.status_code in _TEMPORARY_STATUS
                     raise (ProviderUnavailable if temporary else ProviderError)('文档原件暂不可用。')
@@ -146,6 +194,8 @@ class QaProvider:
                 if digest is not None and sha256(data).hexdigest() != digest:
                     raise ProviderError('文档原件摘要不一致。')
                 return data
+        except ProviderError:
+            raise
         except httpx.TransportError:
             raise ProviderUnavailable('文档原件暂不可用。') from None
         except httpx.HTTPError:

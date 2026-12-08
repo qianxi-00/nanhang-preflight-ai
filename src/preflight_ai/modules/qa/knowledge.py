@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from hashlib import sha256
 from heapq import nsmallest
@@ -14,7 +15,9 @@ from zipfile import ZipFile
 import jieba
 from sqlalchemy.exc import SQLAlchemyError
 
-from preflight_ai.platform.qa_docreader import ParseError, _DOCX_XML_MAX_BYTES, _DOCX_XML_MAX_RATIO
+from preflight_ai.platform.qa_docreader import (
+    ParseError, _DOCX_XML_MAX_BYTES, _DOCX_XML_MAX_RATIO, check_docx_archive, read_zip_member_bounded,
+)
 from preflight_ai.platform.qa_provider import TemporaryError
 
 
@@ -107,6 +110,7 @@ def _checked_format(name, data):
     elif data.startswith(b'PK\x03\x04'):
         with ZipFile(BytesIO(data)) as package:
             # Generic ZIP, XLSX and PPTX all have the same magic number as DOCX.
+            check_docx_archive(package)
             manifest = package.getinfo('[Content_Types].xml')
             doc_xml = package.getinfo('word/document.xml')
             if manifest.file_size > 1024 * 1024 or not doc_xml.file_size:
@@ -114,7 +118,10 @@ def _checked_format(name, data):
             if doc_xml.file_size > _DOCX_XML_MAX_BYTES or (
                     doc_xml.compress_size > 0 and doc_xml.file_size / doc_xml.compress_size > _DOCX_XML_MAX_RATIO):
                 raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
-            types = ElementTree.fromstring(package.read(manifest))
+            manifest_bytes = read_zip_member_bounded(
+                package, '[Content_Types].xml', max_bytes=1024 * 1024, max_ratio=_DOCX_XML_MAX_RATIO,
+            )
+            types = ElementTree.fromstring(manifest_bytes)
             overrides = types.findall('{http://schemas.openxmlformats.org/package/2006/content-types}Override')
             main_type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'
             actual = 'docx' if any(part.get('PartName') == '/word/document.xml' and
@@ -331,19 +338,44 @@ class Knowledge:
         self.retrieval_top_k = retrieval_top_k
 
     def _vectors(self, texts, keep=None):
-        """Unit vectors for one version or query, all or nothing across embedding batches."""
+        """Unit vectors for one version or query, with bounded concurrent embedding batches."""
+        batches = [texts[offset:offset + _EMBED_BATCH] for offset in range(0, len(texts), _EMBED_BATCH)]
+        if not batches:
+            return []
+        # Single batch or short test leases run sequentially so per-batch lease renewal hooks behave predictably.
+        if len(batches) == 1 or (keep is not None and self.lease_seconds < 30):
+            vectors = []
+            for idx, batch in enumerate(batches):
+                if keep is not None and idx:
+                    keep()
+                vectors += _unit_vectors(self.embed(batch), len(batch))
+                if len(vectors[-1]) != len(vectors[0]):
+                    raise ValueError('embedding dimensions changed between batches')
+            return vectors
+
+        results: list[list[list[float]] | None] = [None] * len(batches)
+        max_workers = min(4, len(batches))
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='qa-embed') as pool:
+            future_to_idx = {pool.submit(self.embed, batch): idx for idx, batch in enumerate(batches)}
+            completed = 0
+            for future in as_completed(future_to_idx):
+                idx = future_to_idx[future]
+                results[idx] = _unit_vectors(future.result(), len(batches[idx]))
+                completed += 1
+                if keep is not None and completed < len(batches):
+                    keep()
         vectors = []
-        for offset in range(0, len(texts), _EMBED_BATCH):
-            if keep is not None and offset:
-                keep()
-            batch = texts[offset:offset + _EMBED_BATCH]
-            vectors += _unit_vectors(self.embed(batch), len(batch))
+        for chunk_vecs in results:
+            vectors.extend(chunk_vecs)
             if len(vectors[-1]) != len(vectors[0]):
                 raise ValueError('embedding dimensions changed between batches')
         return vectors
 
     def sync_item(self, item, *, validate_new=None):
         return self.store.sync_item(item, validate_new=validate_new)
+
+    def sync_batch(self, items, apply_fn):
+        return self.store.sync_batch(items, apply_fn)
 
     def submit(self, document_id, version, body):
         number = _version(document_id, version)
@@ -397,14 +429,28 @@ class Knowledge:
     @contextmanager
     def _heartbeat(self, claim):
         done = Event()
+        max_consecutive_errors = 5
 
         def renew():
-            while not done.wait(self.lease_seconds / 3):
+            interval = self.lease_seconds / 3
+            failures = 0
+            while True:
+                wait_s = interval if failures == 0 else min(interval, min(5.0, 0.5 * (2 ** (failures - 1))))
+                if done.wait(wait_s):
+                    return
                 try:
                     if not self.store.renew(claim, self.lease_seconds):
                         return
-                except SQLAlchemyError:
-                    return
+                except SQLAlchemyError as exc:
+                    failures += 1
+                    log.warning(
+                        'qa_index heartbeat transient error=%s consecutive_failures=%d',
+                        type(exc).__name__, failures,
+                    )
+                    if failures >= max_consecutive_errors:
+                        return
+                else:
+                    failures = 0
 
         thread = Thread(target=renew, daemon=True)
         thread.start()
@@ -436,6 +482,9 @@ class Knowledge:
             records = [_record(chunk, fmt) for chunk in parsed]
         except Exception as exc:
             return self._failed(claim, 'PARSE_FAILED', exc, fmt)
+        finally:
+            # Release raw file bytes before embedding and DB writes to cut peak RSS.
+            data = None
         self._keep(claim)
         dimensions = None
         if self.embed is not None:
@@ -453,7 +502,17 @@ class Knowledge:
         try:
             self.store.finish(claim, records=records, dimensions=dimensions, actual_format=fmt,
                               embedding_id=self.embedding_id if dimensions is not None else None)
-        except SQLAlchemyError:
+        except SQLAlchemyError as exc:
+            attempts = (claim['error'] or {}).get('attempts', 0) + 1
+            if attempts <= len(_RETRY_DELAYS):
+                delay = _RETRY_DELAYS[attempts - 1]
+                err = {'code': 'INDEX_FAILED', 'message': _ERROR_MESSAGES['INDEX_FAILED'], 'attempts': attempts}
+                try:
+                    if self.store.release(claim, delay=delay, error=err):
+                        log.warning('qa_index finish transient db error=%s; retrying in %ds', type(exc).__name__, delay)
+                        return True
+                except SQLAlchemyError:
+                    pass
             return self._fail(claim, 'INDEX_FAILED', fmt)
 
     def notify_once(self):
@@ -495,12 +554,15 @@ class Knowledge:
             except Exception:
                 log.warning('qa_search embedding unavailable; using lexical results')
             else:
-                # Exact scan over compatible vectors, streaming rows with a bounded top-k heap.
-                with self.store.vectors(scope, self.embedding_id, len(vector)) as rows:
-                    scores = ((sum(a * b for a, b in zip(vector, row['embedding'])), row) for row in rows)
-                    hits = nsmallest(depth, ((score, row) for score, row in scores if score > 0),
-                                     key=lambda hit: (-hit[0], _chunk_key(hit[1])))
-                lists.append([row for _, row in hits])
+                if hasattr(self.store, 'vector_search'):
+                    lists.append(self.store.vector_search(scope, self.embedding_id, vector, depth))
+                else:
+                    # Fallback exact scan over compatible vectors for lightweight stub stores.
+                    with self.store.vectors(scope, self.embedding_id, len(vector)) as rows:
+                        scores = ((sum(a * b for a, b in zip(vector, row['embedding'])), row) for row in rows)
+                        hits = nsmallest(depth, ((score, row) for score, row in scores if score > 0),
+                                         key=lambda hit: (-hit[0], _chunk_key(hit[1])))
+                    lists.append([row for _, row in hits])
         found = {_chunk_key(row): row for results in lists for row in results}
         # Prefixes of each route equal the unreranked lists, so a reranker failure changes nothing.
         keys = _fused(lists, top_k)

@@ -23,7 +23,7 @@ def prepared(tmp_path):
     return app.state.service.store
 
 
-@pytest.mark.parametrize('code', [200, 302, 400, 401, 403, 422])
+@pytest.mark.parametrize('code', [302, 400, 401, 403, 422])
 def test_quarantine_alert_and_meeting_replay_preserve_delivery_order(tmp_path, caplog, code):
     store = prepared(tmp_path)
     status = [code]

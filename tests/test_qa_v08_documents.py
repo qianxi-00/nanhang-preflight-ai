@@ -193,11 +193,13 @@ def test_replacement_metadata_refers_to_latest_even_while_old_index_serves(syste
     accept(qa, 'update', 5, url=URL + '/missing', category='updated')
     assert not qa.once() and not qa.notify_once()
     accept(qa, 'disable', 6)
-    accept(qa, 'enable', 7)
     assert qa.snapshot() is None
+    accept(qa, 'enable', 7)
+    # Re-enabling restores the latest completed version instead of leaving a vacuum while v3 failed.
+    assert qa.snapshot() == [['guide', 1, 'guide.txt']]
     # Switching back to the old URL is a replacement relative to the latest accepted one.
     accept(qa, 'update', 8, name='restored.txt')
-    assert qa.snapshot() is None
+    assert qa.snapshot() == [['guide', 1, 'guide.txt']]
     assert qa.once() and not qa.once()
     restored, = qa.search(qa.snapshot(), 'checklist')
     assert (restored['version'], restored['file_name']) == ('v8', 'restored.txt')

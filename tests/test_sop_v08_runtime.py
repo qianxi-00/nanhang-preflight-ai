@@ -74,20 +74,15 @@ def test_callbacks_drive_minutes_and_match_get(tmp_path, route):
             live = ingest(client, meeting, [], phase='supplement', segments=[source(1, '已清点', 'supplement')]).json()
             assert client.post(path, json={'supplement_used': False}).status_code == 409
             final = ingest(client, meeting, [], phase='supplement', final=True).json()
-            assert get(live['review_task_id'])['status'] == 'queued'
+            # Obsolete queued supplement.live is absorbed on supplement final seal, avoiding wasted LLM calls.
+            assert get(live['review_task_id'])['status'] == 'absorbed'
             assert get(final['review_task_id'])['status'] == 'queued'
             assert worker.run_one()
             assert len(seen) == 1 and 'MAIN_PRIVATE' not in json.dumps(seen, ensure_ascii=False)
-            assert get(final['review_task_id'])['status'] == 'queued'
-            seen.clear()
-            assert worker.run_one() and seen == []
-            intermediate = get(live['review_task_id'])
-            assert intermediate['status'] == 'succeeded'
             with service.store.engine.connect() as conn:
                 usage = dict(conn.execute(select(tasks.c.id, tasks.c.calls).where(
                     tasks.c.id.in_([live['review_task_id'], final['review_task_id']]))).all())
-            assert usage == {live['review_task_id']: 1, final['review_task_id']: 0}
-            assert 'coverage_rate' not in intermediate['result']
+            assert usage == {live['review_task_id']: 0, final['review_task_id']: 1}
             sealed = get(final['review_task_id'])
             assert sealed['result']['coverage_rate'] == 1
             assert {ref['phase'] for ref in sealed['result']['rules'][0]['evidence']} == {'main', 'supplement'}
@@ -109,7 +104,7 @@ def test_callbacks_drive_minutes_and_match_get(tmp_path, route):
         assert not worker.run_one()
         with service.store.engine.connect() as conn:
             events = list(conn.scalars(select(outbox.c.body).order_by(outbox.c.event_seq)))
-        kinds = ['main.final'] + (['supplement.live', 'supplement.final'] if route == 'supplement' else []) + ['minutes.final']
+        kinds = ['main.final'] + (['supplement.final'] if route == 'supplement' else []) + ['minutes.final']
         assert [event['event_type'] for event in events] == kinds
         for seq, event in enumerate(events, 1):
             assert event['event_seq'] == seq and event['schema_version'] == '1'

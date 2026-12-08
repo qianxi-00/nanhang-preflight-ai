@@ -96,6 +96,23 @@ class _Ingress:
         await response(scope, receive, send)
 
 
+async def shutdown_risk_service(service_or_app: RiskInterpretationService | FastAPI | None) -> None:
+    """Flush async risk audit queue and close owned model and dedicated DB pool."""
+    if service_or_app is None:
+        return
+    service = (
+        getattr(service_or_app.state, 'risk_service', None)
+        if isinstance(service_or_app, FastAPI)
+        else service_or_app
+    )
+    if service is None:
+        return
+    if hasattr(service, 'aclose') and callable(service.aclose):
+        await service.aclose()
+    elif hasattr(service, 'close') and callable(service.close):
+        service.close()
+
+
 def create_risk_app(
     settings,
     *,
@@ -114,7 +131,9 @@ def create_risk_app(
             yield
         finally:
             if owns_service:
-                active_service.close()
+                await shutdown_risk_service(active_service)
+            elif hasattr(active_service, 'flush_audit_queue'):
+                await active_service.flush_audit_queue()
 
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.risk_service = active_service
@@ -195,7 +214,7 @@ def create_risk_app(
                 http_status=422,
                 error_code='INVALID_REQUEST',
                 retryable=False,
-                request_payload=decoded,
+                request_payload=None,
                 response_payload={
                     'code': 'INVALID_REQUEST',
                     'message': _MESSAGES['INVALID_REQUEST'],

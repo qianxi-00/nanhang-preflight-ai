@@ -5,7 +5,8 @@ Strictly deletes only old test run rows from:
 - QA sessions (`qa_turns` -> `qa_sessions`; NEVER touches FAQ or document index tables)
 - AI risk interpretation runs (`risk_interpretation_runs`)
 
-Defaults to dry-run mode; pass `--apply` to commit deletions in a single transaction.
+Defaults to dry-run mode; pass `--apply` to commit deletions in bounded short-transaction batches
+while strictly excluding active (`queued`/`running`) SOP meetings and QA sessions.
 """
 
 from __future__ import annotations
@@ -14,9 +15,9 @@ import argparse
 import json
 import os
 import sys
-from typing import Any
+from typing import Any, Iterable, TypeVar
 
-from sqlalchemy import create_engine, delete, inspect, select
+from sqlalchemy import case, create_engine, delete, func, inspect, or_, select
 from sqlalchemy.engine import Engine
 
 from preflight_ai.platform.qa_turn_store import sessions as qa_sessions, turns as qa_turns
@@ -31,6 +32,16 @@ from preflight_ai.platform.sop_v07_store import (
     tasks as sop_tasks,
 )
 
+_T = TypeVar('_T')
+DEFAULT_BATCH_SIZE = 500
+_ACTIVE_STATUSES = ('queued', 'running')
+
+
+def _chunked(items: list[_T], size: int) -> Iterable[list[_T]]:
+    step = max(1, int(size))
+    for i in range(0, len(items), step):
+        yield items[i : i + step]
+
 
 def _normalize_db_url(raw: str) -> str:
     url = (raw or '').strip()
@@ -41,6 +52,11 @@ def _normalize_db_url(raw: str) -> str:
     return url
 
 
+def _add_count(totals: dict[str, int], table_name: str, count: int) -> None:
+    if count >= 0:
+        totals[table_name] = totals.get(table_name, 0) + count
+
+
 def prune_history(
     engine: Engine,
     *,
@@ -48,137 +64,296 @@ def prune_history(
     qa_keep: int | None = None,
     risk_keep: int | None = None,
     apply: bool = False,
+    batch_size: int = DEFAULT_BATCH_SIZE,
 ) -> dict[str, Any]:
-    """Plan or execute FK-safe pruning of historical test rows."""
+    """Plan or execute FK-safe batched pruning of historical test rows."""
+    effective_batch = max(1, min(1000, int(batch_size)))
     report: dict[str, Any] = {'apply': bool(apply), 'sop': None, 'qa': None, 'risk': None}
 
-    with engine.begin() as conn:
+    with engine.connect() as conn:
         inspector = inspect(conn)
+        has_sop_meetings = inspector.has_table(sop_meetings.name)
+        has_sop_segments = inspector.has_table(sop_segments.name)
+        has_sop_tasks = inspector.has_table(sop_tasks.name)
+        has_sop_artifacts = inspector.has_table(sop_artifacts.name)
+        has_sop_attempts = inspector.has_table(sop_attempts.name)
+        has_sop_outbox = inspector.has_table(sop_outbox.name)
+        has_sop_batches = inspector.has_table(sop_batches.name)
+        has_qa_sessions = inspector.has_table(qa_sessions.name)
+        has_qa_turns = inspector.has_table(qa_turns.name)
+        has_risk_runs = inspector.has_table(risk_runs.name)
 
-        if sop_keep is not None:
+        sop_plan: tuple[int, list[str], list[str], int] | None = None
+        if sop_keep is not None and has_sop_meetings:
             keep_n = max(0, int(sop_keep))
-            if inspector.has_table(sop_meetings.name):
-                all_ids = [str(r[0]) for r in conn.execute(select(sop_meetings.c.id)).all()]
-                latest_ts: dict[str, float] = {mid: 0.0 for mid in all_ids}
-                if inspector.has_table(sop_segments.name):
-                    for mid, ts in conn.execute(select(sop_segments.c.meeting_id, sop_segments.c.received_at)).all():
-                        key = str(mid)
-                        if key in latest_ts and isinstance(ts, (int, float)):
-                            latest_ts[key] = max(latest_ts[key], float(ts))
-                if inspector.has_table(sop_tasks.name):
-                    for mid, c_at, s_at, e_at in conn.execute(
-                        select(sop_tasks.c.meeting_id, sop_tasks.c.created_at, sop_tasks.c.started_at, sop_tasks.c.ended_at)
-                    ).all():
-                        key = str(mid)
-                        if key in latest_ts:
-                            for val in (c_at, s_at, e_at):
-                                if isinstance(val, (int, float)):
-                                    latest_ts[key] = max(latest_ts[key], float(val))
-
-                ordered = sorted(all_ids, key=lambda m: (latest_ts.get(m, 0.0), m), reverse=True)
-                keep_ids = ordered[:keep_n]
-                drop_ids = ordered[keep_n:]
-                deleted_rows: dict[str, int] = {}
-
-                if apply and drop_ids:
-                    drop_task_ids: list[str] = []
-                    if inspector.has_table(sop_tasks.name):
-                        drop_task_ids = [
-                            str(r[0])
-                            for r in conn.execute(
-                                select(sop_tasks.c.id).where(sop_tasks.c.meeting_id.in_(drop_ids))
-                            ).all()
-                        ]
-                    if drop_task_ids and inspector.has_table(sop_artifacts.name):
-                        deleted_rows['sop_v07_artifacts'] = conn.execute(
-                            delete(sop_artifacts).where(sop_artifacts.c.task_id.in_(drop_task_ids))
-                        ).rowcount
-                    if drop_task_ids and inspector.has_table(sop_attempts.name):
-                        deleted_rows['sop_v07_attempts'] = conn.execute(
-                            delete(sop_attempts).where(sop_attempts.c.task_id.in_(drop_task_ids))
-                        ).rowcount
-                    if inspector.has_table(sop_outbox.name):
-                        deleted_rows['sop_v08_outbox'] = conn.execute(
-                            delete(sop_outbox).where(sop_outbox.c.meeting_id.in_(drop_ids))
-                        ).rowcount
-                    if inspector.has_table(sop_tasks.name):
-                        deleted_rows['sop_v07_tasks'] = conn.execute(
-                            delete(sop_tasks).where(sop_tasks.c.meeting_id.in_(drop_ids))
-                        ).rowcount
-                    if inspector.has_table(sop_segments.name):
-                        deleted_rows['sop_v07_segments'] = conn.execute(
-                            delete(sop_segments).where(sop_segments.c.meeting_id.in_(drop_ids))
-                        ).rowcount
-                    if inspector.has_table(sop_batches.name):
-                        deleted_rows['sop_v07_batches'] = conn.execute(
-                            delete(sop_batches).where(sop_batches.c.meeting_id.in_(drop_ids))
-                        ).rowcount
-                    deleted_rows['sop_v07_meetings'] = conn.execute(
-                        delete(sop_meetings).where(sop_meetings.c.id.in_(drop_ids))
-                    ).rowcount
-
-                report['sop'] = {
-                    'before': len(all_ids),
-                    'keep': len(keep_ids),
-                    'to_delete': len(drop_ids),
-                    'deleted_rows': deleted_rows,
-                }
-            else:
-                report['sop'] = {'skipped': 'table sop_v07_meetings not found'}
-
-        if qa_keep is not None:
-            keep_n = max(0, int(qa_keep))
-            if inspector.has_table(qa_sessions.name) and inspector.has_table(qa_turns.name):
-                all_sids = [str(r[0]) for r in conn.execute(select(qa_sessions.c.id)).all()]
-                latest_qa_ts: dict[str, float] = {sid: 0.0 for sid in all_sids}
-                for sid, ts in conn.execute(select(qa_turns.c.session_id, qa_turns.c.created_at)).all():
-                    key = str(sid)
-                    if key in latest_qa_ts and isinstance(ts, (int, float)):
-                        latest_qa_ts[key] = max(latest_qa_ts[key], float(ts))
-                ordered_sids = sorted(all_sids, key=lambda s: (latest_qa_ts.get(s, 0.0), s), reverse=True)
-                keep_sids = ordered_sids[:keep_n]
-                drop_sids = ordered_sids[keep_n:]
-                deleted_qa: dict[str, int] = {}
-                if apply and drop_sids:
-                    deleted_qa['qa_turns'] = conn.execute(
-                        delete(qa_turns).where(qa_turns.c.session_id.in_(drop_sids))
-                    ).rowcount
-                    deleted_qa['qa_sessions'] = conn.execute(
-                        delete(qa_sessions).where(qa_sessions.c.id.in_(drop_sids))
-                    ).rowcount
-                report['qa'] = {
-                    'before_sessions': len(all_sids),
-                    'keep_sessions': len(keep_sids),
-                    'to_delete_sessions': len(drop_sids),
-                    'deleted_rows': deleted_qa,
-                }
-            else:
-                report['qa'] = {'skipped': 'qa session tables not found'}
-
-        if risk_keep is not None:
-            keep_n = max(0, int(risk_keep))
-            if inspector.has_table(risk_runs.name):
-                ordered_runs = [
+            active_meeting_ids: set[str] = set()
+            if has_sop_tasks:
+                active_meeting_ids = {
                     str(r[0])
                     for r in conn.execute(
-                        select(risk_runs.c.run_id).order_by(risk_runs.c.created_at.desc(), risk_runs.c.run_id.desc())
+                        select(sop_tasks.c.meeting_id)
+                        .where(sop_tasks.c.status.in_(_ACTIVE_STATUSES))
+                        .distinct()
                     ).all()
-                ]
-                keep_runs = ordered_runs[:keep_n]
-                drop_runs = ordered_runs[keep_n:]
-                deleted_risk = 0
-                if apply and drop_runs:
-                    deleted_risk = conn.execute(
-                        delete(risk_runs).where(risk_runs.c.run_id.in_(drop_runs))
-                    ).rowcount
-                report['risk'] = {
-                    'before': len(ordered_runs),
-                    'keep': len(keep_runs),
-                    'to_delete': len(drop_runs),
-                    'deleted_rows': {'risk_interpretation_runs': deleted_risk} if apply else {},
                 }
+
+            join_src = sop_meetings
+            ts_exprs: list[Any] = []
+            if has_sop_segments:
+                seg_agg = (
+                    select(
+                        sop_segments.c.meeting_id.label('meeting_id'),
+                        func.max(sop_segments.c.received_at).label('seg_max_ts'),
+                    )
+                    .group_by(sop_segments.c.meeting_id)
+                    .subquery()
+                )
+                join_src = join_src.outerjoin(seg_agg, seg_agg.c.meeting_id == sop_meetings.c.id)
+                ts_exprs.append(func.coalesce(seg_agg.c.seg_max_ts, 0.0))
+            if has_sop_tasks:
+                task_max_col = func.coalesce(sop_tasks.c.ended_at, sop_tasks.c.started_at, sop_tasks.c.created_at)
+                task_agg = (
+                    select(
+                        sop_tasks.c.meeting_id.label('meeting_id'),
+                        func.max(task_max_col).label('task_max_ts'),
+                        func.max(sop_tasks.c.created_at).label('task_created_ts'),
+                        func.max(sop_tasks.c.started_at).label('task_started_ts'),
+                    )
+                    .group_by(sop_tasks.c.meeting_id)
+                    .subquery()
+                )
+                join_src = join_src.outerjoin(task_agg, task_agg.c.meeting_id == sop_meetings.c.id)
+                t_a = func.coalesce(task_agg.c.task_max_ts, 0.0)
+                t_b = func.coalesce(task_agg.c.task_created_ts, 0.0)
+                t_c = func.coalesce(task_agg.c.task_started_ts, 0.0)
+                t_ab = case((t_a >= t_b, t_a), else_=t_b)
+                ts_exprs.append(case((t_ab >= t_c, t_ab), else_=t_c))
+
+            if len(ts_exprs) == 2:
+                sort_ts = case((ts_exprs[0] >= ts_exprs[1], ts_exprs[0]), else_=ts_exprs[1])
+            elif len(ts_exprs) == 1:
+                sort_ts = ts_exprs[0]
             else:
-                report['risk'] = {'skipped': 'table risk_interpretation_runs not found'}
+                sort_ts = func.coalesce(None, 0.0)
+
+            ordered = [
+                str(r[0])
+                for r in conn.execute(
+                    select(sop_meetings.c.id)
+                    .select_from(join_src)
+                    .order_by(sort_ts.desc(), sop_meetings.c.id.desc())
+                ).all()
+            ]
+            candidate_keep = ordered[:keep_n]
+            candidate_drop = ordered[keep_n:]
+            skipped_active = sum(1 for mid in candidate_drop if mid in active_meeting_ids)
+            keep_ids = candidate_keep + [mid for mid in candidate_drop if mid in active_meeting_ids]
+            drop_ids = [mid for mid in candidate_drop if mid not in active_meeting_ids]
+            sop_plan = (len(ordered), keep_ids, drop_ids, skipped_active)
+
+        qa_plan: tuple[int, list[str], list[str], int] | None = None
+        if qa_keep is not None and has_qa_sessions and has_qa_turns:
+            keep_n = max(0, int(qa_keep))
+            active_session_ids = {
+                str(r[0])
+                for r in conn.execute(
+                    select(qa_turns.c.session_id)
+                    .where(or_(qa_turns.c.status.is_(None), qa_turns.c.status.in_(_ACTIVE_STATUSES)))
+                    .distinct()
+                ).all()
+            }
+            turn_agg = (
+                select(
+                    qa_turns.c.session_id.label('session_id'),
+                    func.max(qa_turns.c.created_at).label('max_ts'),
+                )
+                .group_by(qa_turns.c.session_id)
+                .subquery()
+            )
+            ordered_sids = [
+                str(r[0])
+                for r in conn.execute(
+                    select(qa_sessions.c.id)
+                    .outerjoin(turn_agg, turn_agg.c.session_id == qa_sessions.c.id)
+                    .order_by(func.coalesce(turn_agg.c.max_ts, 0.0).desc(), qa_sessions.c.id.desc())
+                ).all()
+            ]
+            candidate_keep = ordered_sids[:keep_n]
+            candidate_drop = ordered_sids[keep_n:]
+            skipped_active = sum(1 for sid in candidate_drop if sid in active_session_ids)
+            keep_sids = candidate_keep + [sid for sid in candidate_drop if sid in active_session_ids]
+            drop_sids = [sid for sid in candidate_drop if sid not in active_session_ids]
+            qa_plan = (len(ordered_sids), keep_sids, drop_sids, skipped_active)
+
+        risk_plan: tuple[int, list[str], list[str]] | None = None
+        if risk_keep is not None and has_risk_runs:
+            keep_n = max(0, int(risk_keep))
+            ordered_runs = [
+                str(r[0])
+                for r in conn.execute(
+                    select(risk_runs.c.run_id).order_by(risk_runs.c.created_at.desc(), risk_runs.c.run_id.desc())
+                ).all()
+            ]
+            risk_plan = (len(ordered_runs), ordered_runs[:keep_n], ordered_runs[keep_n:])
+
+    if sop_keep is not None:
+        if sop_plan is None:
+            report['sop'] = {'skipped': 'table sop_v07_meetings not found'}
+        else:
+            total_before, keep_ids, drop_ids, skipped_active = sop_plan
+            deleted_rows: dict[str, int] = {}
+            if apply and drop_ids:
+                for batch_ids in _chunked(drop_ids, effective_batch):
+                    with engine.begin() as tx:
+                        # Re-check active meetings inside the batch transaction to prevent TOCTOU races.
+                        safe_batch = batch_ids
+                        if has_sop_tasks:
+                            now_active = {
+                                str(r[0])
+                                for r in tx.execute(
+                                    select(sop_tasks.c.meeting_id)
+                                    .where(
+                                        sop_tasks.c.meeting_id.in_(batch_ids),
+                                        sop_tasks.c.status.in_(_ACTIVE_STATUSES),
+                                    )
+                                    .distinct()
+                                ).all()
+                            }
+                            if now_active:
+                                safe_batch = [mid for mid in batch_ids if mid not in now_active]
+                                skipped_active += len(now_active)
+                        if not safe_batch:
+                            continue
+
+                        drop_task_ids: list[str] = []
+                        if has_sop_tasks:
+                            drop_task_ids = [
+                                str(r[0])
+                                for r in tx.execute(
+                                    select(sop_tasks.c.id).where(sop_tasks.c.meeting_id.in_(safe_batch))
+                                ).all()
+                            ]
+                        if drop_task_ids and has_sop_artifacts:
+                            for task_chunk in _chunked(drop_task_ids, effective_batch):
+                                _add_count(
+                                    deleted_rows,
+                                    'sop_v07_artifacts',
+                                    tx.execute(
+                                        delete(sop_artifacts).where(sop_artifacts.c.task_id.in_(task_chunk))
+                                    ).rowcount,
+                                )
+                        if drop_task_ids and has_sop_attempts:
+                            for task_chunk in _chunked(drop_task_ids, effective_batch):
+                                _add_count(
+                                    deleted_rows,
+                                    'sop_v07_attempts',
+                                    tx.execute(
+                                        delete(sop_attempts).where(sop_attempts.c.task_id.in_(task_chunk))
+                                    ).rowcount,
+                                )
+                        if has_sop_outbox:
+                            _add_count(
+                                deleted_rows,
+                                'sop_v08_outbox',
+                                tx.execute(delete(sop_outbox).where(sop_outbox.c.meeting_id.in_(safe_batch))).rowcount,
+                            )
+                        if has_sop_tasks:
+                            _add_count(
+                                deleted_rows,
+                                'sop_v07_tasks',
+                                tx.execute(delete(sop_tasks).where(sop_tasks.c.meeting_id.in_(safe_batch))).rowcount,
+                            )
+                        if has_sop_segments:
+                            _add_count(
+                                deleted_rows,
+                                'sop_v07_segments',
+                                tx.execute(
+                                    delete(sop_segments).where(sop_segments.c.meeting_id.in_(safe_batch))
+                                ).rowcount,
+                            )
+                        if has_sop_batches:
+                            _add_count(
+                                deleted_rows,
+                                'sop_v07_batches',
+                                tx.execute(
+                                    delete(sop_batches).where(sop_batches.c.meeting_id.in_(safe_batch))
+                                ).rowcount,
+                            )
+                        _add_count(
+                            deleted_rows,
+                            'sop_v07_meetings',
+                            tx.execute(delete(sop_meetings).where(sop_meetings.c.id.in_(safe_batch))).rowcount,
+                        )
+
+            report['sop'] = {
+                'before': total_before,
+                'keep': len(keep_ids),
+                'to_delete': len(drop_ids),
+                'skipped_active': skipped_active,
+                'deleted_rows': deleted_rows,
+            }
+
+    if qa_keep is not None:
+        if qa_plan is None:
+            report['qa'] = {'skipped': 'qa session tables not found'}
+        else:
+            total_before, keep_sids, drop_sids, skipped_active = qa_plan
+            deleted_qa: dict[str, int] = {}
+            if apply and drop_sids:
+                for batch_sids in _chunked(drop_sids, effective_batch):
+                    with engine.begin() as tx:
+                        now_active = {
+                            str(r[0])
+                            for r in tx.execute(
+                                select(qa_turns.c.session_id)
+                                .where(
+                                    qa_turns.c.session_id.in_(batch_sids),
+                                    or_(qa_turns.c.status.is_(None), qa_turns.c.status.in_(_ACTIVE_STATUSES)),
+                                )
+                                .distinct()
+                            ).all()
+                        }
+                        safe_batch = [sid for sid in batch_sids if sid not in now_active]
+                        if now_active:
+                            skipped_active += len(now_active)
+                        if not safe_batch:
+                            continue
+                        _add_count(
+                            deleted_qa,
+                            'qa_turns',
+                            tx.execute(delete(qa_turns).where(qa_turns.c.session_id.in_(safe_batch))).rowcount,
+                        )
+                        _add_count(
+                            deleted_qa,
+                            'qa_sessions',
+                            tx.execute(delete(qa_sessions).where(qa_sessions.c.id.in_(safe_batch))).rowcount,
+                        )
+            report['qa'] = {
+                'before_sessions': total_before,
+                'keep_sessions': len(keep_sids),
+                'to_delete_sessions': len(drop_sids),
+                'skipped_active': skipped_active,
+                'deleted_rows': deleted_qa,
+            }
+
+    if risk_keep is not None:
+        if risk_plan is None:
+            report['risk'] = {'skipped': 'table risk_interpretation_runs not found'}
+        else:
+            total_before, keep_runs, drop_runs = risk_plan
+            deleted_risk = 0
+            if apply and drop_runs:
+                for batch_runs in _chunked(drop_runs, effective_batch):
+                    with engine.begin() as tx:
+                        deleted_risk += tx.execute(
+                            delete(risk_runs).where(risk_runs.c.run_id.in_(batch_runs))
+                        ).rowcount
+            report['risk'] = {
+                'before': total_before,
+                'keep': len(keep_runs),
+                'to_delete': len(drop_runs),
+                'deleted_rows': {'risk_interpretation_runs': deleted_risk} if apply else {},
+            }
 
     return report
 

@@ -2,6 +2,7 @@ import argparse
 import inspect
 import json
 import logging
+import os
 import signal
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -20,12 +21,16 @@ from preflight_ai.platform.qa_index_store import IndexStore
 from preflight_ai.platform.qa_migration import check_runtime_schema
 from preflight_ai.platform.qa_provider import QaProvider, http_origin, http_origins, http_url
 from preflight_ai.platform.qa_rerank import Reranker
+from preflight_ai.platform.qa_sync_ledger import PgListenHub, WORKER_WAKE_CHANNEL, postgres_dsn
 from preflight_ai.platform.qa_turn_store import TurnStore
 from preflight_ai.platform.sop_v07_model import ExecutionError, create_structured_model, fit_input
 
 
 log = logging.getLogger(__name__)
 _SCHEMA_RECHECK_SECONDS = 10
+_PG_FALLBACK_POLL_SECONDS = 30.0
+_DEFAULT_INDEX_THREADS = 2
+_MAX_INDEX_THREADS = 4
 
 
 def _stores(settings):
@@ -105,8 +110,9 @@ def _embeddings(settings):
     url = http_url(settings.qa_embedding_base_url)
     dimensions = settings.qa_embedding_dimensions
     # Connect directly: proxy variables in the environment are ignored and redirects are not followed.
+    http_client = httpx.Client(trust_env=False)
     client = OpenAIEmbeddings(model=settings.qa_embedding_name, base_url=str(url), api_key=key,
-                              dimensions=dimensions, http_client=httpx.Client(trust_env=False),
+                              dimensions=dimensions, http_client=http_client,
                               max_retries=0, request_timeout=settings.qa_embedding_timeout_seconds,
                               check_embedding_ctx_length=False)
 
@@ -117,6 +123,7 @@ def _embeddings(settings):
             raise ValueError('embedding size differs from QA_EMBEDDING_DIMENSIONS')
         return vectors
 
+    embed.close = http_client.close
     # Stored vectors are compatible only with the same endpoint, model and requested size.
     return embed, _embedding_id(settings)
 
@@ -136,9 +143,22 @@ def _reranker(settings):
     return Reranker(settings.qa_rerank_base_url, settings.qa_rerank_name, key, timeout=settings.qa_rerank_timeout_seconds)
 
 
-def _loop(stop, interval, step, name):
+def _resolved_index_threads(index_threads=None, *, is_postgres: bool = False) -> int:
+    if index_threads is not None:
+        return max(1, min(_MAX_INDEX_THREADS, int(index_threads)))
+    raw = os.environ.get('QA_INDEX_CONCURRENCY', '').strip()
+    if raw:
+        try:
+            return max(1, min(_MAX_INDEX_THREADS, int(raw)))
+        except ValueError:
+            pass
+    return _DEFAULT_INDEX_THREADS if is_postgres else 1
+
+
+def _loop(stop, interval, step, name, *, wake=None, fallback_interval=_PG_FALLBACK_POLL_SECONDS):
     failures = 0
     while not stop.is_set():
+        gen = wake.generation() if wake is not None else None
         try:
             busy = step()
         except Exception as exc:
@@ -150,16 +170,41 @@ def _loop(stop, interval, step, name):
         else:
             failures = 0
             if not busy:
-                stop.wait(interval)
+                if wake is not None:
+                    wake.wait_since(gen, stop, fallback_interval)
+                else:
+                    stop.wait(interval)
 
 
-def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1):
+def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads=None):
     # A turn mostly waits on the model. The loops share the queue through SKIP LOCKED claims and leases.
-    jobs = [(turns.once, 'turn')] * turn_threads + [(knowledge.once, 'index'), (knowledge.notify_once, 'callback')]
-    with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix='qa') as pool:
-        futures = [pool.submit(_loop, stop, poll_seconds, step, name) for step, name in jobs]
-        for future in futures:
-            future.result()
+    pg_dsn = (
+        postgres_dsn(getattr(getattr(turns, 'store', None), 'engine', None))
+        or postgres_dsn(getattr(getattr(knowledge, 'store', None), 'engine', None))
+    )
+    idx_workers = _resolved_index_threads(index_threads, is_postgres=pg_dsn is not None)
+    hub = PgListenHub(pg_dsn, (WORKER_WAKE_CHANNEL,)) if pg_dsn is not None else None
+    wakes = {
+        'turn': hub.signal(WORKER_WAKE_CHANNEL, 'turn') if hub is not None else None,
+        'index': hub.signal(WORKER_WAKE_CHANNEL, 'index') if hub is not None else None,
+        'callback': hub.signal(WORKER_WAKE_CHANNEL, 'callback') if hub is not None else None,
+    }
+    jobs = (
+        [(turns.once, 'turn')] * turn_threads
+        + [(knowledge.once, 'index')] * idx_workers
+        + [(knowledge.notify_once, 'callback')]
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix='qa') as pool:
+            futures = [
+                pool.submit(_loop, stop, poll_seconds, step, name, wake=wakes[name])
+                for step, name in jobs
+            ]
+            for future in futures:
+                future.result()
+    finally:
+        if hub is not None:
+            hub.close()
 
 
 def main():
@@ -186,52 +231,59 @@ def main():
             print(json.dumps({'versions': index_store.embedding_backlog_count(_embedding_id(settings))}))
             return
         embed, embedding_id = _embeddings(settings)
-        if args.backfill_embeddings:
-            if embed is None:
-                parser.error('QA_EMBEDDING_* must be configured to backfill embeddings.')
-            knowledge = Knowledge(index_store, provider=None, parser=None, embed=embed, embedding_id=embedding_id)
-            result = knowledge.backfill_embeddings()
-            print(json.dumps(result, ensure_ascii=False))
-            if result['failed']:
-                raise SystemExit(1)
-            return
-        route = settings.capability_route('qa')
-        if (not settings.qa_provider_token.get_secret_value()
-                or (settings.model_backend != 'hiagent_workflow' and not route.model_name)
-                or (settings.model_backend == 'openai' and not settings.model_base_url)):
-            parser.error('The model and the QA provider credential must be configured.')
-        if settings.model_backend == 'dify_workflow' and not all((
-                settings.dify_base_url, route.api_key, route.workflow_id, route.profile_id)):
-            parser.error('DIFY_BASE_URL, DIFY_API_KEY, DIFY_WORKFLOW_ID and DIFY_PROFILE_ID must be configured.')
-        if settings.model_backend == 'hiagent_workflow' and not all((
-                settings.hiagent_base_url, route.api_key)):
-            parser.error('HIAGENT_BASE_URL and HIAGENT_API_KEY (or HIAGENT_QA_API_KEY) must be configured.')
-        http_origin(settings.qa_provider_base_url)
-        http_origins(settings.qa_file_origin)
-        reranker = _reranker(settings)
-        provider = QaProvider(settings)
-        model = create_structured_model(settings)
-        reader = DocReader(settings.qa_docreader_address, engine=settings.qa_docreader_engine,
-                           timeout=settings.qa_docreader_timeout_seconds,
-                           chunk_max_chars=settings.qa_chunk_max_chars,
-                           chunk_overlap_chars=settings.qa_chunk_overlap_chars)
         try:
-            knowledge = Knowledge(index_store, provider=provider, parser=reader, embed=embed, rerank=reranker,
-                                  lease_seconds=settings.qa_lease_seconds, embedding_id=embedding_id,
-                                  retrieval_top_k=settings.qa_retrieval_top_k)
-            turns = Turns(turn_store, knowledge=knowledge, model=_model_adapter(model, settings),
-                          lease_seconds=settings.qa_lease_seconds, turn_timeout_seconds=settings.qa_turn_timeout_seconds)
-            stop = Event()
-            for signum in (signal.SIGINT, signal.SIGTERM):
-                signal.signal(signum, lambda *_: stop.set())
-            serve(stop, turns=turns, knowledge=knowledge, poll_seconds=settings.qa_poll_seconds,
-                  turn_threads=settings.qa_turn_concurrency)
+            if args.backfill_embeddings:
+                if embed is None:
+                    parser.error('QA_EMBEDDING_* must be configured to backfill embeddings.')
+                index_store.ensure_schema()
+                knowledge = Knowledge(index_store, provider=None, parser=None, embed=embed, embedding_id=embedding_id)
+                result = knowledge.backfill_embeddings()
+                print(json.dumps(result, ensure_ascii=False))
+                if result['failed']:
+                    raise SystemExit(1)
+                return
+            route = settings.capability_route('qa')
+            if (not settings.qa_provider_token.get_secret_value()
+                    or (settings.model_backend != 'hiagent_workflow' and not route.model_name)
+                    or (settings.model_backend == 'openai' and not settings.model_base_url)):
+                parser.error('The model and the QA provider credential must be configured.')
+            if settings.model_backend == 'dify_workflow' and not all((
+                    settings.dify_base_url, route.api_key, route.workflow_id, route.profile_id)):
+                parser.error('DIFY_BASE_URL, DIFY_API_KEY, DIFY_WORKFLOW_ID and DIFY_PROFILE_ID must be configured.')
+            if settings.model_backend == 'hiagent_workflow' and not all((
+                    settings.hiagent_base_url, route.api_key)):
+                parser.error('HIAGENT_BASE_URL and HIAGENT_API_KEY (or HIAGENT_QA_API_KEY) must be configured.')
+            http_origin(settings.qa_provider_base_url)
+            http_origins(settings.qa_file_origin)
+            turn_store.ensure_schema()
+            index_store.ensure_schema()
+            reranker = _reranker(settings)
+            provider = QaProvider(settings)
+            model = create_structured_model(settings)
+            reader = DocReader(settings.qa_docreader_address, engine=settings.qa_docreader_engine,
+                               timeout=settings.qa_docreader_timeout_seconds,
+                               chunk_max_chars=settings.qa_chunk_max_chars,
+                               chunk_overlap_chars=settings.qa_chunk_overlap_chars)
+            try:
+                knowledge = Knowledge(index_store, provider=provider, parser=reader, embed=embed, rerank=reranker,
+                                      lease_seconds=settings.qa_lease_seconds, embedding_id=embedding_id,
+                                      retrieval_top_k=settings.qa_retrieval_top_k)
+                turns = Turns(turn_store, knowledge=knowledge, model=_model_adapter(model, settings),
+                              lease_seconds=settings.qa_lease_seconds, turn_timeout_seconds=settings.qa_turn_timeout_seconds)
+                stop = Event()
+                for signum in (signal.SIGINT, signal.SIGTERM):
+                    signal.signal(signum, lambda *_: stop.set())
+                serve(stop, turns=turns, knowledge=knowledge, poll_seconds=settings.qa_poll_seconds,
+                      turn_threads=settings.qa_turn_concurrency)
+            finally:
+                reader.close()
+                model.close()
+                provider.close()
+                if reranker is not None:
+                    reranker.close()
         finally:
-            reader.close()
-            model.close()
-            provider.close()
-            if reranker is not None:
-                reranker.close()
+            if embed is not None and hasattr(embed, 'close'):
+                embed.close()
     finally:
         index_store.close()
         turn_store.close()

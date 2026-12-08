@@ -236,6 +236,29 @@ function isTableSeparatorLine(line) {
   return cells.length >= 2 && cells.every((cell) => /^:?-{2,}:?$/.test(cell));
 }
 
+function unescapeHtmlEntities(text) {
+  return text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function highlightEscapedTextSegment(segment, term) {
+  const raw = unescapeHtmlEntities(segment);
+  const re = new RegExp(`(${term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
+  const parts = raw.split(re);
+  if (parts.length === 1) return segment;
+  let out = '';
+  for (let i = 0; i < parts.length; i += 1) {
+    if (!parts[i]) continue;
+    const escaped = escapeHtml(parts[i]);
+    out += i % 2 === 1 ? `<mark class="search-hit">${escaped}</mark>` : escaped;
+  }
+  return out;
+}
+
 /**
  * Formats inline text safely (escapes HTML first, then applies bold, inline code,
  * optional search highlight, and clickable [1] citation badges).
@@ -255,15 +278,16 @@ export function renderInlineSafe(text, options = {}) {
     });
   }
 
-  if (highlightTerm && highlightTerm.trim()) {
-    const escapedTerm = escapeHtml(highlightTerm.trim()).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (escapedTerm) {
-      // Avoid matching inside HTML tags
-      html = html.replace(
-        new RegExp(`(?![^<]*>)(${escapedTerm})`, 'gi'),
-        '<mark class="search-hit">$1</mark>'
-      );
+  const trimmedTerm = highlightTerm ? highlightTerm.trim() : '';
+  if (trimmedTerm) {
+    // Split on generated HTML tags so highlighting runs in O(N) time and never corrupts tags or HTML entities.
+    const tokens = html.split(/(<[^>]+>)/g);
+    for (let i = 0; i < tokens.length; i += 2) {
+      if (tokens[i]) {
+        tokens[i] = highlightEscapedTextSegment(tokens[i], trimmedTerm);
+      }
     }
+    html = tokens.join('');
   }
 
   return html;

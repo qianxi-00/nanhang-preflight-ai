@@ -6,12 +6,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sqlite3
+from threading import Lock
+from time import monotonic
 from typing import Any
 
-from sqlalchemy import case, create_engine, func, inspect, select, text
+from sqlalchemy import String, case, cast, create_engine, func, inspect, literal, literal_column, or_, select, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import NullPool, QueuePool
 
 from preflight_ai.platform import qa_sync_ledger as ledger
 from preflight_ai.platform.qa_index_store import chunks, documents, versions
@@ -39,6 +41,9 @@ from .history_store import (
 
 _VERSION_RE = re.compile(r'^v([1-9][0-9]{0,8})$')
 _PG_READONLY_OPT = '-cdefault_transaction_read_only=on'
+_TABLE_CACHE_HIT_TTL = 60.0
+_TABLE_CACHE_MISS_TTL = 2.0
+_STAGE_KINDS = ('main_final_review', 'supplement_review', 'minutes_generate')
 _KIND_TO_STAGE = {
     'main_final_review': 'main_final',
     'supplement_review': 'supplement_final',
@@ -96,7 +101,11 @@ def build_readonly_engine(database_url: str) -> Engine:
         clean_url = url.set(drivername='postgresql+psycopg', query=query)
         return create_engine(
             clean_url,
-            poolclass=NullPool,
+            poolclass=QueuePool,
+            pool_size=3,
+            max_overflow=5,
+            pool_pre_ping=True,
+            pool_timeout=10.0,
             hide_parameters=True,
             connect_args={'options': options, 'connect_timeout': 3},
             isolation_level='REPEATABLE READ',
@@ -111,9 +120,23 @@ class DatabaseReader:
     def __init__(self, database_url: str):
         self._engine = build_readonly_engine(database_url)
         self._is_sqlite = self._engine.dialect.name == 'sqlite'
+        self._table_cache: dict[str, tuple[bool, float]] = {}
+        self._table_cache_lock = Lock()
 
     def close(self) -> None:
         self._engine.dispose()
+
+    def _has_table(self, conn, table_name: str) -> bool:
+        now = monotonic()
+        with self._table_cache_lock:
+            cached = self._table_cache.get(table_name)
+            if cached is not None and cached[1] > now:
+                return cached[0]
+        exists = bool(inspect(conn).has_table(table_name))
+        ttl = _TABLE_CACHE_HIT_TTL if exists else _TABLE_CACHE_MISS_TTL
+        with self._table_cache_lock:
+            self._table_cache[table_name] = (exists, now + ttl)
+        return exists
 
     def check_health(self) -> dict[str, Any]:
         try:
@@ -126,15 +149,14 @@ class DatabaseReader:
     def list_documents(self) -> dict[str, Any]:
         try:
             with self._engine.connect() as conn:
-                inspector = inspect(conn)
                 if not (
-                    inspector.has_table(documents.name)
-                    and inspector.has_table(versions.name)
-                    and inspector.has_table(chunks.name)
+                    self._has_table(conn, documents.name)
+                    and self._has_table(conn, versions.name)
+                    and self._has_table(conn, chunks.name)
                 ):
                     return {'connected': True, 'documents': [], 'detail': 'QA 知识库表尚未初始化'}
 
-                has_heads = inspector.has_table(ledger.heads.name)
+                has_heads = self._has_table(conn, ledger.heads.name)
                 chunk_stats = (
                     select(
                         chunks.c.document_id.label('doc_id'),
@@ -236,8 +258,7 @@ class DatabaseReader:
             with self._engine.connect() as conn:
                 if self._is_sqlite:
                     conn.exec_driver_sql('BEGIN')
-                inspector = inspect(conn)
-                if not (inspector.has_table(documents.name) and inspector.has_table(chunks.name)):
+                if not (self._has_table(conn, documents.name) and self._has_table(conn, chunks.name)):
                     return None
 
                 if version:
@@ -302,39 +323,39 @@ class DatabaseReader:
                     ]
                     filtered_total = total
                 else:
-                    all_rows = conn.execute(
+                    like_pat = '%' + query_text.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
+                    chunk_id_expr = (
+                        literal(f'{document_id}/{version_str}/') + cast(chunks.c.position + 1, String)
+                    )
+                    base_where = (
+                        (chunks.c.document_id == document_id)
+                        & (chunks.c.version == ver_num)
+                        & or_(
+                            func.lower(chunks.c.quote).like(like_pat, escape='\\'),
+                            func.lower(cast(chunks.c.locator, String)).like(like_pat, escape='\\'),
+                            func.lower(chunk_id_expr).like(like_pat, escape='\\'),
+                        )
+                    )
+                    filtered_total = int(
+                        conn.scalar(select(func.count()).select_from(chunks).where(base_where)) or 0
+                    )
+                    rows = conn.execute(
                         select(chunks.c.position, chunks.c.quote, chunks.c.locator)
-                        .where(chunks.c.document_id == document_id, chunks.c.version == ver_num)
+                        .where(base_where)
                         .order_by(chunks.c.position.asc())
+                        .offset((page - 1) * page_size)
+                        .limit(page_size)
                     ).all()
-                    matched: list[dict[str, Any]] = []
-                    for row in all_rows:
-                        locator = row.locator if isinstance(row.locator, dict) else {}
-                        chunk_id = f'{document_id}/{version_str}/{row.position + 1}'
-                        haystack = ' '.join(
-                            str(part)
-                            for part in (
-                                chunk_id,
-                                row.quote,
-                                locator.get('section', ''),
-                                locator.get('clause', ''),
-                                locator.get('page', ''),
-                            )
-                            if part is not None
-                        ).casefold()
-                        if query_text in haystack:
-                            matched.append(
-                                {
-                                    'chunk_id': chunk_id,
-                                    'position': row.position,
-                                    'quote': row.quote,
-                                    'char_len': len(row.quote),
-                                    'locator': locator,
-                                }
-                            )
-                    filtered_total = len(matched)
-                    start = (page - 1) * page_size
-                    items = matched[start : start + page_size]
+                    items = [
+                        {
+                            'chunk_id': f'{document_id}/{version_str}/{row.position + 1}',
+                            'position': row.position,
+                            'quote': row.quote,
+                            'char_len': len(row.quote),
+                            'locator': row.locator if isinstance(row.locator, dict) else {},
+                        }
+                        for row in rows
+                    ]
 
                 return {
                     'connected': True,
@@ -366,9 +387,8 @@ class DatabaseReader:
     def list_faqs(self) -> dict[str, Any]:
         try:
             with self._engine.connect() as conn:
-                inspector = inspect(conn)
-                has_current = inspector.has_table(faq_current.name)
-                has_heads = inspector.has_table(ledger.heads.name)
+                has_current = self._has_table(conn, faq_current.name)
+                has_heads = self._has_table(conn, ledger.heads.name)
                 items: list[dict[str, Any]] = []
 
                 if has_current:
@@ -399,7 +419,7 @@ class DatabaseReader:
                             }
                         )
 
-                if not items and inspector.has_table(faq_head.name) and inspector.has_table(faq_snapshots.name):
+                if not items and self._has_table(conn, faq_head.name) and self._has_table(conn, faq_snapshots.name):
                     etag = conn.scalar(select(faq_head.c.etag).order_by(faq_head.c.id.desc()).limit(1))
                     if etag:
                         snap = conn.scalar(select(faq_snapshots.c.items).where(faq_snapshots.c.etag == etag))
@@ -430,11 +450,10 @@ class DatabaseReader:
             with self._engine.connect() as conn:
                 if self._is_sqlite:
                     conn.exec_driver_sql('BEGIN')
-                inspector = inspect(conn)
                 if not (
-                    inspector.has_table(sop_meetings.name)
-                    and inspector.has_table(sop_segments.name)
-                    and inspector.has_table(sop_tasks.name)
+                    self._has_table(conn, sop_meetings.name)
+                    and self._has_table(conn, sop_segments.name)
+                    and self._has_table(conn, sop_tasks.name)
                 ):
                     return {'connected': True, 'items': [], 'detail': 'SOP 会议表尚未初始化'}
 
@@ -452,6 +471,8 @@ class DatabaseReader:
                         func.max(
                             func.coalesce(sop_tasks.c.ended_at, sop_tasks.c.started_at, sop_tasks.c.created_at)
                         ).label('task_max_ts'),
+                        func.max(sop_tasks.c.created_at).label('task_created_ts'),
+                        func.max(sop_tasks.c.started_at).label('task_started_ts'),
                     )
                     .group_by(sop_tasks.c.meeting_id)
                     .subquery()
@@ -461,7 +482,13 @@ class DatabaseReader:
                 sort_ts = case((t_ts >= s_ts, t_ts), else_=s_ts)
 
                 meeting_rows = conn.execute(
-                    select(sop_meetings.c.id, sop_meetings.c.state)
+                    select(
+                        sop_meetings.c.id,
+                        sop_meetings.c.state,
+                        task_agg.c.task_max_ts,
+                        task_agg.c.task_created_ts,
+                        task_agg.c.task_started_ts,
+                    )
                     .outerjoin(seg_agg, seg_agg.c.meeting_id == sop_meetings.c.id)
                     .outerjoin(task_agg, task_agg.c.meeting_id == sop_meetings.c.id)
                     .order_by(sort_ts.desc(), sop_meetings.c.id.asc())
@@ -494,37 +521,35 @@ class DatabaseReader:
                         if isinstance(val, (int, float)) and not isinstance(val, bool):
                             seg_bounds.setdefault(mid, []).append(float(val))
 
-                tasks_by_meeting: dict[str, list[Any]] = {}
-                task_rows = conn.execute(
-                    select(
-                        sop_tasks.c.id,
-                        sop_tasks.c.meeting_id,
-                        sop_tasks.c.position,
-                        sop_tasks.c.kind,
-                        sop_tasks.c.phase_final,
-                        sop_tasks.c.status,
-                        sop_tasks.c.created_at,
-                        sop_tasks.c.started_at,
-                        sop_tasks.c.ended_at,
-                        sop_tasks.c.result,
-                        sop_tasks.c.error_code,
-                        sop_tasks.c.retryable,
+                # SQL pushdown: filter to the 3 display stages, pick 1 winning row per (meeting_id, kind)
+                # via window function, and project ONLY tiny coverage counts (never pull full minutes/transcript JSON).
+                stage_stmt = _build_sop_stage_query(meeting_ids, is_sqlite=self._is_sqlite)
+                stage_rows = conn.execute(stage_stmt).mappings().all()
+                selected_by_meeting: dict[str, dict[str, dict[str, Any] | None]] = {}
+                for srow in stage_rows:
+                    stage = _KIND_TO_STAGE.get(srow['kind'])
+                    if stage is None:
+                        continue
+                    bucket = selected_by_meeting.setdefault(
+                        srow['meeting_id'],
+                        {'main_final': None, 'supplement_final': None, 'minutes_generate': None},
                     )
-                    .where(sop_tasks.c.meeting_id.in_(meeting_ids))
-                    .order_by(sop_tasks.c.meeting_id.asc(), sop_tasks.c.position.asc())
-                ).mappings().all()
-                for row in task_rows:
-                    tasks_by_meeting.setdefault(row['meeting_id'], []).append(row)
+                    bucket[stage] = _serialize_projected_stage_task(srow)
 
                 items: list[dict[str, Any]] = []
                 for row in meeting_rows:
                     mid = row['id']
                     info = _extract_db_meeting_info(row['state'])
                     counts = seg_counts.get(mid, {})
-                    selected_tasks, _, max_task_ts = _pick_stage_tasks(tasks_by_meeting.get(mid, []))
+                    selected_tasks = selected_by_meeting.get(
+                        mid,
+                        {'main_final': None, 'supplement_final': None, 'minutes_generate': None},
+                    )
                     all_ts = list(seg_bounds.get(mid, []))
-                    if max_task_ts is not None:
-                        all_ts.append(max_task_ts)
+                    for tcol in ('task_max_ts', 'task_created_ts', 'task_started_ts'):
+                        val = row[tcol]
+                        if isinstance(val, (int, float)) and not isinstance(val, bool):
+                            all_ts.append(float(val))
                     updated_at = format_utc_iso(max(all_ts)) if all_ts else None
                     items.append(
                         build_history_summary(
@@ -549,11 +574,10 @@ class DatabaseReader:
         with self._engine.connect() as conn:
             if self._is_sqlite:
                 conn.exec_driver_sql('BEGIN')
-            inspector = inspect(conn)
             if not (
-                inspector.has_table(sop_meetings.name)
-                and inspector.has_table(sop_segments.name)
-                and inspector.has_table(sop_tasks.name)
+                self._has_table(conn, sop_meetings.name)
+                and self._has_table(conn, sop_segments.name)
+                and self._has_table(conn, sop_tasks.name)
             ):
                 return None
 
@@ -641,58 +665,88 @@ class DatabaseReader:
         capped = max(1, min(int(limit), 200))
         try:
             with self._engine.connect() as conn:
-                inspector = inspect(conn)
-                if not (inspector.has_table(qa_sessions.name) and inspector.has_table(qa_turns.name)):
+                if not (self._has_table(conn, qa_sessions.name) and self._has_table(conn, qa_turns.name)):
                     return {'connected': True, 'items': [], 'detail': 'QA 会话表尚未初始化'}
 
-                rows = conn.execute(
+                # SQL pushdown: aggregate top-N sessions by MAX(created_at) without transferring `events`.
+                sess_rows = conn.execute(
                     select(
                         qa_turns.c.session_id,
-                        qa_turns.c.request_id,
-                        qa_turns.c.question,
-                        qa_turns.c.position,
-                        qa_turns.c.status,
-                        qa_turns.c.created_at,
-                        qa_turns.c.events,
-                    ).order_by(qa_turns.c.created_at.asc(), qa_turns.c.position.asc())
+                        func.count().label('turn_count'),
+                        func.min(qa_turns.c.created_at).label('min_ts'),
+                        func.max(qa_turns.c.created_at).label('max_ts'),
+                    )
+                    .group_by(qa_turns.c.session_id)
+                    .order_by(func.max(qa_turns.c.created_at).desc(), qa_turns.c.session_id.asc())
+                    .limit(capped)
                 ).mappings().all()
 
-                grouped: dict[str, list[dict[str, Any]]] = {}
-                max_ts: dict[str, float] = {}
-                min_ts: dict[str, float] = {}
-                for row in rows:
-                    sid = str(row['session_id'])
-                    ts = float(row['created_at']) if isinstance(row['created_at'], (int, float)) else 0.0
-                    max_ts[sid] = max(max_ts.get(sid, 0.0), ts)
-                    min_ts[sid] = min(min_ts.get(sid, ts), ts) if sid in min_ts else ts
-                    grouped.setdefault(sid, []).append(_serialize_db_qa_turn(row))
+                if not sess_rows:
+                    return {'connected': True, 'items': []}
 
-                ordered_sids = sorted(grouped.keys(), key=lambda s: max_ts.get(s, 0.0), reverse=True)[:capped]
+                top_sids = [str(row['session_id']) for row in sess_rows]
+
+                # Fetch first & last turn metadata via window functions, and sum source counts in SQL.
+                edge_stmt, done_sources_col = _build_qa_edge_turns_query(top_sids, is_sqlite=self._is_sqlite)
+                edge_rows = conn.execute(edge_stmt).mappings().all()
+
+                first_q_by_sid: dict[str, str] = {}
+                last_q_by_sid: dict[str, str] = {}
+                last_status_by_sid: dict[str, str] = {}
+                for erow in edge_rows:
+                    sid = str(erow['session_id'])
+                    q_text = erow['question'] if isinstance(erow['question'], str) else str(erow['question'] or '')
+                    if erow['rn_asc'] == 1:
+                        first_q_by_sid[sid] = q_text
+                    if erow['rn_desc'] == 1:
+                        last_q_by_sid[sid] = q_text
+                        d_status = erow['done_status']
+                        last_status_by_sid[sid] = str(d_status or erow['status'] or 'pending')
+
+                src_rows = conn.execute(
+                    select(
+                        qa_turns.c.session_id,
+                        func.coalesce(func.sum(done_sources_col), 0).label('source_count'),
+                    )
+                    .where(qa_turns.c.session_id.in_(top_sids))
+                    .group_by(qa_turns.c.session_id)
+                ).mappings().all()
+                source_count_by_sid = {str(r['session_id']): int(r['source_count'] or 0) for r in src_rows}
+
                 items: list[dict[str, Any]] = []
-                for sid in ordered_sids:
-                    turns = grouped[sid]
-                    snap = {
-                        'schema_version': 1,
-                        'module': 'qa',
-                        'record_id': f'db:{sid}',
-                        'source': 'db',
-                        'pinned': False,
-                        'title': '',
-                        'notes': '',
-                        'created_at': format_utc_iso(min_ts.get(sid)),
-                        'updated_at': format_utc_iso(max_ts.get(sid)),
-                        'session_id': sid,
-                        'turns': turns,
-                    }
-                    items.append(summarize_qa_snapshot(snap))
+                for row in sess_rows:
+                    sid = str(row['session_id'])
+                    first_q = first_q_by_sid.get(sid, '')
+                    last_q = last_q_by_sid.get(sid, '')
+                    q_stripped = first_q.strip()
+                    if q_stripped:
+                        title = q_stripped if len(q_stripped) <= 36 else f'{q_stripped[:36]}…'
+                    else:
+                        title = sid
+                    items.append(
+                        {
+                            'module': 'qa',
+                            'record_id': f'db:{sid}',
+                            'session_id': sid,
+                            'source': 'db',
+                            'pinned': False,
+                            'title': title,
+                            'notes': '',
+                            'turn_count': int(row['turn_count'] or 0),
+                            'first_question': first_q,
+                            'last_question': last_q,
+                            'status': last_status_by_sid.get(sid, 'pending'),
+                            'source_count': source_count_by_sid.get(sid, 0),
+                            'updated_at': format_utc_iso(row['max_ts']) or format_utc_iso(row['min_ts']),
+                        }
+                    )
                 return {'connected': True, 'items': items}
         except SQLAlchemyError as exc:
             return {'connected': False, 'items': [], 'detail': f'读取 QA 会话历史失败（{type(exc).__name__}）'}
 
     def get_qa_session_detail(self, session_id: str) -> dict[str, Any] | None:
         with self._engine.connect() as conn:
-            inspector = inspect(conn)
-            if not (inspector.has_table(qa_sessions.name) and inspector.has_table(qa_turns.name)):
+            if not (self._has_table(conn, qa_sessions.name) and self._has_table(conn, qa_turns.name)):
                 return None
             rows = conn.execute(
                 select(
@@ -731,26 +785,388 @@ class DatabaseReader:
         capped = max(1, min(int(limit), 200))
         try:
             with self._engine.connect() as conn:
-                inspector = inspect(conn)
-                if not inspector.has_table(risk_runs.name):
+                if not self._has_table(conn, risk_runs.name):
                     return {'connected': True, 'items': [], 'detail': '风险解读留痕表尚未初始化'}
+                comb_col, factor_cnt_col, point_cnt_col, ref_cnt_col = _risk_summary_projection_cols(self._is_sqlite)
                 rows = conn.execute(
-                    select(risk_runs).order_by(risk_runs.c.created_at.desc()).limit(capped)
+                    select(
+                        risk_runs.c.run_id,
+                        risk_runs.c.request_id,
+                        risk_runs.c.rule_id,
+                        risk_runs.c.rule_name,
+                        risk_runs.c.flight_no,
+                        risk_runs.c.flight_date,
+                        risk_runs.c.status,
+                        risk_runs.c.http_status,
+                        risk_runs.c.error_code,
+                        risk_runs.c.retryable,
+                        risk_runs.c.knowledge_truncated,
+                        risk_runs.c.processing_duration_ms,
+                        risk_runs.c.created_at,
+                        comb_col,
+                        factor_cnt_col,
+                        point_cnt_col,
+                        ref_cnt_col,
+                    )
+                    .order_by(risk_runs.c.created_at.desc())
+                    .limit(capped)
                 ).mappings().all()
-                items = [summarize_risk_snapshot(_serialize_db_risk_run(row)) for row in rows]
+                items = [_serialize_projected_risk_summary(row) for row in rows]
                 return {'connected': True, 'items': items}
         except SQLAlchemyError as exc:
             return {'connected': False, 'items': [], 'detail': f'读取风险解读记录失败（{type(exc).__name__}）'}
 
     def get_risk_run_detail(self, run_id: str) -> dict[str, Any] | None:
         with self._engine.connect() as conn:
-            inspector = inspect(conn)
-            if not inspector.has_table(risk_runs.name):
+            if not self._has_table(conn, risk_runs.name):
                 return None
             row = conn.execute(select(risk_runs).where(risk_runs.c.run_id == run_id)).mappings().one_or_none()
             if row is None:
                 return None
             return _serialize_db_risk_run(row)
+
+    def count_history(
+        self,
+        *,
+        exclude_sop_ids: set[str] | None = None,
+        exclude_qa_ids: set[str] | None = None,
+        exclude_risk_ids: set[str] | None = None,
+        cap: int = 200,
+    ) -> dict[str, Any]:
+        """Lightweight SQL count of non-archived DB history rows across SOP / QA / Risk."""
+        ex_sop = exclude_sop_ids or set()
+        ex_qa = exclude_qa_ids or set()
+        ex_risk = exclude_risk_ids or set()
+        counts = {'sop': 0, 'qa': 0, 'risk': 0, 'connected': True}
+        try:
+            with self._engine.connect() as conn:
+                if (
+                    self._has_table(conn, sop_meetings.name)
+                    and self._has_table(conn, sop_segments.name)
+                    and self._has_table(conn, sop_tasks.name)
+                ):
+                    stmt = select(func.count()).select_from(sop_meetings)
+                    if ex_sop and len(ex_sop) <= 500:
+                        stmt = stmt.where(~sop_meetings.c.id.in_(ex_sop))
+                    counts['sop'] = min(cap, int(conn.scalar(stmt) or 0))
+                if self._has_table(conn, qa_sessions.name) and self._has_table(conn, qa_turns.name):
+                    stmt = select(func.count(func.distinct(qa_turns.c.session_id)))
+                    if ex_qa and len(ex_qa) <= 500:
+                        stmt = stmt.where(~qa_turns.c.session_id.in_(ex_qa))
+                    counts['qa'] = min(cap, int(conn.scalar(stmt) or 0))
+                if self._has_table(conn, risk_runs.name):
+                    stmt = select(func.count()).select_from(risk_runs)
+                    if ex_risk and len(ex_risk) <= 500:
+                        stmt = stmt.where(~risk_runs.c.run_id.in_(ex_risk))
+                    counts['risk'] = min(cap, int(conn.scalar(stmt) or 0))
+            return counts
+        except SQLAlchemyError as exc:
+            return {'sop': 0, 'qa': 0, 'risk': 0, 'connected': False, 'detail': f'统计数据库记录失败（{type(exc).__name__}）'}
+
+
+def _sop_task_result_projection_cols(is_sqlite: bool) -> list[Any]:
+    """SQL JSON projections for stage task coverage counts without fetching full minutes/citations JSON."""
+    if is_sqlite:
+        r = sop_tasks.c.result
+        return [
+            case((func.json_type(r) == 'object', 1), else_=0).label('has_result_obj'),
+            func.coalesce(
+                func.json_extract(r, '$.final_sop_coverage.covered_rule_count'),
+                func.json_extract(r, '$.sop_coverage.covered_rule_count'),
+                func.json_extract(r, '$.sop_review.covered_rule_count'),
+                func.json_extract(r, '$.covered_rule_count'),
+            ).label('cov_covered'),
+            func.coalesce(
+                func.json_extract(r, '$.final_sop_coverage.total_rule_count'),
+                func.json_extract(r, '$.sop_coverage.total_rule_count'),
+                func.json_extract(r, '$.sop_review.total_rule_count'),
+                func.json_extract(r, '$.total_rule_count'),
+            ).label('cov_total'),
+            case(
+                (
+                    func.coalesce(
+                        func.json_extract(r, '$.final_sop_coverage.total_rule_count'),
+                        func.json_extract(r, '$.sop_coverage.total_rule_count'),
+                        func.json_extract(r, '$.sop_review.total_rule_count'),
+                        func.json_extract(r, '$.total_rule_count'),
+                    ).is_(None),
+                    r,
+                ),
+                else_=None,
+            ).label('fallback_result'),
+        ]
+
+    # PostgreSQL JSONB projections using literal_column(...).label(...) so SQLAlchemy registers
+    # every column on subquery.c (outer SELECT over ranked_sq preserves all projected columns).
+    return [
+        literal_column(
+            "CASE WHEN sop_v07_tasks.result IS NOT NULL "
+            "AND jsonb_typeof(sop_v07_tasks.result::jsonb) = 'object' "
+            "AND sop_v07_tasks.result::jsonb <> '{}'::jsonb THEN 1 ELSE 0 END"
+        ).label('has_result_obj'),
+        literal_column(
+            "COALESCE("
+            "sop_v07_tasks.result::jsonb -> 'final_sop_coverage' ->> 'covered_rule_count', "
+            "sop_v07_tasks.result::jsonb -> 'sop_coverage' ->> 'covered_rule_count', "
+            "sop_v07_tasks.result::jsonb -> 'sop_review' ->> 'covered_rule_count', "
+            "sop_v07_tasks.result::jsonb ->> 'covered_rule_count'"
+            ")"
+        ).label('cov_covered'),
+        literal_column(
+            "COALESCE("
+            "sop_v07_tasks.result::jsonb -> 'final_sop_coverage' ->> 'total_rule_count', "
+            "sop_v07_tasks.result::jsonb -> 'sop_coverage' ->> 'total_rule_count', "
+            "sop_v07_tasks.result::jsonb -> 'sop_review' ->> 'total_rule_count', "
+            "sop_v07_tasks.result::jsonb ->> 'total_rule_count'"
+            ")"
+        ).label('cov_total'),
+        literal_column("NULL").label('fallback_result'),
+    ]
+
+
+def _build_sop_stage_query(meeting_ids: list[str], *, is_sqlite: bool):
+    stage_priority = case(
+        ((sop_tasks.c.kind == 'supplement_review') & (sop_tasks.c.phase_final != 0), 1),
+        else_=0,
+    )
+    succeeded_priority = case((sop_tasks.c.status == 'succeeded', 1), else_=0)
+    rn_col = (
+        func.row_number()
+        .over(
+            partition_by=(sop_tasks.c.meeting_id, sop_tasks.c.kind),
+            order_by=(
+                stage_priority.desc(),
+                succeeded_priority.desc(),
+                sop_tasks.c.position.desc(),
+            ),
+        )
+        .label('rn')
+    )
+    ranked_sq = (
+        select(
+            sop_tasks.c.id,
+            sop_tasks.c.meeting_id,
+            sop_tasks.c.kind,
+            sop_tasks.c.status,
+            sop_tasks.c.created_at,
+            sop_tasks.c.started_at,
+            sop_tasks.c.ended_at,
+            sop_tasks.c.error_code,
+            sop_tasks.c.retryable,
+            *_sop_task_result_projection_cols(is_sqlite),
+            rn_col,
+        )
+        .where(
+            sop_tasks.c.meeting_id.in_(meeting_ids),
+            sop_tasks.c.kind.in_(_STAGE_KINDS),
+        )
+        .subquery()
+    )
+    return select(ranked_sq).where(ranked_sq.c.rn == 1)
+
+
+def _build_qa_edge_turns_query(top_sids: list[str], *, is_sqlite: bool):
+    rn_asc = (
+        func.row_number()
+        .over(
+            partition_by=qa_turns.c.session_id,
+            order_by=(qa_turns.c.created_at.asc(), qa_turns.c.position.asc()),
+        )
+        .label('rn_asc')
+    )
+    rn_desc = (
+        func.row_number()
+        .over(
+            partition_by=qa_turns.c.session_id,
+            order_by=(qa_turns.c.created_at.desc(), qa_turns.c.position.desc()),
+        )
+        .label('rn_desc')
+    )
+    done_status_col, done_sources_col = _qa_turn_done_projection_cols(is_sqlite)
+    ranked_turns = (
+        select(
+            qa_turns.c.session_id,
+            qa_turns.c.question,
+            qa_turns.c.status,
+            done_status_col,
+            rn_asc,
+            rn_desc,
+        )
+        .where(qa_turns.c.session_id.in_(top_sids))
+        .subquery()
+    )
+    edge_stmt = select(ranked_turns).where((ranked_turns.c.rn_asc == 1) | (ranked_turns.c.rn_desc == 1))
+    return edge_stmt, done_sources_col
+
+
+def _serialize_projected_stage_task(row: Any) -> dict[str, Any]:
+    started_at = row['started_at']
+    ended_at = row['ended_at']
+    duration_ms: int | None = None
+    if (
+        isinstance(started_at, (int, float))
+        and not isinstance(started_at, bool)
+        and isinstance(ended_at, (int, float))
+        and not isinstance(ended_at, bool)
+    ):
+        duration_ms = max(0, round((float(ended_at) - float(started_at)) * 1000))
+
+    cov_covered = row['cov_covered']
+    cov_total = row['cov_total']
+    result_summary: dict[str, Any] | None = None
+    if cov_covered is not None and cov_total is not None:
+        try:
+            cov_obj = {
+                'covered_rule_count': int(cov_covered),
+                'total_rule_count': int(cov_total),
+            }
+            if row['kind'] == 'minutes_generate':
+                result_summary = {'final_sop_coverage': cov_obj}
+            else:
+                result_summary = cov_obj
+        except (TypeError, ValueError):
+            result_summary = None
+    elif isinstance(row['fallback_result'], dict):
+        result_summary = row['fallback_result']
+    elif row['has_result_obj']:
+        result_summary = {'_present': True}
+
+    task_dict: dict[str, Any] = {
+        'task_id': row['id'],
+        'kind': row['kind'],
+        'status': row['status'],
+        'processing_duration_ms': duration_ms,
+        'created_at': format_utc_iso(row['created_at']),
+        'started_at': format_utc_iso(started_at),
+        'ended_at': format_utc_iso(ended_at),
+        'result': result_summary,
+    }
+    if row.get('error_code'):
+        task_dict['error_code'] = row['error_code']
+    if row.get('retryable') is not None:
+        task_dict['retryable'] = bool(row['retryable'])
+    return task_dict
+
+
+def _qa_turn_done_projection_cols(is_sqlite: bool) -> tuple[Any, Any]:
+    """SQL JSON projections for QA turn done status & source count without transferring `events`."""
+    if is_sqlite:
+        ev = qa_turns.c.events
+        done_status = case(
+            (
+                (func.json_type(ev) == 'array') & (func.json_extract(ev, '$[#-1][0]') == 'done'),
+                func.json_extract(ev, '$[#-1][1].status'),
+            ),
+            else_=None,
+        ).label('done_status')
+        done_sources = case(
+            (
+                (func.json_type(ev) == 'array')
+                & (func.json_extract(ev, '$[#-1][0]') == 'done')
+                & (func.json_type(ev, '$[#-1][1].sources') == 'array'),
+                func.json_array_length(ev, '$[#-1][1].sources'),
+            ),
+            else_=0,
+        ).label('done_sources')
+        return done_status, done_sources
+
+    done_status = literal_column(
+        "CASE WHEN qa_turns.events IS NOT NULL "
+        "AND jsonb_typeof(qa_turns.events::jsonb) = 'array' "
+        "AND jsonb_array_length(qa_turns.events::jsonb) > 0 "
+        "AND (qa_turns.events::jsonb -> -1 ->> 0) = 'done' "
+        "THEN qa_turns.events::jsonb -> -1 -> 1 ->> 'status' ELSE NULL END"
+    ).label('done_status')
+    done_sources = literal_column(
+        "CASE WHEN qa_turns.events IS NOT NULL "
+        "AND jsonb_typeof(qa_turns.events::jsonb) = 'array' "
+        "AND jsonb_array_length(qa_turns.events::jsonb) > 0 "
+        "AND (qa_turns.events::jsonb -> -1 ->> 0) = 'done' "
+        "AND jsonb_typeof(qa_turns.events::jsonb -> -1 -> 1 -> 'sources') = 'array' "
+        "THEN jsonb_array_length(qa_turns.events::jsonb -> -1 -> 1 -> 'sources') ELSE 0 END"
+    )
+    return done_status, done_sources
+
+
+def _risk_summary_projection_cols(is_sqlite: bool) -> tuple[Any, Any, Any, Any]:
+    """SQL JSON projections for risk run list summaries without transferring 256KB request/response payloads."""
+    if is_sqlite:
+        req = risk_runs.c.request_payload
+        resp = risk_runs.c.response_payload
+        comb = func.json_extract(req, '$.rule.combination_logic').label('combination_logic')
+        factor_cnt = case(
+            (func.json_type(req, '$.factors') == 'array', func.json_array_length(req, '$.factors')),
+            else_=0,
+        ).label('factor_count')
+        point_cnt = case(
+            (func.json_type(resp, '$.briefing_points') == 'array', func.json_array_length(resp, '$.briefing_points')),
+            else_=0,
+        ).label('point_count')
+        ref_cnt = case(
+            (func.json_type(resp, '$.references') == 'array', func.json_array_length(resp, '$.references')),
+            else_=0,
+        ).label('reference_count')
+        return comb, factor_cnt, point_cnt, ref_cnt
+
+    comb = literal_column(
+        "CASE WHEN risk_interpretation_runs.request_payload IS NOT NULL "
+        "AND jsonb_typeof(risk_interpretation_runs.request_payload::jsonb) = 'object' "
+        "THEN risk_interpretation_runs.request_payload::jsonb -> 'rule' ->> 'combination_logic' "
+        "ELSE NULL END"
+    ).label('combination_logic')
+    factor_cnt = literal_column(
+        "CASE WHEN risk_interpretation_runs.request_payload IS NOT NULL "
+        "AND jsonb_typeof(risk_interpretation_runs.request_payload::jsonb -> 'factors') = 'array' "
+        "THEN jsonb_array_length(risk_interpretation_runs.request_payload::jsonb -> 'factors') "
+        "ELSE 0 END"
+    ).label('factor_count')
+    point_cnt = literal_column(
+        "CASE WHEN risk_interpretation_runs.response_payload IS NOT NULL "
+        "AND jsonb_typeof(risk_interpretation_runs.response_payload::jsonb -> 'briefing_points') = 'array' "
+        "THEN jsonb_array_length(risk_interpretation_runs.response_payload::jsonb -> 'briefing_points') "
+        "ELSE 0 END"
+    ).label('point_count')
+    ref_cnt = literal_column(
+        "CASE WHEN risk_interpretation_runs.response_payload IS NOT NULL "
+        "AND jsonb_typeof(risk_interpretation_runs.response_payload::jsonb -> 'references') = 'array' "
+        "THEN jsonb_array_length(risk_interpretation_runs.response_payload::jsonb -> 'references') "
+        "ELSE 0 END"
+    ).label('reference_count')
+    return comb, factor_cnt, point_cnt, ref_cnt
+
+
+def _serialize_projected_risk_summary(row: Any) -> dict[str, Any]:
+    created_iso = format_utc_iso(row['created_at'])
+    rule_name = str(row['rule_name'] or '')
+    rule_id = str(row['rule_id'] or '')
+    flight_no = str(row['flight_no'] or '')
+    label = rule_name or rule_id or 'AI 风险解读'
+    title = f'{flight_no} · {label}' if flight_no else label
+    return {
+        'module': 'risk',
+        'record_id': f"db:{row['run_id']}",
+        'run_id': str(row['run_id']),
+        'request_id': str(row['request_id']),
+        'source': 'db',
+        'pinned': False,
+        'title': title,
+        'notes': '',
+        'rule_id': rule_id,
+        'rule_name': rule_name,
+        'combination_logic': row['combination_logic'],
+        'flight_no': flight_no,
+        'flight_date': str(row['flight_date'] or ''),
+        'factor_count': int(row['factor_count'] or 0),
+        'status': str(row['status'] or 'failed'),
+        'http_status': int(row['http_status'] or 0),
+        'error_code': row['error_code'],
+        'retryable': row['retryable'],
+        'knowledge_truncated': bool(row['knowledge_truncated']),
+        'processing_duration_ms': row['processing_duration_ms'],
+        'point_count': int(row['point_count'] or 0),
+        'reference_count': int(row['reference_count'] or 0),
+        'updated_at': created_iso,
+    }
 
 
 def _extract_db_meeting_info(state: Any) -> dict[str, Any]:

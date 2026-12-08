@@ -66,9 +66,13 @@ def test_config_example_yaml_loads_cleanly():
     assert settings.capability_route('sop_live_review').thinking == 'disabled'
     assert settings.capability_route('sop_review').thinking == 'disabled'
     assert settings.capability_route('sop_final_review').thinking == 'enabled'
+    assert settings.capability_route('minutes_route').thinking == 'disabled'
     assert settings.capability_route('minutes_compose').thinking == 'enabled'
     assert settings.capability_route('qa').thinking == 'disabled'
     assert settings.capability_route('risk_interpretation').thinking == 'disabled'
+    assert settings.hiagent_prefer_sync_capabilities == ('risk_interpretation', 'qa', 'minutes_route')
+    assert settings.hiagent_poll_initial_interval_seconds == 0.15
+    assert settings.hiagent_poll_max_interval_seconds == 0.5
     assert settings.risk_interpretation_enabled is False
     assert settings.risk_interpretation_timeout_seconds == 30
     assert settings.risk_interpretation_context_budget_bytes == 48_000
@@ -79,6 +83,11 @@ def test_config_example_yaml_loads_cleanly():
     assert settings.risk_interpretation_queue_wait_seconds == 3
     assert settings.risk_interpretation_validation_retries == 1
     assert settings.risk_interpretation_request_max_bytes == 262_144
+    assert settings.risk_interpretation_cache_max_entries == 2048
+    assert settings.risk_interpretation_cache_ttl_seconds == 600
+    assert settings.risk_interpretation_audit_queue_max_size == 2000
+    assert settings.risk_interpretation_audit_retention_days == 30
+    assert settings.risk_interpretation_audit_max_rows == 50_000
 
 
 def test_yaml_sections_map_all_structured_settings(tmp_path):
@@ -518,13 +527,20 @@ def test_hiagent_dsl_and_unified_workflow_blueprints_valid():
 
 
 def test_latest_unified_non_thinking_hiagent_dsl_valid():
-    dsl_path = REPO_ROOT / 'docs' / '生产HiAgentDSL' / '生产导入-航前协作统一非思考工作流.yaml'
+    dsl_path = REPO_ROOT / 'docs' / '生产HiAgentDSL' / '南航航前协作.yaml'
     assert dsl_path.is_file()
     assert not (REPO_ROOT / 'docs' / '生产HiAgentDSL' / '生产导入-01-航前协作非思考工作流.yaml').exists()
     assert not (REPO_ROOT / 'docs' / '生产HiAgentDSL' / '生产导入-02-航前协作深度思考工作流.yaml').exists()
+    assert not (REPO_ROOT / 'docs' / '生产HiAgentDSL' / '生产导入-航前协作统一非思考工作流.yaml').exists()
 
-    doc = yaml.safe_load(dsl_path.read_text(encoding='utf-8'))
+    raw_text = dsl_path.read_text(encoding='utf-8')
+    assert '生产' not in raw_text
+    assert '内网' not in raw_text
+
+    doc = yaml.safe_load(raw_text)
     assert doc['DLVersion'] == 'v2'
+    assert doc['DisplayName'] == '南航航前协作'
+    assert 'risk_interpretation' in doc['Desc']
     assert doc['Depends']['ModelMap']['dbcpb1u47fn8ljdcthtg']['Name'] == 'DeepSeek-V4-1-Flash-1017-Non-Thinking'
 
     nodes = {node['Type']: node for node in doc['Nodes']}
@@ -533,6 +549,8 @@ def test_latest_unified_non_thinking_hiagent_dsl_valid():
     start_inputs = nodes['Start']['Configs']['Start']['InputSchema']
     assert [item['Name'] for item in start_inputs] == ['system_prompt', 'user_content', 'capability', 'thinking']
     assert all(item['Type'] == 0 for item in start_inputs)
+    cap_input = next(item for item in start_inputs if item['Name'] == 'capability')
+    assert 'risk_interpretation' in cap_input['Desc']
 
     llm_node = nodes['LLM']
     llm_cfg = llm_node['Configs']['LLM']
@@ -658,3 +676,168 @@ def test_risk_interpretation_yaml_config_and_hiagent_routing(tmp_path):
     )
     s_off = Settings(_env_file=None, config_file=cfg_off)
     assert s_off.risk_interpretation_record_history is False
+
+
+def test_model_backend_empty_fallback_and_yaml_capability_override(tmp_path, monkeypatch):
+    monkeypatch.setenv('MODEL_BACKEND', '   ')
+    monkeypatch.setenv('RISK_INTERPRETATION_MODEL_BACKEND', '')
+    s_env = Settings(_env_file=None)
+    assert s_env.model_backend == 'openai'
+    assert s_env.risk_interpretation_model_backend is None
+
+    monkeypatch.delenv('MODEL_BACKEND')
+    monkeypatch.delenv('RISK_INTERPRETATION_MODEL_BACKEND')
+    cfg = tmp_path / 'backend.yaml'
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                'model': {
+                    'backend': 'hiagent_workflow',
+                    'capabilities': {
+                        'risk_interpretation': {
+                            'model_backend': 'openai',
+                            'thinking': 'disabled',
+                        }
+                    },
+                }
+            }
+        ),
+        encoding='utf-8',
+    )
+    s_yaml = Settings(_env_file=None, config_file=cfg)
+    assert s_yaml.model_backend == 'hiagent_workflow'
+    assert s_yaml.risk_interpretation_model_backend == 'openai'
+    assert s_yaml.capability_route('risk_interpretation').backend == 'openai'
+
+    bad_cfg = tmp_path / 'bad-backend.yaml'
+    bad_cfg.write_text(
+        yaml.safe_dump({'model': {'capabilities': {'sop_review': {'model_backend': 'openai'}}}}),
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match=r'model\.capabilities\.sop_review\.model_backend'):
+        Settings(_env_file=None, config_file=bad_cfg)
+
+
+def test_sop_live_review_thinking_fallback_and_minutes_route_inheritance(tmp_path):
+    # config.py:517 fix: sop_live_review_thinking=None falls back to sop_review_thinking before v07_model_thinking.
+    s_live = Settings(
+        _env_file=None,
+        v07_model_thinking='enabled',
+        sop_review_thinking='disabled',
+        sop_live_review_thinking=None,
+    )
+    assert s_live.capability_route('sop_live_review').thinking == 'disabled'
+
+    s_live_global = Settings(
+        _env_file=None,
+        v07_model_thinking='enabled',
+        sop_review_thinking=None,
+        sop_live_review_thinking=None,
+    )
+    assert s_live_global.capability_route('sop_live_review').thinking == 'enabled'
+
+    # minutes_route defaults to thinking=disabled and inherits minutes_* / hiagent_minutes_compose_api_key.
+    s_old = Settings(
+        _env_file=None,
+        model_backend='hiagent_workflow',
+        model_name='default-model',
+        hiagent_api_key='hi-default',
+        hiagent_minutes_compose_api_key='hi-minutes-compose',
+        minutes_model_name='minutes-model',
+    )
+    r_inherit = s_old.capability_route('minutes_route')
+    assert r_inherit.thinking == 'disabled'
+    assert r_inherit.model_name == 'minutes-model'
+    assert r_inherit.api_key == 'hi-minutes-compose'
+
+    # Explicit minutes_route overrides take precedence and load cleanly from YAML.
+    cfg = tmp_path / 'minutes-route.yaml'
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                'model': {
+                    'backend': 'hiagent_workflow',
+                    'hiagent': {
+                        'prefer_sync_capabilities': ['risk_interpretation', 'qa', 'minutes_route'],
+                        'poll_initial_interval_seconds': 0.2,
+                        'poll_max_interval_seconds': 0.5,
+                    },
+                    'capabilities': {
+                        'minutes_route': {
+                            'thinking': 'disabled',
+                            'model_name': 'route-fast',
+                            'workflow_id': 'wf-route',
+                            'profile_id': 'prof-route',
+                        }
+                    },
+                },
+                'risk_interpretation': {
+                    'max_concurrency': 200,
+                    'cache_max_entries': 4096,
+                    'cache_ttl_seconds': 300,
+                    'audit_queue_max_size': 5000,
+                    'audit_retention_days': 14,
+                    'audit_max_rows': 100000,
+                },
+            }
+        ),
+        encoding='utf-8',
+    )
+    s_new = Settings(
+        _env_file=None,
+        config_file=cfg,
+        hiagent_api_key='hi-default',
+        hiagent_minutes_route_api_key='hi-minutes-route',
+    )
+    r_explicit = s_new.capability_route('minutes_route')
+    assert (r_explicit.thinking, r_explicit.model_name, r_explicit.api_key) == (
+        'disabled',
+        'route-fast',
+        'hi-minutes-route',
+    )
+    assert s_new.hiagent_prefer_sync_capabilities == ('risk_interpretation', 'qa', 'minutes_route')
+    assert (s_new.hiagent_poll_initial_interval_seconds, s_new.hiagent_poll_max_interval_seconds) == (0.2, 0.5)
+    assert (
+        s_new.risk_interpretation_max_concurrency,
+        s_new.risk_interpretation_cache_max_entries,
+        s_new.risk_interpretation_cache_ttl_seconds,
+        s_new.risk_interpretation_audit_queue_max_size,
+        s_new.risk_interpretation_audit_retention_days,
+        s_new.risk_interpretation_audit_max_rows,
+    ) == (200, 4096, 300, 5000, 14, 100000)
+
+    # Comma-separated env string & empty string disablement
+    s_csv = Settings(_env_file=None, hiagent_prefer_sync_capabilities='risk_interpretation, qa')
+    assert s_csv.hiagent_prefer_sync_capabilities == ('risk_interpretation', 'qa')
+    s_empty = Settings(_env_file=None, hiagent_prefer_sync_capabilities='')
+    assert s_empty.hiagent_prefer_sync_capabilities == ()
+
+
+def test_deploy_compose_ingress_and_dockerfile_hardening():
+    v07 = yaml.safe_load((REPO_ROOT / 'deploy' / 'compose.v07.yaml').read_text(encoding='utf-8'))
+    primary = yaml.safe_load((REPO_ROOT / 'deploy' / 'compose.primary.yaml').read_text(encoding='utf-8'))
+    qa = yaml.safe_load((REPO_ROOT / 'deploy' / 'compose.qa.yaml').read_text(encoding='utf-8'))
+    ingress_text = (REPO_ROOT / 'deploy' / 'compose.ingress.yaml').read_text(encoding='utf-8')
+    nginx_conf = (REPO_ROOT / 'deploy' / 'ingress.nginx.conf').read_text(encoding='utf-8')
+    dockerfile = (REPO_ROOT / 'Dockerfile').read_text(encoding='utf-8')
+
+    assert v07['services']['worker']['stop_grace_period'] == '30s'
+    assert primary['services']['worker']['stop_grace_period'] == '30s'
+    assert primary['services']['sender']['stop_grace_period'] == '30s'
+    assert qa['services']['qa-worker']['stop_grace_period'] == '30s'
+    assert primary['services']['sender']['depends_on']['migrate']['condition'] == 'service_completed_successfully'
+    assert any('api.env' in str(item.get('path', '')) for item in primary['services']['sender']['env_file'])
+
+    assert '--no-access-log' in ingress_text
+    assert '--access-log' not in ingress_text
+
+    assert 'worker_processes auto;' in nginx_conf
+    assert 'worker_connections 4096;' in nginx_conf
+    assert 'client_header_timeout 10s;' in nginx_conf
+    assert 'client_body_timeout 15s;' in nginx_conf
+    assert 'send_timeout 30s;' in nginx_conf
+    assert 'limit_conn ' in nginx_conf
+    # Keeps HTTP intranet compatibility on port 8443 while documenting optional HTTPS-only override
+    assert 'listen 127.0.0.1:8081 proxy_protocol;' in nginx_conf
+    assert 'OPTIONAL PRODUCTION HTTPS-ONLY OVERRIDE' in nginx_conf
+    assert 'tools/prune_test_history.py' in dockerfile

@@ -1,7 +1,11 @@
 import asyncio
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+from hashlib import sha256
+import json
 import logging
 from threading import Event
-from time import monotonic
+from time import monotonic, time
 from typing import Any
 from uuid import uuid4
 
@@ -23,6 +27,10 @@ from preflight_ai.platform.sop_v07_model import (
 
 log = logging.getLogger('preflight.risk')
 _MIN_REPAIR_REMAINING_SECONDS = 5.0
+_AUDIT_BATCH_SIZE = 50
+_AUDIT_FLUSH_INTERVAL_SECONDS = 0.2
+_AUDIT_PRUNE_INTERVAL_SECONDS = 600.0
+_CACHE_KEY_VERSION = 'risk-v2'
 
 SYSTEM_PROMPT = (
     '你是南航航前协作「AI 风险解读」助手。请参考航前风险卡片的极简业务风格，'
@@ -67,8 +75,76 @@ class RiskServiceError(Exception):
         self.request_id = request_id
 
 
+@dataclass(frozen=True)
+class _CachedRiskResult:
+    risk_summary: str
+    briefing_points: tuple[str, ...]
+    references: tuple[str, ...]
+    knowledge_truncated: bool
+
+
+class _FairAsyncSemaphore:
+    """Strict FIFO async semaphore eliminating barging/starvation under burst concurrency."""
+
+    def __init__(self, limit: int):
+        self._limit = max(1, int(limit))
+        self._available = self._limit
+        self._waiters: deque[asyncio.Future[None]] = deque()
+
+    async def acquire(self, timeout: float) -> None:
+        if self._available > 0 and not self._waiters:
+            self._available -= 1
+            return
+        if timeout <= 0:
+            raise TimeoutError
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        self._waiters.append(fut)
+        try:
+            await asyncio.wait_for(fut, timeout=timeout)
+        except BaseException:
+            if not fut.done():
+                fut.cancel()
+                try:
+                    self._waiters.remove(fut)
+                except ValueError:
+                    pass
+            elif not fut.cancelled() and fut.exception() is None:
+                # Permit was handed to this waiter right as timeout/cancel fired; hand it on cleanly.
+                self.release()
+            raise
+
+    def release(self) -> None:
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                return
+        self._available = min(self._limit, self._available + 1)
+
+
+def _compute_cache_key(
+    *,
+    fact_payload: dict[str, Any],
+    knowledge_content: str,
+    knowledge_truncated: bool,
+    model_tag: str,
+) -> str:
+    canonical = {
+        'v': _CACHE_KEY_VERSION,
+        'model': model_tag,
+        'rule': fact_payload['rule'],
+        'knowledge_sha256': sha256(knowledge_content.encode('utf-8')).hexdigest() if knowledge_content else '',
+        'knowledge_truncated': bool(knowledge_truncated),
+        'flight': fact_payload['flight'],
+        'factors': fact_payload['factors'],
+    }
+    encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return sha256(encoded).hexdigest()
+
+
 class RiskInterpretationService:
-    """Stateless synchronous AI risk interpretation orchestrator."""
+    """High-concurrency async AI risk interpretation orchestrator with LRU cache, singleflight & async audit batching."""
 
     def __init__(self, settings, *, model=None, run_store=None):
         self.settings = settings
@@ -84,7 +160,150 @@ class RiskInterpretationService:
                 else settings
             )
             self._model = create_structured_model(model_settings)
-        self._semaphore = asyncio.Semaphore(settings.risk_interpretation_max_concurrency)
+
+        self._max_concurrency = max(1, int(settings.risk_interpretation_max_concurrency))
+        self._cache_max_entries = max(0, int(getattr(settings, 'risk_interpretation_cache_max_entries', 2048)))
+        self._cache_ttl_seconds = max(0.0, float(getattr(settings, 'risk_interpretation_cache_ttl_seconds', 600.0)))
+        self._audit_queue_max_size = max(1, int(getattr(settings, 'risk_interpretation_audit_queue_max_size', 2000)))
+        self._audit_retention_days = max(0, int(getattr(settings, 'risk_interpretation_audit_retention_days', 30)))
+        self._audit_max_rows = max(0, int(getattr(settings, 'risk_interpretation_audit_max_rows', 50_000)))
+
+        self._model_tag = f'{type(self._model).__name__}:{getattr(self._model, "model_name", "")}'
+        self._cache: OrderedDict[str, tuple[float, _CachedRiskResult]] = OrderedDict()
+
+        # Event-loop-bound primitives (rebound automatically across separate asyncio.run() calls in tests).
+        self._bound_loop: asyncio.AbstractEventLoop | None = None
+        self._semaphore: _FairAsyncSemaphore | None = None
+        self._inflight: dict[str, asyncio.Future[_CachedRiskResult]] = {}
+        self._audit_queue: asyncio.Queue[dict[str, Any] | None] | None = None
+        self._audit_task: asyncio.Task[None] | None = None
+        self._last_audit_prune: float = 0.0
+        self._audit_dropped_count: int = 0
+
+    def _ensure_loop_state(self) -> tuple[_FairAsyncSemaphore, dict[str, asyncio.Future[_CachedRiskResult]]]:
+        loop = asyncio.get_running_loop()
+        if self._bound_loop is not loop or self._semaphore is None:
+            self._bound_loop = loop
+            self._semaphore = _FairAsyncSemaphore(self._max_concurrency)
+            self._inflight = {}
+            self._audit_queue = None
+            self._audit_task = None
+        return self._semaphore, self._inflight
+
+    def _ensure_audit_worker(self) -> asyncio.Queue[dict[str, Any] | None] | None:
+        if self._run_store is None or not getattr(self.settings, 'risk_interpretation_record_history', True):
+            return None
+        loop = asyncio.get_running_loop()
+        if self._bound_loop is not loop:
+            self._ensure_loop_state()
+        if self._audit_queue is None:
+            self._audit_queue = asyncio.Queue(maxsize=self._audit_queue_max_size)
+        if self._audit_task is None or self._audit_task.done():
+            self._audit_task = loop.create_task(self._audit_writer_loop(self._audit_queue))
+        return self._audit_queue
+
+    def _cache_get(self, key: str) -> _CachedRiskResult | None:
+        if self._cache_max_entries <= 0 or self._cache_ttl_seconds <= 0:
+            return None
+        entry = self._cache.get(key)
+        if entry is None:
+            return None
+        expires_at, value = entry
+        if expires_at <= monotonic():
+            self._cache.pop(key, None)
+            return None
+        self._cache.move_to_end(key)
+        return value
+
+    def _cache_put(self, key: str, value: _CachedRiskResult) -> None:
+        if self._cache_max_entries <= 0 or self._cache_ttl_seconds <= 0:
+            return
+        self._cache[key] = (monotonic() + self._cache_ttl_seconds, value)
+        self._cache.move_to_end(key)
+        while len(self._cache) > self._cache_max_entries:
+            self._cache.popitem(last=False)
+
+    def _flush_audit_batch_sync(self, batch: list[dict[str, Any]]) -> None:
+        if not batch or self._run_store is None:
+            return
+        try:
+            if hasattr(self._run_store, 'record_runs_batch'):
+                self._run_store.record_runs_batch(batch)
+            else:
+                for item in batch:
+                    self._run_store.record_run(**item)
+        except Exception as exc:
+            log.warning(
+                'risk_history_batch_write_failed batch_size=%d error_type=%s',
+                len(batch),
+                type(exc).__name__,
+            )
+            return
+
+        now = monotonic()
+        if (
+            (self._audit_retention_days > 0 or self._audit_max_rows > 0)
+            and hasattr(self._run_store, 'prune_old_runs')
+            and (self._last_audit_prune == 0.0 or now - self._last_audit_prune >= _AUDIT_PRUNE_INTERVAL_SECONDS)
+        ):
+            self._last_audit_prune = now
+            try:
+                self._run_store.prune_old_runs(
+                    retention_days=self._audit_retention_days,
+                    max_rows=self._audit_max_rows,
+                )
+            except Exception as exc:
+                log.warning('risk_history_prune_failed error_type=%s', type(exc).__name__)
+
+    async def _audit_writer_loop(self, queue: asyncio.Queue[dict[str, Any] | None]) -> None:
+        batch: list[dict[str, Any]] = []
+        stop = False
+        while not stop:
+            try:
+                if not batch:
+                    item = await queue.get()
+                else:
+                    item = await asyncio.wait_for(queue.get(), timeout=_AUDIT_FLUSH_INTERVAL_SECONDS)
+            except TimeoutError:
+                if batch:
+                    await asyncio.to_thread(self._flush_audit_batch_sync, batch)
+                    batch = []
+                continue
+            except asyncio.CancelledError:
+                break
+
+            if item is None:
+                stop = True
+            else:
+                batch.append(item)
+
+            while not stop and len(batch) < _AUDIT_BATCH_SIZE:
+                try:
+                    nxt = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if nxt is None:
+                    stop = True
+                    break
+                batch.append(nxt)
+
+            if batch and (stop or len(batch) >= _AUDIT_BATCH_SIZE):
+                await asyncio.to_thread(self._flush_audit_batch_sync, batch)
+                batch = []
+
+        # Final drain of anything still buffered in the queue on shutdown
+        while True:
+            try:
+                rem = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if rem is not None:
+                batch.append(rem)
+                if len(batch) >= _AUDIT_BATCH_SIZE:
+                    await asyncio.to_thread(self._flush_audit_batch_sync, batch)
+                    batch = []
+        if batch:
+            await asyncio.to_thread(self._flush_audit_batch_sync, batch)
 
     async def record_run_best_effort(
         self,
@@ -103,35 +322,80 @@ class RiskInterpretationService:
         request_payload: dict[str, Any] | None = None,
         response_payload: dict[str, Any] | None = None,
     ) -> None:
-        if self._run_store is None or not getattr(self.settings, 'risk_interpretation_record_history', True):
+        queue = self._ensure_audit_worker()
+        if queue is None:
             return
+        # Never persist 256KB request bodies for 422/429 rejection storms.
+        stored_request_payload = None if http_status in (422, 429) else request_payload
+        item: dict[str, Any] = {
+            'request_id': request_id,
+            'rule_id': rule_id,
+            'rule_name': rule_name,
+            'flight_no': flight_no,
+            'flight_date': flight_date,
+            'status': status,
+            'http_status': http_status,
+            'error_code': error_code,
+            'retryable': retryable,
+            'knowledge_truncated': knowledge_truncated,
+            'processing_duration_ms': processing_duration_ms,
+            'request_payload': stored_request_payload,
+            'response_payload': response_payload,
+            'created_at': time(),
+        }
         try:
-            await asyncio.to_thread(
-                self._run_store.record_run,
-                request_id=request_id,
-                rule_id=rule_id,
-                rule_name=rule_name,
-                flight_no=flight_no,
-                flight_date=flight_date,
-                status=status,
-                http_status=http_status,
-                error_code=error_code,
-                retryable=retryable,
-                knowledge_truncated=knowledge_truncated,
-                processing_duration_ms=processing_duration_ms,
-                request_payload=request_payload,
-                response_payload=response_payload,
-            )
-        except Exception as exc:
-            log.warning(
-                'risk_history_write_failed request_id=%s error_type=%s',
-                request_id,
-                type(exc).__name__,
-            )
+            queue.put_nowait(item)
+        except asyncio.QueueFull:
+            self._audit_dropped_count += 1
+            if self._audit_dropped_count == 1 or self._audit_dropped_count % 100 == 0:
+                log.warning(
+                    'risk_history_queue_full dropped_total=%d queue_max=%d',
+                    self._audit_dropped_count,
+                    self._audit_queue_max_size,
+                )
+
+    async def flush_audit_queue(self, timeout: float = 5.0) -> None:
+        task = self._audit_task
+        queue = self._audit_queue
+        if task is None or queue is None:
+            return
+        if not task.done():
+            try:
+                queue.put_nowait(None)
+            except asyncio.QueueFull:
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+            try:
+                await asyncio.wait_for(task, timeout=timeout)
+            except TimeoutError:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            except Exception:
+                pass
+        self._audit_task = None
+        self._audit_queue = None
+
+    async def aclose(self) -> None:
+        await self.flush_audit_queue()
+        if self._owns_model and self._model is not None:
+            if hasattr(self._model, 'aclose') and callable(self._model.aclose):
+                await self._model.aclose()
+            elif hasattr(self._model, 'close') and callable(self._model.close):
+                self._model.close()
+        if self._run_store is not None and hasattr(self._run_store, 'close') and callable(self._run_store.close):
+            self._run_store.close()
 
     def close(self) -> None:
         if self._owns_model and self._model is not None and hasattr(self._model, 'close'):
             self._model.close()
+        if self._run_store is not None and hasattr(self._run_store, 'close') and callable(self._run_store.close):
+            self._run_store.close()
 
     async def _invoke_model(
         self,
@@ -149,9 +413,10 @@ class RiskInterpretationService:
                 retryable=True,
             )
 
-        cancel_event = Event()
+        use_native_async = hasattr(self._model, 'ainvoke') and callable(self._model.ainvoke)
+        cancel_event = asyncio.Event() if use_native_async else Event()
 
-        def _call() -> RiskModelOutput:
+        def _call_sync() -> RiskModelOutput:
             return self._model(
                 key,
                 prompt,
@@ -164,7 +429,20 @@ class RiskInterpretationService:
             )
 
         try:
-            result = await asyncio.wait_for(asyncio.to_thread(_call), timeout=remaining)
+            if use_native_async:
+                coro = self._model.ainvoke(
+                    key,
+                    prompt,
+                    payload,
+                    RiskModelOutput,
+                    timeout=remaining,
+                    output_tokens=self.settings.risk_interpretation_output_tokens,
+                    capability='risk_interpretation',
+                    cancel_event=cancel_event,
+                )
+                result = await asyncio.wait_for(coro, timeout=remaining)
+            else:
+                result = await asyncio.wait_for(asyncio.to_thread(_call_sync), timeout=remaining)
         except TimeoutError:
             cancel_event.set()
             raise RiskServiceError(
@@ -229,6 +507,28 @@ class RiskInterpretationService:
             return RiskModelOutput.model_validate(result)
         raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
 
+    def _build_response(
+        self,
+        *,
+        req_id: str,
+        request: RiskInterpretRequest,
+        cached: _CachedRiskResult,
+        started: float,
+    ) -> RiskInterpretResponse:
+        duration_ms = max(0, int(round((monotonic() - started) * 1000)))
+        return RiskInterpretResponse(
+            request_id=req_id,
+            rule_id=request.rule.rule_id,
+            flight_no=request.flight.flight_no,
+            flight_date=request.flight.flight_date,
+            data_as_of=request.flight.data_as_of,
+            risk_summary=cached.risk_summary,
+            briefing_points=list(cached.briefing_points),
+            references=list(cached.references),
+            knowledge_truncated=cached.knowledge_truncated,
+            processing_duration_ms=duration_ms,
+        )
+
     async def interpret(
         self,
         request: RiskInterpretRequest,
@@ -242,6 +542,7 @@ class RiskInterpretationService:
         attempts = 0
         outcome = 'ok'
         error_type = '-'
+        cache_status = 'miss'
 
         try:
             try:
@@ -251,39 +552,116 @@ class RiskInterpretationService:
                     fact_max_bytes=self.settings.risk_interpretation_fact_max_bytes,
                     knowledge_max_bytes=self.settings.risk_interpretation_knowledge_max_bytes,
                 )
-            except InputTooLargeError:
+            except InputTooLargeError as exc:
+                effective_limit = min(
+                    int(self.settings.risk_interpretation_fact_max_bytes),
+                    int(self.settings.risk_interpretation_context_budget_bytes),
+                )
                 raise RiskServiceError(
                     422,
                     'INPUT_TOO_LARGE',
-                    '事实源数据（flight 与 factors）超出 32k 安全输入预算，请精简冗余字段后重试。',
+                    str(exc) or f'事实源数据（flight 与 factors）超出 {effective_limit} 字节安全输入预算，请精简冗余字段后重试。',
                     retryable=False,
                     request_id=req_id,
                 ) from None
 
             knowledge_truncated = budgeted.knowledge_truncated
-            base_payload: dict[str, Any] = {
-                **budgeted.fact_payload,
-                'knowledge_content': budgeted.knowledge_content or None,
-                'knowledge_truncated': budgeted.knowledge_truncated,
-            }
+            semaphore, inflight = self._ensure_loop_state()
+            cache_key = _compute_cache_key(
+                fact_payload=budgeted.fact_payload,
+                knowledge_content=budgeted.knowledge_content,
+                knowledge_truncated=budgeted.knowledge_truncated,
+                model_tag=self._model_tag,
+            )
 
-            if not self._semaphore.locked():
-                await self._semaphore.acquire()
-            else:
-                queue_timeout = min(
-                    float(self.settings.risk_interpretation_queue_wait_seconds),
-                    max(0.0, deadline - monotonic()),
+            # 1. Process-local LRU cache hit (<2ms)
+            cached = self._cache_get(cache_key)
+            if cached is not None:
+                cache_status = 'hit'
+                response = self._build_response(req_id=req_id, request=request, cached=cached, started=started)
+                await self.record_run_best_effort(
+                    request_id=req_id,
+                    rule_id=request.rule.rule_id,
+                    rule_name=request.rule.rule_name,
+                    flight_no=request.flight.flight_no,
+                    flight_date=request.flight.flight_date,
+                    status='succeeded',
+                    http_status=200,
+                    knowledge_truncated=cached.knowledge_truncated,
+                    processing_duration_ms=response.processing_duration_ms,
+                    request_payload=request.model_dump(mode='json'),
+                    response_payload=response.model_dump(mode='json'),
                 )
-                if queue_timeout <= 0:
+                return response
+
+            # 2. Singleflight coalescing for concurrent identical requests
+            existing_future = inflight.get(cache_key)
+            if existing_future is not None:
+                cache_status = 'coalesced'
+                remaining = deadline - monotonic()
+                if remaining <= 0:
                     raise RiskServiceError(
-                        429,
-                        'RATE_LIMITED',
-                        '当前风险解读并发请求过多，请稍后退避重试。',
+                        504,
+                        'MODEL_TIMEOUT',
+                        '风险解读处理超时，请稍后重试或点击重新生成。',
                         retryable=True,
                         request_id=req_id,
                     )
                 try:
-                    await asyncio.wait_for(self._semaphore.acquire(), timeout=queue_timeout)
+                    shared_result = await asyncio.wait_for(asyncio.shield(existing_future), timeout=remaining)
+                except TimeoutError:
+                    raise RiskServiceError(
+                        504,
+                        'MODEL_TIMEOUT',
+                        '风险解读处理超时，请稍后重试或点击重新生成。',
+                        retryable=True,
+                        request_id=req_id,
+                    ) from None
+                except RiskServiceError as exc:
+                    raise RiskServiceError(
+                        exc.status,
+                        exc.code,
+                        exc.message,
+                        retryable=exc.retryable,
+                        request_id=req_id,
+                    ) from None
+                response = self._build_response(req_id=req_id, request=request, cached=shared_result, started=started)
+                await self.record_run_best_effort(
+                    request_id=req_id,
+                    rule_id=request.rule.rule_id,
+                    rule_name=request.rule.rule_name,
+                    flight_no=request.flight.flight_no,
+                    flight_date=request.flight.flight_date,
+                    status='succeeded',
+                    http_status=200,
+                    knowledge_truncated=shared_result.knowledge_truncated,
+                    processing_duration_ms=response.processing_duration_ms,
+                    request_payload=request.model_dump(mode='json'),
+                    response_payload=response.model_dump(mode='json'),
+                )
+                return response
+
+            # 3. Singleflight leader: acquire strict FIFO semaphore, invoke model, release BEFORE audit write!
+            loop = asyncio.get_running_loop()
+            leader_future: asyncio.Future[_CachedRiskResult] = loop.create_future()
+            inflight[cache_key] = leader_future
+
+            # Order shared rule + knowledge prefix ahead of per-flight variable payload for KV Prefix Cache hits.
+            base_payload: dict[str, Any] = {
+                'rule': budgeted.fact_payload['rule'],
+                'knowledge_content': budgeted.knowledge_content or None,
+                'knowledge_truncated': budgeted.knowledge_truncated,
+                'flight': budgeted.fact_payload['flight'],
+                'factors': budgeted.fact_payload['factors'],
+            }
+
+            try:
+                queue_timeout = min(
+                    float(self.settings.risk_interpretation_queue_wait_seconds),
+                    max(0.0, deadline - monotonic()),
+                )
+                try:
+                    await semaphore.acquire(queue_timeout)
                 except TimeoutError:
                     raise RiskServiceError(
                         429,
@@ -293,87 +671,99 @@ class RiskInterpretationService:
                         request_id=req_id,
                     ) from None
 
-            try:
-                max_retries = int(self.settings.risk_interpretation_validation_retries)
-                prompt = SYSTEM_PROMPT
-                payload = base_payload
-                call_key = f'risk:{request.rule.rule_id}'
+                result_obj: _CachedRiskResult | None = None
+                try:
+                    max_retries = int(self.settings.risk_interpretation_validation_retries)
+                    prompt = SYSTEM_PROMPT
+                    payload = base_payload
+                    call_key = f'risk:{request.rule.rule_id}'
 
-                while True:
-                    attempts += 1
-                    remaining = deadline - monotonic()
-                    previous_output: dict[str, Any] | None = None
-                    violations: tuple[str, ...] = ()
+                    while True:
+                        attempts += 1
+                        remaining = deadline - monotonic()
+                        previous_output: dict[str, Any] | None = None
+                        violations: tuple[str, ...] = ()
 
-                    try:
-                        raw_output = await self._invoke_model(
-                            key=call_key,
-                            prompt=prompt,
-                            payload=payload,
-                            remaining=remaining,
+                        try:
+                            raw_output = await self._invoke_model(
+                                key=call_key,
+                                prompt=prompt,
+                                payload=payload,
+                                remaining=remaining,
+                            )
+                        except ExecutionError as exc:
+                            if exc.code != 'MODEL_INVALID_OUTPUT':
+                                raise RiskServiceError(
+                                    502,
+                                    'MODEL_CALL_FAILED',
+                                    '模型服务调用失败，请稍后重试或点击重新生成。',
+                                    retryable=True,
+                                    request_id=req_id,
+                                ) from None
+                            violations = ('输出格式错误：模型未返回符合目标结构的 JSON 对象。',)
+                        else:
+                            validation = validate_risk_output(raw_output, request, budgeted)
+                            if validation.ok and validation.cleaned is not None:
+                                result_obj = _CachedRiskResult(
+                                    risk_summary=validation.cleaned.risk_summary,
+                                    briefing_points=tuple(validation.cleaned.briefing_points),
+                                    references=tuple(validation.cleaned.references),
+                                    knowledge_truncated=budgeted.knowledge_truncated,
+                                )
+                                break
+                            previous_output = raw_output.model_dump(mode='json')
+                            violations = validation.violations
+
+                        remaining_after = deadline - monotonic()
+                        if attempts <= max_retries and remaining_after >= _MIN_REPAIR_REMAINING_SECONDS:
+                            prompt = REPAIR_PROMPT
+                            payload = {
+                                **base_payload,
+                                'previous_output': previous_output,
+                                'violations': list(violations),
+                            }
+                            continue
+
+                        raise RiskServiceError(
+                            502,
+                            'VALIDATION_FAILED',
+                            '模型输出未通过反幻觉事实核验，请稍后重试或点击重新生成。',
+                            retryable=True,
+                            request_id=req_id,
                         )
-                    except ExecutionError as exc:
-                        if exc.code != 'MODEL_INVALID_OUTPUT':
-                            raise RiskServiceError(
-                                502,
-                                'MODEL_CALL_FAILED',
-                                '模型服务调用失败，请稍后重试或点击重新生成。',
-                                retryable=True,
-                                request_id=req_id,
-                            ) from None
-                        violations = ('输出格式错误：模型未返回符合目标结构的 JSON 对象。',)
-                    else:
-                        validation = validate_risk_output(raw_output, request, budgeted)
-                        if validation.ok and validation.cleaned is not None:
-                            duration_ms = max(0, int(round((monotonic() - started) * 1000)))
-                            response = RiskInterpretResponse(
-                                request_id=req_id,
-                                rule_id=request.rule.rule_id,
-                                flight_no=request.flight.flight_no,
-                                flight_date=request.flight.flight_date,
-                                data_as_of=request.flight.data_as_of,
-                                risk_summary=validation.cleaned.risk_summary,
-                                briefing_points=validation.cleaned.briefing_points,
-                                references=validation.cleaned.references,
-                                knowledge_truncated=budgeted.knowledge_truncated,
-                                processing_duration_ms=duration_ms,
-                            )
-                            await self.record_run_best_effort(
-                                request_id=req_id,
-                                rule_id=request.rule.rule_id,
-                                rule_name=request.rule.rule_name,
-                                flight_no=request.flight.flight_no,
-                                flight_date=request.flight.flight_date,
-                                status='succeeded',
-                                http_status=200,
-                                knowledge_truncated=budgeted.knowledge_truncated,
-                                processing_duration_ms=duration_ms,
-                                request_payload=request.model_dump(mode='json'),
-                                response_payload=response.model_dump(mode='json'),
-                            )
-                            return response
-                        previous_output = raw_output.model_dump(mode='json')
-                        violations = validation.violations
+                finally:
+                    # Release concurrency permit immediately BEFORE audit logging!
+                    semaphore.release()
 
-                    remaining_after = deadline - monotonic()
-                    if attempts <= max_retries and remaining_after >= _MIN_REPAIR_REMAINING_SECONDS:
-                        prompt = REPAIR_PROMPT
-                        payload = {
-                            **base_payload,
-                            'previous_output': previous_output,
-                            'violations': list(violations),
-                        }
-                        continue
-
-                    raise RiskServiceError(
-                        502,
-                        'VALIDATION_FAILED',
-                        '模型输出未通过反幻觉事实核验，请稍后重试或点击重新生成。',
-                        retryable=True,
-                        request_id=req_id,
-                    )
+                assert result_obj is not None
+                self._cache_put(cache_key, result_obj)
+                if not leader_future.done():
+                    leader_future.set_result(result_obj)
+            except BaseException as exc:
+                if not leader_future.done():
+                    leader_future.set_exception(exc)
+                    # Retrieve exception once to silence "Future exception was never retrieved" when unshared.
+                    leader_future.exception()
+                raise
             finally:
-                self._semaphore.release()
+                if inflight.get(cache_key) is leader_future:
+                    del inflight[cache_key]
+
+            response = self._build_response(req_id=req_id, request=request, cached=result_obj, started=started)
+            await self.record_run_best_effort(
+                request_id=req_id,
+                rule_id=request.rule.rule_id,
+                rule_name=request.rule.rule_name,
+                flight_no=request.flight.flight_no,
+                flight_date=request.flight.flight_date,
+                status='succeeded',
+                http_status=200,
+                knowledge_truncated=result_obj.knowledge_truncated,
+                processing_duration_ms=response.processing_duration_ms,
+                request_payload=request.model_dump(mode='json'),
+                response_payload=response.model_dump(mode='json'),
+            )
+            return response
         except RiskServiceError as exc:
             outcome = exc.code
             error_type = type(exc).__name__
@@ -392,7 +782,7 @@ class RiskInterpretationService:
                 retryable=exc.retryable,
                 knowledge_truncated=knowledge_truncated,
                 processing_duration_ms=duration_ms,
-                request_payload=request.model_dump(mode='json'),
+                request_payload=None if exc.status in (422, 429) else request.model_dump(mode='json'),
                 response_payload={
                     'code': exc.code,
                     'message': exc.message,
@@ -409,7 +799,7 @@ class RiskInterpretationService:
             duration_ms = int(round((monotonic() - started) * 1000))
             log.info(
                 'risk_interpret request_id=%s flight_id=%s flight_no=%s rule_id=%s '
-                'factor_count=%d knowledge_truncated=%s attempts=%d duration_ms=%d outcome=%s error_type=%s',
+                'factor_count=%d knowledge_truncated=%s attempts=%d cache=%s duration_ms=%d outcome=%s error_type=%s',
                 req_id,
                 request.flight.flight_id or '-',
                 request.flight.flight_no,
@@ -417,6 +807,7 @@ class RiskInterpretationService:
                 len(request.factors),
                 knowledge_truncated,
                 attempts,
+                cache_status,
                 duration_ms,
                 outcome,
                 error_type,

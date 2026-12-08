@@ -1,21 +1,59 @@
 import argparse
 import inspect
 import logging
+import signal
 import traceback
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, sleep
 
 import psycopg
 from langgraph.checkpoint.postgres import PostgresSaver
 from sqlalchemy.exc import SQLAlchemyError
 
-from preflight_ai.modules.meeting_minutes.v07 import MinutesError, generate
+from preflight_ai.modules.meeting_minutes._v07_content import (
+    DRAFT_PROMPT,
+    DRAFT_RETRY_PROMPT,
+    build_draft_prompt,
+    build_draft_retry_prompt,
+)
+from preflight_ai.modules.meeting_minutes._v07_coverage import covered_rule_ids, supplement_rule_ids
+from preflight_ai.modules.meeting_minutes.v07 import (
+    MinutesError,
+    _PREFIX as _MINUTES_PREFIX,
+    _compact_rule,
+    _draft_topic,
+    generate,
+    pre_route_meeting,
+    verified_topic_key_for,
+)
 from preflight_ai.modules.sop_review.v07_queue import Queue
-from preflight_ai.modules.sop_review.v07_review import ReviewError, review
+from preflight_ai.modules.sop_review.v07_review import (
+    ReviewError,
+    _Findings,
+    _combine_scans,
+    _digest,
+    _findings,
+    _locked_segments,
+    _ordered_parallel,
+    _parallel_limit,
+    _read_baseline,
+    _scan_request,
+    _snapshot,
+    review,
+)
 from preflight_ai.modules.sop_review.v07_service import MAIN_LIVE, MINUTES, SopService
-from preflight_ai.modules.sop_review.v08_final_evidence import reconcile_final, validate_stage_prior
+from preflight_ai.modules.sop_review.v07_windows import WindowBudgetError, transcript_windows
+from preflight_ai.modules.sop_review.v08_final_evidence import (
+    _POLICY as _RECHECK_POLICY,
+    _conflict_kind,
+    _recheck_point,
+    reconcile_final,
+    validate_stage_prior,
+)
+from preflight_ai.platform.asr_glossary import merged_asr_glossary
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.sop_v07_model import ExecutionError, create_structured_model
 from preflight_ai.platform.sop_v07_runtime import ModelSlots, TaskRuntime
@@ -25,6 +63,8 @@ from preflight_ai.platform.sop_v07_store import LeaseLost, Store
 log = logging.getLogger('sop.v07.worker')
 CLAIM_COOLDOWN_SECONDS = 60
 STORAGE_BACKOFF_MAX_SECONDS = 5
+SETTLE_RETRY_DELAYS = (0.25, 0.5, 1.0)
+PG_LISTEN_FALLBACK_SECONDS = 30.0
 
 
 def stack(exc):
@@ -50,32 +90,204 @@ def reconciliation(prior, final):
     return changes
 
 
+def _deep_verify_uncovered(runtime, key: str, group: list[dict], segments: list[dict],
+                           index: dict, asr_glossary: dict[str, str] | None) -> dict[tuple[str, str], dict]:
+    """Deep thinking verification for points judged uncovered by both prior and fast-scan."""
+    marked = [dict(segment, source_start=0, source_end=len(segment['text'])) for segment in segments]
+
+    def fits_group(sub_group: list[dict], window: list[dict]) -> bool:
+        prompt, payload = _scan_request('final', sub_group, window, v08=True, asr_glossary=asr_glossary)
+        return runtime.fits(prompt, payload, _Findings)
+
+    def verify_sub(sub_key: str, sub_group: list[dict]) -> list[dict]:
+        if fits_group(sub_group, marked):
+            windows = [marked]
+        else:
+            try:
+                windows = transcript_windows(segments, lambda w: fits_group(sub_group, w))
+            except WindowBudgetError:
+                if len(sub_group) > 1:
+                    mid = len(sub_group) // 2
+                    return verify_sub(f'{sub_key}:l', sub_group[:mid]) + verify_sub(f'{sub_key}:r', sub_group[mid:])
+                pts = sub_group[0]['recognitionPoints']
+                if len(pts) > 1:
+                    mid = len(pts) // 2
+                    return (
+                        verify_sub(f'{sub_key}:l', [{**sub_group[0], 'recognitionPoints': pts[:mid]}])
+                        + verify_sub(f'{sub_key}:r', [{**sub_group[0], 'recognitionPoints': pts[mid:]}])
+                    )
+                return []
+        if len(windows) == 1:
+            prompt, payload = _scan_request('final', sub_group, windows[0], v08=True, asr_glossary=asr_glossary)
+            return _findings(
+                runtime, sub_key, prompt, payload, index, v08=True, full_segments=windows[0],
+                capability='sop_final_review', asr_glossary=asr_glossary,
+            )['points']
+
+        def scan_win(item):
+            wi, win = item
+            prompt, payload = _scan_request('final', sub_group, win, v08=True, asr_glossary=asr_glossary)
+            return _findings(
+                runtime, f'{sub_key}:w{wi}', prompt, payload, index, v08=True, full_segments=win,
+                capability='sop_final_review', asr_glossary=asr_glossary,
+            )
+
+        scans = _ordered_parallel(list(enumerate(windows)), scan_win, limit=_parallel_limit(runtime))
+        eligible = {r['id'] for r in sub_group}
+        return _combine_scans(
+            runtime, sub_key, 'final', sub_group, scans, marked, index, eligible, {},
+            v08=True, capability='sop_final_review', asr_glossary=asr_glossary,
+        )
+
+    resolved = {}
+    for row in verify_sub(key, group):
+        if row['status'] == 'covered' and row['evidence']:
+            resolved[row['rule_id'], row['point_name']] = {
+                'rule_id': row['rule_id'],
+                'point_name': row['point_name'],
+                'status': 'covered',
+                'explanation': row['explanation'],
+                'evidence': row['evidence'],
+                'counterevidence': row.get('counterevidence', []),
+            }
+    return resolved
+
+
 def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_seq=0, previous=None,
                     main_baseline=None, supplement_baseline=None, phase_final=True, phase_seal=False,
-                    group_max_points=None, overlap_segments=None, asr_glossary=None):
+                    group_max_points=None, overlap_segments=None, asr_glossary=None,
+                    on_rule_confirmed=None):
     """Resolve the sealed V0.8 evidence before either the audit or the minutes consume it."""
     adjudicate = phase == 'final' and phase_seal
     prior = supplement_baseline if supplement_baseline is not None else main_baseline
     if adjudicate:
         validate_stage_prior(rules, segments, prior, supplement=supplement_baseline is not None)
-    evidence = {}
-    coverage = review(runtime=runtime, rules=rules, segments=segments, phase=phase, through_seq=through_seq,
-                      reviewed_seq=reviewed_seq, previous=previous, main_baseline=main_baseline,
-                      phase_final=phase_final, phase_seal=phase_seal,
-                      group_max_points=group_max_points, overlap_segments=overlap_segments,
-                      asr_glossary=asr_glossary,
-                      **({'final_candidates': evidence} if adjudicate else {}))
     if not adjudicate:
-        return coverage
-    reconciled, summary = reconcile_final(runtime=runtime, rules=rules, segments=segments, prior=prior, final=coverage,
-                                          candidates=evidence['scans'], findings=evidence['findings'],
-                                          asr_glossary=asr_glossary)
+        return review(
+            runtime=runtime, rules=rules, segments=segments, phase=phase, through_seq=through_seq,
+            reviewed_seq=reviewed_seq, previous=previous, main_baseline=main_baseline,
+            phase_final=phase_final, phase_seal=phase_seal,
+            group_max_points=group_max_points, overlap_segments=overlap_segments,
+            asr_glossary=asr_glossary,
+        )
+
+    # B3: Independent full fast-scan (thinking=disabled via sop_review) + streaming group-level
+    # escalation (thinking=enabled via sop_final_review) for conflicts, needs_context, and both-uncovered points.
+    snap_rules = _snapshot(rules)
+    index, last = _locked_segments(segments)
+    scope = prior.get('phase_scope')
+    old = _read_baseline(prior, snap_rules, index, scope=scope,
+                         through_seq=last['main' if scope == 'main' else 'supplement'])
+    stream_seed = _digest([_RECHECK_POLICY, snap_rules, segments, prior, merged_asr_glossary(asr_glossary)])
+    prelaunched_rechecks: dict = {}
+    prelaunched_uncovered: dict = {}
+    stream_lock = Lock()
+    limit = max(2, _parallel_limit(runtime))
+
+    with ThreadPoolExecutor(max_workers=limit, thread_name_prefix='sop-recheck') as recheck_pool:
+        def on_group_complete(group, group_scans, group_points):
+            scans_by_point = defaultdict(list)
+            for row in group_scans:
+                scans_by_point[row['rule_id'], row['point_name']].append(row)
+            points_by_name = {(row['rule_id'], row['point_name']): row for row in group_points}
+
+            uncovered_rules = []
+            for rule in group:
+                rule_id = rule['id']
+                rule_has_escalation = False
+                rule_point_findings = {}
+                uncovered_pts = []
+                for point in rule['recognitionPoints']:
+                    name = (rule_id, point['name'])
+                    final_pt = points_by_name.get(name)
+                    if final_pt is None or name not in old:
+                        continue
+                    rule_point_findings[point['name']] = final_pt
+                    rows = list(scans_by_point[name])
+                    if final_pt.get('counterevidence'):
+                        rows.append(final_pt)
+                    kind = _conflict_kind(old[name], final_pt, rows)
+                    if kind is not None:
+                        rule_has_escalation = True
+                        scan_ev = [q for row in rows for q in row['evidence']]
+                        counters = [q for row in rows for q in row.get('counterevidence', [])]
+                        single_rule = {**rule, 'recognitionPoints': [point]}
+                        point_key = f'final-conflict-stream:{stream_seed}:point:{_digest(name)}'
+
+                        def _run_recheck(pk=point_key, sr=single_rule, ck=kind, op=old[name], fp=final_pt,
+                                         se=scan_ev, ct=counters):
+                            return runtime.memo(pk, lambda: _recheck_point(
+                                runtime, pk, rule=sr, conflict_kind=ck, old_point=op, final_point=fp,
+                                scan_evidence=se, counters=ct, segments=segments, index=index,
+                                asr_glossary=asr_glossary,
+                            ))
+
+                        with stream_lock:
+                            if name not in prelaunched_rechecks:
+                                prelaunched_rechecks[name] = recheck_pool.submit(_run_recheck)
+                    elif old[name]['status'] == 'uncovered' and final_pt['status'] == 'uncovered':
+                        rule_has_escalation = True
+                        uncovered_pts.append(point)
+                if uncovered_pts:
+                    uncovered_rules.append({**rule, 'recognitionPoints': uncovered_pts})
+                if not rule_has_escalation and on_rule_confirmed is not None:
+                    aggregate = all if rule['coverageMode'] == 'all' else any
+                    if aggregate(
+                        rule_point_findings.get(pt['name'], {}).get('status') == 'covered'
+                        for pt in rule['recognitionPoints']
+                    ):
+                        on_rule_confirmed(rule, rule_point_findings)
+
+            if uncovered_rules:
+                names = [(r['id'], pt['name']) for r in uncovered_rules for pt in r['recognitionPoints']]
+                uncovered_key = f'final-uncovered:{stream_seed}:group:{_digest(names)}'
+
+                def _run_uncovered(uk=uncovered_key, ur=uncovered_rules):
+                    return _deep_verify_uncovered(runtime, uk, ur, segments, index, asr_glossary)
+
+                group_fut = recheck_pool.submit(_run_uncovered)
+                with stream_lock:
+                    for name in names:
+                        if name not in prelaunched_uncovered:
+                            prelaunched_uncovered[name] = _PointFutureAdapter(group_fut, name)
+
+        evidence = {}
+        coverage = review(
+            runtime=runtime, rules=rules, segments=segments, phase=phase, through_seq=through_seq,
+            reviewed_seq=reviewed_seq, previous=previous, main_baseline=main_baseline,
+            phase_final=phase_final, phase_seal=phase_seal,
+            group_max_points=group_max_points, overlap_segments=overlap_segments,
+            asr_glossary=asr_glossary,
+            scan_capability='sop_review',
+            reread_capability='sop_final_review',
+            on_group_complete=on_group_complete,
+            final_candidates=evidence,
+        )
+        reconciled, summary = reconcile_final(
+            runtime=runtime, rules=rules, segments=segments, prior=prior, final=coverage,
+            candidates=evidence['scans'], findings=evidence['findings'],
+            asr_glossary=asr_glossary,
+            prelaunched_rechecks=prelaunched_rechecks,
+            prelaunched_uncovered=prelaunched_uncovered,
+        )
     runtime.memo('final_conflict_recheck_summary', lambda: summary)
     return reconciled
 
 
+class _PointFutureAdapter:
+    """Extracts a single (rule_id, point_name) result from a shared group Future."""
+
+    def __init__(self, future, name):
+        self._future = future
+        self._name = name
+
+    def result(self):
+        mapping = self._future.result()
+        return mapping.get(self._name) if isinstance(mapping, dict) else None
+
+
 class Worker:
-    def __init__(self, service, model):
+    def __init__(self, service, model, *, stop_event: Event | None = None):
         self.queue = Queue(service)
         self.store = service.store
         self.settings = service.settings
@@ -84,14 +296,31 @@ class Worker:
         self.cooldowns = {}
         self.storage_failures = 0
         self.storage_retry_at = 0
+        self.stop_event = stop_event or Event()
+        self._cancels_lock = Lock()
+        self._active_cancels: set[Event] = set()
+
+    def request_stop(self) -> None:
+        self.stop_event.set()
+        with self._cancels_lock:
+            for ev in list(self._active_cancels):
+                ev.set()
+        stop_once = getattr(self.model, 'stop_once', None)
+        if callable(stop_once):
+            try:
+                stop_once()
+            except Exception:
+                pass
 
     @contextmanager
     def heartbeat(self, claim, *, cancel_event=None):
         done = Event()
-        period = min(1.5, self.settings.v07_lease_seconds / 3) if claim['kind'] == MAIN_LIVE else self.settings.v07_lease_seconds / 3
+        base_period = min(1.5, self.settings.v07_lease_seconds / 3) if claim['kind'] == MAIN_LIVE else self.settings.v07_lease_seconds / 3
 
         def renew():
-            while not done.wait(period):
+            wait_seconds = base_period
+            consecutive_failures = 0
+            while not done.wait(wait_seconds):
                 try:
                     self.store.renew(claim, self.settings.v07_lease_seconds)
                 except LeaseLost:
@@ -99,12 +328,17 @@ class Worker:
                         cancel_event.set()
                     return
                 except (SQLAlchemyError, psycopg.Error):
-                    log.warning('lease_renew_failed task_id=%s', claim['id'])
+                    consecutive_failures += 1
+                    wait_seconds = min(base_period, max(0.2, 0.5 * (2 ** min(consecutive_failures - 1, 3))))
+                    log.warning('lease_renew_failed task_id=%s retry_in=%.2f', claim['id'], wait_seconds)
                 except Exception as exc:
                     log.error('lease_renew_error task_id=%s error=%s', claim['id'], stack(exc))
                     if cancel_event is not None:
                         cancel_event.set()
                     return
+                else:
+                    consecutive_failures = 0
+                    wait_seconds = base_period
 
         thread = Thread(target=renew, daemon=True)
         thread.start()
@@ -130,36 +364,197 @@ class Worker:
             self.settings.sop_final_group_max_points if phase == 'final'
             else self.settings.sop_group_max_points
         )
-        coverage = review_coverage(
-            runtime=runtime, rules=rules, segments=sources, phase=phase, through_seq=claim['target'],
-            reviewed_seq=plan['reviewed_seq'], previous=previous, main_baseline=main, supplement_baseline=supplement,
-            phase_final=bool(claim['phase_final']), phase_seal=plan.get('protocol') == '0.8.0',
-            group_max_points=group_max_points, overlap_segments=overlap_segments,
-            asr_glossary=self.settings.asr_glossary,
-        )
+        phase_seal = plan.get('protocol') == '0.8.0'
         if claim['kind'] != MINUTES:
-            return coverage
-        minutes_extra = (
-            {'asr_glossary': self.settings.asr_glossary}
-            if 'asr_glossary' in inspect.signature(generate).parameters
-            else {}
+            return review_coverage(
+                runtime=runtime, rules=rules, segments=sources, phase=phase, through_seq=claim['target'],
+                reviewed_seq=plan['reviewed_seq'], previous=previous, main_baseline=main, supplement_baseline=supplement,
+                phase_final=bool(claim['phase_final']), phase_seal=phase_seal,
+                group_max_points=group_max_points, overlap_segments=overlap_segments,
+                asr_glossary=self.settings.asr_glossary,
+            )
+
+        # B1 + B4: Validate prior first (0 calls), then launch minutes_route at t=0 in parallel
+        # with independent sop_final_review, and stream-launch speculative drafts as rules confirm.
+        prior = supplement if supplement is not None else main
+        if phase == 'final' and phase_seal:
+            validate_stage_prior(rules, sources, prior, supplement=supplement is not None)
+
+        meeting_info = plan['meeting_info']
+        supplement_used = bool(meeting_info.get('supplement_used'))
+        retry_generation = len(plan.get('reruns', []))
+        base_prefix = f'{_MINUTES_PREFIX}/aligned' if phase_seal else _MINUTES_PREFIX
+        prefix = f'{base_prefix}/rerun/{retry_generation}' if retry_generation else base_prefix
+        effective_glossary = self.settings.asr_glossary
+        draft_prompt = build_draft_prompt(effective_glossary) if effective_glossary else DRAFT_PROMPT
+        draft_retry_prompt = build_draft_retry_prompt(effective_glossary) if effective_glossary else DRAFT_RETRY_PROMPT
+
+        compact_rules = [_compact_rule(r) for r in rules]
+        prior_covered_ids = covered_rule_ids(prior) if isinstance(prior, dict) and 'rules' in prior else set()
+        prior_covered_compact = [r for r in compact_rules if r['id'] in prior_covered_ids]
+        prior_index_by_id = {r['id']: idx for idx, r in enumerate(prior_covered_compact)}
+        prior_supp_allowed = (
+            supplement_rule_ids(main, prior) if isinstance(main, dict) and isinstance(prior, dict) else set()
         )
-        minutes = generate(runtime=runtime, rules=rules, segments=sources, meeting_info=plan['meeting_info'],
-                           main_baseline=main, final_coverage=coverage,
-                           align_final_evidence=plan.get('protocol') == '0.8.0',
-                           retry_generation=len(plan.get('reruns', [])),
-                           **minutes_extra)
+        prelaunched_drafts: dict = {}
+        draft_lock = Lock()
+
+        with ThreadPoolExecutor(max_workers=max(2, self.slots.per_meeting), thread_name_prefix='minutes-pipe') as pipe_pool:
+            route_future = (
+                pipe_pool.submit(
+                    pre_route_meeting,
+                    runtime=runtime, rules=rules, segments=sources, supplement_used=supplement_used,
+                    align_final_evidence=phase_seal, retry_generation=retry_generation,
+                    asr_glossary=effective_glossary,
+                )
+                if sources else None
+            )
+
+            def on_rule_confirmed(rule, point_findings):
+                if route_future is None or not route_future.done():
+                    return
+                try:
+                    routed_data = route_future.result()
+                except Exception:
+                    return
+                ident = rule['id']
+                if ident not in prior_index_by_id:
+                    return
+                topic_idx = prior_index_by_id[ident]
+                compact_rule = prior_covered_compact[topic_idx]
+                supp_req = ident in prior_supp_allowed
+                # Build exact required anchors & route entry for this confirmed rule.
+                refs = []
+                seen_refs = set()
+                missing = []
+                main_only = []
+                for pt in rule['recognitionPoints']:
+                    finding = point_findings.get(pt['name'])
+                    if not finding or finding['status'] != 'covered':
+                        missing.append(pt['name'])
+                        main_only.append(False)
+                        continue
+                    pt_refs = finding['evidence']
+                    main_only.append(all(ref['phase'] == 'main' for ref in pt_refs))
+                    for ref in pt_refs:
+                        if ref['phase'] == 'main' or supp_req:
+                            rk = (ref['phase'], ref['segment_id'], ref['seq'], ref['quote'])
+                            if rk not in seen_refs:
+                                seen_refs.add(rk)
+                                refs.append(ref)
+                aggregate = all if rule['coverageMode'] == 'all' else any
+                covered_by = 'main' if aggregate(main_only) else 'supplement'
+                final_review = {'status': 'covered', 'covered_by': covered_by, 'missing_points': missing}
+                pure_supp = phase_seal and supp_req and not any(ref['phase'] == 'main' for ref in refs)
+                main_seqs, supp_seqs, notes = set(), set(), []
+                for res in routed_data['raw_results']:
+                    for entry in res['routes']:
+                        if entry['rule_id'] != ident:
+                            continue
+                        if not pure_supp:
+                            main_seqs.update(entry['main_seqs'])
+                        if supp_req:
+                            supp_seqs.update(entry['supplement_seqs'])
+                        if entry['notes'] and entry['notes'] not in notes:
+                            notes.append(entry['notes'])
+                for ref in refs:
+                    if ref['phase'] == 'main':
+                        main_seqs.add(ref['seq'])
+                    elif supp_req:
+                        supp_seqs.add(ref['seq'])
+                route_entry = {
+                    'main_seqs': sorted(main_seqs),
+                    'supplement_seqs': sorted(supp_seqs) if supp_req else [],
+                    'notes': '；'.join(notes)[:200],
+                }
+                if not route_entry['main_seqs'] and not route_entry['supplement_seqs'] and not refs:
+                    return
+                siblings = [r['name'] for r in prior_covered_compact if r['id'] != ident]
+                vkey = verified_topic_key_for(
+                    base_prefix, topic_idx, compact_rule, route_entry, refs,
+                    final_review, supp_req, siblings,
+                )
+                draft_key = f'{prefix}/draft/{topic_idx}'
+                retry_key = f'{prefix}/draft-retry/{topic_idx}'
+
+                def _spec_draft():
+                    def execute_topic():
+                        try:
+                            return _draft_topic(
+                                runtime, draft_key, retry_key, compact_rule, route_entry, refs,
+                                supplement_required=supp_req, final_review=final_review,
+                                sources=routed_data['sources'], by_position=routed_data['by_position'],
+                                sibling_covered_topics=siblings,
+                                draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
+                            )
+                        except MinutesError as exc:
+                            return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
+
+                    return runtime.memo(vkey, execute_topic, cache_if=lambda res: 'error' not in res)
+
+                with draft_lock:
+                    if ident not in prelaunched_drafts:
+                        prelaunched_drafts[ident] = (vkey, pipe_pool.submit(_spec_draft))
+
+            coverage = review_coverage(
+                runtime=runtime, rules=rules, segments=sources, phase=phase, through_seq=claim['target'],
+                reviewed_seq=plan['reviewed_seq'], previous=previous, main_baseline=main, supplement_baseline=supplement,
+                phase_final=bool(claim['phase_final']), phase_seal=phase_seal,
+                group_max_points=group_max_points, overlap_segments=overlap_segments,
+                asr_glossary=effective_glossary,
+                on_rule_confirmed=on_rule_confirmed if route_future is not None else None,
+            )
+
+            precomputed_routes = None
+            if route_future is not None:
+                try:
+                    precomputed_routes = route_future.result()
+                except MinutesError:
+                    precomputed_routes = None
+
+            minutes_sig = inspect.signature(generate).parameters
+            minutes_extra = {}
+            if 'asr_glossary' in minutes_sig:
+                minutes_extra['asr_glossary'] = effective_glossary
+            if 'precomputed_routes' in minutes_sig and precomputed_routes is not None:
+                minutes_extra['precomputed_routes'] = precomputed_routes
+            if 'prelaunched_drafts' in minutes_sig and prelaunched_drafts:
+                minutes_extra['prelaunched_drafts'] = prelaunched_drafts
+
+            minutes = generate(
+                runtime=runtime, rules=rules, segments=sources, meeting_info=meeting_info,
+                main_baseline=main, final_coverage=coverage,
+                align_final_evidence=phase_seal,
+                retry_generation=retry_generation,
+                **minutes_extra,
+            )
         runtime.memo('coverage_reconciliation', lambda: {
             'main_task_id': plan['main_baseline'], 'main_changes': reconciliation(main, coverage),
             'supplement_task_id': plan['supplement_baseline'], 'supplement_changes': reconciliation(supplement, coverage),
         })
         return {'final_sop_coverage': coverage, 'minutes': minutes, 'main_omitted_rule_ids': main['omitted_rule_ids']}
 
+    def _settle_with_retry(self, fn, *args, cancel_event: Event | None = None):
+        for idx, delay in enumerate((*SETTLE_RETRY_DELAYS, None)):
+            try:
+                return fn(*args)
+            except LeaseLost:
+                raise
+            except (SQLAlchemyError, psycopg.Error) as exc:
+                if delay is None or (cancel_event is not None and cancel_event.is_set()):
+                    raise
+                log.warning('task_settle_retry attempt=%d delay=%.2f error=%s', idx + 1, delay, type(exc).__name__)
+                sleep(delay)
+
     def execute(self, claim):
         task_id, kind = claim['id'], claim['kind']
         log.info('task_start task_id=%s kind=%s through=%s recovery=%s',
                  task_id, kind, claim['target'], claim['recoveries'])
         cancel_event = Event()
+        if self.stop_event.is_set():
+            cancel_event.set()
+        with self._cancels_lock:
+            self._active_cancels.add(cancel_event)
         try:
             with self.heartbeat(claim, cancel_event=cancel_event):
                 try:
@@ -172,14 +567,14 @@ class Worker:
                         result = self.build_result(claim)
                 except (ReviewError, MinutesError, ExecutionError) as exc:
                     log.warning('task_failure task_id=%s kind=%s code=%s', task_id, kind, exc.code)
-                    self.queue.fail(claim, exc.code, exc.retryable)
+                    self._settle_with_retry(self.queue.fail, claim, exc.code, exc.retryable, cancel_event=cancel_event)
                 except (SQLAlchemyError, psycopg.Error, LeaseLost):
                     raise
                 except Exception as exc:
                     log.error('task_failure task_id=%s kind=%s code=INTERNAL_ERROR error=%s', task_id, kind, stack(exc))
-                    self.queue.fail(claim, 'INTERNAL_ERROR', True)
+                    self._settle_with_retry(self.queue.fail, claim, 'INTERNAL_ERROR', True, cancel_event=cancel_event)
                 else:
-                    self.queue.complete(claim, result)
+                    self._settle_with_retry(self.queue.complete, claim, result, cancel_event=cancel_event)
                     log.info('task_done task_id=%s kind=%s', task_id, kind)
         except LeaseLost:
             log.info('task_lease_lost task_id=%s kind=%s', task_id, kind)
@@ -187,6 +582,9 @@ class Worker:
             log.warning('task_storage_error task_id=%s kind=%s error=%s', task_id, kind, type(exc).__name__)
         except Exception as exc:
             log.error('task_settle_error task_id=%s kind=%s error=%s', task_id, kind, stack(exc))
+        finally:
+            with self._cancels_lock:
+                self._active_cancels.discard(cancel_event)
 
     def claims(self):
         now = monotonic()
@@ -222,24 +620,68 @@ class Worker:
             return True
         return False
 
+    def _reap(self, active: set) -> None:
+        finished = {future for future in active if future.done()}
+        for future in finished:
+            try:
+                future.result()
+            except Exception as exc:
+                log.error('worker_future_error error=%s', stack(exc))
+        active -= finished
+
+    def _dispatch(self, executor: ThreadPoolExecutor, active: set, count: int) -> bool:
+        dispatched = False
+        if len(active) < count and not self.stop_event.is_set():
+            for claim in self.claims():
+                active.add(executor.submit(self.execute, claim))
+                dispatched = True
+                if len(active) == count or self.stop_event.is_set():
+                    break
+        return dispatched
+
     def run(self):
         count = self.settings.worker_concurrency
         with ThreadPoolExecutor(max_workers=count, thread_name_prefix='sop') as executor:
             active = set()
-            while True:
-                finished = {future for future in active if future.done()}
-                for future in finished:
-                    try:
-                        future.result()
-                    except Exception as exc:
-                        log.error('worker_future_error error=%s', stack(exc))
-                active -= finished
-                if len(active) < count:
-                    for claim in self.claims():
-                        active.add(executor.submit(self.execute, claim))
-                        if len(active) == count:
-                            break
-                sleep(0.2)
+            if not self.store.postgres:
+                while not self.stop_event.is_set():
+                    self._reap(active)
+                    self._dispatch(executor, active, count)
+                    if not self.stop_event.is_set():
+                        sleep(0.2)
+                return
+
+            while not self.stop_event.is_set():
+                try:
+                    with psycopg.connect(self.store.postgres_dsn, autocommit=True, connect_timeout=5) as db:
+                        db.execute('LISTEN sop_v07_task')
+                        while not self.stop_event.is_set():
+                            self._reap(active)
+                            dispatched = self._dispatch(executor, active, count)
+                            if dispatched:
+                                continue
+                            if active:
+                                wait_for = 0.25
+                            else:
+                                try:
+                                    wait_for = self.queue.next_wakeup_delay(PG_LISTEN_FALLBACK_SECONDS)
+                                except (SQLAlchemyError, psycopg.Error):
+                                    wait_for = 1.0
+                            deadline = monotonic() + wait_for
+                            while not self.stop_event.is_set():
+                                remaining = deadline - monotonic()
+                                if remaining <= 0:
+                                    break
+                                notified = False
+                                for _ in db.notifies(timeout=min(1.0, remaining), stop_after=1):
+                                    notified = True
+                                    break
+                                if notified or any(f.done() for f in active):
+                                    break
+                except (SQLAlchemyError, psycopg.Error) as exc:
+                    log.warning('worker_listen_error error=%s', type(exc).__name__)
+                    if not self.stop_event.is_set():
+                        sleep(1.0)
 
 
 def init_db(store):
@@ -259,16 +701,41 @@ def main():
     settings = Settings()
     try:
         if args.init_db:
-            init_db(Store(settings.database_url))
+            store = Store(settings.database_url)
+            try:
+                init_db(store)
+            finally:
+                store.close()
             return
         model = create_structured_model(settings)
         try:
             log.info('structured_model method=%s', model.probe(settings.model_timeout_seconds))
             if not args.probe_model:
                 store = Store(settings.database_url)
-                store.ready()
-                Worker(SopService(store, settings), model).run()
+                try:
+                    store.ready()
+                    worker = Worker(SopService(store, settings), model)
+
+                    def _handle_signal(signum, _frame):
+                        log.info('worker_shutdown_signal signal=%s', signum)
+                        worker.request_stop()
+
+                    for sig in (signal.SIGINT, signal.SIGTERM):
+                        try:
+                            signal.signal(sig, _handle_signal)
+                        except (ValueError, OSError):
+                            pass
+
+                    worker.run()
+                finally:
+                    store.close()
         finally:
+            stop_once = getattr(model, 'stop_once', None)
+            if callable(stop_once):
+                try:
+                    stop_once()
+                except Exception:
+                    pass
             model.close()
     except ExecutionError as exc:
         log.error('worker_start_failed code=%s', exc.code)

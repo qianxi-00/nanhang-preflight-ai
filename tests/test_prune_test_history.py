@@ -121,3 +121,88 @@ def test_prune_history_dry_run_and_apply_preserves_latest_and_qa_knowledge(tmp_p
         assert kept_runs == ['risk-03', 'risk-04']
 
     engine.dispose()
+
+
+def test_prune_history_excludes_active_meetings_and_qa_sessions_and_batches(tmp_path):
+    db_file = tmp_path / 'prune_active.sqlite'
+    engine = create_engine(f'sqlite:///{db_file.as_posix()}')
+    sop_v07_store.metadata.create_all(engine)
+    qa_turn_store.metadata.create_all(engine)
+    risk_store.metadata.create_all(engine)
+
+    with engine.begin() as conn:
+        # 5 SOP meetings: mtg-01 (running) and mtg-02 (queued) are oldest yet ACTIVE; mtg-03..05 succeeded
+        for i, st in [(1, 'running'), (2, 'queued'), (3, 'succeeded'), (4, 'succeeded'), (5, 'succeeded')]:
+            mid = f'mtg-{i:02d}'
+            conn.execute(insert(sop_v07_store.meetings).values(id=mid, snapshot_id=f's-{i}', rules=[], state={}))
+            conn.execute(
+                insert(sop_v07_store.tasks).values(
+                    id=f'task-{i:02d}',
+                    meeting_id=mid,
+                    position=1,
+                    kind='main_final_review',
+                    phase='main',
+                    phase_final=1,
+                    target=1,
+                    status=st,
+                    ready_at=1000.0 + i * 10,
+                    created_at=1000.0 + i * 10,
+                )
+            )
+
+        # 5 QA sessions: oldest 3 are active (NULL in-flight, queued, running)
+        for i, st in [(1, None), (2, 'queued'), (3, 'running'), (4, 'supported'), (5, 'supported')]:
+            sid = f'00000000-0000-4000-8000-00000000001{i}'
+            conn.execute(insert(qa_turn_store.sessions).values(id=sid, position=1))
+            conn.execute(
+                insert(qa_turn_store.turns).values(
+                    session_id=sid,
+                    request_id=f'req-a-{i}',
+                    question=f'问题 {i}',
+                    position=1,
+                    status=st,
+                    created_at=2000.0 + i * 10,
+                    deadline=2100.0 + i * 10,
+                    faq_etag='etag-1',
+                    events=[],
+                )
+            )
+
+        # 6 Risk runs to exercise multi-batch deletion (batch_size=2)
+        for i in range(1, 7):
+            conn.execute(
+                insert(risk_store.risk_runs).values(
+                    run_id=f'risk-b-{i:02d}',
+                    request_id=f'req-rb-{i}',
+                    rule_id='r1',
+                    rule_name='规则',
+                    flight_no='SYN1001',
+                    flight_date='2026-12-07',
+                    status='succeeded',
+                    http_status=200,
+                    knowledge_truncated=False,
+                    created_at=3000.0 + i * 10,
+                )
+            )
+
+    res = prune_history(engine, sop_keep=1, qa_keep=1, risk_keep=1, apply=True, batch_size=2)
+    assert res['sop']['skipped_active'] == 2
+    assert res['sop']['deleted_rows']['sop_v07_meetings'] == 2
+    assert res['qa']['skipped_active'] == 3
+    assert res['qa']['deleted_rows']['qa_sessions'] == 1
+    assert res['risk']['deleted_rows']['risk_interpretation_runs'] == 5
+
+    with engine.connect() as conn:
+        kept_mtgs = sorted(r[0] for r in conn.execute(select(sop_v07_store.meetings.c.id)).all())
+        assert kept_mtgs == ['mtg-01', 'mtg-02', 'mtg-05']
+        kept_sids = sorted(r[0] for r in conn.execute(select(qa_turn_store.sessions.c.id)).all())
+        assert kept_sids == [
+            '00000000-0000-4000-8000-000000000011',
+            '00000000-0000-4000-8000-000000000012',
+            '00000000-0000-4000-8000-000000000013',
+            '00000000-0000-4000-8000-000000000015',
+        ]
+        kept_runs = [r[0] for r in conn.execute(select(risk_store.risk_runs.c.run_id)).all()]
+        assert kept_runs == ['risk-b-06']
+
+    engine.dispose()

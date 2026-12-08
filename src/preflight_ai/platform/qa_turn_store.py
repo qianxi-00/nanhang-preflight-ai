@@ -1,14 +1,15 @@
 import json
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from hashlib import sha256
-from threading import RLock
+from threading import Lock, RLock
 from time import time
 from uuid import uuid4
 
 from sqlalchemy import (
     JSON, Boolean, Column, Float, ForeignKey, Index, Integer, MetaData, String, Table,
-    create_engine, exists, extract, func, inspect, or_, select, true, update,
+    create_engine, event, exists, extract, func, inspect, or_, select, text, true, update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -16,6 +17,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
 from preflight_ai.platform import qa_sync_ledger
+from preflight_ai.platform.qa_sync_ledger import TURN_EVENTS_CHANNEL, WORKER_WAKE_CHANNEL, pg_notify
 
 
 class LeaseLost(Exception):
@@ -131,6 +133,11 @@ sessions = Table(
     'qa_sessions', metadata, Column('id', String(36), primary_key=True),
     Column('position', Integer, nullable=False),
 )
+index_snapshots = Table(
+    'qa_index_snapshots', metadata,
+    Column('snapshot_id', String(64), primary_key=True),
+    Column('scope', JSON, nullable=False),
+)
 turns = Table(
     'qa_turns', metadata,
     Column('session_id', ForeignKey(sessions.c.id), primary_key=True),
@@ -143,6 +150,15 @@ turns = Table(
 )
 Index('ix_qa_turns_session_position', turns.c.session_id, turns.c.position)
 Index('ix_qa_turns_queue', turns.c.status, turns.c.deadline, turns.c.lease_until)
+_SNAPSHOT_CACHE_MAX = 256
+
+
+def _set_sqlite_busy_timeout(dbapi_conn, _record):
+    cursor = dbapi_conn.cursor()
+    try:
+        cursor.execute('PRAGMA busy_timeout=5000')
+    finally:
+        cursor.close()
 
 
 class TurnStore:
@@ -152,21 +168,90 @@ class TurnStore:
         self.postgres = self.engine.dialect.name == 'postgresql'
         self._memory_lock = nullcontext()
         self._faq_cache = None
-        if self.engine.dialect.name == 'sqlite' and self.engine.url.database in (None, '', ':memory:'):
+        self._snapshot_cache: OrderedDict[str, object] = OrderedDict()
+        self._snapshot_cache_lock = Lock()
+        self._has_index_snapshots: bool | None = None
+        self._in_memory_sqlite = (
+            self.engine.dialect.name == 'sqlite' and self.engine.url.database in (None, '', ':memory:')
+        )
+        if self._in_memory_sqlite:
             self.engine.dispose()
             self.engine = create_engine(database_url, poolclass=StaticPool, hide_parameters=True,
                                         json_serializer=qa_sync_ledger.json_text,
                                         connect_args={'check_same_thread': False})
             self._memory_lock = RLock()
+        elif not self.postgres and self.engine.dialect.name == 'sqlite':
+            event.listen(self.engine, 'connect', _set_sqlite_busy_timeout)
         if initialize:
             self.initialize()
 
     def initialize(self):
+        if not self.postgres and not self._in_memory_sqlite and self.engine.dialect.name == 'sqlite':
+            with self.engine.connect() as conn:
+                conn.exec_driver_sql('PRAGMA journal_mode=WAL')
         with self._transaction() as conn:
             if self.postgres:
                 conn.exec_driver_sql('SELECT pg_advisory_xact_lock(1176505607)')
             metadata.create_all(conn)
             conn.exec_driver_sql('INSERT INTO qa_faq_head (id, revision) VALUES (1, 0) ON CONFLICT DO NOTHING')
+            self._ensure_schema_in_tx(conn)
+        self._has_index_snapshots = True
+
+    def ensure_schema(self):
+        """Idempotently create qa_index_snapshots and hot partial indexes on existing initialized DBs."""
+        with self._transaction() as conn:
+            if self.postgres:
+                conn.exec_driver_sql('SELECT pg_advisory_xact_lock(1176505607)')
+            index_snapshots.create(conn, checkfirst=True)
+            self._ensure_schema_in_tx(conn)
+        self._has_index_snapshots = True
+
+    def _ensure_schema_in_tx(self, conn):
+        conn.execute(text(
+            'CREATE INDEX IF NOT EXISTS ix_qa_turns_active_queue '
+            'ON qa_turns (deadline, lease_until, created_at) WHERE status IS NULL'
+        ))
+        conn.execute(text(
+            'CREATE INDEX IF NOT EXISTS ix_qa_turns_created_session '
+            'ON qa_turns (created_at, session_id)'
+        ))
+
+    def _supports_index_snapshots(self, conn) -> bool:
+        if self._has_index_snapshots is None:
+            self._has_index_snapshots = inspect(conn).has_table(index_snapshots.name)
+        return self._has_index_snapshots
+
+    def _cache_snapshot(self, snapshot_id: str, scope) -> None:
+        with self._snapshot_cache_lock:
+            self._snapshot_cache[snapshot_id] = scope
+            self._snapshot_cache.move_to_end(snapshot_id)
+            while len(self._snapshot_cache) > _SNAPSHOT_CACHE_MAX:
+                self._snapshot_cache.popitem(last=False)
+
+    def _store_inputs(self, conn, inputs):
+        if (not isinstance(inputs, dict) or 'error' in inputs or 'snapshot_id' in inputs
+                or not inputs.get('scope') or not self._supports_index_snapshots(conn)):
+            return inputs
+        scope = inputs['scope']
+        snapshot_id = sha256(qa_sync_ledger.json_text(scope).encode('utf-8')).hexdigest()
+        insert_fn = pg_insert if self.postgres else sqlite_insert
+        conn.execute(insert_fn(index_snapshots).values(snapshot_id=snapshot_id, scope=scope).on_conflict_do_nothing())
+        self._cache_snapshot(snapshot_id, scope)
+        extra = {k: v for k, v in inputs.items() if k != 'scope'}
+        return extra | {'snapshot_id': snapshot_id}
+
+    def _resolve_inputs(self, conn, pinned):
+        if not isinstance(pinned, dict) or 'snapshot_id' not in pinned or 'scope' in pinned:
+            return pinned
+        snapshot_id = pinned['snapshot_id']
+        with self._snapshot_cache_lock:
+            if snapshot_id in self._snapshot_cache:
+                self._snapshot_cache.move_to_end(snapshot_id)
+                scope = self._snapshot_cache[snapshot_id]
+                return {k: v for k, v in pinned.items() if k != 'snapshot_id'} | {'scope': scope}
+        scope = conn.scalar(select(index_snapshots.c.scope).where(index_snapshots.c.snapshot_id == snapshot_id))
+        self._cache_snapshot(snapshot_id, scope)
+        return {k: v for k, v in pinned.items() if k != 'snapshot_id'} | {'scope': scope}
 
     def close(self):
         self.engine.dispose()
@@ -181,6 +266,16 @@ class TurnStore:
     def sync_item(self, item, *, publish=True):
         with self._transaction() as conn:
             return sync_faq_item(conn, item, publish=publish)
+
+    def sync_batch(self, items, apply_fn):
+        """Apply a whole FAQ sync batch and publish once in a single atomic transaction."""
+        with self._transaction() as conn:
+            receipts = [apply_fn(conn, item) for item in items]
+            etag = conn.execute(select(faq_head.c.etag).where(faq_head.c.id == _PUSH_HEAD)
+                                .with_for_update()).scalar_one_or_none()
+            if etag is not None:
+                _publish_faq(conn, etag)
+            return receipts
 
     def publish_faq(self):
         """Publish the pushed inventory after a deferred batch. Nothing is published before the first confirmation."""
@@ -263,7 +358,7 @@ class TurnStore:
                 if running['deadline'] > now:
                     return 'CONVERSATION_BUSY'
                 self._complete(conn, running, [timeout_frame(running['request_id'])])
-            for snapshot_attempt in range(3):
+            for snapshot_attempt in range(8):
                 if scope_query is None:
                     etag = conn.scalar(_active_head(faq_head.c.etag))
                 else:
@@ -278,12 +373,15 @@ class TurnStore:
                     break
             else:
                 raise SQLAlchemyError('FAQ snapshot is unavailable while accepting the turn')
+            stored_inputs = self._store_inputs(conn, inputs)
             conn.execute(turns.insert().values(
                 session_id=session_id, request_id=request_id, question=question, position=position + 1,
-                created_at=now, deadline=now + timeout_seconds, faq_etag=etag, inputs=inputs,
+                created_at=now, deadline=now + timeout_seconds, faq_etag=etag, inputs=stored_inputs,
                 events=[('progress', {'stage': 'faq_match'})],
             ))
             conn.execute(update(sessions).where(session).values(position=position + 1))
+            pg_notify(conn, TURN_EVENTS_CHANNEL, f'{session_id}:{request_id}')
+            pg_notify(conn, WORKER_WAKE_CHANNEL, 'turn')
         return None
 
     def claim(self, lease_seconds, timeout_frame):
@@ -299,7 +397,8 @@ class TurnStore:
                 self._complete(conn, row, [timeout_frame(row['request_id'])])
                 return {}
             now = self._now(conn)
-            claim = dict(row, lease=uuid4().hex, remaining=row['deadline'] - now)
+            claim = dict(row, lease=uuid4().hex, remaining=row['deadline'] - now,
+                         inputs=self._resolve_inputs(conn, row['inputs']))
             lease_until = min(now + lease_seconds, row['deadline'])
             conn.execute(update(turns).where(self._key(row['session_id'], row['request_id'])).values(
                 lease=claim['lease'], lease_until=lease_until,
@@ -319,11 +418,14 @@ class TurnStore:
     def _fenced(self, claim, *, lease_seconds=None):
         with self._transaction() as conn:
             if self.postgres and lease_seconds is not None:
-                timeout = f'{max(1, int(min(1.0, lease_seconds / 3) * 1000))}ms'
+                timeout = f'{max(1, int(min(5.0, lease_seconds / 3) * 1000))}ms'
                 conn.execute(select(func.set_config('lock_timeout', timeout, True),
                                     func.set_config('statement_timeout', timeout, True)))
             key = self._key(claim['session_id'], claim['request_id'])
-            row = conn.execute(select(turns).where(key).with_for_update()).mappings().one()
+            row = conn.execute(select(
+                turns.c.session_id, turns.c.request_id, turns.c.status,
+                turns.c.deadline, turns.c.lease, turns.c.lease_until, turns.c.events,
+            ).where(key).with_for_update()).mappings().one()
             now = self._now(conn)
             if row['status'] is not None or row['lease'] != claim['lease'] or row['lease_until'] <= now:
                 raise LeaseLost
@@ -334,6 +436,7 @@ class TurnStore:
             frame = ['progress', {'stage': stage}]
             if stage is not None and frame not in row['events']:
                 conn.execute(update(turns).where(key).values(events=[*row['events'], frame]))
+                pg_notify(conn, TURN_EVENTS_CHANNEL, f"{claim['session_id']}:{claim['request_id']}")
 
     def renew(self, claim, lease_seconds):
         with self._fenced(claim, lease_seconds=lease_seconds) as (conn, key, row, now):
@@ -347,17 +450,31 @@ class TurnStore:
         conn.execute(update(turns).where(self._key(row['session_id'], row['request_id'])).values(
             status=frames[-1][1]['status'], lease=None, lease_until=None, events=[*row['events'], *frames],
         ))
+        pg_notify(conn, TURN_EVENTS_CHANNEL, f"{row['session_id']}:{row['request_id']}")
 
     def events(self, session_id, request_id, timeout_frame):
-        query = select(turns).where(self._key(session_id, request_id))
+        key = self._key(session_id, request_id)
+        if self.postgres:
+            narrow = select(
+                turns.c.status, turns.c.deadline, turns.c.events,
+                extract('epoch', func.clock_timestamp()).label('now'),
+            ).where(key)
+        else:
+            narrow = select(turns.c.status, turns.c.deadline, turns.c.events).where(key)
         with self._memory_lock, self.engine.connect() as conn:
-            row = conn.execute(query).mappings().one_or_none()
-            expired = row is not None and row['status'] is None and row['deadline'] <= self._now(conn)
+            row = conn.execute(narrow).mappings().one_or_none()
+            if row is None:
+                return []
+            now = float(row['now']) if self.postgres else self._now(conn)
+            expired = row['status'] is None and row['deadline'] <= now
         if expired:
             with self._transaction() as conn:
-                row = conn.execute(query.with_for_update()).mappings().one()
-                if row['status'] is None:
+                locked = conn.execute(select(
+                    turns.c.session_id, turns.c.request_id, turns.c.status, turns.c.events,
+                ).where(key).with_for_update()).mappings().one()
+                if locked['status'] is None:
                     frame = timeout_frame(request_id)
-                    self._complete(conn, row, [frame])
-                    return [tuple(event) for event in row['events']] + [frame]
-        return [tuple(event) for event in row['events']] if row else []
+                    self._complete(conn, locked, [frame])
+                    return [tuple(event) for event in locked['events']] + [frame]
+                return [tuple(event) for event in locked['events']]
+        return [tuple(event) for event in row['events']]

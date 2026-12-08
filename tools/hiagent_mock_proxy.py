@@ -63,6 +63,8 @@ _TRANSPORT_RETRY_DELAYS = (0.5, 1.5)
 _DEFAULT_CONNECT_TIMEOUT_SECONDS = 15.0
 _ENABLED_FALLBACK_CAPABILITIES = frozenset({'sop_final_review'})
 _DEFAULT_LOG_MAX_BYTES = 20 * 1024 * 1024
+_DEFAULT_MAX_REQUEST_BYTES = 8 * 1024 * 1024
+_MAX_UPSTREAM_DETAIL_CHARS = 300
 _LOG_ENTRY_KEYS = (
     'timestamp',
     'run_id',
@@ -118,6 +120,7 @@ class ProxyConfig:
     capability_reasoning_efforts: tuple[tuple[str, str], ...] = ()
     log_file: str = ''
     log_max_bytes: int = _DEFAULT_LOG_MAX_BYTES
+    max_request_bytes: int = _DEFAULT_MAX_REQUEST_BYTES
 
     def __post_init__(self) -> None:
         if type(self.enabled_max_tokens) is not int or self.enabled_max_tokens < 256:
@@ -196,6 +199,8 @@ class ProxyConfig:
         capability_reasoning_efforts = _parse_capability_reasoning_efforts(cap_effort_raw)
         log_max_raw = os.environ.get('HIAGENT_MOCK_LOG_MAX_BYTES', str(_DEFAULT_LOG_MAX_BYTES)).strip()
         log_max_bytes = int(log_max_raw) if log_max_raw else _DEFAULT_LOG_MAX_BYTES
+        max_req_raw = os.environ.get('HIAGENT_MOCK_MAX_REQUEST_BYTES', str(_DEFAULT_MAX_REQUEST_BYTES)).strip()
+        max_request_bytes = int(max_req_raw) if max_req_raw else _DEFAULT_MAX_REQUEST_BYTES
         return cls(
             api_key=os.environ.get('HIAGENT_MOCK_API_KEY', '').strip(),
             extra_keys=extra_keys,
@@ -210,6 +215,7 @@ class ProxyConfig:
             capability_reasoning_efforts=capability_reasoning_efforts,
             log_file=os.environ.get('HIAGENT_MOCK_LOG_FILE', '').strip(),
             log_max_bytes=max(1024, log_max_bytes),
+            max_request_bytes=max(1024, max_request_bytes),
         )
 
 
@@ -241,6 +247,7 @@ class RunRecord:
     http_status: int | None = None
     message: str = ''
     error_code: str = ''
+    retry_after: str = ''
     stop_requested: bool = False
     logged: bool = False
     task: asyncio.Task[None] | None = None
@@ -278,6 +285,8 @@ class RunRecord:
         }
         if self.error_code:
             payload['error_code'] = self.error_code
+        if self.retry_after:
+            payload['retryAfter'] = self.retry_after
         return payload
 
 
@@ -309,6 +318,9 @@ class RunStore:
             if rec.task is not None and not rec.task.done()
         ]
 
+    def prune(self) -> None:
+        self._evict()
+
     def _evict(self) -> None:
         while len(self._runs) > self._max_runs:
             evicted = False
@@ -318,7 +330,8 @@ class RunStore:
                     evicted = True
                     break
             if not evicted:
-                self._runs.popitem(last=False)
+                # Never evict active processing runs; wait until they finish.
+                break
 
 
 def _sanitize_log_entry(raw: Any) -> dict[str, Any] | None:
@@ -358,6 +371,7 @@ class RunLogStore:
         self._max_entries = max(1, int(max_entries))
         self._max_bytes = max(1024, int(max_bytes))
         self._lock = Lock()
+        self._disk_lock = Lock()
         self._entries: deque[dict[str, Any]] = deque(maxlen=self._max_entries)
         self._load_tail()
 
@@ -382,16 +396,10 @@ class RunLogStore:
         except OSError as exc:
             log.warning('hiagent_mock_log_load_failed error=%s', type(exc).__name__)
 
-    def append(self, entry: dict[str, Any]) -> None:
-        sanitized = _sanitize_log_entry(entry)
-        if sanitized is None:
+    def _write_disk_bytes(self, encoded: bytes) -> None:
+        if self._path is None:
             return
-        line = json.dumps({k: sanitized[k] for k in _LOG_ENTRY_KEYS}, ensure_ascii=False, separators=(',', ':')) + '\n'
-        encoded = line.encode('utf-8')
-        with self._lock:
-            self._entries.append(sanitized)
-            if self._path is None:
-                return
+        with self._disk_lock:
             try:
                 self._path.parent.mkdir(parents=True, exist_ok=True)
                 if self._path.exists() and self._path.stat().st_size + len(encoded) > self._max_bytes:
@@ -402,6 +410,26 @@ class RunLogStore:
                     fh.flush()
             except OSError as exc:
                 log.warning('hiagent_mock_log_write_failed error=%s', type(exc).__name__)
+
+    def prepare_append(self, entry: dict[str, Any]) -> bytes | None:
+        sanitized = _sanitize_log_entry(entry)
+        if sanitized is None:
+            return None
+        line = json.dumps({k: sanitized[k] for k in _LOG_ENTRY_KEYS}, ensure_ascii=False, separators=(',', ':')) + '\n'
+        encoded = line.encode('utf-8')
+        with self._lock:
+            self._entries.append(sanitized)
+        return encoded if self._path is not None else None
+
+    def append(self, entry: dict[str, Any]) -> None:
+        encoded = self.prepare_append(entry)
+        if encoded is not None:
+            self._write_disk_bytes(encoded)
+
+    async def aappend(self, entry: dict[str, Any]) -> None:
+        encoded = self.prepare_append(entry)
+        if encoded is not None:
+            await asyncio.to_thread(self._write_disk_bytes, encoded)
 
     def query(
         self,
@@ -603,18 +631,73 @@ def _check_apikey(request: Request, allowed_keys: tuple[str, ...]) -> JSONRespon
     return None
 
 
-def _map_upstream_http_error(status_code: int) -> tuple[str, int, str, str]:
+def _extract_upstream_error_detail(response: httpx.Response) -> str:
+    detail = ''
+    try:
+        parsed = response.json()
+        if isinstance(parsed, dict):
+            err = parsed.get('error')
+            if isinstance(err, dict) and isinstance(err.get('message'), str):
+                detail = err['message']
+            elif isinstance(parsed.get('message'), str):
+                detail = parsed['message']
+            elif isinstance(err, str):
+                detail = err
+    except ValueError:
+        detail = response.text or ''
+    cleaned = ' '.join(detail.split()).strip()
+    if len(cleaned) > _MAX_UPSTREAM_DETAIL_CHARS:
+        cleaned = cleaned[:_MAX_UPSTREAM_DETAIL_CHARS].rstrip() + '...'
+    return cleaned
+
+
+def _map_upstream_http_error(
+    status_code: int,
+    *,
+    detail: str = '',
+    retry_after: str = '',
+) -> tuple[str, int, str, str]:
+    suffix = f' ({detail})' if detail else ''
+    ra_suffix = f' [Retry-After={retry_after}]' if retry_after else ''
     if status_code == 429:
-        return 'failed', 429, 'LLMRateLimitError', 'LLMRateLimitError: upstream rate limited'
+        return 'failed', 429, 'LLMRateLimitError', f'LLMRateLimitError: upstream rate limited{ra_suffix}{suffix}'
     if status_code in (408, 504):
-        return 'timeout', status_code, 'LLMTimeoutError', f'LLMTimeoutError: upstream HTTP {status_code}'
+        return 'timeout', status_code, 'LLMTimeoutError', f'LLMTimeoutError: upstream HTTP {status_code}{suffix}'
     if status_code >= 500:
-        return 'failed', status_code, 'LLMUnavailableError', f'LLMUnavailableError: upstream HTTP {status_code}'
+        return 'failed', status_code, 'LLMUnavailableError', f'LLMUnavailableError: upstream HTTP {status_code}{ra_suffix}{suffix}'
     if status_code in (401, 403):
-        return 'failed', status_code, 'LLMAuthorizationError', f'LLMAuthorizationError: upstream HTTP {status_code}'
+        return 'failed', status_code, 'LLMAuthorizationError', f'LLMAuthorizationError: upstream HTTP {status_code}{suffix}'
     if status_code in (400, 422):
-        return 'failed', status_code, 'LLMBadRequestError', f'LLMBadRequestError: upstream HTTP {status_code}'
-    return 'failed', status_code, 'LLMAPIError', f'LLMAPIError: upstream HTTP {status_code}'
+        return 'failed', status_code, 'LLMBadRequestError', f'LLMBadRequestError: upstream HTTP {status_code}{suffix}'
+    return 'failed', status_code, 'LLMAPIError', f'LLMAPIError: upstream HTTP {status_code}{suffix}'
+
+
+async def _read_json_body(request: Request, max_bytes: int) -> tuple[Any, JSONResponse | None]:
+    raw_len = request.headers.get('content-length')
+    if raw_len is not None:
+        try:
+            if int(raw_len.strip()) > max_bytes:
+                return None, JSONResponse(
+                    status_code=413,
+                    content={'code': 413, 'error_code': 'LLMBadRequestError', 'message': 'request body too large'},
+                )
+        except ValueError:
+            pass
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > max_bytes:
+            return None, JSONResponse(
+                status_code=413,
+                content={'code': 413, 'error_code': 'LLMBadRequestError', 'message': 'request body too large'},
+            )
+        buf.extend(chunk)
+    try:
+        return json.loads(buf.decode('utf-8')), None
+    except (UnicodeDecodeError, ValueError):
+        return None, JSONResponse(
+            status_code=400,
+            content={'code': 400, 'error_code': 'LLMBadRequestError', 'message': 'invalid JSON body'},
+        )
 
 
 class _ProxyRuntime:
@@ -627,6 +710,7 @@ class _ProxyRuntime:
             max_bytes=config.log_max_bytes,
         )
         self.client: httpx.AsyncClient | None = None
+        self._pending_log_tasks: set[asyncio.Task[None]] = set()
 
     async def start(self) -> None:
         total_timeout = float(self.config.upstream_timeout_seconds)
@@ -643,6 +727,9 @@ class _ProxyRuntime:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if self._pending_log_tasks:
+            await asyncio.gather(*list(self._pending_log_tasks), return_exceptions=True)
+            self._pending_log_tasks.clear()
         if self.client is not None:
             await self.client.aclose()
             self.client = None
@@ -661,7 +748,7 @@ class _ProxyRuntime:
                 record.status = 'stopped'
                 record.cost_ms = record.elapsed_ms()
                 record.message = 'stopped'
-                self._log_run(record)
+                await self._log_run_async(record)
                 return
 
             response = None
@@ -670,7 +757,7 @@ class _ProxyRuntime:
                     record.status = 'stopped'
                     record.cost_ms = record.elapsed_ms()
                     record.message = 'stopped'
-                    self._log_run(record)
+                    await self._log_run_async(record)
                     return
                 try:
                     response = await self.client.post(
@@ -679,6 +766,8 @@ class _ProxyRuntime:
                         headers=headers,
                     )
                     break
+                except httpx.TimeoutException:
+                    raise
                 except httpx.TransportError as exc:
                     if attempt >= len(_TRANSPORT_RETRY_DELAYS):
                         raise
@@ -697,18 +786,25 @@ class _ProxyRuntime:
                 record.status = 'stopped'
                 record.cost_ms = record.elapsed_ms()
                 record.message = 'stopped'
-                self._log_run(record)
+                await self._log_run_async(record)
                 return
 
             record.http_status = response.status_code
             record.cost_ms = record.elapsed_ms()
             if not 200 <= response.status_code < 300:
-                status, code, error_code, message = _map_upstream_http_error(response.status_code)
+                retry_after = (response.headers.get('retry-after') or '').strip()[:64]
+                detail = _extract_upstream_error_detail(response)
+                status, code, error_code, message = _map_upstream_http_error(
+                    response.status_code,
+                    detail=detail,
+                    retry_after=retry_after,
+                )
                 record.status = status
                 record.code = code
                 record.error_code = error_code
+                record.retry_after = retry_after
                 record.message = message
-                self._log_run(record)
+                await self._log_run_async(record)
                 return
 
             try:
@@ -718,7 +814,7 @@ class _ProxyRuntime:
                 record.code = 502
                 record.error_code = 'LLMAPIError'
                 record.message = 'LLMAPIError: invalid upstream JSON'
-                self._log_run(record)
+                await self._log_run_async(record)
                 return
 
             record.cost_token = _extract_tokens(body.get('usage'))
@@ -727,7 +823,7 @@ class _ProxyRuntime:
                 record.code = 422
                 record.error_code = 'LLMOutputLimitError'
                 record.message = 'LLMOutputLimitError: upstream response truncated at max_tokens'
-                self._log_run(record)
+                await self._log_run_async(record)
                 return
 
             content = _extract_content(body)
@@ -736,7 +832,7 @@ class _ProxyRuntime:
                 record.code = 502
                 record.error_code = 'LLMAPIError'
                 record.message = 'LLMAPIError: missing assistant content'
-                self._log_run(record)
+                await self._log_run_async(record)
                 return
 
             record.output = json.dumps({'output': content}, ensure_ascii=False)
@@ -744,12 +840,12 @@ class _ProxyRuntime:
             record.code = 0
             record.message = ''
             record.error_code = ''
-            self._log_run(record)
+            await self._log_run_async(record)
         except asyncio.CancelledError:
             record.status = 'stopped'
             record.cost_ms = record.elapsed_ms()
             record.message = 'stopped'
-            self._log_run(record)
+            self._log_run_background(record)
             raise
         except httpx.TimeoutException:
             record.status = 'timeout'
@@ -757,29 +853,26 @@ class _ProxyRuntime:
             record.code = 504
             record.error_code = 'LLMTimeoutError'
             record.message = 'LLMTimeoutError: upstream request timed out'
-            self._log_run(record)
+            await self._log_run_async(record)
         except httpx.TransportError:
             record.status = 'failed'
             record.cost_ms = record.elapsed_ms()
             record.code = 503
             record.error_code = 'LLMUnavailableError'
             record.message = 'LLMUnavailableError: upstream transport error'
-            self._log_run(record)
+            await self._log_run_async(record)
         except Exception:
             record.status = 'failed'
             record.cost_ms = record.elapsed_ms()
             record.code = 500
             record.error_code = 'InternalError'
             record.message = 'InternalError: proxy execution failed'
-            self._log_run(record)
+            await self._log_run_async(record)
         finally:
             record.task = None
+            self.store.prune()
 
-    def _log_run(self, record: RunRecord) -> None:
-        if record.logged:
-            return
-        record.logged = True
-        self.log_store.append(record.to_log_entry(timestamp=_utc_timestamp()))
+    def _emit_run_log_info(self, record: RunRecord) -> None:
         log.info(
             'hiagent_mock_run run_id=%s capability=%s thinking=%s status=%s costMs=%d costToken=%d code=%s',
             record.run_id,
@@ -790,6 +883,24 @@ class _ProxyRuntime:
             record.cost_token,
             record.error_code or record.code,
         )
+
+    def _log_run_background(self, record: RunRecord) -> None:
+        if record.logged:
+            return
+        record.logged = True
+        encoded = self.log_store.prepare_append(record.to_log_entry(timestamp=_utc_timestamp()))
+        self._emit_run_log_info(record)
+        if encoded is not None:
+            task = asyncio.create_task(asyncio.to_thread(self.log_store._write_disk_bytes, encoded))
+            self._pending_log_tasks.add(task)
+            task.add_done_callback(self._pending_log_tasks.discard)
+
+    async def _log_run_async(self, record: RunRecord) -> None:
+        if record.logged:
+            return
+        record.logged = True
+        await self.log_store.aappend(record.to_log_entry(timestamp=_utc_timestamp()))
+        self._emit_run_log_info(record)
 
 
 def create_app(config: ProxyConfig | None = None) -> FastAPI:
@@ -843,13 +954,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         if auth_error is not None:
             return auth_error
 
-        try:
-            body = await request.json()
-        except ValueError:
-            return JSONResponse(
-                status_code=400,
-                content={'code': 400, 'error_code': 'LLMBadRequestError', 'message': 'invalid JSON body'},
-            )
+        body, body_err = await _read_json_body(request, cfg.max_request_bytes)
+        if body_err is not None:
+            return body_err
 
         wf_input, error = _parse_workflow_request(body)
         if error or wf_input is None:
@@ -880,13 +987,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         if auth_error is not None:
             return auth_error
 
-        try:
-            body = await request.json()
-        except ValueError:
-            return JSONResponse(
-                status_code=400,
-                content={'code': 400, 'error_code': 'LLMBadRequestError', 'message': 'invalid JSON body'},
-            )
+        body, body_err = await _read_json_body(request, cfg.max_request_bytes)
+        if body_err is not None:
+            return body_err
 
         if not isinstance(body, dict):
             return JSONResponse(
@@ -914,13 +1017,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         if auth_error is not None:
             return auth_error
 
-        try:
-            body = await request.json()
-        except ValueError:
-            return JSONResponse(
-                status_code=400,
-                content={'code': 400, 'error_code': 'LLMBadRequestError', 'message': 'invalid JSON body'},
-            )
+        body, body_err = await _read_json_body(request, cfg.max_request_bytes)
+        if body_err is not None:
+            return body_err
 
         wf_input, error = _parse_workflow_request(body)
         if error or wf_input is None:
@@ -942,7 +1041,16 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             started_iso=_utc_timestamp(),
         )
         runtime.store.put(record)
-        await runtime.execute_run(record, wf_input)
+        task = asyncio.create_task(runtime.execute_run(record, wf_input))
+        record.task = task
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not record.stop_requested:
+                record.stop_requested = True
+                if not task.done():
+                    task.cancel()
+                raise
         return record.to_response()
 
     @app.post(f'{API_PREFIX}/stop_run_app_workflow')
@@ -951,13 +1059,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         if auth_error is not None:
             return auth_error
 
-        try:
-            body = await request.json()
-        except ValueError:
-            return JSONResponse(
-                status_code=400,
-                content={'code': 400, 'error_code': 'LLMBadRequestError', 'message': 'invalid JSON body'},
-            )
+        body, body_err = await _read_json_body(request, cfg.max_request_bytes)
+        if body_err is not None:
+            return body_err
 
         if not isinstance(body, dict):
             return JSONResponse(
@@ -977,7 +1081,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             record.status = 'stopped'
             record.cost_ms = record.elapsed_ms()
             record.message = 'stopped'
-            runtime._log_run(record)
+            await runtime._log_run_async(record)
             if record.task is not None and not record.task.done():
                 record.task.cancel()
         return {}

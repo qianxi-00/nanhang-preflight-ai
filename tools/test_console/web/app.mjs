@@ -688,6 +688,16 @@ async function fetchHistoryList({ silent = false } = {}) {
 }
 
 async function preloadHistoryCount() {
+  const res = await api.getHistoryCounts({ record: false });
+  if (res?.ok && res.body && typeof res.body === 'object') {
+    state.history.counts = {
+      sop: Number(res.body.sop ?? 0) || 0,
+      qa: Number(res.body.qa ?? 0) || 0,
+      risk: Number(res.body.risk ?? 0) || 0,
+    };
+    updateHistoryTabCounts();
+    return;
+  }
   const [sopRes, qaRes, riskRes] = await Promise.all([
     api.listSopHistory({ limit: 100 }, { record: false }),
     api.listQaHistory({ limit: 100 }, { record: false }),
@@ -779,8 +789,7 @@ async function handleImportHistoryFile(file) {
   if (targetMod !== state.history.module) {
     setHistoryModule(targetMod, { fetchNow: false });
   }
-  await fetchHistoryList();
-  await preloadHistoryCount();
+  await Promise.all([fetchHistoryList(), preloadHistoryCount()]);
 }
 
 async function handleHistoryCardAction(btn) {
@@ -853,8 +862,7 @@ async function handleHistoryCardAction(btn) {
       if (mod === 'sop' && state.meetingApi?.getCurrentSnapshot?.()?.record_id === recordId) {
         state.meetingApi?.markHistoryArchived?.(res.body);
       }
-      await fetchHistoryList();
-      await preloadHistoryCount();
+      await Promise.all([fetchHistoryList(), preloadHistoryCount()]);
     } finally {
       btn.disabled = false;
     }
@@ -888,8 +896,7 @@ async function handleHistoryCardAction(btn) {
         return;
       }
       showToast('已删除归档记录', 'success');
-      await fetchHistoryList();
-      await preloadHistoryCount();
+      await Promise.all([fetchHistoryList(), preloadHistoryCount()]);
     } finally {
       btn.disabled = false;
     }

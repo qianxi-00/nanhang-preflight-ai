@@ -163,8 +163,11 @@ class SopService:
             if phase == 'supplement':
                 if not state['main_baseline']:
                     raise Problem(409, 'MAIN_RESULT_NOT_READY', meeting_id)
-                baseline = self.store.task(conn, state['main_baseline'])['result']
-                if not baseline['omitted_rule_ids']:
+                has_omissions = state.get('main_has_omissions')
+                if has_omissions is None:
+                    baseline = self.store.task(conn, state['main_baseline'])['result']
+                    has_omissions = bool(baseline['omitted_rule_ids'])
+                if not has_omissions:
                     raise Problem(409, 'SUPPLEMENT_NOT_ALLOWED', meeting_id)
             bodies = payload['segments']
             expected = cursor['received'] + 1
@@ -194,17 +197,16 @@ class SopService:
                 cursor['sealed'] = through
                 for task in active_tasks(conn, meeting_id):
                     if task['phase'] == phase:
-                        if phase == 'main':
-                            self.store.save_task(conn, task['id'], status='absorbed', ended_at=now, lease=None, lease_until=None)
-                            conn.execute(update(attempts).where(
-                                attempts.c.task_id == task['id'], attempts.c.ended_at.is_(None),
-                            ).values(ended_at=now, outcome='ABSORBED'))
-                        elif task['status'] == 'queued':
-                            self.store.save_task(conn, task['id'], ready_at=now)
+                        self.store.save_task(conn, task['id'], status='absorbed', ended_at=now, lease=None, lease_until=None)
+                        conn.execute(update(attempts).where(
+                            attempts.c.task_id == task['id'], attempts.c.ended_at.is_(None),
+                        ).values(ended_at=now, outcome='ABSORBED'))
                 kind = MAIN_FINAL if phase == 'main' else SUPPLEMENT
                 task_id = new_task(conn, meeting_id, state, now, kind, phase, through, final=True)['id']
+                scheduled_notify = True
             else:
                 scheduled = self.schedule_live(conn, meeting_id, state, phase, now, received_new=True)
+                scheduled_notify = scheduled is not None
                 if phase == 'supplement':
                     task_id = scheduled
             receipt = {
@@ -218,6 +220,8 @@ class SopService:
             conn.execute(insert(batches).values(meeting_id=meeting_id, phase=phase, batch_id=request.batch_id,
                                                 digest=signature, receipt=receipt))
             self.store.save_state(conn, meeting_id, state)
+        if scheduled_notify:
+            self.store.notify('sop_v07_task')
         return receipt
 
     def trigger(self, meeting_id, kind, params):
@@ -262,6 +266,7 @@ class SopService:
             task = new_task(conn, meeting_id, state, now, kind, phase, target, final=True)
             operations[kind] = {'task_id': task['id'], 'params': params}
             self.store.save_state(conn, meeting_id, state)
+        self.store.notify('sop_v07_task')
         return accepted(task)
 
     def create_minutes(self, conn, meeting_id, state, now, *, automatic):
@@ -273,23 +278,88 @@ class SopService:
         }
         return task
 
-    def skip_supplement(self, meeting_id):
+    def skip_supplement(self, meeting_id, *, retry: bool = False):
+        created = False
         with self.store.transaction() as conn:
             state = self._meeting(conn, meeting_id)['state']
             prior = state['operations'].get(MINUTES)
             if prior and not prior['automatic']:
                 task = self.store.task(conn, prior['task_id'])
-                return (202 if task['status'] in ACTIVE else 200), self.public_task(conn, task)
-            if not state['main_baseline']:
+                if retry and task['status'] == 'failed' and task['retryable']:
+                    new = self.create_minutes(conn, meeting_id, state, self.store.now(conn), automatic=False)
+                    self.store.save_state(conn, meeting_id, state)
+                    created = True
+                    reply = 202, common_status(new)
+                else:
+                    reply = (202 if task['status'] in ACTIVE else 200), self.public_task(conn, task)
+            elif not state['main_baseline']:
                 raise Problem(409, 'MAIN_RESULT_NOT_READY', meeting_id)
-            if prior or state['supplement']['received']:
+            elif prior:
+                if retry:
+                    task = self.store.task(conn, prior['task_id'])
+                    if task['status'] == 'failed' and task['retryable']:
+                        new = self.create_minutes(conn, meeting_id, state, self.store.now(conn), automatic=prior['automatic'])
+                        self.store.save_state(conn, meeting_id, state)
+                        created = True
+                        reply = 202, common_status(new)
+                    else:
+                        raise Problem(409, 'OPERATION_INPUT_CONFLICT', meeting_id)
+                else:
+                    raise Problem(409, 'OPERATION_INPUT_CONFLICT', meeting_id)
+            elif state['supplement']['received']:
                 raise Problem(409, 'OPERATION_INPUT_CONFLICT', meeting_id)
-            task = self.create_minutes(conn, meeting_id, state, self.store.now(conn), automatic=False)
+            else:
+                task = self.create_minutes(conn, meeting_id, state, self.store.now(conn), automatic=False)
+                self.store.save_state(conn, meeting_id, state)
+                created = True
+                reply = 202, common_status(task)
+        if created:
+            self.store.notify('sop_v07_task')
+        return reply
+
+    def retry_minutes(self, meeting_id):
+        """Retry a failed retryable V0.8 minutes task (whether automatically or manually created)."""
+        created = False
+        with self.store.transaction() as conn:
+            state = self._meeting(conn, meeting_id)['state']
+            prior = state['operations'].get(MINUTES)
+            if not prior:
+                if not state['main_baseline']:
+                    raise Problem(409, 'MAIN_RESULT_NOT_READY', meeting_id)
+                raise Problem(409, 'OPERATION_INPUT_CONFLICT', meeting_id)
+            task = self.store.task(conn, prior['task_id'])
+            if task['status'] in ACTIVE:
+                return 202, self.public_task(conn, task)
+            if task['status'] == 'succeeded':
+                return 200, self.public_task(conn, task)
+            if not task['retryable']:
+                return 200, self.public_task(conn, task)
+            new = self.create_minutes(conn, meeting_id, state, self.store.now(conn), automatic=prior['automatic'])
             self.store.save_state(conn, meeting_id, state)
-            return 202, common_status(task)
+            created = True
+            reply = 202, common_status(new)
+        if created:
+            self.store.notify('sop_v07_task')
+        return reply
 
     def status(self, task_id):
         with self.store.engine.connect() as conn:
+            if self.phase_seal:
+                # Avoid reading 200KB tasks.result when V0.8 will return outbox.body.
+                row = conn.execute(select(
+                    tasks.c.id, tasks.c.meeting_id, tasks.c.kind, tasks.c.status,
+                    tasks.c.started_at, tasks.c.ended_at, tasks.c.error_code, tasks.c.retryable,
+                ).where(tasks.c.id == task_id)).mappings().one_or_none()
+                if not row or row['kind'] == MAIN_LIVE:
+                    raise Problem(404, 'TASK_NOT_FOUND')
+                if row['status'] not in ACTIVE:
+                    event = conn.scalar(select(outbox.c.body).where(outbox.c.task_id == row['id']))
+                    if event is not None:
+                        return event['task']
+                    if row['status'] == 'succeeded':
+                        result = conn.scalar(select(tasks.c.result).where(tasks.c.id == row['id']))
+                        return self.serialize_task({**row, 'result': result})
+                return self.serialize_task(row)
             task = self.store.task(conn, task_id)
             if not task or task['kind'] == MAIN_LIVE:
                 raise Problem(404, 'TASK_NOT_FOUND')
@@ -306,7 +376,9 @@ class SopService:
     def serialize_task(task):
         body = common_status(task)
         if task['status'] not in ACTIVE:
-            body['processing_duration_ms'] = max(0, int((task['ended_at'] - task['started_at']) * 1000))
+            started, ended = task.get('started_at'), task.get('ended_at')
+            duration_ms = max(0, int((ended - started) * 1000)) if started is not None and ended is not None else 0
+            body['processing_duration_ms'] = duration_ms
             if task['status'] == 'succeeded':
                 body['result'] = task['result']
             else:

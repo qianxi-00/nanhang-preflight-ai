@@ -41,19 +41,20 @@ def truncate_knowledge(text: str, max_bytes: int) -> tuple[str, bool]:
         return cleaned, False
 
     prefix = cleaned.encode('utf-8')[:max_bytes].decode('utf-8', errors='ignore')
+    min_acceptable_bytes = max_bytes // 2
 
-    # Priority 1: paragraph boundary (\n)
+    # Priority 1: paragraph boundary (\n), avoiding collapse when only an early header has a newline
     para_pos = prefix.rfind('\n')
     if para_pos > 0:
         candidate = prefix[:para_pos].rstrip()
-        if candidate:
+        if candidate and _utf8_len(candidate) >= min_acceptable_bytes:
             return candidate, True
 
     # Priority 2: sentence boundary (。 / ； / ！ / ？ / ;)
     sent_pos = max((prefix.rfind(ch) for ch in _SENTENCE_BOUNDARIES), default=-1)
     if sent_pos >= 0:
-        candidate = prefix[:sent_pos + 1].rstrip()
-        if candidate:
+        candidate = prefix[: sent_pos + 1].rstrip()
+        if candidate and _utf8_len(candidate) >= min_acceptable_bytes:
             return candidate, True
 
     # Fallback: clean UTF-8 boundary
@@ -76,9 +77,10 @@ def assemble_budgeted_context(
     if request.rule.combination_logic is not None:
         rule_fact['combination_logic'] = request.rule.combination_logic
 
+    # Order shared rule metadata ahead of per-flight variable payload to maximize KV Prefix Cache hits.
     fact_payload: dict[str, Any] = {
-        'flight': request.flight.model_dump(mode='json', exclude_none=True),
         'rule': rule_fact,
+        'flight': request.flight.model_dump(mode='json', exclude_none=True),
         'factors': [factor.model_dump(mode='json', exclude_none=True) for factor in request.factors],
     }
 

@@ -20,7 +20,17 @@ def transcript_windows(segments: list[dict], fits: Callable[[list[dict]], bool])
         parts.append({**segment, 'source_start': 0, 'source_end': len(text)})
     if not parts:
         return []
-    if fits(parts):
+    fit_cache: dict[tuple[tuple, ...], bool] = {}
+
+    def cached_fits(window: list[dict]) -> bool:
+        sig = tuple((p.get('phase'), p.get('seq'), p.get('source_start'), p.get('source_end')) for p in window)
+        res = fit_cache.get(sig)
+        if res is None:
+            res = bool(fits(window))
+            fit_cache[sig] = res
+        return res
+
+    if cached_fits(parts):
         return [parts]
 
     # Each new window must fit the two parts it inherits and at least one more.
@@ -28,18 +38,25 @@ def transcript_windows(segments: list[dict], fits: Callable[[list[dict]], bool])
     start = 0
     while start < max(1, len(parts) - 2):
         minimum = parts[start:start + 3]
-        if fits(minimum):
+        if cached_fits(minimum):
             start += 1
             continue
         index = max(range(start, start + len(minimum)), key=lambda i: len(parts[i]['text']))
         part = parts[index]
-        midpoint = len(part['text']) // 2
+        text = part['text']
+        midpoint = len(text) // 2
         if midpoint == 0:
             raise WindowBudgetError('Cannot fit contiguous transcript with two overlapping parts')
-        offset = part['source_start'] + midpoint
+        # Add an overlap zone for long segments so quotes spanning the midpoint stay intact.
+        overlap = min(64, midpoint // 4) if len(text) >= 64 else 0
+        left_end = midpoint + overlap // 2
+        right_start = midpoint - (overlap - overlap // 2)
+        if left_end >= len(text) or right_start <= 0:
+            left_end = midpoint
+            right_start = midpoint
         parts[index:index + 1] = [
-            {**part, 'text': part['text'][:midpoint], 'source_end': offset},
-            {**part, 'text': part['text'][midpoint:], 'source_start': offset},
+            {**part, 'text': text[:left_end], 'source_end': part['source_start'] + left_end},
+            {**part, 'text': text[right_start:], 'source_start': part['source_start'] + right_start},
         ]
         start = max(0, index - 2)
 
@@ -49,11 +66,11 @@ def transcript_windows(segments: list[dict], fits: Callable[[list[dict]], bool])
         end = min(start + 3, len(parts))
         # Expand geometrically, then find a fitting end within the last interval.
         probe = min(len(parts), start + 2 * (end - start))
-        while probe > end and fits(parts[start:probe]):
+        while probe > end and cached_fits(parts[start:probe]):
             end, probe = probe, min(len(parts), start + 2 * (probe - start))
         while probe - end > 1:
             midpoint = (end + probe) // 2
-            if fits(parts[start:midpoint]):
+            if cached_fits(parts[start:midpoint]):
                 end = midpoint
             else:
                 probe = midpoint

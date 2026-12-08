@@ -35,7 +35,7 @@ def test_batch_reread_sends_the_literal_excerpts_under_each_point(phase):
         ('r', '装备'), ('r', '清单'), ('r', '证照'),
     ]
     for scope, offsets in zip(batch['point_context'], [[0, 1], [1, 2, 3], [3, 4]]):
-        assert scope['segments'] == [dict(parts[i], context='increment', source_start=0,
+        assert scope['segments'] == [dict(parts[i], source_start=0,
                                          source_end=len(parts[i]['text'])) for i in offsets]
     assert '仅主会可见' not in str(batch)
 

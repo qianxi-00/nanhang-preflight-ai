@@ -1373,7 +1373,7 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
                 .map(
                   (w, i) => `
                   <span class="badge ${w.error ? 'badge-danger' : w.isFinal ? 'badge-success' : 'badge-muted'}">
-                    #${p.waveLogs.length - i} (${w.time}) ${w.count}段→[${w.splitDesc}]${w.isFinal ? ' · is_final' : ''}${w.error ? ` · 失败:${w.error}` : ''}
+                    #${p.waveLogs.length - i} (${escapeHtml(w.time)}) ${escapeHtml(w.count)}段→[${escapeHtml(w.splitDesc)}]${w.isFinal ? ' · is_final' : ''}${w.error ? ` · 失败:${escapeHtml(w.error)}` : ''}
                   </span>
                 `
                 )

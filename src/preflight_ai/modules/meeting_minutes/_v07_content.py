@@ -89,6 +89,14 @@ ROUTE_RETRY_PROMPT = ROUTE_PROMPT + '''
 上一次输出未通过严格校验，具体问题见输入中的 validation_errors。
 请仅修正上述问题，确保每个 rule_id 合法、每个 seq 真实存在于当前 segments（见 valid_seqs）的对应 phase 中，重新返回完整合法的 RouteOutput。'''
 
+
+def build_route_prompt(asr_glossary: dict[str, str] | None = None) -> str:
+    return f'{ROUTE_PROMPT}\n\n{format_asr_glossary_prompt(asr_glossary)}'
+
+
+def build_route_retry_prompt(asr_glossary: dict[str, str] | None = None) -> str:
+    return f'{ROUTE_RETRY_PROMPT}\n\n{format_asr_glossary_prompt(asr_glossary)}'
+
 _DRAFT_PROMPT_BASE = _SAFETY + '''
 
 【任务：阶段二 · 单议题高质量纪要撰写】

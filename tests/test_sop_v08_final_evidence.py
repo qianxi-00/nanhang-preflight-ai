@@ -160,7 +160,8 @@ def test_far_scan_counterevidence_triggers_conflict_recheck_with_both_neighborho
 
     def reply(payload):
         assert payload['conflict_kind'] == 'counterevidence'
-        assert [s['seq'] for s in payload['segments']] == [1, 2, 3, 13, 14, 15]
+        # Expanded +-4 neighborhood around anchors at seq 1 and seq 15.
+        assert [s['seq'] for s in payload['segments']] == [1, 2, 3, 4, 5, 11, 12, 13, 14, 15]
         return recheck_reply('uncovered', [], counters=[correction], why='后续明确取消机下交接。')
 
     rt = ModelDouble(reply)

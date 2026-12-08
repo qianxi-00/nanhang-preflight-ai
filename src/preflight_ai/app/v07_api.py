@@ -59,6 +59,8 @@ class Ingress:
         try:
             await self.handle(scope, receive, record_status)
         finally:
+            if scope['state'].get('disconnected') and status == 500:
+                status = 499
             route = getattr(scope.get('route'), 'path', None)
             if route is None:
                 route = scope['path'] if scope['path'] in (PREFIX + '/meetings/start', PREFIX + '/transcripts') else PREFIX + '/{unmatched}'
@@ -84,6 +86,7 @@ class Ingress:
             while True:
                 event = await receive()
                 if event['type'] == 'http.disconnect':
+                    scope['state']['disconnected'] = True
                     return
                 chunk = event.get('body', b'')
                 if len(body) + len(chunk) > self.max_bytes:
@@ -116,6 +119,7 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
         handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(name)s %(message)s'))
         log.addHandler(handler)
     settings = settings or Settings()
+    owns_store = store is None
     store = store or Store(settings.database_url)
     if not store.postgres:
         store.setup()
@@ -126,28 +130,46 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
         try:
             yield
         finally:
+            close_qa = getattr(application.state, 'close_qa_listener', None)
+            if callable(close_qa):
+                try:
+                    close_qa()
+                except Exception as exc:
+                    log.warning('qa_listener_close_failed error_type=%s', type(exc).__name__)
             risk_service = getattr(application.state, 'risk_service', None)
             if risk_service is not None:
-                risk_service.close()
+                try:
+                    from preflight_ai.app.risk_api import shutdown_risk_service
+                except ImportError:
+                    risk_service.close()
+                else:
+                    await shutdown_risk_service(risk_service)
+            if getattr(application.state, 'owns_store', False):
+                store.close()
 
     app = FastAPI(title=f'航前协作算法 {protocol or settings.sop_protocol}', openapi_url=None, lifespan=lifespan)
     app.state.settings = settings
     app.state.service = service
+    app.state.owns_store = owns_store
     app.add_middleware(Ingress, settings=settings, legacy=legacy)
     router = APIRouter(prefix=PREFIX)
 
+    def _request_id(request: Request) -> str:
+        rid = getattr(request.state, 'request_id', None)
+        return rid if isinstance(rid, str) and rid else 'req-' + uuid4().hex
+
     @app.get('/healthz', include_in_schema=False)
     def health():
-        store.ready()
+        store.health_check()
         return {'status': 'ok'}
 
     @app.exception_handler(Problem)
     async def problem_handler(request: Request, exc: Problem):
-        return problem_response(request.state.request_id, exc)
+        return problem_response(_request_id(request), exc)
 
     @app.exception_handler(SQLAlchemyError)
     async def unavailable(request: Request, exc: SQLAlchemyError):
-        request_id = getattr(request.state, 'request_id', 'req-' + uuid4().hex)
+        request_id = _request_id(request)
         log.warning('api_storage_error request_id=%s error=%s', request_id, type(exc).__name__)
         return problem_response(request_id, Problem(503, 'SERVICE_UNAVAILABLE'))
 
@@ -165,7 +187,7 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
         else:
             code = 'INVALID_RULE' if request.url.path == PREFIX + '/meetings/start' else 'INVALID_REQUEST'
             problem = Problem(422, code, meeting_id)
-        return problem_response(request.state.request_id, problem)
+        return problem_response(_request_id(request), problem)
 
     Start = PhaseMeetingStart if service.phase_seal else MeetingStart
     Batch = PhaseBatch if service.phase_seal else TranscriptBatch
@@ -183,8 +205,13 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
 
     if service.phase_seal:
         @router.post('/meetings/{meeting_id}/minutes/generate', status_code=202)
-        def skip_supplement(meeting_id: Identifier, payload: SkipSupplement, response: Response):
-            response.status_code, result = service.skip_supplement(meeting_id)
+        def skip_supplement(meeting_id: Identifier, payload: SkipSupplement, response: Response, retry: bool = False):
+            response.status_code, result = service.skip_supplement(meeting_id, retry=retry)
+            return result
+
+        @router.post('/meetings/{meeting_id}/minutes/retry', status_code=202)
+        def retry_minutes(meeting_id: Identifier, response: Response):
+            response.status_code, result = service.retry_minutes(meeting_id)
             return result
     else:
         @router.post('/meetings/{meeting_id}/main/end', status_code=202)
@@ -200,7 +227,7 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
             return result
 
     @router.get('/tasks/{task_id}')
-    def task(task_id: str):
+    def task(task_id: Identifier):
         return service.status(task_id)
 
     app.include_router(router)
@@ -211,7 +238,9 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
             from preflight_ai.app.qa_worker import api_services
 
             qa = api_services(settings)
-        app.mount(QA_PREFIX, create_qa_app(settings, *qa))
+        qa_app = create_qa_app(settings, *qa)
+        app.state.close_qa_listener = getattr(qa_app.state, 'close_qa_listener', None)
+        app.mount(QA_PREFIX, qa_app)
     if settings.risk_interpretation_enabled:
         from preflight_ai.app.risk_api import PREFIX as RISK_PREFIX, create_risk_app
 
@@ -224,6 +253,9 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
                 risk_run_store.setup()
             except SQLAlchemyError as exc:
                 log.warning('risk_history_setup_failed error_type=%s', type(exc).__name__)
+                close_risk_store = getattr(risk_run_store, 'close', None)
+                if callable(close_risk_store):
+                    close_risk_store()
                 risk_run_store = None
         risk_app = create_risk_app(settings, model=risk_model, run_store=risk_run_store)
         app.state.risk_service = risk_app.state.risk_service

@@ -8,11 +8,12 @@ from test_sop_v08_runtime import api, open_meeting, ingest, TOKEN
 from fastapi.testclient import TestClient
 
 
-@pytest.mark.parametrize('receiver_url', [
-    'https://receiver.test/results',
-    'http://192.168.16.102:8088/api/v1/sop-provider/task-results',
+@pytest.mark.parametrize(('receiver_url', 'allow_http'), [
+    ('https://receiver.test/results', None),
+    ('http://receiver.internal:8088/api/v1/sop-provider/task-results',
+     ('http://receiver.internal:8088/api/v1/sop-provider/task-results',)),
 ])
-def test_delivery_retries_after_lost_ack_and_survives_restart(tmp_path, receiver_url):
+def test_delivery_retries_after_lost_ack_and_survives_restart(tmp_path, receiver_url, allow_http):
     from preflight_ai.app.v08_sender import Sender
 
     app = api(tmp_path, v08_final_reruns=0)
@@ -35,10 +36,10 @@ def test_delivery_retries_after_lost_ack_and_survives_restart(tmp_path, receiver
             raise httpx.ReadTimeout('ack lost')
         return httpx.Response(204)
     with httpx.Client(transport=httpx.MockTransport(receive)) as http:
-        sender = Sender(store, http, receiver_url, 'outgoing-test')
+        sender = Sender(store, http, receiver_url, 'outgoing-test', allow_http_urls=allow_http)
         assert sender.once()
         clock[0] += 100
-        assert Sender(store, http, sender.url, 'outgoing-test').once()
+        assert Sender(store, http, sender.url, 'outgoing-test', allow_http_urls=allow_http).once()
         assert not sender.once()
     assert len(accepted) == 2 and accepted[0] == accepted[1]
     with store.engine.connect() as conn:
@@ -48,11 +49,12 @@ def test_delivery_retries_after_lost_ack_and_survives_restart(tmp_path, receiver
 
 
 @pytest.mark.parametrize('url', [
+    'http://192.168.16.102:8088/api/v1/sop-provider/task-results',
     'http://192.168.16.103:8088/api/v1/sop-provider/task-results',
-    'http://192.168.16.102:8088/other',
-    'http://192.168.16.102:8088/api/v1/sop-provider/task-results?redirect=1',
+    'http://receiver.internal:8088/other',
+    'http://receiver.internal:8088/api/v1/sop-provider/task-results?redirect=1',
 ])
-def test_sender_rejects_other_plaintext_receivers(url):
+def test_sender_rejects_unapproved_plaintext_receivers(url):
     from preflight_ai.app.v08_sender import Sender
 
     with pytest.raises(ValueError, match='fixed'):

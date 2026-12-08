@@ -354,7 +354,7 @@ def test_service_concurrency_limit_and_timeout_cancellation():
     assert timeout_exc.value.retryable is True
     assert observed_cancel_events and observed_cancel_events[-1].is_set()
 
-    # 2. Semaphore saturation -> 429 RATE_LIMITED
+    # 2. Semaphore saturation on distinct requests -> 429 RATE_LIMITED
     def blocking_model(*_args, **_kwargs):
         time.sleep(0.35)
         return _valid_output(with_knowledge=False)
@@ -367,9 +367,12 @@ def test_service_concurrency_limit_and_timeout_cancellation():
         ),
         model=blocking_model,
     )
+    req2_dict = _sample_request_dict(with_knowledge=False)
+    req2_dict['flight']['flight_no'] = 'SYN9999'
+    req2 = RiskInterpretRequest.model_validate(req2_dict)
 
     async def _run_two():
-        return await asyncio.gather(conc_svc.interpret(req), conc_svc.interpret(req), return_exceptions=True)
+        return await asyncio.gather(conc_svc.interpret(req), conc_svc.interpret(req2), return_exceptions=True)
 
     results = asyncio.run(_run_two())
     errors = [r for r in results if isinstance(r, RiskServiceError)]
@@ -604,7 +607,7 @@ def test_service_zero_queue_wait_allows_idle_and_rejects_saturated():
     resp = asyncio.run(idle_svc.interpret(req))
     assert resp.request_id == 'risk-test-01'
 
-    # Saturated semaphore with queue_wait_seconds=0 must immediately return 429
+    # Saturated semaphore with queue_wait_seconds=0 must immediately return 429 on distinct requests
     def slow(*_a, **_kw):
         time.sleep(0.25)
         return _valid_output(with_knowledge=False)
@@ -613,9 +616,12 @@ def test_service_zero_queue_wait_allows_idle_and_rejects_saturated():
         _settings(risk_interpretation_max_concurrency=1, risk_interpretation_queue_wait_seconds=0),
         model=slow,
     )
+    req2_dict = _sample_request_dict(with_knowledge=False)
+    req2_dict['flight']['flight_no'] = 'SYN8888'
+    req2 = RiskInterpretRequest.model_validate(req2_dict)
 
     async def _run_pair():
-        return await asyncio.gather(busy_svc.interpret(req), busy_svc.interpret(req), return_exceptions=True)
+        return await asyncio.gather(busy_svc.interpret(req), busy_svc.interpret(req2), return_exceptions=True)
 
     results = asyncio.run(_run_pair())
     errors = [r for r in results if isinstance(r, RiskServiceError)]
@@ -825,4 +831,167 @@ def test_risk_run_store_records_success_failure_and_ignores_write_errors(tmp_pat
         )
         assert r_still_ok.status_code == 200
 
+    # Verify 422 failure did NOT persist full 256KB request_payload
+    assert rows[1]['request_payload'] is None
+
+    engine.dispose()
+
+
+def test_risk_validator_p1_fixes_and_budget_prefix_order():
+    # 1. Budget newline collapse fix: short title + \n + long body without newline retains full budget
+    text = '标题行\n' + ('客舱安全检查要求' * 200)
+    truncated, flag = truncate_knowledge(text, 600)
+    assert flag is True
+    assert len(truncated.encode('utf-8')) >= 300
+    assert len(truncated.encode('utf-8')) <= 600
+
+    # 2. Prefix cache ordering: rule precedes flight & factors in fact_payload
+    req_dict = _sample_request_dict(with_knowledge=True)
+    req_dict['rule']['ai_prompt'] = '如示例 12A 座位或 2R 舱门，写明风险点。'
+    req = RiskInterpretRequest.model_validate(req_dict)
+    budgeted = assemble_budgeted_context(req)
+    assert list(budgeted.fact_payload.keys()) == ['rule', 'flight', 'factors']
+
+    # 3. flight_date ('2026-12-07') must NOT whitelist fabricated 12℃ or 7kt
+    bad_date_num = validate_risk_output(
+        RiskModelOutput(risk_summary='AT3 关注 L4 门（95天），且温度 12℃、侧风 7kt。', briefing_points=['复核 L4 门。']),
+        req,
+        budgeted,
+    )
+    assert not bad_date_num.ok
+    joined_date = ' '.join(bad_date_num.violations)
+    assert '12℃' in joined_date and '7kt' in joined_date
+
+    # 4. ai_prompt example 12A / 2R must NOT leak into fact anchor whitelist; hyphenated 12A-99K catches 99K;
+    #    doors 1L / L6 / 2R, Chinese 3号位, 2-level clause 第4.1条, and short ref ["手册"] are all caught.
+    bad_anchors = validate_risk_output(
+        RiskModelOutput(
+            risk_summary='12A-99K 旅客邻近 1L 与 L6 门，由 3号位 依第4.1条处置。',
+            briefing_points=['核对 2R 门状态。'],
+            references=['手册'],
+        ),
+        req,
+        budgeted,
+    )
+    assert not bad_anchors.ok
+    j = ' '.join(bad_anchors.violations)
+    assert '12A' in j and '99K' in j and '1L' in j and 'L6' in j and '2R' in j
+    assert '3号位' in j and '4.1' in j and '手册' in j
+
+    # 5. Exempt aviation codes 3C / 4E / 1F & natural phrasing "避免触发旅客投诉风险"
+    ok_natural = validate_risk_output(
+        RiskModelOutput(
+            risk_summary='本班 AT3（L4 门 95 天）与 AT4（R4 门 70 天）需双人复核，注意 3C 认证充电宝与 4E 机场保障，避免触发旅客投诉风险。',
+            briefing_points=['1F 廊桥登机口与 L4 门区做好衔接，按流程交叉核对。'],
+            references=['《客舱乘务员手册》3.3.1.5'],
+        ),
+        req,
+        budgeted,
+    )
+    assert ok_natural.ok, f'unexpected violations: {ok_natural.violations}'
+
+
+def test_risk_singleflight_lru_cache_native_async_and_retention(tmp_path):
+    from sqlalchemy import create_engine, select
+    from preflight_ai.app.risk_api import shutdown_risk_service
+    from preflight_ai.platform.risk_store import RiskRunStore, risk_runs
+
+    req_dict = _sample_request_dict(with_knowledge=True)
+    req_a = RiskInterpretRequest.model_validate({**req_dict, 'request_id': 'req-sf-a'})
+    req_b = RiskInterpretRequest.model_validate({**req_dict, 'request_id': 'req-sf-b'})
+    req_c = RiskInterpretRequest.model_validate({**req_dict, 'request_id': 'req-sf-c'})
+
+    invocations = {'ainvoke': 0, 'closed': False, 'payload_keys': None}
+
+    class NativeAsyncModel:
+        async def ainvoke(self, key, prompt, payload, schema, *, timeout, output_tokens, capability=None, cancel_event=None):
+            invocations['ainvoke'] += 1
+            invocations['payload_keys'] = list(payload.keys())
+            await asyncio.sleep(0.08)
+            return _valid_output(with_knowledge=True)
+
+        async def aclose(self):
+            invocations['closed'] = True
+
+    db_file = tmp_path / 'risk_async.sqlite'
+    engine = create_engine(f'sqlite:///{db_file.as_posix()}')
+    store = RiskRunStore(engine)
+    store.setup()
+    # Seed 5 expired rows to test retention pruning
+    for i in range(5):
+        store.record_run(
+            request_id=f'old-{i}',
+            rule_id='r-old',
+            rule_name='旧规则',
+            flight_no='SYN0001',
+            flight_date='2025-01-01',
+            status='succeeded',
+            http_status=200,
+            created_at=100.0 + i,
+        )
+
+    svc = RiskInterpretationService(
+        _settings(
+            risk_interpretation_cache_max_entries=64,
+            risk_interpretation_cache_ttl_seconds=60.0,
+            risk_interpretation_audit_retention_days=30,
+            risk_interpretation_audit_max_rows=100,
+        ),
+        model=NativeAsyncModel(),
+        run_store=store,
+    )
+    svc._owns_model = True
+
+    async def _scenario():
+        # Concurrent identical requests coalesce via Singleflight -> only 1 model call
+        res_a, res_b = await asyncio.gather(svc.interpret(req_a), svc.interpret(req_b))
+        assert res_a.request_id == 'req-sf-a'
+        assert res_b.request_id == 'req-sf-b'
+        assert invocations['ainvoke'] == 1
+        # Prefix cache key order: rule + knowledge before flight + factors
+        assert invocations['payload_keys'][:2] == ['rule', 'knowledge_content']
+
+        # Subsequent identical request hits LRU cache -> 0 additional model calls
+        res_c = await svc.interpret(req_c)
+        assert res_c.request_id == 'req-sf-c'
+        assert invocations['ainvoke'] == 1
+
+        # Shutdown flushes async audit queue and calls model.aclose()
+        await shutdown_risk_service(svc)
+
+    asyncio.run(_scenario())
+    assert invocations['closed'] is True
+
+    with engine.connect() as conn:
+        req_ids = [r[0] for r in conn.execute(select(risk_runs.c.request_id)).all()]
+    # All 3 new runs flushed; 5 expired runs pruned by retention policy
+    assert set(req_ids) == {'req-sf-a', 'req-sf-b', 'req-sf-c'}
+    engine.dispose()
+
+
+def test_risk_store_setup_creates_composite_index_on_existing_table(tmp_path):
+    from sqlalchemy import create_engine, inspect, text
+    from preflight_ai.platform.risk_store import RiskRunStore
+
+    db_file = tmp_path / 'legacy_risk.sqlite'
+    engine = create_engine(f'sqlite:///{db_file.as_posix()}')
+    # Simulate a pre-existing table created before ix_risk_runs_rule_created existed
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                'CREATE TABLE risk_interpretation_runs ('
+                'run_id VARCHAR(64) PRIMARY KEY, request_id VARCHAR(128) NOT NULL, '
+                'rule_id VARCHAR(128) NOT NULL, rule_name VARCHAR(200) NOT NULL, '
+                'flight_no VARCHAR(64) NOT NULL, flight_date VARCHAR(32) NOT NULL, '
+                'status VARCHAR(16) NOT NULL, http_status INTEGER NOT NULL, '
+                'error_code VARCHAR(64), retryable BOOLEAN, knowledge_truncated BOOLEAN NOT NULL, '
+                'processing_duration_ms INTEGER, request_payload JSON, response_payload JSON, '
+                'created_at FLOAT NOT NULL)'
+            )
+        )
+    store = RiskRunStore(engine)
+    store.setup()
+    store.setup()  # idempotent
+    idx_names = {idx['name'] for idx in inspect(engine).get_indexes('risk_interpretation_runs')}
+    assert 'ix_risk_runs_rule_created' in idx_names
     engine.dispose()

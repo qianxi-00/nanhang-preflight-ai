@@ -16,9 +16,14 @@ from sqlalchemy import (
     MetaData,
     String,
     Table,
+    create_engine,
+    delete,
     insert,
+    select,
+    text,
 )
 from sqlalchemy.engine import Engine
+from sqlalchemy.pool import QueuePool
 
 
 metadata = MetaData()
@@ -43,16 +48,82 @@ risk_runs = Table(
     Column('created_at', Float, nullable=False),
 )
 Index('ix_risk_runs_created_at', risk_runs.c.created_at)
+Index('ix_risk_runs_rule_created', risk_runs.c.rule_id, risk_runs.c.created_at)
+
+
+def _prepare_row(
+    *,
+    request_id: str,
+    rule_id: str,
+    rule_name: str,
+    flight_no: str,
+    flight_date: str,
+    status: str,
+    http_status: int,
+    error_code: str | None = None,
+    retryable: bool | None = None,
+    knowledge_truncated: bool = False,
+    processing_duration_ms: int | None = None,
+    request_payload: dict[str, Any] | None = None,
+    response_payload: dict[str, Any] | None = None,
+    created_at: float | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    resolved_run_id = run_id or f'risk-{uuid4().hex[:16]}'
+    ts = time() if created_at is None else float(created_at)
+    return {
+        'run_id': resolved_run_id[:64],
+        'request_id': (request_id or '-')[:128],
+        'rule_id': (rule_id or '-')[:128],
+        'rule_name': (rule_name or '')[:200],
+        'flight_no': (flight_no or '')[:64],
+        'flight_date': (flight_date or '')[:32],
+        'status': status[:16],
+        'http_status': int(http_status),
+        'error_code': error_code[:64] if error_code else None,
+        'retryable': retryable,
+        'knowledge_truncated': bool(knowledge_truncated),
+        'processing_duration_ms': (
+            max(0, int(processing_duration_ms)) if processing_duration_ms is not None else None
+        ),
+        'request_payload': request_payload,
+        'response_payload': response_payload,
+        'created_at': ts,
+    }
 
 
 class RiskRunStore:
-    """Append-only run ledger for risk interpretation calls (best-effort, non-blocking)."""
+    """Append-only run ledger for risk interpretation calls with isolated PG pool and retention pruning."""
 
-    def __init__(self, engine: Engine):
-        self.engine = engine
+    def __init__(self, engine: Engine, *, dedicated_pool: bool = True):
+        if dedicated_pool and engine.dialect.name == 'postgresql':
+            self.engine = create_engine(
+                engine.url,
+                poolclass=QueuePool,
+                pool_size=2,
+                max_overflow=2,
+                pool_pre_ping=True,
+                pool_timeout=5.0,
+                hide_parameters=True,
+            )
+            self._owns_engine = True
+        else:
+            self.engine = engine
+            self._owns_engine = False
 
     def setup(self) -> None:
         metadata.create_all(self.engine)
+        with self.engine.begin() as conn:
+            conn.execute(
+                text(
+                    'CREATE INDEX IF NOT EXISTS ix_risk_runs_rule_created '
+                    'ON risk_interpretation_runs (rule_id, created_at)'
+                )
+            )
+
+    def close(self) -> None:
+        if self._owns_engine:
+            self.engine.dispose()
 
     def record_run(
         self,
@@ -73,27 +144,81 @@ class RiskRunStore:
         created_at: float | None = None,
         run_id: str | None = None,
     ) -> str:
-        resolved_run_id = run_id or f'risk-{uuid4().hex[:16]}'
-        ts = time() if created_at is None else float(created_at)
-        row = {
-            'run_id': resolved_run_id[:64],
-            'request_id': (request_id or '-')[:128],
-            'rule_id': (rule_id or '-')[:128],
-            'rule_name': (rule_name or '')[:200],
-            'flight_no': (flight_no or '')[:64],
-            'flight_date': (flight_date or '')[:32],
-            'status': status[:16],
-            'http_status': int(http_status),
-            'error_code': error_code[:64] if error_code else None,
-            'retryable': retryable,
-            'knowledge_truncated': bool(knowledge_truncated),
-            'processing_duration_ms': (
-                max(0, int(processing_duration_ms)) if processing_duration_ms is not None else None
-            ),
-            'request_payload': request_payload,
-            'response_payload': response_payload,
-            'created_at': ts,
-        }
+        row = _prepare_row(
+            request_id=request_id,
+            rule_id=rule_id,
+            rule_name=rule_name,
+            flight_no=flight_no,
+            flight_date=flight_date,
+            status=status,
+            http_status=http_status,
+            error_code=error_code,
+            retryable=retryable,
+            knowledge_truncated=knowledge_truncated,
+            processing_duration_ms=processing_duration_ms,
+            request_payload=request_payload,
+            response_payload=response_payload,
+            created_at=created_at,
+            run_id=run_id,
+        )
         with self.engine.begin() as conn:
             conn.execute(insert(risk_runs).values(**row))
-        return resolved_run_id
+        return row['run_id']
+
+    def record_runs_batch(self, items: list[dict[str, Any]]) -> list[str]:
+        if not items:
+            return []
+        rows = [_prepare_row(**item) for item in items]
+        with self.engine.begin() as conn:
+            conn.execute(insert(risk_runs), rows)
+        return [row['run_id'] for row in rows]
+
+    def prune_old_runs(
+        self,
+        *,
+        retention_days: int = 30,
+        max_rows: int = 50_000,
+        batch_size: int = 500,
+    ) -> int:
+        """Delete expired or excess historical risk runs in bounded short transactions."""
+        step = max(1, min(1000, int(batch_size)))
+        deleted = 0
+
+        if retention_days > 0:
+            cutoff = time() - float(retention_days) * 86_400.0
+            while True:
+                with self.engine.begin() as conn:
+                    old_ids = [
+                        str(r[0])
+                        for r in conn.execute(
+                            select(risk_runs.c.run_id)
+                            .where(risk_runs.c.created_at < cutoff)
+                            .order_by(risk_runs.c.created_at.asc())
+                            .limit(step)
+                        ).all()
+                    ]
+                    if not old_ids:
+                        break
+                    deleted += conn.execute(delete(risk_runs).where(risk_runs.c.run_id.in_(old_ids))).rowcount
+                if len(old_ids) < step:
+                    break
+
+        if max_rows > 0:
+            while True:
+                with self.engine.begin() as conn:
+                    excess_ids = [
+                        str(r[0])
+                        for r in conn.execute(
+                            select(risk_runs.c.run_id)
+                            .order_by(risk_runs.c.created_at.desc(), risk_runs.c.run_id.desc())
+                            .offset(int(max_rows))
+                            .limit(step)
+                        ).all()
+                    ]
+                    if not excess_ids:
+                        break
+                    deleted += conn.execute(delete(risk_runs).where(risk_runs.c.run_id.in_(excess_ids))).rowcount
+                if len(excess_ids) < step:
+                    break
+
+        return deleted

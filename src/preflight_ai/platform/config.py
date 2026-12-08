@@ -13,6 +13,7 @@ _CAPABILITY_PREFIX = {
     'sop_live_review': 'sop_live_review',
     'sop_review': 'sop_review',
     'sop_final_review': 'sop_final_review',
+    'minutes_route': 'minutes_route',
     'minutes_compose': 'minutes',
     'minutes': 'minutes',
     'qa': 'qa',
@@ -24,6 +25,7 @@ _HIAGENT_CAPABILITY_PREFIX = {
     'sop_live_review': 'sop_review',
     'sop_review': 'sop_review',
     'sop_final_review': 'sop_final_review',
+    'minutes_route': 'minutes_route',
     'minutes_compose': 'minutes_compose',
     'minutes': 'minutes_compose',
     'qa': 'qa',
@@ -36,9 +38,11 @@ _NULLABLE_YAML_FIELDS = frozenset({
     'sop_live_review_thinking',
     'sop_review_thinking',
     'sop_final_review_thinking',
+    'minutes_route_thinking',
     'minutes_thinking',
     'qa_thinking',
     'risk_interpretation_thinking',
+    'risk_interpretation_model_backend',
     'qa_embedding_dimensions',
 })
 
@@ -110,6 +114,11 @@ _YAML_SECTION_MAP: dict[str, dict[str, str]] = {
         'queue_wait_seconds': 'risk_interpretation_queue_wait_seconds',
         'validation_retries': 'risk_interpretation_validation_retries',
         'request_max_bytes': 'risk_interpretation_request_max_bytes',
+        'cache_max_entries': 'risk_interpretation_cache_max_entries',
+        'cache_ttl_seconds': 'risk_interpretation_cache_ttl_seconds',
+        'audit_queue_max_size': 'risk_interpretation_audit_queue_max_size',
+        'audit_retention_days': 'risk_interpretation_audit_retention_days',
+        'audit_max_rows': 'risk_interpretation_audit_max_rows',
     },
 }
 
@@ -118,7 +127,10 @@ _YAML_NESTED_MAP: dict[tuple[str, str], dict[str, str]] = {
         'base_url': 'hiagent_base_url',
         'user_id': 'hiagent_user_id',
         'transport_mode': 'hiagent_transport_mode',
+        'prefer_sync_capabilities': 'hiagent_prefer_sync_capabilities',
         'poll_interval_seconds': 'hiagent_poll_interval_seconds',
+        'poll_initial_interval_seconds': 'hiagent_poll_initial_interval_seconds',
+        'poll_max_interval_seconds': 'hiagent_poll_max_interval_seconds',
         'no_debug': 'hiagent_no_debug',
         'ca_file': 'hiagent_ca_file',
     },
@@ -152,12 +164,14 @@ _YAML_CAPABILITY_PREFIX: dict[str, str] = {
     'sop_live_review': 'sop_live_review',
     'sop_review': 'sop_review',
     'sop_final_review': 'sop_final_review',
+    'minutes_route': 'minutes_route',
     'minutes_compose': 'minutes',
     'qa': 'qa',
     'risk_interpretation': 'risk_interpretation',
 }
 
-_YAML_CAPABILITY_FIELDS = ('thinking', 'model_name', 'workflow_id', 'profile_id')
+_YAML_CAPABILITY_FIELDS = ('thinking', 'model_name', 'workflow_id', 'profile_id', 'model_backend')
+_YAML_MODEL_BACKEND_CAPABILITIES = frozenset({'risk_interpretation'})
 
 
 def _put_yaml_value(out: dict[str, Any], field_name: str, value: Any) -> None:
@@ -232,7 +246,9 @@ def _flatten_yaml_config(raw: Any) -> dict[str, Any]:
                         raise ValueError(f"config.yaml section 'model.capabilities.{cap_name}' must be a YAML mapping")
                     prefix = _YAML_CAPABILITY_PREFIX[cap_name]
                     for cap_key, cap_field_val in cap_val.items():
-                        if cap_key in allowed_cap_fields:
+                        if cap_key in allowed_cap_fields and (
+                            cap_key != 'model_backend' or cap_name in _YAML_MODEL_BACKEND_CAPABILITIES
+                        ):
                             _put_yaml_value(out, f'{prefix}_{cap_key}', cap_field_val)
                         else:
                             unknown_paths.append(f'model.capabilities.{cap_name}.{cap_key}')
@@ -372,11 +388,15 @@ class Settings(BaseSettings):
     hiagent_api_key: SecretStr = SecretStr('')
     hiagent_user_id: str = 'nanhang-preflight-ai'
     hiagent_transport_mode: Literal['async', 'sync'] = 'async'
+    hiagent_prefer_sync_capabilities: tuple[str, ...] = ('risk_interpretation', 'minutes_route')
     hiagent_poll_interval_seconds: float = Field(0.5, gt=0, le=30)
+    hiagent_poll_initial_interval_seconds: float = Field(0.15, ge=0, le=30)
+    hiagent_poll_max_interval_seconds: float = Field(0.5, gt=0, le=30)
     hiagent_no_debug: bool = True
     hiagent_ca_file: str = ''
     hiagent_sop_review_api_key: SecretStr = SecretStr('')
     hiagent_sop_final_review_api_key: SecretStr = SecretStr('')
+    hiagent_minutes_route_api_key: SecretStr = SecretStr('')
     hiagent_minutes_compose_api_key: SecretStr = SecretStr('')
     hiagent_qa_api_key: SecretStr = SecretStr('')
     hiagent_risk_interpretation_api_key: SecretStr = SecretStr('')
@@ -399,6 +419,12 @@ class Settings(BaseSettings):
     sop_final_review_profile_id: str = ''
     sop_final_review_model_name: str = ''
     sop_final_review_thinking: Literal['enabled', 'disabled'] | None = 'enabled'
+
+    minutes_route_workflow_id: str = ''
+    minutes_route_api_key: SecretStr = SecretStr('')
+    minutes_route_profile_id: str = ''
+    minutes_route_model_name: str = ''
+    minutes_route_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
 
     minutes_workflow_id: str = ''
     minutes_api_key: SecretStr = SecretStr('')
@@ -427,10 +453,15 @@ class Settings(BaseSettings):
     risk_interpretation_fact_max_bytes: int = Field(44_000, ge=512, le=200_000)
     risk_interpretation_knowledge_max_bytes: int = Field(24_000, ge=0, le=100_000)
     risk_interpretation_output_tokens: int = Field(2048, ge=256, le=16_384)
-    risk_interpretation_max_concurrency: int = Field(10, ge=1, le=64)
+    risk_interpretation_max_concurrency: int = Field(10, ge=1, le=512)
     risk_interpretation_queue_wait_seconds: float = Field(3, ge=0, le=60)
     risk_interpretation_validation_retries: int = Field(1, ge=0, le=3)
     risk_interpretation_request_max_bytes: int = Field(262_144, ge=1024, le=4_194_304)
+    risk_interpretation_cache_max_entries: int = Field(2048, ge=0, le=100_000)
+    risk_interpretation_cache_ttl_seconds: float = Field(600, ge=0, le=86_400)
+    risk_interpretation_audit_queue_max_size: int = Field(2000, ge=1, le=100_000)
+    risk_interpretation_audit_retention_days: int = Field(30, ge=1, le=3650)
+    risk_interpretation_audit_max_rows: int = Field(50_000, ge=100, le=5_000_000)
 
     qa_enabled: bool = False
     qa_chunk_max_chars: int = Field(1000, ge=200, le=4000)
@@ -473,6 +504,41 @@ class Settings(BaseSettings):
             return ''
         return str(value)
 
+    @field_validator('model_backend', mode='before')
+    @classmethod
+    def _coerce_model_backend(cls, value: Any) -> Any:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 'openai'
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator('risk_interpretation_model_backend', mode='before')
+    @classmethod
+    def _coerce_optional_model_backend(cls, value: Any) -> Any:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator('hiagent_prefer_sync_capabilities', mode='before')
+    @classmethod
+    def _coerce_prefer_sync_capabilities(cls, value: Any) -> tuple[str, ...]:
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return ()
+            return tuple(item.strip() for item in stripped.split(',') if item.strip())
+        if isinstance(value, (list, tuple, set, frozenset)):
+            items: list[str] = []
+            for item in value:
+                if not isinstance(item, str):
+                    raise ValueError('hiagent_prefer_sync_capabilities entries must be strings')
+                cleaned = item.strip()
+                if cleaned:
+                    items.append(cleaned)
+            return tuple(items)
+        raise ValueError('hiagent_prefer_sync_capabilities must be a list of capability names or comma-separated string')
+
     @classmethod
     def settings_customise_sources(
         cls,
@@ -511,10 +577,24 @@ class Settings(BaseSettings):
     def capability_route(self, capability: str | None = None) -> CapabilityRoute:
         """Resolve backend, workflow, and thinking settings for a capability."""
         prefix = _CAPABILITY_PREFIX.get(capability or '')
-        prefixes: tuple[str, ...] = ('sop_live_review', 'sop_review') if capability == 'sop_live_review' else ((prefix,) if prefix else ())
+        if capability == 'sop_live_review':
+            prefixes: tuple[str, ...] = ('sop_live_review', 'sop_review')
+            thinking_prefixes: tuple[str, ...] = ('sop_live_review', 'sop_review')
+        elif capability == 'minutes_route':
+            prefixes = ('minutes_route', 'minutes')
+            thinking_prefixes = ('minutes_route',)
+        else:
+            prefixes = (prefix,) if prefix else ()
+            thinking_prefixes = prefixes
         hprefix = _HIAGENT_CAPABILITY_PREFIX.get(capability or '')
-        hiagent_prefixes = (f'hiagent_{hprefix}',) if hprefix else ()
-        cap_thinking = getattr(self, f'{prefix}_thinking', None) if prefix else None
+        if capability == 'minutes_route':
+            hiagent_prefixes: tuple[str, ...] = ('hiagent_minutes_route', 'hiagent_minutes_compose')
+        else:
+            hiagent_prefixes = (f'hiagent_{hprefix}',) if hprefix else ()
+        cap_thinking = next(
+            (val for p in thinking_prefixes if (val := getattr(self, f'{p}_thinking', None)) is not None),
+            None,
+        )
 
         model_name = self._first_str(prefixes, 'model_name', self.model_name)
         thinking = cap_thinking if cap_thinking is not None else self.v07_model_thinking
@@ -556,6 +636,7 @@ class Settings(BaseSettings):
         for capability, prefixes in (
             ('sop_review', ('sop_review',)),
             ('sop_final_review', ('sop_final_review',)),
+            ('minutes_route', ('minutes_route',)),
             ('minutes_compose', ('minutes',)),
             ('qa', ('qa',)),
             ('risk_interpretation', ('risk_interpretation',)),

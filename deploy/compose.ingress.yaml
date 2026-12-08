@@ -3,7 +3,7 @@
 # the API listens on plain HTTP inside the project and is reachable only through the ingress.
 services:
   api:
-    command: [uvicorn, 'preflight_ai.app.sop_primary:create_app', --factory, --host, 0.0.0.0, --port, '8080', --access-log]
+    command: [uvicorn, 'preflight_ai.app.sop_primary:create_app', --factory, --host, 0.0.0.0, --port, '8080', --no-access-log]
     ports: !reset []
     networks:
       default: {}

@@ -1,13 +1,14 @@
+import asyncio
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import logging
+from math import isfinite
 import os
 import re
 import ssl
-from contextlib import contextmanager
-from dataclasses import dataclass
-from math import isfinite
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic, perf_counter, sleep
 
 import httpx
@@ -28,12 +29,18 @@ log = logging.getLogger('preflight.hiagent')
 PROBE_METHOD = 'hiagent_workflow_json'
 _API_PREFIX = '/api/proxy/api/v1'
 _PENDING_STATUSES = ('to_start', 'processing')
-_TERMINAL_STATUSES = ('success', 'failed', 'stopped', 'interrupted', 'timeout')
+_REMOTE_TERMINAL_FAILURE_STATUSES = ('failed', 'stopped', 'interrupted', 'timeout')
+_TERMINAL_STATUSES = ('success', *_REMOTE_TERMINAL_FAILURE_STATUSES)
 _ALL_STATUSES = (*_PENDING_STATUSES, *_TERMINAL_STATUSES)
 _THINK_BLOCK = re.compile(r'<think>.*?</think>', re.S)
 _FENCE = re.compile(r'```(?:json)?\s*(.*?)\s*```', re.S)
 _WRAPPER_KEYS = ('raw_output', 'output', 'text', 'result', 'data')
 _SAFE_ID = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
+_DEFAULT_HTTP_LIMITS = httpx.Limits(
+    max_connections=128,
+    max_keepalive_connections=64,
+    keepalive_expiry=30.0,
+)
 
 _TRANSIENT_ERROR_CODES = (
     'LLMRateLimitError',
@@ -214,7 +221,41 @@ def _raise_for_hiagent_error(error_code: str, *, http_status: int | None = None,
 def _strip_fence(text: str) -> str:
     cleaned = _THINK_BLOCK.sub('', text).strip()
     match = _FENCE.fullmatch(cleaned)
-    return match.group(1).strip() if match else cleaned
+    if match:
+        return match.group(1).strip()
+    matches = list(_FENCE.finditer(cleaned))
+    if len(matches) == 1:
+        lead = cleaned[:matches[0].start()].strip()
+        tail = cleaned[matches[0].end():].strip()
+        if len(lead) <= 80 and len(tail) <= 40:
+            return matches[0].group(1).strip()
+    return cleaned
+
+
+def _is_cancelled(cancel_event) -> bool:
+    return cancel_event is not None and cancel_event.is_set()
+
+
+async def _async_wait_cancel(delay: float, cancel_event) -> bool:
+    if delay <= 0:
+        return _is_cancelled(cancel_event)
+    if cancel_event is None:
+        await asyncio.sleep(delay)
+        return False
+    if isinstance(cancel_event, asyncio.Event):
+        try:
+            await asyncio.wait_for(cancel_event.wait(), timeout=delay)
+            return True
+        except TimeoutError:
+            return cancel_event.is_set()
+    deadline = monotonic() + delay
+    while True:
+        if cancel_event.is_set():
+            return True
+        rem = deadline - monotonic()
+        if rem <= 0:
+            return cancel_event.is_set()
+        await asyncio.sleep(min(0.05, rem))
 
 
 def _parse_json_dict(value):
@@ -282,29 +323,145 @@ def _extract_cost_ms(body: dict) -> int | None:
 
 
 class HiAgentWorkflowClient:
-    def __init__(self, settings, *, http_client=None, observer=None):
+    def __init__(self, settings, *, http_client=None, async_http_client=None, observer=None):
         self.settings = settings
         self.http = http_client
+        self._async_http = async_http_client
+        self._owns_async_http = async_http_client is None
+        self._async_http_loop: asyncio.AbstractEventLoop | None = None
         self.observer = observer
         self.lock = Lock()
+        self._closed = False
+        self._sync_in_flight = 0
+        self._async_in_flight = 0
+        self._sync_unsupported_keys: set[str] = set()
 
     def close(self):
-        if self.http is not None:
-            self.http.close()
+        to_close = None
+        with self.lock:
+            self._closed = True
+            if self._sync_in_flight == 0 and self.http is not None:
+                to_close = self.http
+                self.http = None
+        if to_close is not None:
+            to_close.close()
 
-    def _http(self, budget: _Budget | None = None) -> httpx.Client:
-        if self.http is not None:
-            return self.http
+    async def aclose(self):
+        sync_to_close = None
+        async_to_close = None
+        async_loop = None
+        with self.lock:
+            self._closed = True
+            if self._sync_in_flight == 0 and self.http is not None:
+                sync_to_close = self.http
+                self.http = None
+            if self._async_in_flight == 0 and self._async_http is not None:
+                async_to_close = self._async_http
+                async_loop = self._async_http_loop
+                self._async_http = None
+                self._async_http_loop = None
+        if async_to_close is not None and not async_to_close.is_closed:
+            if async_loop is None or (not async_loop.is_closed() and async_loop is asyncio.get_running_loop()):
+                await async_to_close.aclose()
+        if sync_to_close is not None:
+            sync_to_close.close()
+
+    def _build_ssl_verify(self):
+        ca = self.settings.hiagent_ca_file
+        try:
+            return ssl.create_default_context(cafile=ca) if ca else True
+        except OSError:
+            log.warning('hiagent_not_configured field=hiagent_ca_file')
+            raise ExecutionError('MODEL_NOT_CONFIGURED') from None
+
+    @contextmanager
+    def _acquire_http(self, budget: _Budget | None = None):
         budget = budget or _Budget(self.settings.model_timeout_seconds)
         with _take(self.lock, budget):
+            if self._closed:
+                raise TransportError('MODEL_UNAVAILABLE')
             if self.http is None:
-                ca = self.settings.hiagent_ca_file
+                verify = self._build_ssl_verify()
+                self.http = httpx.Client(
+                    verify=verify,
+                    limits=_DEFAULT_HTTP_LIMITS,
+                    trust_env=False,
+                    follow_redirects=False,
+                )
+            client = self.http
+            self._sync_in_flight += 1
+        try:
+            yield client
+        finally:
+            to_close = None
+            with self.lock:
+                self._sync_in_flight -= 1
+                if self._closed and self._sync_in_flight == 0 and self.http is not None:
+                    to_close = self.http
+                    self.http = None
+            if to_close is not None:
+                to_close.close()
+
+    @asynccontextmanager
+    async def _acquire_async_http(self, budget: _Budget | None = None):
+        if budget is not None:
+            budget.remaining()
+        loop = asyncio.get_running_loop()
+        stale_to_close = None
+        with self.lock:
+            if self._closed:
+                raise TransportError('MODEL_UNAVAILABLE')
+            if self._async_http is not None and self._owns_async_http:
+                if self._async_http.is_closed or self._async_http_loop is not loop:
+                    if self._async_in_flight == 0:
+                        stale_to_close = self._async_http
+                    self._async_http = None
+                    self._async_http_loop = None
+            if self._async_http is None:
+                verify = self._build_ssl_verify()
+                self._async_http = httpx.AsyncClient(
+                    verify=verify,
+                    limits=_DEFAULT_HTTP_LIMITS,
+                    trust_env=False,
+                    follow_redirects=False,
+                )
+                self._async_http_loop = loop
+            client = self._async_http
+            self._async_in_flight += 1
+        if stale_to_close is not None and not stale_to_close.is_closed:
+            try:
+                await stale_to_close.aclose()
+            except Exception:
+                pass
+        try:
+            yield client
+        finally:
+            to_close = None
+            with self.lock:
+                self._async_in_flight -= 1
+                if self._closed and self._async_in_flight == 0 and self._async_http is not None:
+                    to_close = self._async_http
+                    self._async_http = None
+                    self._async_http_loop = None
+            if to_close is not None and not to_close.is_closed:
                 try:
-                    verify = ssl.create_default_context(cafile=ca) if ca else True
-                except OSError:
-                    log.warning('hiagent_not_configured field=hiagent_ca_file')
-                    raise ExecutionError('MODEL_NOT_CONFIGURED') from None
-                self.http = httpx.Client(verify=verify, trust_env=False, follow_redirects=False)
+                    await to_close.aclose()
+                except Exception:
+                    pass
+
+    def _http(self, budget: _Budget | None = None) -> httpx.Client:
+        budget = budget or _Budget(self.settings.model_timeout_seconds)
+        with _take(self.lock, budget):
+            if self._closed:
+                raise TransportError('MODEL_UNAVAILABLE')
+            if self.http is None:
+                verify = self._build_ssl_verify()
+                self.http = httpx.Client(
+                    verify=verify,
+                    limits=_DEFAULT_HTTP_LIMITS,
+                    trust_env=False,
+                    follow_redirects=False,
+                )
             return self.http
 
     def _send(self, path: str, budget: _Budget, body: dict, *, route) -> httpx.Response:
@@ -316,15 +473,38 @@ class HiAgentWorkflowClient:
         headers = {'Apikey': route.api_key}
         url = _base(self.settings.hiagent_base_url) + path
         try:
-            http = self._http(budget)
-            return http.request(
-                'POST',
-                url,
-                json=body,
-                headers=headers,
-                timeout=httpx.Timeout(budget.remaining()),
-                follow_redirects=False,
-            )
+            with self._acquire_http(budget) as http:
+                return http.request(
+                    'POST',
+                    url,
+                    json=body,
+                    headers=headers,
+                    timeout=httpx.Timeout(budget.remaining()),
+                    follow_redirects=False,
+                )
+        except httpx.TimeoutException:
+            raise TransportError('MODEL_TIMEOUT') from None
+        except httpx.TransportError:
+            raise TransportError('MODEL_UNAVAILABLE') from None
+
+    async def _asend(self, path: str, budget: _Budget, body: dict, *, route) -> httpx.Response:
+        budget.remaining()
+        field = _unconfigured(self.settings, route)
+        if field:
+            log.warning('hiagent_not_configured field=%s', field)
+            raise ExecutionError('MODEL_NOT_CONFIGURED')
+        headers = {'Apikey': route.api_key}
+        url = _base(self.settings.hiagent_base_url) + path
+        try:
+            async with self._acquire_async_http(budget) as http:
+                return await http.request(
+                    'POST',
+                    url,
+                    json=body,
+                    headers=headers,
+                    timeout=httpx.Timeout(budget.remaining()),
+                    follow_redirects=False,
+                )
         except httpx.TimeoutException:
             raise TransportError('MODEL_TIMEOUT') from None
         except httpx.TransportError:
@@ -339,17 +519,94 @@ class HiAgentWorkflowClient:
         body = {'RunId': run_id, 'UserID': self.settings.hiagent_user_id}
         headers = {'Apikey': route.api_key}
         try:
-            http = self._http(_Budget(5.0))
-            http.request(
-                'POST',
-                base + '/stop_run_app_workflow',
-                json=body,
-                headers=headers,
-                timeout=httpx.Timeout(5.0),
-                follow_redirects=False,
-            )
+            with self._acquire_http(_Budget(5.0)) as http:
+                http.request(
+                    'POST',
+                    base + '/stop_run_app_workflow',
+                    json=body,
+                    headers=headers,
+                    timeout=httpx.Timeout(5.0),
+                    follow_redirects=False,
+                )
         except Exception:
             log.warning('hiagent_stop_failed run=%s', run_id if _SAFE_ID.match(run_id) else '-')
+
+    async def _astop_run(self, run_id: str, route) -> None:
+        if not run_id:
+            return
+        base = _base(self.settings.hiagent_base_url)
+        if not base or not route.api_key:
+            return
+        body = {'RunId': run_id, 'UserID': self.settings.hiagent_user_id}
+        headers = {'Apikey': route.api_key}
+        try:
+            async with self._acquire_async_http(_Budget(5.0)) as http:
+                await http.request(
+                    'POST',
+                    base + '/stop_run_app_workflow',
+                    json=body,
+                    headers=headers,
+                    timeout=httpx.Timeout(5.0),
+                    follow_redirects=False,
+                )
+        except Exception:
+            log.warning('hiagent_stop_failed run=%s', run_id if _SAFE_ID.match(run_id) else '-')
+
+    def _sync_key(self, route) -> str:
+        return hashlib.sha256(route.api_key.encode('utf-8')).hexdigest()[:16]
+
+    def _should_prefer_sync(self, route) -> bool:
+        if route.transport_mode == 'sync':
+            return False
+        cap = route.capability
+        if not cap:
+            return False
+        preferred = getattr(self.settings, 'hiagent_prefer_sync_capabilities', ())
+        if cap not in preferred:
+            return False
+        with self.lock:
+            return self._sync_key(route) not in self._sync_unsupported_keys
+
+    @staticmethod
+    def _is_sync_unsupported_response(response: httpx.Response) -> bool:
+        if response.status_code in (404, 405, 501):
+            return True
+        body = _loads(response.content)
+        if not isinstance(body, dict):
+            return False
+        if _detect_error_code(body) == 'LLMNotSupportedError':
+            return True
+        if response.status_code in (400, 422):
+            msg = ' '.join(str(body.get(k) or '') for k in ('message', 'msg', 'error')).lower()
+            if any(
+                token in msg
+                for token in ('sync_run_app_workflow', 'not supported', 'not found', 'method not allowed')
+            ):
+                return True
+        return False
+
+    def _mark_sync_unsupported(self, route, status_code: int) -> None:
+        key = self._sync_key(route)
+        with self.lock:
+            first = key not in self._sync_unsupported_keys
+            self._sync_unsupported_keys.add(key)
+        if first:
+            log.warning(
+                'hiagent_sync_unsupported_fallback capability=%s http=%s',
+                route.capability or '-',
+                status_code,
+            )
+
+    def _poll_schedule(self) -> tuple[float, float, float]:
+        fields_set = getattr(self.settings, 'model_fields_set', set())
+        base_poll = float(getattr(self.settings, 'hiagent_poll_interval_seconds', 0.5))
+        initial = float(getattr(self.settings, 'hiagent_poll_initial_interval_seconds', 0.15))
+        if 'hiagent_poll_initial_interval_seconds' not in fields_set:
+            initial = min(initial, base_poll)
+        cap = float(getattr(self.settings, 'hiagent_poll_max_interval_seconds', 0.5))
+        max_interval = max(initial, cap) if initial > 0 else cap
+        step_start = initial if initial > 0 else min(base_poll, max_interval)
+        return initial, step_start, max_interval
 
     @staticmethod
     def _json(response: httpx.Response) -> dict:
@@ -401,6 +658,85 @@ class HiAgentWorkflowClient:
         budget = _Budget(self._effective_timeout(timeout, route))
         return self._run(system_prompt, user_content, budget, output_tokens, route=route, cancel_event=cancel_event)
 
+    async def arun(
+        self,
+        system_prompt: str,
+        user_content: str,
+        *,
+        timeout: float | None = None,
+        output_tokens: int,
+        capability: str | None = None,
+        cancel_event=None,
+    ) -> HiAgentWorkflowCompletion:
+        route = _route_for(self.settings, capability)
+        budget = _Budget(self._effective_timeout(timeout, route))
+        return await self._arun(system_prompt, user_content, budget, output_tokens, route=route, cancel_event=cancel_event)
+
+    def _build_payload(self, system_prompt: str, user_content: str, route) -> dict:
+        thinking = route.thinking if route.thinking in ('enabled', 'disabled') else 'disabled'
+        input_data = json.dumps(
+            {
+                'system_prompt': system_prompt,
+                'user_content': user_content,
+                'capability': route.capability or '',
+                'thinking': thinking,
+            },
+            ensure_ascii=False,
+        )
+        return {
+            'UserID': self.settings.hiagent_user_id,
+            'NoDebug': bool(self.settings.hiagent_no_debug),
+            'InputData': input_data,
+        }
+
+    def _log_run(
+        self,
+        *,
+        route,
+        effective_mode: str,
+        code: str,
+        http_status,
+        run_id: str,
+        state: str,
+        cost_token: int | None,
+        cost_ms: int | None,
+        started: float,
+        sizes: tuple[int, int],
+        output_tokens: int,
+    ) -> None:
+        elapsed_ms = round((perf_counter() - started) * 1000, 1)
+        safe_run = run_id if _SAFE_ID.match(run_id) else '-'
+        self._emit_telemetry(
+            {
+                'backend': 'hiagent_workflow',
+                'task_id': model_task.get(),
+                'capability': route.capability,
+                'mode': effective_mode,
+                'run_id': safe_run if safe_run != '-' else '',
+                'status': state if state in _ALL_STATUSES else None,
+                'cost_token': cost_token,
+                'cost_ms': cost_ms,
+                'elapsed_ms': elapsed_ms,
+                'outcome': code,
+            }
+        )
+        log.info(
+            'hiagent_run task_id=%s capability=%s mode=%s code=%s http=%s run=%s status=%s '
+            'cost_token=%s cost_ms=%s elapsed_ms=%.1f input_bytes=%d+%d output_cap=%s',
+            model_task.get(),
+            route.capability or '-',
+            effective_mode,
+            code,
+            http_status,
+            safe_run,
+            state if state in _ALL_STATUSES else '-',
+            cost_token if cost_token is not None else '-',
+            cost_ms if cost_ms is not None else '-',
+            elapsed_ms,
+            *sizes,
+            output_tokens,
+        )
+
     def _handle_terminal(self, body: dict, run_id: str, budget: _Budget) -> HiAgentWorkflowCompletion:
         status = body.get('status')
         if status == 'success':
@@ -440,29 +776,17 @@ class HiAgentWorkflowClient:
         code, http_status, state, run_id = 'error', '-', '-', ''
         cost_token: int | None = None
         cost_ms: int | None = None
-
-        thinking = route.thinking if route.thinking in ('enabled', 'disabled') else 'disabled'
-        input_data = json.dumps(
-            {
-                'system_prompt': system_prompt,
-                'user_content': user_content,
-                'capability': route.capability or '',
-                'thinking': thinking,
-            },
-            ensure_ascii=False,
-        )
-        payload = {
-            'UserID': self.settings.hiagent_user_id,
-            'NoDebug': bool(self.settings.hiagent_no_debug),
-            'InputData': input_data,
-        }
+        payload = self._build_payload(system_prompt, user_content, route)
 
         stopped = False
+        terminal_reached = False
+        effective_mode = route.transport_mode
+        prefer_sync = self._should_prefer_sync(route)
         is_async = route.transport_mode != 'sync'
 
         def stop_once() -> None:
             nonlocal stopped
-            if run_id and not stopped:
+            if run_id and not stopped and not terminal_reached:
                 stopped = True
                 try:
                     self._stop_run(run_id, route)
@@ -471,22 +795,33 @@ class HiAgentWorkflowClient:
                     log.warning('hiagent_stop_failed run=%s', safe)
 
         try:
-            if cancel_event is not None and cancel_event.is_set():
+            if _is_cancelled(cancel_event):
                 raise CallCancelled
 
-            if route.transport_mode == 'sync':
+            completion: HiAgentWorkflowCompletion | None = None
+            if route.transport_mode == 'sync' or prefer_sync:
                 response = self._send('/sync_run_app_workflow', budget, payload, route=route)
-                http_status = response.status_code
-                body = self._json(response)
-                run_id = body.get('runId') if isinstance(body.get('runId'), str) else ''
-                state = body.get('status') if isinstance(body.get('status'), str) else '-'
-                cost_token = _extract_cost_token(body)
-                cost_ms = _extract_cost_ms(body)
-                if cancel_event is not None and cancel_event.is_set():
-                    stop_once()
-                    raise CallCancelled
-                completion = self._handle_terminal(body, run_id, budget)
-            else:
+                if prefer_sync and self._is_sync_unsupported_response(response):
+                    self._mark_sync_unsupported(route, response.status_code)
+                else:
+                    effective_mode = 'sync'
+                    is_async = False
+                    http_status = response.status_code
+                    body = self._json(response)
+                    run_id = body.get('runId') if isinstance(body.get('runId'), str) else ''
+                    state = body.get('status') if isinstance(body.get('status'), str) else '-'
+                    cost_token = _extract_cost_token(body)
+                    cost_ms = _extract_cost_ms(body)
+                    if state in _REMOTE_TERMINAL_FAILURE_STATUSES:
+                        terminal_reached = True
+                    if _is_cancelled(cancel_event):
+                        stop_once()
+                        raise CallCancelled
+                    completion = self._handle_terminal(body, run_id, budget)
+
+            if completion is None:
+                effective_mode = 'async'
+                is_async = True
                 response = self._send('/run_app_workflow', budget, payload, route=route)
                 http_status = response.status_code
                 submit_body = self._json(response)
@@ -497,12 +832,23 @@ class HiAgentWorkflowClient:
                         _raise_for_hiagent_error(error_code, http_status=http_status)
                     raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
                 run_id = submitted_id
-                poll_interval = float(self.settings.hiagent_poll_interval_seconds)
+                initial_wait, poll_interval, max_poll = self._poll_schedule()
                 transient_backoff = 0.5
                 poll_body = {'RunID': run_id, 'UserID': self.settings.hiagent_user_id}
 
+                # Skip guaranteed-empty t=0ms poll right after run submission.
+                if initial_wait > 0:
+                    delay = min(initial_wait, budget.remaining())
+                    if cancel_event is not None:
+                        if cancel_event.wait(delay):
+                            stop_once()
+                            raise CallCancelled
+                    else:
+                        sleep(delay)
+                    poll_interval = min(poll_interval * 1.5, max_poll)
+
                 while True:
-                    if cancel_event is not None and cancel_event.is_set():
+                    if _is_cancelled(cancel_event):
                         stop_once()
                         raise CallCancelled
                     try:
@@ -533,6 +879,8 @@ class HiAgentWorkflowClient:
                     cost_token = _extract_cost_token(body)
                     cost_ms = _extract_cost_ms(body)
                     if state in _TERMINAL_STATUSES:
+                        if state in _REMOTE_TERMINAL_FAILURE_STATUSES:
+                            terminal_reached = True
                         completion = self._handle_terminal(body, run_id, budget)
                         break
                     if state not in _PENDING_STATUSES:
@@ -540,7 +888,7 @@ class HiAgentWorkflowClient:
                         if error_code:
                             _raise_for_hiagent_error(error_code, http_status=http_status)
                         raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
-                    if cancel_event is not None and cancel_event.is_set():
+                    if _is_cancelled(cancel_event):
                         stop_once()
                         raise CallCancelled
                     delay = min(poll_interval, budget.remaining())
@@ -550,7 +898,7 @@ class HiAgentWorkflowClient:
                             raise CallCancelled
                     else:
                         sleep(delay)
-                    poll_interval = min(poll_interval * 1.5, 3.0)
+                    poll_interval = min(poll_interval * 1.5, max_poll)
 
             code = 'ok'
             return completion
@@ -568,51 +916,210 @@ class HiAgentWorkflowClient:
                 stop_once()
             raise
         finally:
-            elapsed_ms = round((perf_counter() - started) * 1000, 1)
-            safe_run = run_id if _SAFE_ID.match(run_id) else '-'
-            self._emit_telemetry(
-                {
-                    'backend': 'hiagent_workflow',
-                    'task_id': model_task.get(),
-                    'capability': route.capability,
-                    'mode': route.transport_mode,
-                    'run_id': safe_run if safe_run != '-' else '',
-                    'status': state if state in _ALL_STATUSES else None,
-                    'cost_token': cost_token,
-                    'cost_ms': cost_ms,
-                    'elapsed_ms': elapsed_ms,
-                    'outcome': code,
-                }
+            self._log_run(
+                route=route,
+                effective_mode=effective_mode,
+                code=code,
+                http_status=http_status,
+                run_id=run_id,
+                state=state,
+                cost_token=cost_token,
+                cost_ms=cost_ms,
+                started=started,
+                sizes=sizes,
+                output_tokens=output_tokens,
             )
-            log.info(
-                'hiagent_run task_id=%s capability=%s mode=%s code=%s http=%s run=%s status=%s '
-                'cost_token=%s cost_ms=%s elapsed_ms=%.1f input_bytes=%d+%d output_cap=%s',
-                model_task.get(),
-                route.capability or '-',
-                route.transport_mode,
-                code,
-                http_status,
-                safe_run,
-                state if state in _ALL_STATUSES else '-',
-                cost_token if cost_token is not None else '-',
-                cost_ms if cost_ms is not None else '-',
-                elapsed_ms,
-                *sizes,
-                output_tokens,
+
+    async def _arun(
+        self,
+        system_prompt: str,
+        user_content: str,
+        budget: _Budget,
+        output_tokens: int,
+        *,
+        route=None,
+        cancel_event=None,
+    ) -> HiAgentWorkflowCompletion:
+        route = route or _route_for(self.settings)
+        sizes = len(system_prompt.encode('utf-8')), len(user_content.encode('utf-8'))
+        started = perf_counter()
+        code, http_status, state, run_id = 'error', '-', '-', ''
+        cost_token: int | None = None
+        cost_ms: int | None = None
+        payload = self._build_payload(system_prompt, user_content, route)
+
+        stopped = False
+        terminal_reached = False
+        effective_mode = route.transport_mode
+        prefer_sync = self._should_prefer_sync(route)
+        is_async = route.transport_mode != 'sync'
+
+        async def astop_once() -> None:
+            nonlocal stopped
+            if run_id and not stopped and not terminal_reached:
+                stopped = True
+                try:
+                    await self._astop_run(run_id, route)
+                except Exception:
+                    safe = run_id if _SAFE_ID.match(run_id) else '-'
+                    log.warning('hiagent_stop_failed run=%s', safe)
+
+        try:
+            if _is_cancelled(cancel_event):
+                raise CallCancelled
+
+            completion: HiAgentWorkflowCompletion | None = None
+            if route.transport_mode == 'sync' or prefer_sync:
+                response = await self._asend('/sync_run_app_workflow', budget, payload, route=route)
+                if prefer_sync and self._is_sync_unsupported_response(response):
+                    self._mark_sync_unsupported(route, response.status_code)
+                else:
+                    effective_mode = 'sync'
+                    is_async = False
+                    http_status = response.status_code
+                    body = self._json(response)
+                    run_id = body.get('runId') if isinstance(body.get('runId'), str) else ''
+                    state = body.get('status') if isinstance(body.get('status'), str) else '-'
+                    cost_token = _extract_cost_token(body)
+                    cost_ms = _extract_cost_ms(body)
+                    if state in _REMOTE_TERMINAL_FAILURE_STATUSES:
+                        terminal_reached = True
+                    if _is_cancelled(cancel_event):
+                        await astop_once()
+                        raise CallCancelled
+                    completion = self._handle_terminal(body, run_id, budget)
+
+            if completion is None:
+                effective_mode = 'async'
+                is_async = True
+                response = await self._asend('/run_app_workflow', budget, payload, route=route)
+                http_status = response.status_code
+                submit_body = self._json(response)
+                submitted_id = submit_body.get('runId')
+                if not isinstance(submitted_id, str) or not submitted_id:
+                    error_code = _detect_error_code(submit_body)
+                    if error_code:
+                        _raise_for_hiagent_error(error_code, http_status=http_status)
+                    raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
+                run_id = submitted_id
+                initial_wait, poll_interval, max_poll = self._poll_schedule()
+                transient_backoff = 0.5
+                poll_body = {'RunID': run_id, 'UserID': self.settings.hiagent_user_id}
+
+                if initial_wait > 0:
+                    delay = min(initial_wait, budget.remaining())
+                    if await _async_wait_cancel(delay, cancel_event):
+                        await astop_once()
+                        raise CallCancelled
+                    poll_interval = min(poll_interval * 1.5, max_poll)
+
+                while True:
+                    if _is_cancelled(cancel_event):
+                        await astop_once()
+                        raise CallCancelled
+                    try:
+                        poll_response = await self._asend('/query_run_app_process', budget, poll_body, route=route)
+                        http_status = poll_response.status_code
+                        body = self._json(poll_response)
+                    except TransportError as exc:
+                        rem = budget.deadline - monotonic()
+                        if rem <= 0:
+                            raise exc from None
+                        retry_after = getattr(exc, 'retry_after', None)
+                        wait_s = min(transient_backoff, 4.0)
+                        if retry_after is not None:
+                            wait_s = min(max(wait_s, retry_after), 4.0)
+                        delay = min(wait_s, rem)
+                        if await _async_wait_cancel(delay, cancel_event):
+                            await astop_once()
+                            raise CallCancelled
+                        if budget.deadline - monotonic() <= 0:
+                            raise exc from None
+                        transient_backoff = min(transient_backoff * 2.0, 4.0)
+                        continue
+                    transient_backoff = 0.5
+                    state = body.get('status') if isinstance(body.get('status'), str) else '-'
+                    cost_token = _extract_cost_token(body)
+                    cost_ms = _extract_cost_ms(body)
+                    if state in _TERMINAL_STATUSES:
+                        if state in _REMOTE_TERMINAL_FAILURE_STATUSES:
+                            terminal_reached = True
+                        completion = self._handle_terminal(body, run_id, budget)
+                        break
+                    if state not in _PENDING_STATUSES:
+                        error_code = _detect_error_code(body)
+                        if error_code:
+                            _raise_for_hiagent_error(error_code, http_status=http_status)
+                        raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
+                    if _is_cancelled(cancel_event):
+                        await astop_once()
+                        raise CallCancelled
+                    delay = min(poll_interval, budget.remaining())
+                    if await _async_wait_cancel(delay, cancel_event):
+                        await astop_once()
+                        raise CallCancelled
+                    poll_interval = min(poll_interval * 1.5, max_poll)
+
+            code = 'ok'
+            return completion
+        except asyncio.CancelledError:
+            code = 'CANCELLED'
+            if is_async:
+                try:
+                    await asyncio.shield(astop_once())
+                except BaseException:
+                    pass
+            raise
+        except CallCancelled:
+            code = 'CANCELLED'
+            await astop_once()
+            raise
+        except ExecutionError as exc:
+            code = exc.code
+            if is_async:
+                await astop_once()
+            raise
+        except BaseException:
+            if is_async:
+                await astop_once()
+            raise
+        finally:
+            self._log_run(
+                route=route,
+                effective_mode=effective_mode,
+                code=code,
+                http_status=http_status,
+                run_id=run_id,
+                state=state,
+                cost_token=cost_token,
+                cost_ms=cost_ms,
+                started=started,
+                sizes=sizes,
+                output_tokens=output_tokens,
             )
 
 
 class HiAgentStructuredModel:
-    def __init__(self, settings, *, http_client=None, observer=None):
+    def __init__(self, settings, *, http_client=None, async_http_client=None, observer=None):
         self.settings = settings
         self.observer = observer
-        self.client = HiAgentWorkflowClient(settings, http_client=http_client, observer=observer)
+        self.client = HiAgentWorkflowClient(
+            settings,
+            http_client=http_client,
+            async_http_client=async_http_client,
+            observer=observer,
+        )
         self.method = None
         self.probed_routes: set[tuple[str, str]] = set()
         self.lock = Lock()
+        self._probing: dict[tuple[str, str], Event] = {}
+        self._aprobing: dict[tuple[int, tuple[str, str]], asyncio.Event] = {}
 
     def close(self):
         self.client.close()
+
+    async def aclose(self):
+        await self.client.aclose()
 
     def fits(self, prompt, payload, schema) -> bool:
         return fit_input(prompt, payload, schema) <= self.settings.v07_model_context_tokens
@@ -635,19 +1142,50 @@ class HiAgentStructuredModel:
         budget.remaining()
         return result
 
-    def probe(self, timeout: float, *, capability: str | None = None):
+    async def _ainvoke(self, prompt, payload, schema, budget: _Budget, output_tokens: int, *, route=None, cancel_event=None):
+        (_, system), (_, human) = StructuredModel.messages(prompt, payload, schema, 'json_mode')
+        completion = await self.client._arun(system, human, budget, output_tokens, route=route, cancel_event=cancel_event)
+        result = _validate_output(completion.output, schema)
+        budget.remaining()
+        return result
+
+    def probe(self, timeout: float, *, capability: str | None = None, cancel_event=None):
         route = _route_for(self.settings, capability)
         budget = _Budget(self.client._effective_timeout(timeout, route))
-        return self._probe(budget, route=route)
+        return self._probe(budget, route=route, cancel_event=cancel_event)
 
-    def _probe(self, budget: _Budget, *, route=None):
+    async def aprobe(self, timeout: float, *, capability: str | None = None, cancel_event=None):
+        route = _route_for(self.settings, capability)
+        budget = _Budget(self.client._effective_timeout(timeout, route))
+        return await self._aprobe(budget, route=route, cancel_event=cancel_event)
+
+    def _probe(self, budget: _Budget, *, route=None, cancel_event=None):
         route = route or _route_for(self.settings)
         route_key = self._route_key(route)
-        budget.remaining()
-        if self._is_probed(route):
-            return PROBE_METHOD
-        with _take(self.lock, budget):
-            if not self._is_probed(route):
+        while True:
+            budget.remaining()
+            if _is_cancelled(cancel_event):
+                raise CallCancelled
+            if self._is_probed(route):
+                return PROBE_METHOD
+            waiter: Event | None = None
+            leader_event: Event | None = None
+            with _take(self.lock, budget):
+                if self._is_probed(route):
+                    return PROBE_METHOD
+                waiter = self._probing.get(route_key)
+                if waiter is None:
+                    leader_event = Event()
+                    self._probing[route_key] = leader_event
+            if waiter is not None:
+                while not waiter.is_set():
+                    if _is_cancelled(cancel_event):
+                        raise CallCancelled
+                    rem = budget.remaining()
+                    waiter.wait(min(0.05, rem))
+                continue
+            assert leader_event is not None
+            try:
                 self._invoke(
                     '结构化能力探测。返回 items，内含一条 status 为 ok、quote 为合成的记录。',
                     {'sample': '合成'},
@@ -655,17 +1193,79 @@ class HiAgentStructuredModel:
                     budget,
                     512,
                     route=route,
+                    cancel_event=cancel_event,
                 )
-                self.probed_routes.add(route_key)
-                self.method = PROBE_METHOD
-            return PROBE_METHOD
+                with self.lock:
+                    self.probed_routes.add(route_key)
+                    self.method = PROBE_METHOD
+                return PROBE_METHOD
+            finally:
+                with self.lock:
+                    self._probing.pop(route_key, None)
+                leader_event.set()
+
+    async def _aprobe(self, budget: _Budget, *, route=None, cancel_event=None):
+        route = route or _route_for(self.settings)
+        route_key = self._route_key(route)
+        loop_key = (id(asyncio.get_running_loop()), route_key)
+        while True:
+            budget.remaining()
+            if _is_cancelled(cancel_event):
+                raise CallCancelled
+            if self._is_probed(route):
+                return PROBE_METHOD
+            waiter: asyncio.Event | None = None
+            leader_event: asyncio.Event | None = None
+            with self.lock:
+                if self._is_probed(route):
+                    return PROBE_METHOD
+                waiter = self._aprobing.get(loop_key)
+                if waiter is None:
+                    leader_event = asyncio.Event()
+                    self._aprobing[loop_key] = leader_event
+            if waiter is not None:
+                while not waiter.is_set():
+                    if _is_cancelled(cancel_event):
+                        raise CallCancelled
+                    rem = budget.remaining()
+                    try:
+                        await asyncio.wait_for(waiter.wait(), timeout=min(0.05, rem))
+                    except TimeoutError:
+                        pass
+                continue
+            assert leader_event is not None
+            try:
+                await self._ainvoke(
+                    '结构化能力探测。返回 items，内含一条 status 为 ok、quote 为合成的记录。',
+                    {'sample': '合成'},
+                    ProbeResult,
+                    budget,
+                    512,
+                    route=route,
+                    cancel_event=cancel_event,
+                )
+                with self.lock:
+                    self.probed_routes.add(route_key)
+                    self.method = PROBE_METHOD
+                return PROBE_METHOD
+            finally:
+                with self.lock:
+                    self._aprobing.pop(loop_key, None)
+                leader_event.set()
 
     def __call__(self, key, prompt, payload, schema, *, timeout, output_tokens, capability=None, cancel_event=None):
         route = _route_for(self.settings, capability)
         budget = _Budget(self.client._effective_timeout(timeout, route))
         if not self._is_probed(route):
-            self._probe(budget, route=route)
+            self._probe(budget, route=route, cancel_event=cancel_event)
         return self._invoke(prompt, payload, schema, budget, output_tokens, route=route, cancel_event=cancel_event)
+
+    async def ainvoke(self, key, prompt, payload, schema, *, timeout, output_tokens, capability=None, cancel_event=None):
+        route = _route_for(self.settings, capability)
+        budget = _Budget(self.client._effective_timeout(timeout, route))
+        if not self._is_probed(route):
+            await self._aprobe(budget, route=route, cancel_event=cancel_event)
+        return await self._ainvoke(prompt, payload, schema, budget, output_tokens, route=route, cancel_event=cancel_event)
 
 
 def binding(settings) -> dict:
@@ -680,6 +1280,7 @@ def binding(settings) -> dict:
     for capability, prefix in (
         ('sop_review', 'hiagent_sop_review'),
         ('sop_final_review', 'hiagent_sop_final_review'),
+        ('minutes_route', 'hiagent_minutes_route'),
         ('minutes_compose', 'hiagent_minutes_compose'),
         ('qa', 'hiagent_qa'),
         ('risk_interpretation', 'hiagent_risk_interpretation'),

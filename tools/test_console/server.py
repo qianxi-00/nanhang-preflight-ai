@@ -8,12 +8,15 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import ssl
+from threading import Lock
 from time import monotonic
 from typing import Any, Literal
 from urllib.parse import quote, urlsplit
@@ -83,6 +86,19 @@ _SAFE_CALLBACK_HEADERS = frozenset(
 )
 _AUTH_EXEMPT_PREFIXES = ('/api/auth/',)
 _AUTH_EXEMPT_PATHS = frozenset({'/api/config', '/api/callbacks/sop', '/api/callbacks/qa'})
+_CSRF_EXEMPT_PATHS = frozenset({'/api/callbacks/sop', '/api/callbacks/qa'})
+_MUTATING_METHODS = frozenset({'POST', 'PUT', 'PATCH', 'DELETE'})
+_BLOCKED_METADATA_HOSTS = frozenset({
+    '169.254.169.254',
+    '100.100.100.200',
+    'metadata.google.internal',
+    'metadata.goog',
+    'metadata',
+})
+_SESSION_TTL_SECONDS = 12 * 3600.0
+_SESSION_MAX_ENTRIES = 1000
+_LOGIN_RATE_WINDOW_SECONDS = 60.0
+_LOGIN_MAX_FAILURES = 10
 
 
 def _parse_bool(raw: str | None, *, default: bool) -> bool:
@@ -138,8 +154,175 @@ def normalize_origin(raw: str) -> str:
     return f'{parts.scheme}://{host}{suffix}'
 
 
-def _session_cookie_value(passcode: str) -> str:
-    return hmac.new(passcode.encode('utf-8'), b'nanhang-test-console-session-v1', hashlib.sha256).hexdigest()
+def _is_dangerous_target_host(hostname: str) -> bool:
+    host = hostname.strip().rstrip('.').lower()
+    if not host:
+        return True
+    if host in _BLOCKED_METADATA_HOSTS or host in ('localhost', 'ip6-localhost', 'ip6-loopback'):
+        return True
+    if host.endswith('.localhost'):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_link_local or ip.is_loopback or ip.is_unspecified or ip.is_multicast)
+
+
+def validate_target_origin(
+    raw: str,
+    *,
+    allowed_origins: tuple[str, ...] = (),
+    default_origin: str = '',
+) -> str:
+    """Normalize and validate an X-Target-Url origin with SSRF guardrails."""
+    origin = normalize_origin(raw)
+    if allowed_origins:
+        if origin not in allowed_origins and (not default_origin or origin != default_origin):
+            raise ValueError('目标地址不在控制台允许的目标白名单（CONSOLE_ALLOWED_TARGET_ORIGINS）内。')
+        return origin
+    if default_origin and origin == default_origin:
+        return origin
+    hostname = urlsplit(origin).hostname or ''
+    if _is_dangerous_target_host(hostname):
+        raise ValueError('目标地址命中安全拦截策略（禁止访问本机回环、链路本地或云元数据地址）。')
+    return origin
+
+
+class _SessionStore:
+    """In-memory random expirable session token store for console authentication."""
+
+    def __init__(self, *, ttl_seconds: float = _SESSION_TTL_SECONDS, max_entries: int = _SESSION_MAX_ENTRIES):
+        self._ttl = max(60.0, float(ttl_seconds))
+        self._max = max(16, int(max_entries))
+        self._lock = Lock()
+        self._sessions: dict[str, float] = {}
+
+    def create(self) -> str:
+        now = monotonic()
+        token = secrets.token_urlsafe(32)
+        with self._lock:
+            self._prune_locked(now)
+            if len(self._sessions) >= self._max:
+                oldest = min(self._sessions.items(), key=lambda item: item[1])[0]
+                del self._sessions[oldest]
+            self._sessions[token] = now + self._ttl
+        return token
+
+    def is_valid(self, token: str) -> bool:
+        if not token:
+            return False
+        now = monotonic()
+        with self._lock:
+            exp = self._sessions.get(token)
+            if exp is None:
+                return False
+            if exp <= now:
+                del self._sessions[token]
+                return False
+            return True
+
+    def revoke(self, token: str) -> None:
+        if not token:
+            return
+        with self._lock:
+            self._sessions.pop(token, None)
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [k for k, exp in self._sessions.items() if exp <= now]
+        for key in expired:
+            del self._sessions[key]
+
+
+class _LoginRateLimiter:
+    """Sliding-window failed-login rate limiter keyed by client IP."""
+
+    def __init__(
+        self,
+        *,
+        window_seconds: float = _LOGIN_RATE_WINDOW_SECONDS,
+        max_failures: int = _LOGIN_MAX_FAILURES,
+    ):
+        self._window = max(1.0, float(window_seconds))
+        self._max = max(1, int(max_failures))
+        self._lock = Lock()
+        self._buckets: dict[str, deque[float]] = {}
+
+    def check_blocked(self, key: str) -> int:
+        now = monotonic()
+        cutoff = now - self._window
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if not bucket:
+                return 0
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self._max:
+                return max(1, int(self._window - (now - bucket[0])) + 1)
+            return 0
+
+    def record_failure(self, key: str) -> None:
+        now = monotonic()
+        cutoff = now - self._window
+        with self._lock:
+            bucket = self._buckets.setdefault(key, deque())
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            bucket.append(now)
+
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._buckets.pop(key, None)
+
+
+def _is_same_origin_request(request: Request) -> bool:
+    origin = (request.headers.get('origin') or '').strip()
+    if not origin:
+        return True
+    if origin.lower() == 'null':
+        return False
+    try:
+        origin_parts = urlsplit(origin)
+        origin_host = (origin_parts.hostname or '').lower()
+        origin_port = origin_parts.port
+        origin_scheme = origin_parts.scheme.lower()
+    except ValueError:
+        return False
+    if origin_scheme not in ('http', 'https') or not origin_host:
+        return False
+
+    raw_host = (request.headers.get('x-forwarded-host') or request.headers.get('host') or '').split(',')[0].strip()
+    if not raw_host:
+        return False
+    req_scheme = (
+        request.headers.get('x-forwarded-proto', '').split(',')[0].strip().lower()
+        or request.url.scheme.lower()
+    )
+    try:
+        req_parts = urlsplit(f'{req_scheme}://{raw_host}')
+        req_host = (req_parts.hostname or '').lower()
+        req_port = req_parts.port
+    except ValueError:
+        return False
+    default_ports = {'http': 80, 'https': 443}
+    norm_origin_port = origin_port if origin_port is not None else default_ports.get(origin_scheme)
+    norm_req_port = req_port if req_port is not None else default_ports.get(req_scheme)
+    return origin_host == req_host and norm_origin_port == norm_req_port
+
+
+def _verify_callback_signature(secret: str, raw_body: bytes, headers: Any) -> bool:
+    sig_header = (headers.get('x-signature') or '').strip()
+    if not sig_header:
+        return False
+    provided = sig_header[7:] if sig_header.lower().startswith('sha256=') else sig_header
+    ts = (headers.get('x-signature-timestamp') or '').strip()
+    candidates = [hmac.new(secret.encode('utf-8'), raw_body, hashlib.sha256).hexdigest()]
+    if ts:
+        signed_payload = ts.encode('utf-8') + b'.' + raw_body
+        candidates.append(hmac.new(secret.encode('utf-8'), signed_payload, hashlib.sha256).hexdigest())
+    return any(hmac.compare_digest(provided.lower(), expected) for expected in candidates)
 
 
 @dataclass(frozen=True)
@@ -161,6 +344,8 @@ class ConsoleConfig:
     static_sop_path: str = ''
     web_dir: str = ''
     history_dir: Path | str | None = None
+    allowed_target_origins: tuple[str, ...] = ()
+    callback_secret: str = ''
 
     def __post_init__(self) -> None:
         if self.history_dir is None or (isinstance(self.history_dir, str) and not self.history_dir.strip()):
@@ -204,6 +389,19 @@ class ConsoleConfig:
         effective_upload = Path(upload_dir or _default_upload_dir())
         history_dir_raw = os.environ.get('CONSOLE_HISTORY_DIR', '').strip()
         history_dir = Path(history_dir_raw) if history_dir_raw else (effective_upload.parent / 'history')
+        raw_allowed = os.environ.get('CONSOLE_ALLOWED_TARGET_ORIGINS', '').strip()
+        allowed_origins: list[str] = []
+        if raw_allowed:
+            for item in raw_allowed.split(','):
+                cleaned = item.strip()
+                if not cleaned:
+                    continue
+                try:
+                    norm = normalize_origin(cleaned)
+                    if norm not in allowed_origins:
+                        allowed_origins.append(norm)
+                except ValueError:
+                    log.warning('ignoring invalid CONSOLE_ALLOWED_TARGET_ORIGINS entry')
         return cls(
             api_base_url=os.environ.get('CONSOLE_API_BASE_URL', '').strip(),
             sop_token=os.environ.get('CONSOLE_SOP_TOKEN', '').strip(),
@@ -221,6 +419,8 @@ class ConsoleConfig:
             access_password=os.environ.get('CONSOLE_ACCESS_PASSWORD', '').strip(),
             static_sop_path=os.environ.get('CONSOLE_STATIC_SOP_PATH', '').strip(),
             history_dir=history_dir,
+            allowed_target_origins=tuple(allowed_origins),
+            callback_secret=os.environ.get('CONSOLE_CALLBACK_SECRET', '').strip(),
         )
 
 
@@ -374,6 +574,18 @@ def create_app(
     app.state.callbacks = callbacks
     app.state.db_reader = db_reader
 
+    sessions = _SessionStore()
+    login_limiter = _LoginRateLimiter()
+    normalized_allowed_origins: list[str] = []
+    for raw_orig in cfg.allowed_target_origins:
+        try:
+            norm = normalize_origin(raw_orig)
+            if norm not in normalized_allowed_origins:
+                normalized_allowed_origins.append(norm)
+        except ValueError:
+            pass
+    allowed_origins_tuple = tuple(normalized_allowed_origins)
+
     def _is_authenticated(request: Request) -> bool:
         if not cfg.access_password:
             return True
@@ -381,16 +593,22 @@ def create_app(
         if header_pass and hmac.compare_digest(header_pass, cfg.access_password):
             return True
         cookie_val = request.cookies.get(_COOKIE_NAME, '')
-        expected = _session_cookie_value(cfg.access_password)
-        return bool(cookie_val) and hmac.compare_digest(cookie_val, expected)
+        return sessions.is_valid(cookie_val)
 
     @app.middleware('http')
     async def auth_and_headers(request: Request, call_next):
         path = request.url.path
-        if cfg.access_password and path.startswith('/api/'):
-            exempt = path in _AUTH_EXEMPT_PATHS or path.startswith(_AUTH_EXEMPT_PREFIXES)
-            if not exempt and not _is_authenticated(request):
-                return _problem(401, 'CONSOLE_AUTH_REQUIRED', '请先输入控制台访问密码。')
+        if path.startswith('/api/'):
+            if (
+                request.method in _MUTATING_METHODS
+                and path not in _CSRF_EXEMPT_PATHS
+                and not _is_same_origin_request(request)
+            ):
+                return _problem(403, 'CSRF_REJECTED', '跨站请求被拒绝。')
+            if cfg.access_password:
+                exempt = path in _AUTH_EXEMPT_PATHS or path.startswith(_AUTH_EXEMPT_PREFIXES)
+                if not exempt and not _is_authenticated(request):
+                    return _problem(401, 'CONSOLE_AUTH_REQUIRED', '请先输入控制台访问密码。')
         response = await call_next(request)
         if path == '/' or path.startswith('/assets/') or path.startswith('/api/'):
             response.headers.setdefault('Cache-Control', 'no-store')
@@ -408,7 +626,11 @@ def create_app(
         override_tls = request.headers.get('x-target-verify-tls')
 
         if override_url:
-            base_url = normalize_origin(override_url)
+            base_url = validate_target_origin(
+                override_url,
+                allowed_origins=allowed_origins_tuple,
+                default_origin=default_api_url,
+            )
             sop_tok = override_sop
             qa_tok = override_qa or override_sop
             risk_tok = override_risk or override_sop
@@ -428,7 +650,8 @@ def create_app(
         sop_tok = override_sop or cfg.sop_token
         qa_tok = override_qa or (override_sop if override_sop else cfg.effective_qa_token)
         risk_tok = override_risk or (override_sop if override_sop else cfg.effective_risk_token)
-        verify_tls = _parse_bool(override_tls, default=cfg.api_verify_tls)
+        # Never allow X-Target-Verify-Tls header to downgrade TLS verification for the default target.
+        verify_tls = cfg.api_verify_tls
         return TargetContext(
             base_url=base_url,
             sop_token=sop_tok,
@@ -533,23 +756,33 @@ def create_app(
 
     @app.get('/api/config')
     async def api_config(request: Request) -> dict[str, Any]:
+        authed = _is_authenticated(request)
+        expose_internal = authed or not cfg.access_password
         return {
             'auth_required': bool(cfg.access_password),
-            'authenticated': _is_authenticated(request),
+            'authenticated': authed,
             'default_env': {
-                'api_base_url': default_api_url,
+                'api_base_url': default_api_url if expose_internal else '',
                 'has_sop_token': bool(cfg.sop_token),
                 'has_qa_token': bool(cfg.effective_qa_token),
                 'has_risk_token': bool(cfg.effective_risk_token),
                 'has_db': db_reader is not None,
                 'has_file_host': bool(default_file_origin),
-                'file_host_origin': default_file_origin,
+                'file_host_origin': default_file_origin if expose_internal else '',
                 'has_hiagent_mock': bool(hiagent_url),
             },
         }
 
     @app.post('/api/auth/login')
     async def api_auth_login(request: Request) -> JSONResponse:
+        client_ip = (request.client.host if request.client else '') or 'unknown'
+        retry_after = login_limiter.check_blocked(client_ip)
+        if retry_after > 0:
+            return JSONResponse(
+                {'code': 'RATE_LIMITED', 'message': '登录失败次数过多，请稍后再试。'},
+                status_code=429,
+                headers={'Retry-After': str(retry_after)},
+            )
         try:
             body = await request.json()
         except ValueError:
@@ -560,19 +793,30 @@ def create_app(
         if not cfg.access_password:
             return JSONResponse({'ok': True, 'auth_required': False, 'authenticated': True})
         if not hmac.compare_digest(passcode, cfg.access_password):
+            login_limiter.record_failure(client_ip)
             return _problem(401, 'INVALID_PASSCODE', '访问密码不正确。')
+        login_limiter.clear(client_ip)
+        token = sessions.create()
+        is_https = (
+            request.url.scheme == 'https'
+            or request.headers.get('x-forwarded-proto', '').split(',')[0].strip().lower() == 'https'
+        )
         resp = JSONResponse({'ok': True, 'auth_required': True, 'authenticated': True})
         resp.set_cookie(
             key=_COOKIE_NAME,
-            value=_session_cookie_value(cfg.access_password),
+            value=token,
             httponly=True,
+            secure=is_https,
             samesite='lax',
+            max_age=int(_SESSION_TTL_SECONDS),
             path='/',
         )
         return resp
 
     @app.post('/api/auth/logout')
-    async def api_auth_logout() -> JSONResponse:
+    async def api_auth_logout(request: Request) -> JSONResponse:
+        cookie_val = request.cookies.get(_COOKIE_NAME, '')
+        sessions.revoke(cookie_val)
         resp = JSONResponse({'ok': True, 'authenticated': not bool(cfg.access_password)})
         resp.delete_cookie(key=_COOKIE_NAME, path='/')
         return resp
@@ -1339,6 +1583,45 @@ def create_app(
             return _problem(404, 'HISTORY_NOT_FOUND', '未找到指定风险解读归档快照。')
         return JSONResponse({'ok': True, 'deleted': record_id})
 
+    # ── Lightweight History Counts (replaces 3x100 startup full list fetch) ──
+
+    @app.get('/api/history/counts')
+    async def api_history_counts(request: Request) -> dict[str, Any]:
+        sop_archived = await run_in_threadpool(history_store.list_summaries)
+        qa_archived = await run_in_threadpool(qa_history_store.list_summaries)
+        risk_archived = await run_in_threadpool(risk_history_store.list_summaries)
+
+        sop_arch_ids = {str(item['meeting_id']) for item in sop_archived if item.get('meeting_id')}
+        qa_arch_ids = {str(item['session_id']) for item in qa_archived if item.get('session_id')}
+        risk_arch_ids = {str(item['run_id']) for item in risk_archived if item.get('run_id')}
+
+        if _has_custom_target(request) or db_reader is None:
+            db_counts = {'sop': 0, 'qa': 0, 'risk': 0, 'connected': False}
+        else:
+            db_counts = await run_in_threadpool(
+                db_reader.count_history,
+                exclude_sop_ids=sop_arch_ids,
+                exclude_qa_ids=qa_arch_ids,
+                exclude_risk_ids=risk_arch_ids,
+            )
+
+        return {
+            'sop': len(sop_archived) + int(db_counts.get('sop', 0)),
+            'qa': len(qa_archived) + int(db_counts.get('qa', 0)),
+            'risk': len(risk_archived) + int(db_counts.get('risk', 0)),
+            'archived': {
+                'sop': len(sop_archived),
+                'qa': len(qa_archived),
+                'risk': len(risk_archived),
+            },
+            'db': {
+                'sop': int(db_counts.get('sop', 0)),
+                'qa': int(db_counts.get('qa', 0)),
+                'risk': int(db_counts.get('risk', 0)),
+            },
+            'db_connected': bool(db_counts.get('connected', False)),
+        }
+
     # ── Callbacks Recorder ───────────────────────────────────────────────
 
     async def _receive_callback(kind: Literal['sop', 'qa'], request: Request) -> Response:
@@ -1347,6 +1630,8 @@ def create_app(
             if len(raw) + len(chunk) > 2_097_152:
                 return _problem(413, 'CALLBACK_TOO_LARGE', '回调正文超过 2MB 上限。')
             raw.extend(chunk)
+        if cfg.callback_secret and not _verify_callback_signature(cfg.callback_secret, bytes(raw), request.headers):
+            return _problem(401, 'INVALID_SIGNATURE', '回调签名缺失或校验失败。')
         try:
             payload = json.loads(raw.decode('utf-8')) if raw else {}
         except (UnicodeDecodeError, ValueError):
@@ -1500,7 +1785,14 @@ def create_app(
         except UploadError as exc:
             return _problem(exc.status_code, exc.code, exc.message)
 
-        file_origin = default_file_origin or str(request.base_url).rstrip('/')
+        if default_file_origin:
+            file_origin = default_file_origin
+        else:
+            try:
+                file_origin = normalize_origin(str(request.base_url).rstrip('/'))
+            except ValueError:
+                storage.delete_key(stored.key)
+                return _problem(400, 'INVALID_FILE_HOST', '未配置 CONSOLE_FILE_HOST_ORIGIN 且请求 Host 头无效。')
         file_url = f'{file_origin}/files/{stored.key}'
 
         sync_items: list[dict[str, Any]] = [
@@ -1540,11 +1832,14 @@ def create_app(
             )
             status_code = resp.status_code
             response_body = _decode_response_body(resp)
+            if status_code >= 500 or status_code in (401, 403, 404):
+                storage.delete_key(stored.key)
         except httpx.HTTPError as exc:
+            storage.delete_key(stored.key)
             status_code = 502
             response_body = {
                 'code': 'UPSTREAM_UNREACHABLE',
-                'message': f'文件已暂存，但推送文档同步接口失败：{type(exc).__name__}',
+                'message': f'推送文档同步接口失败（已清理临时文件）：{type(exc).__name__}',
             }
         latency_ms = round((monotonic() - started) * 1000, 1)
         return JSONResponse(
@@ -1574,6 +1869,8 @@ def create_app(
                     status_code=401,
                     headers={'WWW-Authenticate': 'Bearer'},
                 )
+        elif cfg.access_password and not _is_authenticated(request):
+            return _problem(401, 'CONSOLE_AUTH_REQUIRED', '请先输入控制台访问密码。')
         try:
             file_path, media_type = storage.resolve_key(key)
         except UploadError as exc:

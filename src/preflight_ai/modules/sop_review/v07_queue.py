@@ -72,8 +72,9 @@ class Queue:
         }
 
     def claim(self, meeting_id):
+        notify_task = False
         with self.store.transaction() as conn:
-            meeting = self.store.meeting(conn, meeting_id)
+            meeting = self.store.meeting(conn, meeting_id, for_update=self.store.postgres, skip_locked=self.store.postgres)
             if not meeting:
                 return None
             ordered = active_tasks(conn, meeting_id)
@@ -109,8 +110,10 @@ class Queue:
                 return {**task, **values, 'claimed_at': now, 'clock_monotonic': clock_monotonic}
             if self._rerun(conn, task, now, error_code, True):
                 return None
-            published = self._finish(conn, meeting, task, now, error_code=error_code, retryable=True)
+            published, notify_task = self._finish(conn, meeting, task, now, error_code=error_code, retryable=True)
         self._notify_published(published)
+        if notify_task:
+            self.store.notify('sop_v07_task')
         return None
 
     def _rerun(self, conn, task, now, code, retryable):
@@ -125,11 +128,18 @@ class Queue:
         self._end_attempt(conn, task, now, code)
         record = {'error_code': code, 'started_at': task['started_at'], 'ended_at': now,
                   'calls': task['calls'], 'tokens': task['tokens']}
+        # Refresh model & binding so MODEL_CONFIGURATION_CHANGED reruns converge instead of looping.
+        refreshed_plan = {
+            **plan,
+            'model': self.settings.model_name,
+            'model_binding': model_binding(self.settings),
+            'reruns': [*done, record],
+        }
         # Keeping the task ID reuses verified artifacts and checkpoints; a new start resets deadline and budget.
         self.store.save_task(conn, task['id'], status='queued',
                              ready_at=now + self.settings.v08_final_rerun_delay_seconds,
                              lease=None, lease_until=None, started_at=None, recoveries=0, calls=0, tokens=0,
-                             plan={**plan, 'reruns': [*done, record]})
+                             plan=refreshed_plan)
         log.warning('task_rerun_scheduled task_id=%s kind=%s code=%s', task['id'], task['kind'], code)
         return True
 
@@ -163,6 +173,7 @@ class Queue:
                 cursor['latest'] = task_id
                 if task['kind'] == MAIN_FINAL:
                     state['main_baseline'] = task_id
+                    state['main_has_omissions'] = bool(result.get('omitted_rule_ids')) if isinstance(result, dict) else False
                     state['effective'] = task_id
                 elif phase == 'supplement' and task['phase_final']:
                     state['effective'] = task_id
@@ -170,30 +181,35 @@ class Queue:
         self.store.save_task(conn, task_id, status=status, ended_at=now, lease=None, lease_until=None,
                              result=result, error_code=error_code, retryable=int(retryable))
         published = state.get('protocol') == '0.8.0' and task['kind'] != MAIN_LIVE
+        queued_successor = False
         if published:
-            self._publish(conn, state, task, now)
+            queued_successor = self._publish(conn, state, task, now)
         self._end_attempt(conn, task, now, error_code or status)
         if phase != 'final':
-            self.service.schedule_live(conn, meeting['id'], state, phase, now)
+            if self.service.schedule_live(conn, meeting['id'], state, phase, now):
+                queued_successor = True
         self.store.save_state(conn, meeting['id'], state)
-        return published
+        return published, queued_successor
 
     def _publish(self, conn, state, task, now):
         task = self.store.task(conn, task['id'])
         body = self.service.serialize_task(task)
         phase = task['phase']
         event_type = 'minutes.final' if phase == 'final' else f"{phase}.{'final' if task['phase_final'] else 'live'}"
+        created_successor = False
         if task['status'] == 'succeeded':
             if task['phase_final'] and (phase == 'supplement' or
                                         (phase == 'main' and not body['result']['omitted_rule_ids'])):
                 successor = self.service.create_minutes(conn, task['meeting_id'], state, now, automatic=True)
                 body['next_minutes_task_id'] = successor['id']
+                created_successor = True
         seq = state.get('event_seq', 0) + 1
         state['event_seq'] = seq
         event_id = 'evt-' + uuid4().hex
         envelope = dict(schema_version='1', event_id=event_id, event_seq=seq, event_type=event_type, task=body)
         conn.execute(insert(outbox).values(id=event_id, task_id=task['id'], meeting_id=task['meeting_id'],
                                            event_seq=seq, body=envelope, status='pending', ready_at=now))
+        return created_successor
 
     def _notify_published(self, published):
         # Called only after settlement commits; the sender scans the outbox if this wakeup fails.
@@ -205,23 +221,36 @@ class Queue:
         except SQLAlchemyError as exc:
             log.warning('outbox_notify_failed error=%s', type(exc).__name__)
 
+    def next_wakeup_delay(self, max_wait: float = 30.0) -> float:
+        """Return seconds until the earliest queued/expired task becomes eligible (bounded by max_wait)."""
+        with self.store.engine.connect() as conn:
+            now = self.store.now(conn)
+            next_ready = conn.scalar(select(func.min(tasks.c.ready_at)).where(tasks.c.status == 'queued'))
+            next_lease = conn.scalar(select(func.min(tasks.c.lease_until)).where(tasks.c.status == 'running'))
+        targets = [t for t in (next_ready, next_lease) if t is not None]
+        if not targets:
+            return max_wait
+        return max(0.05, min(max_wait, min(targets) - now))
+
     def complete(self, claim, result):
-        with self.store.fenced(claim) as (conn, task, now):
-            meeting = self.store.meeting(conn, task['meeting_id'])
+        with self.store.fenced_meeting(claim, allow_deadline=True) as (conn, meeting, task, now):
             if now >= task['started_at'] + task['plan']['deadline_seconds']:
                 if self._rerun(conn, task, now, 'TASK_DEADLINE', True):
                     return
-                published = self._finish(conn, meeting, task, now, error_code='TASK_DEADLINE', retryable=True)
+                published, notify_task = self._finish(conn, meeting, task, now, error_code='TASK_DEADLINE', retryable=True)
             elif not self.model_matches(task['plan']):
-                published = self._finish(conn, meeting, task, now, error_code='MODEL_CONFIGURATION_CHANGED', retryable=True)
+                published, notify_task = self._finish(conn, meeting, task, now, error_code='MODEL_CONFIGURATION_CHANGED', retryable=True)
             else:
-                published = self._finish(conn, meeting, task, now, result=result)
+                published, notify_task = self._finish(conn, meeting, task, now, result=result)
         self._notify_published(published)
+        if notify_task:
+            self.store.notify('sop_v07_task')
 
     def fail(self, claim, code, retryable):
-        with self.store.fenced(claim) as (conn, task, now):
+        with self.store.fenced_meeting(claim) as (conn, meeting, task, now):
             if self._rerun(conn, task, now, code, retryable):
                 return
-            meeting = self.store.meeting(conn, task['meeting_id'])
-            published = self._finish(conn, meeting, task, now, error_code=code, retryable=retryable)
+            published, notify_task = self._finish(conn, meeting, task, now, error_code=code, retryable=retryable)
         self._notify_published(published)
+        if notify_task:
+            self.store.notify('sop_v07_task')

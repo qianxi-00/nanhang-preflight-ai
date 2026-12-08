@@ -8,6 +8,7 @@ import {
   nextVersion,
   parseFaqBatchInput,
   parseSseChunk,
+  renderInlineSafe,
   renderRichTextSafe,
   splitWaveIntoBatches,
 } from './web/utils.mjs';
@@ -21,6 +22,7 @@ import {
   deleteQaHistory,
   deleteRiskHistory,
   deleteSopHistory,
+  getHistoryCounts,
   getQaHistoryDetail,
   getRiskHistoryDetail,
   getRiskPresets,
@@ -733,4 +735,37 @@ test('buildHistoricalRiskRun builds both succeeded and failed replay entries wit
   assert.equal(failRun.status, 'error');
   assert.equal(failRun.error.code, 'VALIDATION_FAILED');
   assert.equal(failRun.error.retryable, true);
+});
+
+test('renderInlineSafe highlights in O(N) without corrupting HTML entities or tags', () => {
+  const input = 'A < B & "C" **bold lt**';
+  const htmlLt = renderInlineSafe(input, { highlightTerm: 'lt' });
+  // Must NOT match inside &lt; entity!
+  assert.ok(htmlLt.includes('&lt;'));
+  assert.ok(!htmlLt.includes('&<mark'));
+  assert.ok(htmlLt.includes('<strong>bold <mark class="search-hit">lt</mark></strong>'));
+
+  const htmlAmp = renderInlineSafe('Tom & Jerry &amp;', { highlightTerm: 'amp' });
+  assert.ok(htmlAmp.includes('Tom &amp; Jerry &amp;<mark class="search-hit">amp</mark>;'));
+});
+
+test('getHistoryCounts fetches lightweight /api/history/counts endpoint', async (t) => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ sop: 3, qa: 2, risk: 5 }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+  t.after(() => {
+    globalThis.fetch = origFetch;
+  });
+
+  const res = await getHistoryCounts();
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.body, { sop: 3, qa: 2, risk: 5 });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/api/history/counts');
 });

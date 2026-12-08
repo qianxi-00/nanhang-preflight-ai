@@ -28,6 +28,7 @@ services:
   qa-worker:
     image: nanhang-sop-v07:local
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
       CONFIG_FILE: ${CONFIG_FILE:-/run/config/config.yaml}
     env_file:

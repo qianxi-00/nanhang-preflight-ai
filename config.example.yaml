@@ -27,7 +27,13 @@ model:
     base_url: ""                # HiAgent 网关地址（亦可在 .env 中用 HIAGENT_BASE_URL 设置）
     user_id: nanhang-preflight-ai
     transport_mode: async       # "async" | "sync"
+    prefer_sync_capabilities:   # 短耗时能力优先走 /sync_run_app_workflow（网关不支持时自动降级回 async）
+      - risk_interpretation
+      - qa
+      - minutes_route
     poll_interval_seconds: 0.5
+    poll_initial_interval_seconds: 0.15  # 异步建单后首次轮询等待（避免 t=0ms 必败查询）
+    poll_max_interval_seconds: 0.5       # 异步轮询退避上限（秒）
     no_debug: true
     ca_file: ""
 
@@ -53,6 +59,11 @@ model:
       profile_id: ""
     sop_final_review:
       thinking: enabled
+      model_name: ""
+      workflow_id: ""
+      profile_id: ""
+    minutes_route:
+      thinking: disabled
       model_name: ""
       workflow_id: ""
       profile_id: ""
@@ -131,3 +142,8 @@ risk_interpretation:
   queue_wait_seconds: 3
   validation_retries: 1
   request_max_bytes: 262144
+  cache_max_entries: 2048       # 进程内内容指纹 LRU 上限（0 关闭缓存）
+  cache_ttl_seconds: 600        # 缓存 TTL（秒，0 关闭缓存）
+  audit_queue_max_size: 2000    # 后台异步留痕批写队列上限
+  audit_retention_days: 30      # 留痕表自动清理保留天数
+  audit_max_rows: 50000         # 留痕表最大保留行数

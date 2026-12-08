@@ -8,19 +8,27 @@ services:
     command: [uvicorn, 'preflight_ai.app.sop_primary:create_app', --factory, --host, 0.0.0.0, --port, '8443', --no-access-log, --ssl-keyfile, /run/tls/server.key, --ssl-certfile, /run/tls/server.crt]
   worker:
     image: ${SOP_PRIMARY_IMAGE:?use the tested deployment image}
+    stop_grace_period: 30s
     environment:
       SOP_PROTOCOL: 0.8.0
   sender:
     image: ${SOP_PRIMARY_IMAGE:?use the tested deployment image}
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
       CONFIG_FILE: ${CONFIG_FILE:-/run/config/config.yaml}
     env_file:
       - path: ${SOP_V07_RUNTIME_DIR:?}/database.env
         format: raw
+      - path: ${SOP_V07_RUNTIME_DIR:?}/api.env
+        format: raw
+        required: false
       - path: ${SOP_PRIMARY_SENDER_ENV:?set the fixed HTTPS receiver and separate credential}
         format: raw
     volumes:
       - '${SOP_V07_RUNTIME_DIR}/tls/ca.crt:/run/ca.crt:ro'
       - '${SOP_V07_RUNTIME_DIR}/config:/run/config:ro'
     command: [python, -m, preflight_ai.app.v08_sender]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully

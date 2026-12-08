@@ -259,9 +259,9 @@ def test_dify_preserves_document_answers_followup_rewrite_and_http_sse_replay(tm
             {'question': '怎么查看演示记录？', 'history': [],
              'evidence': [{'chunk_id': 'chunk-01', 'quote': '进入演示\n记录页即可查看。其余是其他内容。'}]},
             {'question': '这份记录怎么查看？', 'history': [
-                {'question': '怎么查看演示记录？', 'answer': '进入演示记录页即可查看。[1]'}]},
+                {'question': '怎么查看演示记录？', 'answer': '进入演示记录页即可查看。'}]},
             {'question': '这份记录怎么查看？', 'history': [
-                {'question': '怎么查看演示记录？', 'answer': '进入演示记录页即可查看。[1]'}],
+                {'question': '怎么查看演示记录？', 'answer': '进入演示记录页即可查看。'}],
              'evidence': [{'chunk_id': 'chunk-01', 'quote': '进入演示\n记录页即可查看。其余是其他内容。'}]},
         ]
         assert [body['inputs']['output_tokens'] for body in bodies] == [512, 1024, 1024, 1024]

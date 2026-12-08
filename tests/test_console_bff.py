@@ -1819,5 +1819,146 @@ def test_qa_and_risk_history_bff_list_archive_detail_and_delete(tmp_path):
         assert client.delete('/api/risk/history/db:risk-run-01').status_code == 400
         assert client.delete(f'/api/risk/history/{risk_rid}').status_code == 200
 
+        # Lightweight /api/history/counts endpoint matches drawer totals
+        counts = client.get('/api/history/counts').json()
+        assert counts['qa'] == 1
+        assert counts['risk'] == 1
+        assert counts['db_connected'] is True
+
+
+def test_console_security_hardening_ssrf_session_csrf_files_and_counts(tmp_path: Path):
+    import hashlib
+    import hmac
+
+    seen_verify: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_verify.append(str(request.url))
+        if str(request.url).endswith('/healthz'):
+            return httpx.Response(200, json={'status': 'ok'})
+        return httpx.Response(200, json={'ok': True})
+
+    cfg = ConsoleConfig(
+        api_base_url='https://ingress.internal:8443',
+        api_verify_tls=True,
+        sop_token='sop-tok',
+        access_password='strong-pass-999',
+        callback_secret='cb-hmac-secret',
+        upload_dir=str(tmp_path / 'uploads'),
+        history_dir=tmp_path / 'history',
+    )
+    app = create_app(cfg, transport=httpx.MockTransport(handler))
+    with TestClient(app) as client:
+        # 1. /api/config redacts internal hostnames when unauthenticated
+        unauth_cfg = client.get('/api/config').json()
+        assert unauth_cfg['authenticated'] is False
+        assert unauth_cfg['default_env']['api_base_url'] == ''
+        assert unauth_cfg['default_env']['file_host_origin'] == ''
+
+        # 2. Cross-origin CSRF rejected with 403
+        csrf_resp = client.post(
+            '/api/auth/login',
+            json={'passcode': 'strong-pass-999'},
+            headers={'Origin': 'https://evil.attacker.example'},
+        )
+        assert csrf_resp.status_code == 403
+
+        # 3. Random session token is revoked server-side on logout (replay fails with 401)
+        login_resp = client.post('/api/auth/login', json={'passcode': 'strong-pass-999'})
+        assert login_resp.status_code == 200
+        leaked_cookie = login_resp.cookies.get('console_session')
+        assert leaked_cookie and len(leaked_cookie) >= 32
+        assert client.get('/api/config').json()['default_env']['api_base_url'] == 'https://ingress.internal:8443'
+
+        assert client.post('/api/auth/logout').status_code == 200
+        # Attempting to replay the revoked cookie must fail
+        replay = client.get('/api/sop/presets', headers={'Cookie': f'console_session={leaked_cookie}'})
+        assert replay.status_code == 401
+
+        # Re-login cleanly for remaining checks
+        assert client.post('/api/auth/login', json={'passcode': 'strong-pass-999'}).status_code == 200
+
+        # 4. SSRF protection blocks metadata / link-local / loopback X-Target-Url while keeping LAN 192.168.16.69
+        for bad_target in (
+            'http://169.254.169.254',
+            'http://127.0.0.1:8080',
+            'http://[::1]:8080',
+            'http://localhost:18095',
+        ):
+            r_ssrf = client.get('/api/sop/tasks/task-1', headers={'X-Target-Url': bad_target})
+            assert r_ssrf.status_code == 400
+            assert r_ssrf.json()['code'] == 'INVALID_TARGET'
+
+        r_lan = client.get('/api/sop/tasks/task-1', headers={'X-Target-Url': 'http://192.168.16.69:18117'})
+        assert r_lan.status_code == 200
+
+        # 5. Callback HMAC verification when callback_secret is set
+        raw_cb = b'{"event_type":"main_final"}'
+        assert client.post('/api/callbacks/sop', content=raw_cb, headers={'Content-Type': 'application/json'}).status_code == 401
+        sig = hmac.new(b'cb-hmac-secret', raw_cb, hashlib.sha256).hexdigest()
+        ok_cb = client.post(
+            '/api/callbacks/sop',
+            content=raw_cb,
+            headers={'Content-Type': 'application/json', 'X-Signature': f'sha256={sig}'},
+        )
+        assert ok_cb.status_code == 200
+
+        # 6. /files/{key} requires console auth when file_token is unset
+        assert client.post('/api/auth/logout').status_code == 200
+        unauth_file = client.get('/files/' + 'a' * 32 + '-' + 'b' * 64 + '.txt')
+        assert unauth_file.status_code == 401
+
+        # 7. Login brute-force rate limit triggers 429 after 10 failures
+        for _ in range(10):
+            assert client.post('/api/auth/login', json={'passcode': 'bad'}).status_code == 401
+        r429 = client.post('/api/auth/login', json={'passcode': 'bad'})
+        assert r429.status_code == 429
+        assert 'retry-after' in r429.headers
+
+
+def test_db_reader_postgresql_dialect_projections_register_subquery_columns():
+    from sqlalchemy import func, select
+    from sqlalchemy.dialects import postgresql
+
+    from preflight_ai.platform.qa_turn_store import turns as qa_turns
+    from preflight_ai.platform.risk_store import risk_runs
+    from tools.test_console.db_reader import (
+        _build_qa_edge_turns_query,
+        _build_sop_stage_query,
+        _risk_summary_projection_cols,
+    )
+
+    pg_dialect = postgresql.dialect()
+
+    # 1. SOP stage subquery preserves all projected columns & compares integer phase_final != 0 (never boolean true)
+    sop_stmt = _build_sop_stage_query(['mtg-1'], is_sqlite=False)
+    sop_cols = set(sop_stmt.selected_columns.keys())
+    assert {'has_result_obj', 'cov_covered', 'cov_total', 'fallback_result', 'rn'}.issubset(sop_cols)
+    sop_sql = str(sop_stmt.compile(dialect=pg_dialect, compile_kwargs={'literal_binds': True}))
+    assert 'phase_final != 0' in sop_sql
+    assert 'phase_final = true' not in sop_sql.lower()
+    for col_name in ('has_result_obj', 'cov_covered', 'cov_total', 'fallback_result'):
+        assert f'AS {col_name}' in sop_sql
+
+    # 2. QA edge-turns subquery registers done_status and compiles cleanly under PG dialect
+    qa_stmt, done_sources_col = _build_qa_edge_turns_query(['sid-1'], is_sqlite=False)
+    qa_cols = set(qa_stmt.selected_columns.keys())
+    assert {'session_id', 'question', 'status', 'done_status', 'rn_asc', 'rn_desc'}.issubset(qa_cols)
+    qa_sql = str(qa_stmt.compile(dialect=pg_dialect, compile_kwargs={'literal_binds': True}))
+    assert 'AS done_status' in qa_sql
+    src_stmt = select(qa_turns.c.session_id, func.coalesce(func.sum(done_sources_col), 0).label('source_count'))
+    src_sql = str(src_stmt.compile(dialect=pg_dialect, compile_kwargs={'literal_binds': True}))
+    assert 'jsonb_array_length' in src_sql
+
+    # 3. Risk summary PG projection registers all 4 labeled JSONB columns
+    risk_cols = _risk_summary_projection_cols(False)
+    risk_stmt = select(risk_runs.c.run_id, *risk_cols)
+    assert {'combination_logic', 'factor_count', 'point_count', 'reference_count'}.issubset(
+        set(risk_stmt.selected_columns.keys())
+    )
+    risk_sql = str(risk_stmt.compile(dialect=pg_dialect, compile_kwargs={'literal_binds': True}))
+    for col_name in ('combination_logic', 'factor_count', 'point_count', 'reference_count'):
+        assert f'AS {col_name}' in risk_sql
+
 
 

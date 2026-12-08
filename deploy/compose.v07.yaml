@@ -62,6 +62,7 @@ services:
       retries: 8
   worker:
     <<: *app
+    stop_grace_period: 30s
     environment:
       CONFIG_FILE: ${CONFIG_FILE:-/run/config/config.yaml}
     env_file:

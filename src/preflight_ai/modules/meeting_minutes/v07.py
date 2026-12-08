@@ -24,6 +24,8 @@ from ._v07_content import (
     address,
     build_draft_prompt,
     build_draft_retry_prompt,
+    build_route_prompt,
+    build_route_retry_prompt,
     order,
     public_block,
 )
@@ -59,14 +61,14 @@ def _parallel_limit(runtime) -> int:
     return getattr(slots, 'per_meeting', 6) or 6
 
 
-def _call_minutes(runtime, key: str, prompt: str, payload: dict, schema):
+def _call_minutes(runtime, key: str, prompt: str, payload: dict, schema, *, capability: str = 'minutes_compose'):
     try:
         params = inspect.signature(runtime.call).parameters
         supports = 'capability' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     except (TypeError, ValueError):
         supports = False
     if supports:
-        return runtime.call(key, prompt, payload, schema, capability='minutes_compose')
+        return runtime.call(key, prompt, payload, schema, capability=capability)
     return runtime.call(key, prompt, payload, schema)
 
 
@@ -97,19 +99,20 @@ def _window_anchors(rules: list[dict], required: dict[str, list[dict]], window: 
 
 
 def _route_payload(rules: list[dict], include_other: bool, required: dict[str, list[dict]], window: list[dict]) -> dict:
+    # Keep stable segments before rules to preserve upstream KV Prefix Cache across rule batches.
     return {
         'operation': 'minutes_route',
+        'segments': _llm_segments(window),
         'rules': rules,
         'include_other': include_other,
         'coverage_anchors': _window_anchors(rules, required, window),
-        'segments': _llm_segments(window),
     }
 
 
 def _route_plan(runtime, rules: list[dict], segments: list[dict], required: dict[str, list[dict]], *,
-                include_other: bool = True):
-    prompt = ROUTE_PROMPT if include_other else (
-        ROUTE_PROMPT + '\n本次 include_other=false：严禁返回 rule_id=null，仅路由所给 rules[*].id。'
+                include_other: bool = True, route_prompt: str = ROUTE_PROMPT):
+    prompt = route_prompt if include_other else (
+        route_prompt + '\n本次 include_other=false：严禁返回 rule_id=null，仅路由所给 rules[*].id。'
     )
     fits = lambda window: runtime.fits(prompt, _route_payload(rules, include_other, required, window), RouteOutput)
     if fits(segments):
@@ -122,13 +125,13 @@ def _route_plan(runtime, rules: list[dict], segments: list[dict], required: dict
     if len(rules) > 1:
         middle = len(rules) // 2
         return (
-            _route_plan(runtime, rules[:middle], segments, required, include_other=include_other)
-            + _route_plan(runtime, rules[middle:], segments, required, include_other=False)
+            _route_plan(runtime, rules[:middle], segments, required, include_other=include_other, route_prompt=route_prompt)
+            + _route_plan(runtime, rules[middle:], segments, required, include_other=False, route_prompt=route_prompt)
         )
     if rules and include_other:
         return (
-            _route_plan(runtime, rules, segments, required, include_other=False)
-            + _route_plan(runtime, [], segments, required, include_other=True)
+            _route_plan(runtime, rules, segments, required, include_other=False, route_prompt=route_prompt)
+            + _route_plan(runtime, [], segments, required, include_other=True, route_prompt=route_prompt)
         )
     raise _context_limit()
 
@@ -148,7 +151,7 @@ def _verify_route_windows(windows: list[list[dict]], sources: dict) -> None:
             key = address(part)
             start = part.get('source_start', 0)
             end = part.get('source_end', len(part['text']))
-            if (key not in sources or start != covered_to[key] or end <= start
+            if (key not in sources or start < 0 or start > covered_to[key] or end <= covered_to[key]
                     or end > len(sources[key]['text']) or sources[key]['text'][start:end] != part['text']):
                 raise _context_limit()
             covered_to[key] = end
@@ -218,10 +221,12 @@ def _validate_route_output(output: RouteOutput, allowed: set[str | None], includ
 
 def _route_window(runtime, work_key: str, rules: list[dict], include_other: bool,
                   window: list[dict], required: dict[str, list[dict]], *,
-                  ignored_rule_ids: set[str] | frozenset[str] = frozenset()) -> dict:
+                  ignored_rule_ids: set[str] | frozenset[str] = frozenset(),
+                  route_prompt: str = ROUTE_PROMPT,
+                  route_retry_prompt: str = ROUTE_RETRY_PROMPT) -> dict:
     payload = _route_payload(rules, include_other, required, window)
-    prompt = ROUTE_PROMPT if include_other else (
-        ROUTE_PROMPT + '\n本次 include_other=false：严禁返回 rule_id=null，仅路由所给 rules[*].id。'
+    prompt = route_prompt if include_other else (
+        route_prompt + '\n本次 include_other=false：严禁返回 rule_id=null，仅路由所给 rules[*].id。'
     )
     if not runtime.fits(prompt, payload, RouteOutput):
         raise _context_limit()
@@ -234,7 +239,7 @@ def _route_window(runtime, work_key: str, rules: list[dict], include_other: bool
     def attempt(call_key: str, call_prompt: str, call_payload: dict, *,
                 salvage_invalid_seqs: bool = False) -> tuple[list[dict], list[tuple[str, str]]]:
         try:
-            output = _call_minutes(runtime, call_key, call_prompt, call_payload, RouteOutput)
+            output = _call_minutes(runtime, call_key, call_prompt, call_payload, RouteOutput, capability='minutes_route')
         except Exception as exc:
             if not isinstance(exc, ValidationError) and getattr(exc, 'code', None) != 'MODEL_INVALID_OUTPUT':
                 raise
@@ -248,8 +253,8 @@ def _route_window(runtime, work_key: str, rules: list[dict], include_other: bool
     if not errors:
         return {'routes': cleaned}
 
-    retry_prompt = ROUTE_RETRY_PROMPT if include_other else (
-        ROUTE_RETRY_PROMPT + '\n本次 include_other=false：严禁返回 rule_id=null，仅路由所给 rules[*].id。'
+    retry_prompt = route_retry_prompt if include_other else (
+        route_retry_prompt + '\n本次 include_other=false：严禁返回 rule_id=null，仅路由所给 rules[*].id。'
     )
     retry_payload = {
         **payload,
@@ -512,9 +517,77 @@ def _assemble(items: list[tuple[dict | None, dict, list[dict]]], topics: list[di
     return [{'sop_stage': stage, 'topics': stage_topics} for stage, stage_topics in grouped.items() if stage_topics]
 
 
+def _prepare_inputs(segments: list[dict]) -> tuple[list[dict], dict[tuple[str, int], dict]]:
+    speakers: dict[str, int] = {}
+    inputs: list[dict] = []
+    for original in segments:
+        speaker = original['speaker_id']
+        opaque = speakers.setdefault(speaker, len(speakers) + 1) if speaker is not None else None
+        inputs.append({key: original[key] for key in ('phase', 'segment_id', 'seq', 'text')} | {'speaker_ref': opaque})
+    by_position = {(seg['phase'], seg['seq']): seg for seg in inputs}
+    return inputs, by_position
+
+
+def pre_route_meeting(*, runtime, rules: list[dict], segments: list[dict], supplement_used: bool,
+                      align_final_evidence: bool = False, retry_generation: int = 0,
+                      asr_glossary: dict[str, str] | None = None) -> dict:
+    """Run Stage 1 topic routing at t=0 in parallel with independent final SOP review."""
+    sources, _ = locked_sources(segments, supplement_used)
+    base_prefix = f'{_PREFIX}/aligned' if align_final_evidence else _PREFIX
+    prefix = f'{base_prefix}/rerun/{retry_generation}' if retry_generation else base_prefix
+    compact_rules = [_compact_rule(rule) for rule in rules]
+    inputs, by_position = _prepare_inputs(segments)
+    effective_glossary = asr_glossary if asr_glossary is not None else getattr(runtime, 'asr_glossary', None)
+    route_prompt = build_route_prompt(effective_glossary)
+    route_retry_prompt = build_route_retry_prompt(effective_glossary)
+    if not inputs:
+        return {'raw_results': [], 'inputs': inputs, 'by_position': by_position, 'sources': sources}
+    plans = _route_plan(runtime, compact_rules, inputs, {}, route_prompt=route_prompt)
+    items = []
+    for group, (batch, include_other, windows) in enumerate(plans):
+        _verify_route_windows(windows, sources)
+        for index, window in enumerate(windows):
+            items.append((group, index, batch, include_other, window))
+
+    def run_window(item):
+        group, index, batch, include_other, window = item
+        window_key = f'{prefix}/route/{group}/{index}'
+        verified_key = f'{base_prefix}/verified/route/{group}/{index}'
+
+        def execute_window():
+            try:
+                return _route_window(
+                    runtime, window_key, batch, include_other, window, {},
+                    route_prompt=route_prompt, route_retry_prompt=route_retry_prompt,
+                )
+            except MinutesError as exc:
+                return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
+
+        return runtime.memo(verified_key, execute_window, cache_if=lambda res: 'error' not in res)
+
+    results = ordered_parallel(items, run_window, limit=_parallel_limit(runtime))
+    for result in results:
+        if 'error' in result:
+            err = result['error']
+            raise MinutesError(err['code'], err['message'], retryable=err['retryable'])
+    return {'raw_results': results, 'inputs': inputs, 'by_position': by_position, 'sources': sources}
+
+
+def verified_topic_key_for(base_prefix: str, index: int, rule: dict | None, route_entry: dict,
+                           refs: list[dict], final_review: dict | None, supplement_required: bool,
+                           sibling_topics: list[str]) -> str:
+    deps = json.dumps(
+        [rule, route_entry, refs, final_review, supplement_required, sibling_topics],
+        sort_keys=True, ensure_ascii=False,
+    )
+    return f'{base_prefix}/verified/topic/{index}/{sha256(deps.encode()).hexdigest()}'
+
+
 def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: dict,
              main_baseline: dict, final_coverage: dict, align_final_evidence: bool = False,
-             retry_generation: int = 0, asr_glossary: dict[str, str] | None = None) -> dict:
+             retry_generation: int = 0, asr_glossary: dict[str, str] | None = None,
+             precomputed_routes: dict | None = None,
+             prelaunched_drafts: dict | None = None) -> dict:
     """Generate a V0.7/V0.8 MinutesDocument via a 2-stage Map-Reduce pipeline."""
     try:
         MeetingInfo.model_validate(meeting_info)
@@ -536,12 +609,14 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
 
     base_prefix = f'{_PREFIX}/aligned' if align_final_evidence else _PREFIX
     prefix = f'{base_prefix}/rerun/{retry_generation}' if retry_generation else base_prefix
-    document_key = f'{base_prefix}/verified/document'
+    document_key = f'{base_prefix}/document'
     parallel_limit = _parallel_limit(runtime)
     compact_rules = [_compact_rule(rule) for rule in rules]
     covered_compact_rules = [rule for rule in compact_rules if rule['id'] in covered_ids]
 
     effective_glossary = asr_glossary if asr_glossary is not None else getattr(runtime, 'asr_glossary', None)
+    route_prompt = build_route_prompt(effective_glossary)
+    route_retry_prompt = build_route_retry_prompt(effective_glossary)
     draft_prompt = build_draft_prompt(effective_glossary) if effective_glossary else DRAFT_PROMPT
     draft_retry_prompt = build_draft_retry_prompt(effective_glossary) if effective_glossary else DRAFT_RETRY_PROMPT
 
@@ -554,13 +629,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     def sibling_topics_for(rule: dict | None) -> list[str]:
         return [r['name'] for r in covered_compact_rules if rule is None or r['id'] != rule['id']]
 
-    speakers: dict[str, int] = {}
-    inputs: list[dict] = []
-    for original in segments:
-        speaker = original['speaker_id']
-        opaque = speakers.setdefault(speaker, len(speakers) + 1) if speaker is not None else None
-        inputs.append({key: original[key] for key in ('phase', 'segment_id', 'seq', 'text')} | {'speaker_ref': opaque})
-    by_position = {(seg['phase'], seg['seq']): seg for seg in inputs}
+    inputs, by_position = _prepare_inputs(segments)
 
     def load(key: str):
         return runtime.memo(key, _missing_work)
@@ -577,34 +646,34 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
             by_rule_notes[None] = []
 
             if inputs:
-                plans = _route_plan(runtime, covered_compact_rules, inputs, required)
-                items = []
-                for group, (batch, include_other, windows) in enumerate(plans):
-                    _verify_route_windows(windows, sources)
-                    for index, window in enumerate(windows):
-                        items.append((group, index, batch, include_other, window))
+                if precomputed_routes is not None and 'raw_results' in precomputed_routes:
+                    results = precomputed_routes['raw_results']
+                else:
+                    plans = _route_plan(runtime, covered_compact_rules, inputs, required, route_prompt=route_prompt)
+                    items = []
+                    for group, (batch, include_other, windows) in enumerate(plans):
+                        _verify_route_windows(windows, sources)
+                        for index, window in enumerate(windows):
+                            items.append((group, index, batch, include_other, window))
 
-                def run_window(item):
-                    group, index, batch, include_other, window = item
-                    window_key = f'{prefix}/route/{group}/{index}'
-                    verified_key = f'{base_prefix}/verified/route/{group}/{index}'
+                    def run_window(item):
+                        group, index, batch, include_other, window = item
+                        window_key = f'{prefix}/route/{group}/{index}'
+                        verified_key = f'{base_prefix}/verified/route/{group}/{index}'
 
-                    def execute_window():
-                        try:
-                            return _route_window(
-                                runtime, window_key, batch, include_other, window, required,
-                                ignored_rule_ids=uncovered_ids,
-                            )
-                        except MinutesError as exc:
-                            return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
+                        def execute_window():
+                            try:
+                                return _route_window(
+                                    runtime, window_key, batch, include_other, window, required,
+                                    ignored_rule_ids=uncovered_ids,
+                                    route_prompt=route_prompt, route_retry_prompt=route_retry_prompt,
+                                )
+                            except MinutesError as exc:
+                                return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
 
-                    return runtime.memo(
-                        window_key,
-                        lambda: runtime.memo(verified_key, execute_window, cache_if=lambda res: 'error' not in res),
-                        cache_if=lambda res: 'error' not in res,
-                    )
+                        return runtime.memo(verified_key, execute_window, cache_if=lambda res: 'error' not in res)
 
-                results = ordered_parallel(items, run_window, limit=parallel_limit)
+                    results = ordered_parallel(items, run_window, limit=parallel_limit)
                 for result in results:
                     if 'error' in result:
                         err = result['error']
@@ -659,17 +728,17 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
 
     def verified_topic_key(index: int, rule: dict | None, route_entry: dict, refs: list[dict]) -> str:
         ident = rule['id'] if rule is not None else None
-        deps = json.dumps(
-            [rule, route_entry, refs, review_for(rule), ident in supplement_allowed, sibling_topics_for(rule)],
-            sort_keys=True, ensure_ascii=False,
+        return verified_topic_key_for(
+            base_prefix, index, rule, route_entry, refs,
+            review_for(rule), ident in supplement_allowed, sibling_topics_for(rule),
         )
-        return f'{base_prefix}/verified/topic/{index}/{sha256(deps.encode()).hexdigest()}'
 
     def draft(state: _State):
         key = f'{prefix}/drafted'
 
         def compute():
             items = list(enumerate(topic_items(state)))
+            speculative = prelaunched_drafts or {}
 
             def run_topic(item):
                 index, (rule, route_entry, refs) = item
@@ -683,6 +752,10 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                 draft_key = f'{prefix}/draft/{index}'
                 retry_key = f'{prefix}/draft-retry/{index}'
                 vkey = verified_topic_key(index, rule, route_entry, refs)
+                if ident in speculative:
+                    spec_vkey, spec_future = speculative[ident]
+                    if spec_vkey == vkey:
+                        return spec_future.result()
 
                 def execute_topic():
                     try:
@@ -696,11 +769,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                     except MinutesError as exc:
                         return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
 
-                return runtime.memo(
-                    draft_key,
-                    lambda: runtime.memo(vkey, execute_topic, cache_if=lambda res: 'error' not in res),
-                    cache_if=lambda res: 'error' not in res,
-                )
+                return runtime.memo(vkey, execute_topic, cache_if=lambda res: 'error' not in res)
 
             results = ordered_parallel(items, run_topic, limit=parallel_limit)
             errors = [res['error'] for res in results if 'error' in res]
@@ -713,8 +782,6 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         return {'draft_ref': key}
 
     def assemble(state: _State):
-        key = f'{prefix}/document'
-
         def compute():
             topics = load(state['draft_ref'])['topics']
             items = topic_items(state)
@@ -729,8 +796,8 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                 ),
             }
 
-        runtime.memo(key, lambda: runtime.memo(document_key, compute))
-        return {'result_ref': key}
+        runtime.memo(document_key, compute)
+        return {'result_ref': document_key}
 
     graph = StateGraph(_State)
     graph.add_node('route', route)

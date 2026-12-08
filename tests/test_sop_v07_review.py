@@ -166,8 +166,11 @@ def test_increment_skips_covered_any_rule_and_sends_only_missing_all_points():
     assert result['phase_final'] is True
     assert result['coverage_rate'] == 1.0
     payload = runtime.calls[0][1]
+    assert list(payload.keys()).index('segments') < list(payload.keys()).index('rules')
     assert [(p['name'], p['description']) for p in payload['rules'][0]['recognitionPoints']] == [('清单', '确认清单。')]
-    assert [(part['seq'], part['context']) for part in payload['segments']] == [(1, 'history'), (2, 'increment')]
+    assert [part['seq'] for part in payload['segments']] == [1, 2]
+    assert all('context' not in part for part in payload['segments'])
+    assert payload['reviewed_through_seq'] == 1
 
 
 def test_supplement_combines_partial_all_and_leaves_main_only_discovery_for_final():

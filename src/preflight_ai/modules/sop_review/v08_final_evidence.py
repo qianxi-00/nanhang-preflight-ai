@@ -79,7 +79,7 @@ def _conflict_kind(old_point: dict, final_point: dict, scan_rows: list[dict]) ->
 
 def _recheck_context(runtime, segments: list[dict], anchors: list[dict], build_payload,
                      *, prompt: str = _RECHECK_PROMPT) -> list[dict]:
-    positions = {(a['phase'], a['seq'] + delta) for a in anchors for delta in range(-2, 3)}
+    positions = {(a['phase'], a['seq'] + delta) for a in anchors for delta in range(-4, 5)}
     parts = [dict(s, source_start=0, source_end=len(s['text'])) for s in segments
              if (s['phase'], s['seq']) in positions]
 
@@ -88,6 +88,10 @@ def _recheck_context(runtime, segments: list[dict], anchors: list[dict], build_p
 
     if parts and fits(parts):
         return parts
+    if not anchors:
+        full = [dict(s, source_start=0, source_end=len(s['text'])) for s in segments]
+        if full and fits(full):
+            return full
     try:
         return _readback(segments, anchors, fits)
     except WindowBudgetError:
@@ -118,8 +122,8 @@ def _recheck_point(runtime, key: str, *, rule: dict, conflict_kind: str, old_poi
             'operation': 'final_conflict_recheck',
             'phase': 'final',
             'conflict_kind': conflict_kind,
-            'rules': [rule],
             'segments': _llm_segments(parts),
+            'rules': [rule],
             'baseline_judgment': {
                 'status': old_point['status'],
                 'evidence': _strip_audio(old_point['evidence']),
@@ -173,7 +177,9 @@ def validate_stage_prior(rules, segments, prior, *, supplement):
 
 
 def reconcile_final(*, runtime, rules, segments, prior, final, candidates=(), findings=(),
-                    asr_glossary: dict[str, str] | None = None) -> tuple[dict, dict]:
+                    asr_glossary: dict[str, str] | None = None,
+                    prelaunched_rechecks: dict | None = None,
+                    prelaunched_uncovered: dict | None = None) -> tuple[dict, dict]:
     """Compare sealed baseline vs independent final review; recheck only disagreeing points."""
     rules = _snapshot(rules)
     index, last = _locked_segments(segments)
@@ -226,40 +232,68 @@ def reconcile_final(*, runtime, rules, segments, prior, final, candidates=(), fi
                 'counters': counters,
             }
 
-    if not conflicts:
+    uncovered_resolved: dict[tuple[str, str], dict] = {}
+    if prelaunched_uncovered:
+        for name, fut in prelaunched_uncovered.items():
+            if name in conflicts or name not in current:
+                continue
+            resolved = fut.result()
+            if resolved is not None:
+                uncovered_resolved[name] = resolved
+                if resolved['status'] != current[name]['status'] or resolved['evidence'] != current[name]['evidence']:
+                    current[name] = resolved
+                    preserved.pop(name[0], None)
+
+    if not conflicts and not uncovered_resolved:
         return final, {'policy': _POLICY, 'conflict_count': 0, 'rechecked_points': []}
 
     items = list(conflicts.items())
+    prelaunched = prelaunched_rechecks or {}
 
     def decide(item):
         name, conflict = item
+        if name in prelaunched:
+            return prelaunched[name].result()
         key = f'final-conflict:{seed}:point:{_digest(name)}'
         return runtime.memo(key, lambda: _recheck_point(
             runtime, key, **conflict, segments=segments, index=index, asr_glossary=asr_glossary,
         ))
 
-    for (name, _), resolved in zip(items, _ordered_parallel(items, decide, limit=_parallel_limit(runtime))):
-        current[name] = resolved
-        preserved.pop(name[0], None)
+    if items:
+        for (name, _), resolved in zip(items, _ordered_parallel(items, decide, limit=_parallel_limit(runtime))):
+            current[name] = resolved
+            preserved.pop(name[0], None)
 
     reconciled = assemble()
     reconciled['rules'] = [row if row['rule_id'] not in preserved else original
                            for row, original in zip(reconciled['rules'], final['rules'])]
+    rechecked_points = [
+        {
+            'rule_id': rule_id,
+            'point_name': point_name,
+            'conflict_kind': conflict['conflict_kind'],
+            'baseline_status': old[name]['status'],
+            'final_status': initial_final[name]['status'],
+            'resolved_status': current[name]['status'],
+            'explanation': current[name]['explanation'],
+        }
+        for name, conflict in items
+        for rule_id, point_name in (name,)
+    ]
+    for name, resolved in uncovered_resolved.items():
+        rule_id, point_name = name
+        rechecked_points.append({
+            'rule_id': rule_id,
+            'point_name': point_name,
+            'conflict_kind': 'both_uncovered',
+            'baseline_status': old[name]['status'],
+            'final_status': initial_final[name]['status'],
+            'resolved_status': current[name]['status'],
+            'explanation': current[name]['explanation'],
+        })
     summary = {
         'policy': _POLICY,
         'conflict_count': len(items),
-        'rechecked_points': [
-            {
-                'rule_id': rule_id,
-                'point_name': point_name,
-                'conflict_kind': conflict['conflict_kind'],
-                'baseline_status': old[name]['status'],
-                'final_status': initial_final[name]['status'],
-                'resolved_status': current[name]['status'],
-                'explanation': current[name]['explanation'],
-            }
-            for name, conflict in items
-            for rule_id, point_name in (name,)
-        ],
+        'rechecked_points': rechecked_points,
     }
     return reconciled, summary

@@ -1,9 +1,13 @@
 """Deliver immutable task events in meeting order to the configured receiver."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import os
 import random
+import signal
 import ssl
+from threading import Event
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -18,7 +22,26 @@ from preflight_ai.platform.sop_v07_store import Store, outbox, tasks
 
 
 log = logging.getLogger('sop.v08.sender')
-DEV_HTTP_RECEIVER = 'http://192.168.16.102:8088/api/v1/sop-provider/task-results'
+DEFAULT_SUCCESS_CODES = frozenset(range(200, 300))
+DEFAULT_PG_LISTEN_FALLBACK_SECONDS = 30.0
+DEFAULT_SENDER_CONCURRENCY = 16
+
+
+def _parse_allow_http_urls(raw: str | None) -> frozenset[str]:
+    if not raw:
+        return frozenset()
+    return frozenset(item.strip() for item in raw.split(',') if item.strip())
+
+
+def _parse_success_codes(raw: str | None) -> frozenset[int]:
+    if not raw:
+        return DEFAULT_SUCCESS_CODES
+    codes = set()
+    for part in raw.split(','):
+        part = part.strip()
+        if part.isdigit():
+            codes.add(int(part))
+    return frozenset(codes) or DEFAULT_SUCCESS_CODES
 
 
 def backlog(store):
@@ -32,24 +55,41 @@ def backlog(store):
 
 
 class Sender:
-    def __init__(self, store, client, url, token):
+    def __init__(self, store, client, url, token, *, allow_http_urls=None, success_codes=None,
+                 max_concurrency: int = DEFAULT_SENDER_CONCURRENCY, stop_event: Event | None = None):
         parsed = urlsplit(url)
-        allowed_transport = parsed.scheme == 'https' or url == DEV_HTTP_RECEIVER
+        allowed_http = (
+            frozenset(allow_http_urls) if allow_http_urls is not None
+            else _parse_allow_http_urls(os.environ.get('SOP_RESULT_ALLOW_HTTP_URLS'))
+        )
+        allowed_transport = parsed.scheme == 'https' or (parsed.scheme == 'http' and url in allowed_http)
         if not allowed_transport or not parsed.hostname or parsed.username or parsed.password or parsed.fragment or not token:
             raise ValueError('A fixed approved receiver and a dedicated credential are required')
         self.store, self.client, self.url, self.token = store, client, url, token
+        self.success_codes = (
+            frozenset(success_codes) if success_codes is not None
+            else _parse_success_codes(os.environ.get('SOP_RESULT_SUCCESS_CODES'))
+        )
+        self.max_concurrency = max(1, int(max_concurrency))
+        self.stop_event = stop_event or Event()
         self.next_backlog_report = 0
+
+    def request_stop(self) -> None:
+        self.stop_event.set()
 
     def claim(self):
         earlier = outbox.alias('earlier')
         with self.store.transaction() as conn:
             now = self.store.now(conn)
-            row = conn.execute(select(outbox).where(
+            stmt = select(outbox).where(
                 outbox.c.status.in_(('pending', 'sending')), outbox.c.ready_at <= now,
                 ~exists(select(earlier.c.id).where(earlier.c.meeting_id == outbox.c.meeting_id,
                                                    earlier.c.event_seq < outbox.c.event_seq,
                                                    earlier.c.status != 'confirmed')),
-            ).order_by(outbox.c.ready_at, outbox.c.id).limit(1).with_for_update(skip_locked=True)).mappings().first()
+            ).order_by(outbox.c.ready_at, outbox.c.id).limit(1)
+            if self.store.postgres:
+                stmt = stmt.with_for_update(skip_locked=True)
+            row = conn.execute(stmt).mappings().first()
             if row is None:
                 return None
             lease = uuid4().hex
@@ -58,18 +98,17 @@ class Sender:
                 status='sending', ready_at=now + 60, lease=lease, attempt_count=attempt))
             return row['body'], lease, attempt
 
-    def once(self):
-        work = self.claim()
-        if work is None:
-            return False
-        event, lease, attempt = work
+    def _deliver(self, event, lease, attempt):
         try:
             with self.client.stream('POST', self.url, headers={'Authorization': 'Bearer ' + self.token},
                                     json=event, follow_redirects=False, timeout=10) as reply:
                 code = reply.status_code
         except httpx.TransportError:
             code = 0
-        if code == 204:
+        except Exception as exc:
+            log.warning('delivery_client_error event=%s error=%s', event.get('event_id'), type(exc).__name__)
+            code = 0
+        if code in self.success_codes:
             status = 'confirmed'
         elif code in (0, 408, 425, 429) or 500 <= code < 600:
             status = 'pending'
@@ -79,12 +118,54 @@ class Sender:
         with self.store.transaction() as conn:
             conn.execute(update(outbox).where(outbox.c.id == event['event_id'], outbox.c.lease == lease).values(
                 status=status, ready_at=self.store.now(conn) + delay, lease=None,
-                last_error=None if code == 204 else f'HTTP_{code}' if code else 'NETWORK_ERROR'))
+                last_error=None if status == 'confirmed' else (f'HTTP_{code}' if code else 'NETWORK_ERROR')))
         if status != 'confirmed':
             level = logging.ERROR if status == 'quarantined' else logging.WARNING
             log.log(level, 'delivery_%s event=%s meeting_id=%r code=%s',
                     status, event['event_id'], event['task']['meeting_id'], code)
+
+    def once(self):
+        work = self.claim()
+        if work is None:
+            return False
+        self._deliver(*work)
         return True
+
+    def _next_ready_delay(self, max_wait: float = DEFAULT_PG_LISTEN_FALLBACK_SECONDS) -> float:
+        with self.store.engine.connect() as conn:
+            now = self.store.now(conn)
+            soonest = conn.scalar(select(func.min(outbox.c.ready_at)).where(
+                outbox.c.status.in_(('pending', 'sending')),
+            ))
+        if soonest is None:
+            return max_wait
+        return max(0.05, min(max_wait, soonest - now))
+
+    def _sleep(self, seconds: float) -> None:
+        if self.stop_event.is_set():
+            return
+        sleep(seconds)
+
+    def _pump(self, executor: ThreadPoolExecutor | None, active: set) -> bool:
+        if executor is None or 'once' in self.__dict__:
+            return self.once()
+        finished = {fut for fut in active if fut.done()}
+        for fut in finished:
+            try:
+                fut.result()
+            except (SQLAlchemyError, psycopg.Error):
+                raise
+            except Exception as exc:
+                log.error('sender_delivery_future_error error=%s', type(exc).__name__)
+        active -= finished
+        dispatched = False
+        while len(active) < self.max_concurrency and not self.stop_event.is_set():
+            work = self.claim()
+            if work is None:
+                break
+            active.add(executor.submit(self._deliver, *work))
+            dispatched = True
+        return dispatched or bool(finished)
 
     def replay(self, event_id):
         with self.store.transaction() as conn:
@@ -111,27 +192,50 @@ class Sender:
 
     def run(self):
         failures = 0
-        while True:
-            try:
-                if self.store.postgres:
-                    with psycopg.connect(self.store.postgres_dsn, autocommit=True, connect_timeout=5) as db:
-                        db.execute('LISTEN sop_v08_result')
-                        while True:
-                            self.report_backlog()
-                            if not self.once():
-                                for _ in db.notifies(timeout=1, stop_after=1):
-                                    break
-                            failures = 0
-                else:
-                    self.report_backlog()
-                    if not self.once():
-                        sleep(0.25)
-                    failures = 0
-            except (SQLAlchemyError, psycopg.Error) as exc:
-                failures = min(failures + 1, 6)
-                delay = min(30, 2 ** (failures - 1))
-                log.error('sender_storage_error error=%s delay=%s', type(exc).__name__, delay)
-                sleep(delay)
+        use_pool = self.max_concurrency > 1 and 'once' not in self.__dict__
+        executor = ThreadPoolExecutor(max_workers=self.max_concurrency, thread_name_prefix='sender') if use_pool else None
+        active: set = set()
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    if self.store.postgres:
+                        with psycopg.connect(self.store.postgres_dsn, autocommit=True, connect_timeout=5) as db:
+                            db.execute('LISTEN sop_v08_result')
+                            while not self.stop_event.is_set():
+                                self.report_backlog()
+                                if not self._pump(executor, active):
+                                    wait_for = 0.2 if active else self._next_ready_delay(DEFAULT_PG_LISTEN_FALLBACK_SECONDS)
+                                    # Wait in short slices when long idle so SIGTERM exits promptly.
+                                    deadline = monotonic() + wait_for
+                                    while not self.stop_event.is_set():
+                                        remaining = deadline - monotonic()
+                                        if remaining <= 0:
+                                            break
+                                        notified = False
+                                        for _ in db.notifies(timeout=min(1.0, remaining), stop_after=1):
+                                            notified = True
+                                            break
+                                        if notified:
+                                            break
+                                failures = 0
+                    else:
+                        self.report_backlog()
+                        if not self._pump(executor, active):
+                            self._sleep(0.25)
+                        failures = 0
+                except (SQLAlchemyError, psycopg.Error) as exc:
+                    failures = min(failures + 1, 6)
+                    delay = min(30, 2 ** (failures - 1))
+                    log.error('sender_storage_error error=%s delay=%s', type(exc).__name__, delay)
+                    self._sleep(delay)
+                except Exception as exc:
+                    failures = min(failures + 1, 6)
+                    delay = min(30, 2 ** (failures - 1))
+                    log.error('sender_unexpected_error error=%s delay=%s', type(exc).__name__, delay)
+                    self._sleep(delay)
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=False)
 
 
 def main():
@@ -150,16 +254,32 @@ def main():
     if token and token == settings.service_token.get_secret_value():
         parser.error('Use independent inbound and receiver credentials')
     context = ssl.create_default_context(cafile=settings.sop_result_ca_file or None)
-    with httpx.Client(verify=context, trust_env=False) as client:
-        sender = Sender(Store(settings.database_url), client, settings.sop_result_url, token)
-        if args.replay:
-            if not sender.replay(args.replay):
-                parser.exit(1, 'No quarantined event matches this ID\n')
-        elif args.replay_meeting:
-            count = sender.replay_meeting(args.replay_meeting)
-            print(json.dumps({'replayed': count}))
-        else:
-            sender.run()
+    limits = httpx.Limits(max_connections=64, max_keepalive_connections=32)
+    store = Store(settings.database_url)
+    try:
+        with httpx.Client(verify=context, trust_env=False, limits=limits) as client:
+            sender = Sender(store, client, settings.sop_result_url, token)
+
+            def _handle_signal(signum, _frame):
+                log.info('sender_shutdown_signal signal=%s', signum)
+                sender.request_stop()
+
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    signal.signal(sig, _handle_signal)
+                except (ValueError, OSError):
+                    pass
+
+            if args.replay:
+                if not sender.replay(args.replay):
+                    parser.exit(1, 'No quarantined event matches this ID\n')
+            elif args.replay_meeting:
+                count = sender.replay_meeting(args.replay_meeting)
+                print(json.dumps({'replayed': count}))
+            else:
+                sender.run()
+    finally:
+        store.close()
 
 
 if __name__ == '__main__':

@@ -1024,3 +1024,75 @@ def test_transient_transport_error_retries_and_succeeds(monkeypatch):
             assert attempts['count'] == 2
             _ = asyncio  # keep flake linters happy if unused
 
+
+def test_timeout_not_retried_processing_not_evicted_and_body_limit(monkeypatch):
+    from tools import hiagent_mock_proxy as proxy_mod
+
+    monkeypatch.setattr(proxy_mod, '_TRANSPORT_RETRY_DELAYS', (0.01, 0.01))
+
+    # 1. RunStore NEVER evicts active 'processing' runs
+    store = RunStore(max_runs=2)
+    for i in range(4):
+        store.put(
+            RunRecord(
+                run_id=f'active-{i}',
+                user_id='u1',
+                capability='qa',
+                thinking='disabled',
+                started_at=0.0,
+                status='processing',
+            )
+        )
+    assert all(store.get(f'active-{i}') is not None for i in range(4))
+
+    # 2. TimeoutException is NOT retried as TransportError (strictly 1 attempt) + Retry-After/413 checks
+    attempts = {'count': 0}
+
+    with _FakeOpenAIUpstream(_default_openai_handler) as upstream:
+        cfg = ProxyConfig(
+            api_key='mock-unified-key',
+            upstream_base_url=upstream.base_url,
+            upstream_model='deepseek-flash',
+            max_request_bytes=2048,
+        )
+        with _RunningProxy(cfg) as proxy:
+            app = proxy.server.config.app
+            rt = app.state.proxy_runtime
+
+            async def timeout_post(*_args, **_kwargs):
+                attempts['count'] += 1
+                raise httpx.ReadTimeout('simulated read timeout')
+
+            monkeypatch.setattr(rt.client, 'post', timeout_post)
+            with httpx.Client(trust_env=False) as http:
+                resp = http.post(
+                    f'{proxy.base_url}{API_PREFIX}/sync_run_app_workflow',
+                    headers={'Apikey': 'mock-unified-key'},
+                    json={
+                        'UserID': 'u1',
+                        'NoDebug': True,
+                        'InputData': json.dumps({
+                            'system_prompt': 'sys',
+                            'user_content': '{}',
+                            'capability': 'risk_interpretation',
+                            'thinking': 'disabled',
+                        }),
+                    },
+                )
+                assert resp.status_code == 200
+                assert resp.json()['status'] == 'timeout'
+                assert attempts['count'] == 1
+
+                # Oversized request rejected with 413
+                big_resp = http.post(
+                    f'{proxy.base_url}{API_PREFIX}/sync_run_app_workflow',
+                    headers={'Apikey': 'mock-unified-key'},
+                    content=('{"x":"' + ('A' * 3000) + '"}').encode('utf-8'),
+                    headers_extra=None,
+                ) if False else http.post(
+                    f'{proxy.base_url}{API_PREFIX}/sync_run_app_workflow',
+                    headers={'Apikey': 'mock-unified-key', 'Content-Type': 'application/json'},
+                    content=('{"x":"' + ('A' * 3000) + '"}').encode('utf-8'),
+                )
+                assert big_resp.status_code == 413
+

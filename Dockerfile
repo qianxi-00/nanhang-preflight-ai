@@ -5,6 +5,7 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project
 COPY src ./src
+COPY tools/prune_test_history.py ./tools/prune_test_history.py
 RUN uv sync --locked --no-dev --no-editable
 USER 10001:10001
 EXPOSE 8443
