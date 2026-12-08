@@ -4,12 +4,11 @@ import json
 import logging
 import os
 import signal
-from concurrent.futures import ThreadPoolExecutor
-from functools import partial
-from threading import Event
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event, Lock, Semaphore, Thread
 from time import monotonic
 
-from preflight_ai.modules.qa.knowledge import Knowledge
+from preflight_ai.modules.qa.knowledge import Knowledge, _JobTaken
 from preflight_ai.modules.qa.turns import PROMPTS, Turns, remaining_seconds
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.db_compat import is_server_dialect
@@ -28,43 +27,42 @@ from preflight_ai.platform.retry import (
     run_with_retry,
 )
 from preflight_ai.platform.sop_v07_model import ExecutionError, create_structured_model, fit_input
+from preflight_ai.platform.wakeup import AdaptivePoll, TOPIC_QA_WORK, WakeupBus
 
 
 log = logging.getLogger(__name__)
-_SCHEMA_RECHECK_SECONDS = 10
+_SCHEMA_RECHECK_SECONDS = 300.0
 _PG_FALLBACK_POLL_SECONDS = 30.0
 _EMBED_BACKFILL_INTERVAL_SECONDS = 30.0
+_TURN_POLL_MAX_SECONDS = 1.5
+_INDEX_POLL_MAX_SECONDS = 3.0
 _DEFAULT_INDEX_THREADS = 2
 _MAX_INDEX_THREADS = 4
 
 
-def _stores(settings):
+def _stores(settings, *, role='qa_worker', engine=None):
     url = settings.qa_database_url or settings.database_url
-    return TurnStore(url), IndexStore(url)
+    turn_store = TurnStore(url, role=role, engine=engine)
+    index_kwargs = {}
+    if _supports_kwarg(IndexStore.__init__, 'role'):
+        index_kwargs['role'] = role
+    if engine is not None and _supports_kwarg(IndexStore.__init__, 'engine'):
+        index_kwargs['engine'] = engine
+    return turn_store, IndexStore(url, **index_kwargs)
 
 
 def _recent_check(check, seconds):
     """Rerun a passed check only after `seconds`. A failure is never reused."""
-    passed = [None]
+    from preflight_ai.app.qa_services import _recent_check as _cached_check
 
-    def recheck():
-        if passed[0] is None or monotonic() - passed[0] >= seconds:
-            check()
-            passed[0] = monotonic()
-
-    return recheck
+    return _cached_check(check, seconds, clock=lambda: monotonic())
 
 
-def api_services(settings):
-    turn_store, index_store = _stores(settings)
-    knowledge = Knowledge(index_store, provider=None, parser=None,
-                          retrieval_top_k=settings.qa_retrieval_top_k)
-    # Suggestions run on every debounced keystroke, and the full catalog check costs a dozen queries.
-    schema = partial(check_runtime_schema, turn_store.engine, require_initialized=True)
-    turns = Turns(turn_store, knowledge=knowledge, model=None,
-                  check_new_work=_recent_check(schema, _SCHEMA_RECHECK_SECONDS),
-                  lease_seconds=settings.qa_lease_seconds, turn_timeout_seconds=settings.qa_turn_timeout_seconds)
-    return turns, knowledge
+def api_services(settings, *, engine=None):
+    """Backward-compatible wrapper delegating to lightweight ``qa_services.api_services``."""
+    from preflight_ai.app.qa_services import api_services as _api_services
+
+    return _api_services(settings, engine=engine, schema_checker=check_runtime_schema)
 
 
 def _supports_kwarg(fn, name: str) -> bool:
@@ -172,13 +170,19 @@ def _reranker(settings):
         return None
     ca_file = (getattr(settings, 'qa_rerank_ca_file', '') or getattr(settings, 'qa_provider_ca_file', '') or '').strip()
     max_retries = max(0, int(getattr(settings, 'qa_rerank_retries', 3)))
+    kwargs = {
+        'timeout': settings.qa_rerank_timeout_seconds,
+        'ca_file': ca_file,
+        'max_retries': max_retries,
+    }
+    instruction = (getattr(settings, 'qa_rerank_instruction', '') or '').strip()
+    if _supports_kwarg(Reranker.__init__, 'instruction'):
+        kwargs['instruction'] = instruction
     return Reranker(
         settings.qa_rerank_base_url,
         settings.qa_rerank_name,
         key,
-        timeout=settings.qa_rerank_timeout_seconds,
-        ca_file=ca_file,
-        max_retries=max_retries,
+        **kwargs,
     )
 
 
@@ -199,7 +203,7 @@ def _resolved_index_threads(
     return _DEFAULT_INDEX_THREADS if (is_server_db or is_postgres) else 1
 
 
-def _loop(stop, interval, step, name, *, wake=None, fallback_interval=_PG_FALLBACK_POLL_SECONDS):
+def _loop(stop, interval, step, name, *, wake=None, poll=None, fallback_interval=_PG_FALLBACK_POLL_SECONDS):
     failures = 0
     while not stop.is_set():
         gen = wake.generation() if wake is not None else None
@@ -213,31 +217,198 @@ def _loop(stop, interval, step, name, *, wake=None, fallback_interval=_PG_FALLBA
             stop.wait(delay)
         else:
             failures = 0
-            if not busy:
+            if busy:
+                if poll is not None:
+                    poll.mark_busy()
+            else:
                 if wake is not None:
                     wake.wait_since(gen, stop, fallback_interval)
+                elif poll is not None:
+                    poll.wait(stop_event=stop)
                 else:
                     stop.wait(interval)
 
 
-def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads=None):
-    # A turn mostly waits on the model. The loops share the queue through SKIP LOCKED claims and leases.
+def _dispatch_loop(
+    stop: Event,
+    *,
+    name: str,
+    max_workers: int,
+    claim_fn,
+    process_fn,
+    poll: AdaptivePoll,
+    wake=None,
+    fallback_interval: float = _PG_FALLBACK_POLL_SECONDS,
+    on_processed=None,
+) -> None:
+    """Single-dispatcher loop that claims work sequentially and fans execution out to a bounded worker pool.
+
+    Eliminates N-thread idle lock polling against MySQL while preserving full ``max_workers`` concurrency.
+    """
+    workers = max(1, int(max_workers))
+    slots = Semaphore(workers)
+    slot_freed = Event()
+    inflight_lock = Lock()
+    inflight: set[Future] = set()
+    failures = 0
+
+    def _run_claim(claim) -> None:
+        try:
+            process_fn(claim)
+            if on_processed is not None:
+                on_processed()
+        except Exception as exc:
+            log.warning('qa_worker step=%s worker_error=%s', name, type(exc).__name__)
+        finally:
+            slots.release()
+            slot_freed.set()
+            poll.wake()
+            if wake is not None:
+                wake.notify()
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f'qa-{name}') as pool:
+        while not stop.is_set():
+            if not slots.acquire(blocking=False):
+                slot_freed.clear()
+                if slots.acquire(blocking=False):
+                    pass
+                else:
+                    slot_freed.wait(timeout=0.2)
+                    continue
+            gen = wake.generation() if wake is not None else None
+            try:
+                claim = claim_fn()
+            except Exception as exc:
+                slots.release()
+                failures += 1
+                delay = max(poll.initial, min(60, 2 ** min(failures - 1, 6)))
+                log.warning('qa_worker step=%s error=%s consecutive_failures=%s retry_in=%s',
+                            name, type(exc).__name__, failures, delay)
+                stop.wait(delay)
+                continue
+
+            failures = 0
+            if claim is None:
+                slots.release()
+                if wake is not None:
+                    wake.wait_since(gen, stop, fallback_interval)
+                else:
+                    poll.wait(stop_event=stop)
+                continue
+            if not claim:
+                # Expired turn finalized synchronously during claim(); keep draining immediately.
+                slots.release()
+                poll.mark_busy()
+                continue
+
+            poll.mark_busy()
+            try:
+                fut = pool.submit(_run_claim, claim)
+            except Exception:
+                slots.release()
+                raise
+            with inflight_lock:
+                inflight.add(fut)
+            fut.add_done_callback(lambda done_fut: _discard_future(inflight_lock, inflight, done_fut))
+
+
+def _discard_future(lock: Lock, inflight: set[Future], fut: Future) -> None:
+    with lock:
+        inflight.discard(fut)
+
+
+def _supports_direct_turn_dispatch(turns) -> bool:
+    return (
+        callable(getattr(turns, 'claim_next', None))
+        and callable(getattr(turns, 'process_claim', None))
+        and 'once' not in getattr(turns, '__dict__', {})
+    )
+
+
+def _supports_direct_index_dispatch(knowledge) -> bool:
+    return (
+        isinstance(knowledge, Knowledge)
+        and 'once' not in getattr(knowledge, '__dict__', {})
+        and callable(getattr(getattr(knowledge, 'store', None), 'claim', None))
+    )
+
+
+def _process_index_claim(knowledge: Knowledge, claim) -> None:
+    started = monotonic()
+    try:
+        with knowledge._heartbeat(claim):
+            knowledge._index(claim)
+    except _JobTaken:
+        log.warning('qa_index job was taken over or superseded; result discarded')
+    else:
+        log.info('qa_index_step_done duration_ms=%.1f', (monotonic() - started) * 1000)
+
+
+def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads=None, wakeup_bus=None):
+    """Run QA worker with single-dispatcher turn/index schedulers, bounded pools, UDP wakeup, and AdaptivePoll."""
     turns_engine = getattr(getattr(turns, 'store', None), 'engine', None)
     knowledge_engine = getattr(getattr(knowledge, 'store', None), 'engine', None)
     pg_dsn = postgres_dsn(turns_engine) or postgres_dsn(knowledge_engine)
     server_db = is_server_dialect(turns_engine) or is_server_dialect(knowledge_engine)
+    turn_workers = max(1, int(turn_threads))
     idx_workers = _resolved_index_threads(index_threads, is_server_db=server_db)
+
     hub = PgListenHub(pg_dsn, (WORKER_WAKE_CHANNEL,)) if pg_dsn is not None else None
     wakes = {
         'turn': hub.signal(WORKER_WAKE_CHANNEL, 'turn') if hub is not None else None,
         'index': hub.signal(WORKER_WAKE_CHANNEL, 'index') if hub is not None else None,
         'callback': hub.signal(WORKER_WAKE_CHANNEL, 'callback') if hub is not None else None,
     }
+
+    base_poll = max(0.005, float(poll_seconds))
+    turn_poll = AdaptivePoll(
+        initial=base_poll,
+        max_interval=max(base_poll, _TURN_POLL_MAX_SECONDS),
+        factor=1.5,
+        active_interval=min(base_poll, 0.05),
+        stop_event=stop,
+    )
+    index_poll = AdaptivePoll(
+        initial=base_poll,
+        max_interval=max(base_poll, _INDEX_POLL_MAX_SECONDS),
+        factor=1.5,
+        active_interval=min(base_poll, 0.05),
+        stop_event=stop,
+    )
+    callback_poll = AdaptivePoll(
+        initial=base_poll,
+        max_interval=max(base_poll, _INDEX_POLL_MAX_SECONDS),
+        factor=1.5,
+        active_interval=min(base_poll, 0.05),
+        stop_event=stop,
+    )
+
+    def _wake_target(name: str) -> None:
+        target_poll = {'turn': turn_poll, 'index': index_poll, 'callback': callback_poll}.get(name)
+        if target_poll is not None:
+            target_poll.wake()
+        target_wake = wakes.get(name)
+        if target_wake is not None:
+            target_wake.notify()
+
+    def _on_udp_wakeup(payload: str) -> None:
+        tag = payload.partition(':')[2] if ':' in payload else ''
+        if tag in ('turn', 'index', 'callback'):
+            _wake_target(tag)
+        else:
+            for key in ('turn', 'index', 'callback'):
+                _wake_target(key)
+
+    owns_bus = wakeup_bus is None
+    bus = WakeupBus() if owns_bus else wakeup_bus
+    udp_listener = bus.listen(TOPIC_QA_WORK, on_wakeup=_on_udp_wakeup)
+
     def _index_step():
         started = monotonic()
         busy = knowledge.once()
         if busy:
             log.info('qa_index_step_done duration_ms=%.1f', (monotonic() - started) * 1000)
+            _wake_target('callback')
         return busy
 
     backfill_fn = getattr(knowledge, 'backfill_one_embedding', None)
@@ -254,37 +425,74 @@ def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads
             log.info('qa_embedding_backfill_step duration_ms=%.1f', (monotonic() - started) * 1000)
         return busy
 
-    jobs = (
-        [(turns.once, 'turn')] * turn_threads
-        + [(_index_step, 'index')] * idx_workers
-        + [(knowledge.notify_once, 'callback')]
-    )
-    if getattr(knowledge, 'embed', None) is not None and callable(getattr(knowledge, 'backfill_one_embedding', None)):
-        jobs.append((_backfill_step, 'embed_backfill'))
+    def _turn_dispatcher() -> None:
+        if _supports_direct_turn_dispatch(turns):
+            _dispatch_loop(
+                stop,
+                name='turn',
+                max_workers=turn_workers,
+                claim_fn=turns.claim_next,
+                process_fn=turns.process_claim,
+                poll=turn_poll,
+                wake=wakes['turn'],
+            )
+        else:
+            _loop(stop, base_poll, turns.once, 'turn', wake=wakes['turn'], poll=turn_poll)
 
-    def _job_interval(name: str) -> float:
-        if name == 'embed_backfill':
-            return _EMBED_BACKFILL_INTERVAL_SECONDS
-        if wakes.get(name) is None and name in ('index', 'callback'):
-            return max(poll_seconds, 1.0)
-        return poll_seconds
+    def _index_dispatcher() -> None:
+        if _supports_direct_index_dispatch(knowledge):
+            _dispatch_loop(
+                stop,
+                name='index',
+                max_workers=idx_workers,
+                claim_fn=lambda: knowledge.store.claim(knowledge.lease_seconds),
+                process_fn=lambda claim: _process_index_claim(knowledge, claim),
+                poll=index_poll,
+                wake=wakes['index'],
+                on_processed=lambda: _wake_target('callback'),
+            )
+        else:
+            _loop(stop, base_poll, _index_step, 'index', wake=wakes['index'], poll=index_poll)
+
+    def _callback_dispatcher() -> None:
+        _loop(stop, base_poll, knowledge.notify_once, 'callback', wake=wakes['callback'], poll=callback_poll)
+
+    dispatchers = [
+        ('qa-turn-dispatch', _turn_dispatcher),
+        ('qa-index-dispatch', _index_dispatcher),
+        ('qa-callback-dispatch', _callback_dispatcher),
+    ]
+    if getattr(knowledge, 'embed', None) is not None and callable(backfill_fn):
+        dispatchers.append((
+            'qa-embed-backfill',
+            lambda: _loop(stop, _EMBED_BACKFILL_INTERVAL_SECONDS, _backfill_step, 'embed_backfill'),
+        ))
+
+    threads: list[Thread] = []
+    errors: list[BaseException] = []
+    errors_lock = Lock()
+
+    def _run_dispatcher(fn) -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            with errors_lock:
+                errors.append(exc)
+            stop.set()
 
     try:
-        with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix='qa') as pool:
-            futures = [
-                pool.submit(
-                    _loop,
-                    stop,
-                    _job_interval(name),
-                    step,
-                    name,
-                    wake=wakes.get(name),
-                )
-                for step, name in jobs
-            ]
-            for future in futures:
-                future.result()
+        for thread_name, fn in dispatchers:
+            thread = Thread(target=_run_dispatcher, args=(fn,), name=thread_name, daemon=True)
+            thread.start()
+            threads.append(thread)
+        for thread in threads:
+            thread.join()
+        if errors:
+            raise errors[0]
     finally:
+        udp_listener.close()
+        if owns_bus:
+            bus.close()
         if hub is not None:
             hub.close()
 
@@ -365,6 +573,8 @@ def main():
                 serve(stop, turns=turns, knowledge=knowledge, poll_seconds=settings.qa_poll_seconds,
                       turn_threads=settings.qa_turn_concurrency)
             finally:
+                if 'turns' in locals() and hasattr(turns, 'close'):
+                    turns.close()
                 reader.close()
                 model.close()
                 provider.close()

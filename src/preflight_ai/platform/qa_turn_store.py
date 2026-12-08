@@ -9,8 +9,9 @@ from uuid import uuid4
 
 from sqlalchemy import (
     JSON, Boolean, Column, ForeignKey, Index, Integer, MetaData, String, Table,
-    create_engine, event, exists, extract, func, inspect, literal_column, or_, select, true, update,
+    create_engine, event, exists, extract, func, inspect, literal_column, or_, select, true, tuple_, update,
 )
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
@@ -22,10 +23,12 @@ from preflight_ai.platform.db_compat import (
     ensure_index,
     insert_ignore,
     normalize_database_url,
+    release_shared_engine,
     schema_lock,
-    server_engine_kwargs,
+    shared_server_engine,
 )
 from preflight_ai.platform.qa_sync_ledger import TURN_EVENTS_CHANNEL, WORKER_WAKE_CHANNEL, pg_notify
+from preflight_ai.platform.wakeup import TOPIC_QA_TURN_EVENT, TOPIC_QA_WORK, notify_wakeup
 
 
 class LeaseLost(Exception):
@@ -155,8 +158,9 @@ turns = Table(
     Column('events', JSON, nullable=False),
 )
 Index('ix_qa_turns_session_position', turns.c.session_id, turns.c.position)
-Index('ix_qa_turns_queue', turns.c.status, turns.c.deadline, turns.c.lease_until)
 _SNAPSHOT_CACHE_MAX = 256
+_FAQ_CACHE_MAX = 8
+_EVENTS_BATCH_CHUNK = 200
 
 
 def _set_sqlite_busy_timeout(dbapi_conn, _record):
@@ -168,30 +172,59 @@ def _set_sqlite_busy_timeout(dbapi_conn, _record):
 
 
 class TurnStore:
-    def __init__(self, database_url, *, initialize=False):
-        normalized = normalize_database_url(database_url)
-        self.engine = create_engine(
-            normalized,
-            **server_engine_kwargs(normalized, json_serializer=qa_sync_ledger.json_text),
-        )
-        self.postgres, self.mysql, self.sqlite = dialect_flags(self.engine)
-        self.server_db = self.postgres or self.mysql
-        self._memory_lock = nullcontext()
+    def __init__(self, database_url=None, *, initialize=False, role='default', engine=None):
         self._faq_cache = None
+        self._faq_by_etag: OrderedDict[str, object] = OrderedDict()
+        self._faq_cache_lock = Lock()
         self._snapshot_cache: OrderedDict[str, object] = OrderedDict()
         self._snapshot_cache_lock = Lock()
         self._has_index_snapshots: bool | None = None
-        self._in_memory_sqlite = (
-            self.sqlite and self.engine.url.database in (None, '', ':memory:')
-        )
-        if self._in_memory_sqlite:
-            self.engine.dispose()
-            self.engine = create_engine(normalized, poolclass=StaticPool, hide_parameters=True,
-                                        json_serializer=qa_sync_ledger.json_text,
-                                        connect_args={'check_same_thread': False})
-            self._memory_lock = RLock()
-        elif self.sqlite:
-            event.listen(self.engine, 'connect', _set_sqlite_busy_timeout)
+        if engine is not None:
+            self.engine = engine
+            self._owns_engine = False
+            self._shared_engine = False
+            self._owned_engine = None
+            self.postgres, self.mysql, self.sqlite = dialect_flags(self.engine)
+            self.server_db = self.postgres or self.mysql
+            self._in_memory_sqlite = (
+                self.sqlite and self.engine.url.database in (None, '', ':memory:')
+            )
+            self._memory_lock = RLock() if self._in_memory_sqlite else nullcontext()
+        else:
+            if not database_url:
+                raise ValueError('database_url or engine is required')
+            normalized = normalize_database_url(database_url)
+            parsed = make_url(normalized)
+            self._in_memory_sqlite = (
+                parsed.get_backend_name() == 'sqlite'
+                and parsed.database in (None, '', ':memory:')
+            )
+            if self._in_memory_sqlite:
+                self.engine = create_engine(
+                    normalized,
+                    poolclass=StaticPool,
+                    hide_parameters=True,
+                    json_serializer=qa_sync_ledger.json_text,
+                    connect_args={'check_same_thread': False},
+                )
+                self._owns_engine = True
+                self._shared_engine = False
+                self._owned_engine = self.engine
+                self._memory_lock = RLock()
+            else:
+                self.engine = shared_server_engine(
+                    normalized,
+                    role=role,
+                    json_serializer=qa_sync_ledger.json_text,
+                )
+                self._owns_engine = True
+                self._shared_engine = True
+                self._owned_engine = self.engine
+                self._memory_lock = nullcontext()
+            self.postgres, self.mysql, self.sqlite = dialect_flags(self.engine)
+            self.server_db = self.postgres or self.mysql
+            if self.sqlite and not self._in_memory_sqlite:
+                event.listen(self.engine, 'connect', _set_sqlite_busy_timeout)
         if initialize:
             self.initialize()
 
@@ -267,7 +300,23 @@ class TurnStore:
         return {k: v for k, v in pinned.items() if k != 'snapshot_id'} | {'scope': scope}
 
     def close(self):
-        self.engine.dispose()
+        if not getattr(self, '_owns_engine', True):
+            return
+        self._owns_engine = False
+        owned = getattr(self, '_owned_engine', None)
+        self._owned_engine = None
+        current = self.engine
+        is_shared = getattr(self, '_shared_engine', False)
+        if owned is not None and owned is not current:
+            if is_shared:
+                release_shared_engine(owned)
+            else:
+                owned.dispose()
+        if current is not None:
+            if is_shared:
+                release_shared_engine(current)
+            else:
+                current.dispose()
 
     @contextmanager
     def _transaction(self):
@@ -344,20 +393,43 @@ class TurnStore:
             conn.execute(update(faq_head).where(faq_head.c.id == 1).values(etag=etag, revision=revision + 1))
         return True
 
+    def _cache_faq(self, etag: str, items, *, set_head: bool = True) -> None:
+        if etag is None or items is None:
+            return
+        with self._faq_cache_lock:
+            self._faq_by_etag[etag] = items
+            self._faq_by_etag.move_to_end(etag)
+            while len(self._faq_by_etag) > _FAQ_CACHE_MAX:
+                self._faq_by_etag.popitem(last=False)
+            if set_head or self._faq_cache is None:
+                self._faq_cache = (etag, items)
+
+    def _get_cached_faq(self, etag: str | None):
+        if etag is None:
+            return None
+        cached = self._faq_cache
+        if cached is not None and cached[0] == etag:
+            return cached[1]
+        with self._faq_cache_lock:
+            if etag in self._faq_by_etag:
+                self._faq_by_etag.move_to_end(etag)
+                return self._faq_by_etag[etag]
+        return None
+
     def current_faq(self):
         """Items of the published snapshot. Content never changes under an ETag, so parsed items are reused."""
         with self._memory_lock, self.engine.connect() as conn:
             etag = conn.scalar(_active_head(faq_head.c.etag))
-            cached = self._faq_cache
-            if cached is not None and cached[0] == etag:
-                return cached[1]
+            cached = self._get_cached_faq(etag)
+            if cached is not None:
+                return cached
             row = conn.execute(select(faq_snapshots.c.etag, faq_snapshots.c['items']).where(
                 faq_snapshots.c.etag == _active_head(faq_head.c.etag).scalar_subquery())).one_or_none()
             if row is None:
                 return None
             etag, items = row
         if items is not None:
-            self._faq_cache = (etag, items)
+            self._cache_faq(etag, items, set_head=True)
         return items
 
     def _now(self, conn):
@@ -373,7 +445,10 @@ class TurnStore:
         with self._memory_lock, self.engine.connect() as conn:
             return conn.scalar(select(turns.c.question).where(self._key(session_id, request_id)))
 
-    def submit(self, session_id, request_id, question, inputs, timeout_seconds, timeout_frame, *, scope_query=None):
+    def submit(self, session_id, request_id, question, inputs, timeout_seconds, timeout_frame, *, scope_query=None,
+               created_out=None):
+        created = False
+        timed_out_key = None
         with self._transaction() as conn:
             conn.execute(insert_ignore(conn, sessions, {'id': session_id, 'position': 0}))
             session = sessions.c.id == session_id
@@ -389,6 +464,7 @@ class TurnStore:
                 if running['deadline'] > now:
                     return 'CONVERSATION_BUSY'
                 self._complete(conn, running, [timeout_frame(running['request_id'])])
+                timed_out_key = f"{running['session_id']}:{running['request_id']}"
             for snapshot_attempt in range(8):
                 if scope_query is None:
                     etag = conn.scalar(_active_head(faq_head.c.etag))
@@ -420,36 +496,59 @@ class TurnStore:
             conn.execute(update(sessions).where(session).values(position=position + 1))
             pg_notify(conn, TURN_EVENTS_CHANNEL, f'{session_id}:{request_id}')
             pg_notify(conn, WORKER_WAKE_CHANNEL, 'turn')
+            created = True
+        if timed_out_key is not None:
+            notify_wakeup(TOPIC_QA_TURN_EVENT, timed_out_key)
+        if created:
+            if created_out is not None:
+                created_out.append(True)
+            notify_wakeup(TOPIC_QA_WORK, 'turn')
         return None
 
     def claim(self, lease_seconds, timeout_frame):
+        timed_out_key = None
         with self._transaction() as conn:
             now = self._now(conn)
+            # Walk ix_qa_turns_active_queue in pure index order (status, deadline, lease_until) without filesort.
+            # Expired turns (deadline <= now) naturally sort ahead of live turns (deadline > now).
             row = conn.execute(select(turns).where(
-                turns.c.status.is_(None), or_(turns.c.lease.is_(None), turns.c.lease_until <= now),
-            ).order_by((turns.c.deadline > now), turns.c.created_at, turns.c.session_id, turns.c.position)
+                turns.c.status.is_(None), or_(turns.c.lease_until.is_(None), turns.c.lease_until <= now),
+            ).order_by(turns.c.deadline)
                 .limit(1).with_for_update(skip_locked=True)).mappings().one_or_none()
             if row is None:
                 return None
-            if row['deadline'] <= self._now(conn):
+            if row['deadline'] <= now:
                 self._complete(conn, row, [timeout_frame(row['request_id'])])
-                return {}
-            now = self._now(conn)
-            claim = dict(row, lease=uuid4().hex, remaining=row['deadline'] - now,
-                         inputs=self._resolve_inputs(conn, row['inputs']))
-            lease_until = min(now + lease_seconds, row['deadline'])
-            conn.execute(update(turns).where(self._key(row['session_id'], row['request_id'])).values(
-                lease=claim['lease'], lease_until=lease_until,
-            ))
+                timed_out_key = f"{row['session_id']}:{row['request_id']}"
+                claim = {}
+            else:
+                claim = dict(row, lease=uuid4().hex, remaining=row['deadline'] - now,
+                             inputs=self._resolve_inputs(conn, row['inputs']))
+                lease_until = min(now + lease_seconds, row['deadline'])
+                conn.execute(update(turns).where(self._key(row['session_id'], row['request_id'])).values(
+                    lease=claim['lease'], lease_until=lease_until,
+                ))
+        if timed_out_key is not None:
+            notify_wakeup(TOPIC_QA_TURN_EVENT, timed_out_key)
         return claim
 
     def inputs(self, claim, history_limit):
-        with self._memory_lock, self.engine.connect() as conn:
-            faqs = conn.scalar(select(faq_snapshots.c['items']).where(faq_snapshots.c.etag == claim['faq_etag']))
-            history = conn.execute(select(turns.c.question, turns.c.events).where(
-                turns.c.session_id == claim['session_id'], turns.c.position < claim['position'],
-                turns.c.status.in_(('faq_answered', 'supported', 'partially_supported')),
-            ).order_by(turns.c.position.desc()).limit(history_limit)).all()
+        faq_etag = claim.get('faq_etag')
+        faqs = None if faq_etag is None else self._get_cached_faq(faq_etag)
+        need_faq = faq_etag is not None and faqs is None
+        need_history = history_limit > 0 and claim.get('position', 2) > 1
+        history = []
+        if need_faq or need_history:
+            with self._memory_lock, self.engine.connect() as conn:
+                if need_faq:
+                    faqs = conn.scalar(select(faq_snapshots.c['items']).where(faq_snapshots.c.etag == faq_etag))
+                if need_history:
+                    history = conn.execute(select(turns.c.question, turns.c.events).where(
+                        turns.c.session_id == claim['session_id'], turns.c.position < claim['position'],
+                        turns.c.status.in_(('faq_answered', 'supported', 'partially_supported')),
+                    ).order_by(turns.c.position.desc()).limit(history_limit)).all()
+            if need_faq and faqs is not None:
+                self._cache_faq(faq_etag, faqs, set_head=False)
         return faqs, [(question, events[-1][1]['answer']) for question, events in history]
 
     @contextmanager
@@ -470,11 +569,15 @@ class TurnStore:
             yield conn, key, row, now
 
     def progress(self, claim, stage=None):
+        notified = False
         with self._fenced(claim) as (conn, key, row, _):
             frame = ['progress', {'stage': stage}]
             if stage is not None and frame not in row['events']:
                 conn.execute(update(turns).where(key).values(events=[*row['events'], frame]))
                 pg_notify(conn, TURN_EVENTS_CHANNEL, f"{claim['session_id']}:{claim['request_id']}")
+                notified = True
+        if notified:
+            notify_wakeup(TOPIC_QA_TURN_EVENT, f"{claim['session_id']}:{claim['request_id']}")
 
     def renew(self, claim, lease_seconds):
         with self._fenced(claim, lease_seconds=lease_seconds) as (conn, key, row, now):
@@ -483,12 +586,33 @@ class TurnStore:
     def finish(self, claim, frames):
         with self._fenced(claim) as (conn, _, row, _):
             self._complete(conn, row, frames)
+        notify_wakeup(TOPIC_QA_TURN_EVENT, f"{claim['session_id']}:{claim['request_id']}")
 
     def _complete(self, conn, row, frames):
         conn.execute(update(turns).where(self._key(row['session_id'], row['request_id'])).values(
             status=frames[-1][1]['status'], lease=None, lease_until=None, events=[*row['events'], *frames],
         ))
         pg_notify(conn, TURN_EVENTS_CHANNEL, f"{row['session_id']}:{row['request_id']}")
+
+    def _finalize_expired(self, session_id, request_id, timeout_frame):
+        key = self._key(session_id, request_id)
+        completed = False
+        with self._transaction() as conn:
+            locked = conn.execute(select(
+                turns.c.session_id, turns.c.request_id, turns.c.status, turns.c.events,
+            ).where(key).with_for_update()).mappings().one()
+            if locked['status'] is None:
+                frame = timeout_frame(request_id)
+                self._complete(conn, locked, [frame])
+                completed = True
+                status = frame[1]['status']
+                events = [tuple(event) for event in locked['events']] + [frame]
+            else:
+                status = locked['status']
+                events = [tuple(event) for event in locked['events']]
+        if completed:
+            notify_wakeup(TOPIC_QA_TURN_EVENT, f'{session_id}:{request_id}')
+        return status, events
 
     def events(self, session_id, request_id, timeout_frame):
         key = self._key(session_id, request_id)
@@ -511,13 +635,41 @@ class TurnStore:
             now = float(row['now']) if self.server_db else self._now(conn)
             expired = row['status'] is None and row['deadline'] <= now
         if expired:
-            with self._transaction() as conn:
-                locked = conn.execute(select(
-                    turns.c.session_id, turns.c.request_id, turns.c.status, turns.c.events,
-                ).where(key).with_for_update()).mappings().one()
-                if locked['status'] is None:
-                    frame = timeout_frame(request_id)
-                    self._complete(conn, locked, [frame])
-                    return [tuple(event) for event in locked['events']] + [frame]
-                return [tuple(event) for event in locked['events']]
+            _, events = self._finalize_expired(session_id, request_id, timeout_frame)
+            return events
         return [tuple(event) for event in row['events']]
+
+    def events_batch(self, keys, timeout_frame=None):
+        """Fetch narrow (status, events) for multiple (session_id, request_id) pairs in O(1) batched queries."""
+        unique_keys = list(dict.fromkeys((str(sid), str(rid)) for sid, rid in keys))
+        if not unique_keys:
+            return {}
+        cols = [
+            turns.c.session_id,
+            turns.c.request_id,
+            turns.c.status,
+            turns.c.deadline,
+            turns.c.events,
+        ]
+        if self.postgres:
+            cols.append(extract('epoch', func.clock_timestamp()).label('now'))
+        elif self.mysql:
+            cols.append(literal_column('UNIX_TIMESTAMP(NOW(6))').label('now'))
+
+        result: dict[tuple[str, str], tuple[str | None, list[tuple[str, dict]]]] = {}
+        expired_keys: list[tuple[str, str]] = []
+        with self._memory_lock, self.engine.connect() as conn:
+            local_now = None if self.server_db else self._now(conn)
+            for offset in range(0, len(unique_keys), _EVENTS_BATCH_CHUNK):
+                chunk = unique_keys[offset:offset + _EVENTS_BATCH_CHUNK]
+                stmt = select(*cols).where(tuple_(turns.c.session_id, turns.c.request_id).in_(chunk))
+                for row in conn.execute(stmt).mappings().all():
+                    pair = (row['session_id'], row['request_id'])
+                    now = float(row['now']) if self.server_db else local_now
+                    if timeout_frame is not None and row['status'] is None and row['deadline'] <= now:
+                        expired_keys.append(pair)
+                    else:
+                        result[pair] = (row['status'], [tuple(event) for event in row['events']])
+        for session_id, request_id in expired_keys:
+            result[(session_id, request_id)] = self._finalize_expired(session_id, request_id, timeout_frame)
+        return result

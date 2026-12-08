@@ -196,7 +196,11 @@ class PgListenHub:
             self._thread.join(timeout=2.0)
 
     def _run(self) -> None:
-        import psycopg
+        try:
+            import psycopg
+        except ImportError:
+            log.warning('qa_pg_listen disabled: optional psycopg package is not installed')
+            return
 
         backoff = 1.0
         while not self._stop.is_set():

@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
-from openai import APIStatusError
 import pytest
 
 from preflight_ai.app import qa_worker
@@ -15,8 +14,9 @@ from preflight_ai.modules.qa import knowledge as qa_knowledge
 from preflight_ai.modules.qa import turns as qa_turns
 from preflight_ai.modules.qa.knowledge import Knowledge
 from preflight_ai.modules.qa.turns import Turns
-from preflight_ai.platform import qa_provider, qa_rerank, retry as retry_mod
+from preflight_ai.platform import qa_embedding, qa_provider, qa_rerank, retry as retry_mod
 from preflight_ai.platform.config import Settings
+from preflight_ai.platform.qa_embedding import EmbeddingError
 from preflight_ai.platform.qa_index_store import IndexStore
 from preflight_ai.platform.qa_provider import ProviderError, ProviderUnavailable, QaProvider
 from preflight_ai.platform.qa_rerank import Reranker, RerankError
@@ -370,8 +370,8 @@ def test_embeddings_retry_transient_skip_4xx_custom_ca_and_degrade_to_lexical(
             client_verifies.append(kwargs.get('verify'))
             super().__init__(transport=httpx.MockTransport(lambda req: httpx.Response(200)), trust_env=False)
 
-    monkeypatch.setattr(qa_worker.ssl, 'create_default_context', spy_ssl_ctx)
-    monkeypatch.setattr(qa_worker.httpx, 'Client', SpyClient)
+    monkeypatch.setattr(qa_embedding.ssl, 'create_default_context', spy_ssl_ctx)
+    monkeypatch.setattr(qa_embedding.httpx, 'Client', SpyClient)
 
     emb1, _ = qa_worker._embeddings(_settings(
         qa_embedding_base_url='https://embed.example/v1',
@@ -398,7 +398,7 @@ def test_embeddings_retry_transient_skip_4xx_custom_ca_and_degrade_to_lexical(
     assert client_verifies == [fake_ctx, fake_ctx, True]
 
     # 2. Transient 502 + 429 (Retry-After) -> succeeds on 3rd attempt; 401 -> 0 retries; continuous 503 -> lexical fallback.
-    monkeypatch.setattr(qa_worker.ssl, 'create_default_context', ssl.create_default_context)
+    monkeypatch.setattr(qa_embedding.ssl, 'create_default_context', ssl.create_default_context)
 
     def make_embed_with_outcomes(outcomes, *, retries=3):
         seen = []
@@ -416,7 +416,7 @@ def test_embeddings_retry_transient_skip_4xx_custom_ca_and_degrade_to_lexical(
             def __init__(self, *args, **kwargs):
                 super().__init__(transport=transport, trust_env=False)
 
-        monkeypatch.setattr(qa_worker.httpx, 'Client', MockedClient)
+        monkeypatch.setattr(qa_embedding.httpx, 'Client', MockedClient)
         cfg = _settings(
             qa_embedding_base_url='https://embed.example/v1',
             qa_embedding_name='emb-m',
@@ -465,7 +465,7 @@ def test_embeddings_retry_transient_skip_4xx_custom_ca_and_degrade_to_lexical(
             httpx.Response(status_code, json={'error': {'message': 'bad request'}}),
         ])
         try:
-            with pytest.raises(APIStatusError):
+            with pytest.raises(EmbeddingError):
                 embed_4xx(['客舱安全'])
             assert len(seen_4xx) == 1
             assert fast_retry_sleep == []
@@ -657,7 +657,7 @@ def test_reranker_retry_transient_skip_4xx_custom_ca_and_degrade_to_rrf(
                 return httpx.Response(503, json={'error': {'message': 'busy'}})
             super().__init__(transport=httpx.MockTransport(_h), trust_env=False)
 
-    monkeypatch.setattr(qa_worker.httpx, 'Client', TimeoutSpyClient)
+    monkeypatch.setattr(qa_embedding.httpx, 'Client', TimeoutSpyClient)
     emb_dl, _ = qa_worker._embeddings(_settings(
         qa_embedding_base_url='https://embed.example/v1',
         qa_embedding_name='emb-m',
@@ -668,13 +668,13 @@ def test_reranker_retry_transient_skip_4xx_custom_ca_and_degrade_to_rrf(
     try:
         monkeypatch.setattr(qa_worker, 'remaining_seconds', lambda: 0.0)
         fast_retry_sleep.clear()
-        with pytest.raises(TimeoutError, match='qa turn deadline exceeded'):
+        with pytest.raises(TimeoutError, match='embedding deadline exceeded'):
             emb_dl(['客舱安全'])
         assert emb_timeouts == []
         assert fast_retry_sleep == []
 
         monkeypatch.setattr(qa_worker, 'remaining_seconds', lambda: 0.3)
-        with pytest.raises(APIStatusError):
+        with pytest.raises(EmbeddingError):
             emb_dl(['客舱安全'])
         assert len(emb_timeouts) == 1
         assert emb_timeouts[0]['read'] == pytest.approx(0.3)
@@ -849,28 +849,27 @@ def test_knowledge_backfill_one_embedding_cas_cooldown_and_recovery(tmp_path, mo
 
 
 def test_qa_worker_serve_mounts_embed_backfill_thread_and_stops_cleanly(tmp_path):
-    # 1. Job scheduling check via FakePool: mounted ONLY when embed is configured & backfill_one_embedding exists.
-    recorded_jobs = []
+    # 1. Dispatcher thread check: embed_backfill is mounted ONLY when embed & backfill_one_embedding exist.
+    recorded_threads = []
+    real_thread = qa_worker.Thread
 
-    class FakePool:
-        def __init__(self, max_workers, thread_name_prefix):
-            self.max_workers = max_workers
+    class RecordingThread:
+        def __init__(self, *, target, args=(), name='', daemon=True):
+            recorded_threads.append(name)
+            self._target = target
+            self._args = args
 
-        def __enter__(self):
-            return self
+        def start(self):
+            self._target(*self._args)
 
-        def __exit__(self, *args):
-            return False
-
-        def submit(self, fn, stop, interval, step, name, wake=None):
-            recorded_jobs.append((name, interval, wake))
-            return SimpleNamespace(result=lambda: None)
+        def join(self, timeout=None):
+            return None
 
     stop = Event()
     stop.set()
     turns_stub = SimpleNamespace(once=lambda: False)
-    with patch.object(qa_worker, 'ThreadPoolExecutor', FakePool):
-        # Without embed -> no embed_backfill job.
+    with patch.object(qa_worker, 'Thread', RecordingThread):
+        # Without embed -> no embed_backfill thread.
         qa_worker.serve(
             stop,
             turns=turns_stub,
@@ -878,10 +877,10 @@ def test_qa_worker_serve_mounts_embed_backfill_thread_and_stops_cleanly(tmp_path
             poll_seconds=0.1,
             turn_threads=1,
         )
-        assert 'embed_backfill' not in [name for name, _, _ in recorded_jobs]
+        assert 'qa-embed-backfill' not in recorded_threads
 
-        # Stub without embed attribute -> no embed_backfill job (backward compatible).
-        recorded_jobs.clear()
+        # Stub without embed attribute -> no embed_backfill thread (backward compatible).
+        recorded_threads.clear()
         qa_worker.serve(
             stop,
             turns=turns_stub,
@@ -889,19 +888,24 @@ def test_qa_worker_serve_mounts_embed_backfill_thread_and_stops_cleanly(tmp_path
             poll_seconds=0.1,
             turn_threads=1,
         )
-        assert 'embed_backfill' not in [name for name, _, _ in recorded_jobs]
+        assert 'qa-embed-backfill' not in recorded_threads
 
-        # With embed & backfill_one_embedding -> mounts exactly 1 embed_backfill job with 30.0s idle interval.
-        recorded_jobs.clear()
+        # With embed & backfill_one_embedding -> mounts exactly 1 embed_backfill thread alongside 3 single dispatchers.
+        recorded_threads.clear()
         qa_worker.serve(
             stop,
             turns=turns_stub,
             knowledge=SimpleNamespace(once=lambda: False, notify_once=lambda: False, embed=lambda t: [[1.0]], backfill_one_embedding=lambda: False),
             poll_seconds=0.1,
-            turn_threads=1,
+            turn_threads=4,
         )
-        backfill_jobs = [(name, interval, wake) for name, interval, wake in recorded_jobs if name == 'embed_backfill']
-        assert backfill_jobs == [('embed_backfill', 30.0, None)]
+        assert recorded_threads == [
+            'qa-turn-dispatch',
+            'qa-index-dispatch',
+            'qa-callback-dispatch',
+            'qa-embed-backfill',
+        ]
+    assert real_thread is not None
 
     # 2. Live multi-thread serve() end-to-end: automatically backfills 2 lexical docs & exits promptly on stop.set().
     dsn = f'sqlite:///{(tmp_path / "serve_backfill.sqlite").as_posix()}'

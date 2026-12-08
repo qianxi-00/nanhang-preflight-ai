@@ -79,7 +79,7 @@ def test_worker_init_db_leaves_legacy_schema_for_explicit_migration(tmp_path, mo
     monkeypatch.setattr(sys, 'argv', ['qa_worker', '--init-db'])
     with closing(sqlite3.connect(database)) as conn:
         conn.execute('CREATE TABLE qa_faq_head (id INTEGER PRIMARY KEY, etag VARCHAR, revision INTEGER NOT NULL)')
-        with pytest.raises(ValueError, match='003'):
+        with pytest.raises(ValueError, match='QA schema mismatch'):
             main()
         assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [('qa_faq_head',)]
 
@@ -88,7 +88,7 @@ def test_worker_requires_an_initialized_database_to_serve(tmp_path, monkeypatch)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('QA_DATABASE_URL', 'sqlite:///' + (tmp_path / 'empty.db').as_posix())
     monkeypatch.setattr(sys, 'argv', ['qa_worker'])
-    with pytest.raises(ValueError, match='003'):
+    with pytest.raises(ValueError, match='QA init-db required'):
         main()
 
 
@@ -116,10 +116,10 @@ def test_embedding_status_is_read_only_and_does_not_instantiate_a_model(tmp_path
         monkeypatch.setenv('QA_EMBEDDING_DIMENSIONS', '1024')
         monkeypatch.setattr(sys, 'argv', ['qa_worker', '--embedding-status'])
 
-        def unexpected_model(**kwargs):
+        def unexpected_model(*args, **kwargs):
             pytest.fail('status must not instantiate a model')
 
-        monkeypatch.setattr(qa_worker, 'OpenAIEmbeddings', unexpected_model)
+        monkeypatch.setattr(qa_worker, 'EmbeddingClient', unexpected_model)
         main()
         assert capsys.readouterr().out.strip() == '{"versions": 1}'
         with store.engine.connect() as conn:
@@ -131,21 +131,29 @@ def test_embedding_status_is_read_only_and_does_not_instantiate_a_model(tmp_path
 def test_worker_runs_the_configured_number_of_turn_loops():
     stop, together = Event(), Event()
     barrier = Barrier(3, timeout=5)
-    threads = set()
+    claim_threads = set()
+    worker_threads = set()
+    pending = [{'id': 1}, {'id': 2}, {'id': 3}]
 
-    def turn():
-        threads.add(current_thread().name)
+    def claim_next():
+        claim_threads.add(current_thread().name)
+        return pending.pop(0) if pending else None
+
+    def process_claim(claim):
+        worker_threads.add(current_thread().name)
         try:
-            barrier.wait()  # Passes only while three turn loops run at the same time.
+            barrier.wait()  # Passes only while three claimed turns run in parallel in the worker pool.
             together.set()
         except BrokenBarrierError:
             pass
         stop.set()
-        return False
 
     idle = SimpleNamespace(once=lambda: False, notify_once=lambda: False)
-    serve(stop, turns=SimpleNamespace(once=turn), knowledge=idle, poll_seconds=0.01, turn_threads=3)
-    assert together.is_set() and len(threads) == 3
+    turns_stub = SimpleNamespace(claim_next=claim_next, process_claim=process_claim)
+    serve(stop, turns=turns_stub, knowledge=idle, poll_seconds=0.01, turn_threads=3)
+    assert together.is_set()
+    assert len(claim_threads) == 1  # Single unified dispatcher owns all claims.
+    assert len(worker_threads) == 3  # Bounded ThreadPoolExecutor fans execution across 3 workers.
 
 
 def test_model_waits_end_at_the_turn_deadline(tmp_path):

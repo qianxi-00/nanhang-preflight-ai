@@ -11,10 +11,9 @@ from preflight_ai.app import qa_worker
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.qa_docreader import DocReader
 from preflight_ai.platform.sop_v07_model import create_structured_model
-from test_dify_model import FORM, INFO, RUN, envelope
-from test_qa_dify_worker import ask, ask_replay, prepare_worker, worker_settings
 from test_qa_knowledge import Provider
 from test_qa_model_services import service
+from test_qa_turns import SESSION
 
 
 @pytest.fixture(autouse=True)
@@ -34,17 +33,58 @@ def isolated_configuration(monkeypatch):
     monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', no_external_async)
 
 
+def worker_settings(tmp_path, **overrides):
+    defaults = {
+        '_env_file': None,
+        'database_url': 'sqlite:///' + (tmp_path / 'sop.db').as_posix(),
+        'qa_database_url': 'sqlite:///' + (tmp_path / 'qa.db').as_posix(),
+        'qa_provider_base_url': 'https://business.example.test',
+        'qa_provider_token': 'provider-token',
+        'qa_file_origin': 'https://files.example.test',
+        'model_backend': 'hiagent_workflow',
+        'hiagent_base_url': 'https://hiagent.example.test/api/proxy/api/v1',
+        'hiagent_api_key': 'hi-test-key',
+        'hiagent_transport_mode': 'sync',
+        'model_name': 'synthetic-model',
+    }
+    return Settings(**(defaults | overrides))
+
+
 def retrieval_settings(tmp_path, service, backend, embedding, rerank):
     base, _ = service
     return worker_settings(
-        tmp_path, database_url='sqlite:///' + (tmp_path / 'sop.db').as_posix(),
-        model_backend=backend, model_base_url='https://openai.example.test/v1' if backend == 'openai' else '',
-        v07_model_structure='json_mode', model_timeout_seconds=5,
-        qa_embedding_base_url=base if embedding else '', qa_embedding_name='embed-model' if embedding else '',
-        qa_embedding_api_key='e-key' if embedding else '', qa_embedding_dimensions=4,
-        qa_rerank_base_url=base if rerank else '', qa_rerank_name='rerank-model' if rerank else '',
+        tmp_path,
+        model_backend=backend,
+        model_base_url='https://openai.example.test/v1' if backend == 'openai' else '',
+        v07_model_structure='json_mode',
+        model_timeout_seconds=5,
+        qa_embedding_base_url=base if embedding else '',
+        qa_embedding_name='embed-model' if embedding else '',
+        qa_embedding_api_key='e-key' if embedding else '',
+        qa_embedding_dimensions=4,
+        qa_rerank_base_url=base if rerank else '',
+        qa_rerank_name='rerank-model' if rerank else '',
         qa_rerank_api_key='r-key' if rerank else '',
     )
+
+
+def ask(turns, request_id, question, session_id=SESSION):
+    turns.submit({'session_id': session_id, 'request_id': request_id, 'question': question})
+    assert turns.once() is True
+    return turns.events(session_id, request_id)
+
+
+def ask_replay(turns, request_id, question, session_id=SESSION):
+    turns.submit({'session_id': session_id, 'request_id': request_id, 'question': question})
+    return turns.events(session_id, request_id)
+
+
+def prepare_worker(monkeypatch, settings):
+    monkeypatch.setattr(qa_worker, 'Settings', lambda: settings)
+    monkeypatch.setattr(qa_worker.signal, 'signal', lambda *args: None)
+    monkeypatch.setattr(sys, 'argv', ['qa_worker', '--init-db'])
+    qa_worker.main()
+    monkeypatch.setattr(sys, 'argv', ['qa_worker'])
 
 
 @contextmanager
@@ -55,14 +95,12 @@ def text_protocol(settings):
 
     def handler(request):
         sent.append(request)
-        if settings.model_backend == 'dify_workflow':
-            if request.method == 'GET':
-                assert request.url.host == 'dify.example.test'
-                reply = {'/v1/info': INFO, '/v1/parameters': {'user_input_form': FORM}}[request.url.path]
-                return httpx.Response(200, json=reply)
-            assert str(request.url) == RUN
-            assert request.headers['authorization'] == 'Bearer ' + settings.dify_api_key.get_secret_value()
-            payload = json.loads(json.loads(request.content)['inputs']['user_content'])
+        if settings.model_backend == 'hiagent_workflow':
+            assert request.url.path.endswith('/sync_run_app_workflow')
+            assert request.headers['apikey'] == settings.hiagent_api_key.get_secret_value()
+            req_body = json.loads(request.content)
+            input_data = json.loads(req_body['InputData'])
+            payload = json.loads(input_data['user_content'])
         else:
             assert str(request.url) == 'https://openai.example.test/v1/chat/completions'
             assert 'authorization' not in request.headers
@@ -83,10 +121,11 @@ def text_protocol(settings):
                 if label in payload['question']:
                     evidence = next(chunk for chunk in payload['evidence'] if label in chunk['quote'])
                     break
-            reply = {'paragraphs': [{'text': evidence['quote'], 'citations': [evidence]}], 'uncovered': []}
+            raw_quote = evidence['quote'].split('\n', 1)[1] if evidence['quote'].startswith('[文档:') and '\n' in evidence['quote'] else evidence['quote']
+            reply = {'paragraphs': [{'text': raw_quote, 'citations': [{'chunk_id': evidence['chunk_id'], 'quote': raw_quote}]}], 'uncovered': []}
         text = json.dumps(reply, ensure_ascii=False)
-        if settings.model_backend == 'dify_workflow':
-            return httpx.Response(200, json=envelope(text=text))
+        if settings.model_backend == 'hiagent_workflow':
+            return httpx.Response(200, json={'runId': f'sync-{len(sent)}', 'status': 'success', 'output': text, 'costMs': 5})
         return httpx.Response(200, json={
             'id': 'synthetic', 'model': 'synthetic-model',
             'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': text}}],
@@ -99,7 +138,7 @@ def text_protocol(settings):
 
     with httpx.Client(transport=httpx.MockTransport(handler), trust_env=False) as client:
         def factory(config):
-            if config.model_backend == 'dify_workflow':
+            if config.model_backend == 'hiagent_workflow':
                 model = create_structured_model(config, http_client=client)
             else:
                 model = create_structured_model(config, http_client_factory=async_client)
@@ -108,16 +147,14 @@ def text_protocol(settings):
 
         yield factory, sent, client, async_client
         assert models
-        assert all(client.is_closed for client in async_clients)
+        assert all(c.is_closed for c in async_clients)
         if settings.model_backend == 'openai':
             assert all(model.closed for model in models)
-        else:
-            assert client.is_closed
 
 
 def exercise_worker(monkeypatch, settings, protocol):
-    factory, sent, client, async_client = protocol
-    prepare_worker(monkeypatch, settings, client, http_client_factory=async_client)
+    factory, sent, _client, _async_client = protocol
+    prepare_worker(monkeypatch, settings)
     monkeypatch.setattr(qa_worker, 'create_structured_model', factory)
     provider = Provider()
     monkeypatch.setattr(provider, 'close', lambda: None, raising=False)
@@ -143,12 +180,13 @@ def exercise_worker(monkeypatch, settings, protocol):
 
     monkeypatch.setattr(qa_worker, 'serve', serve)
     qa_worker.main()
-    assert len([request for request in sent if request.method == 'POST']) == 2
-    assert len(sent) == (4 if settings.model_backend == 'dify_workflow' else 2)
+    # OpenAI runs 1 lazy probe + 1 answer POST (2 POSTs); HiAgent v2.0.0 skips lazy probe (1 POST).
+    expected_posts = 1 if settings.model_backend == 'hiagent_workflow' else 2
+    assert len([request for request in sent if request.method == 'POST']) == expected_posts
     return result
 
 
-@pytest.mark.parametrize('backend', ['openai', 'dify_workflow'])
+@pytest.mark.parametrize('backend', ['openai', 'hiagent_workflow'])
 @pytest.mark.parametrize(('embedding', 'rerank'), [(False, False), (True, False), (False, True), (True, True)],
                          ids=['lexical', 'embedding', 'rerank', 'embedding-rerank'])
 def test_worker_routes_independent_text_embedding_and_rerank_protocols(tmp_path, monkeypatch, service,
@@ -164,12 +202,13 @@ def test_worker_routes_independent_text_embedding_and_rerank_protocols(tmp_path,
         if path.endswith('/embeddings'):
             assert authorization == 'Bearer e-key' and body['model'] == 'embed-model'
             assert body['dimensions'] == 4
+            assert body['encoding_format'] == 'float'
         else:
             assert authorization == 'Bearer r-key' and body['model'] == 'rerank-model'
             assert len(body['documents']) == 2 and body['top_n'] == 2 and body['return_documents'] is False
 
 
-@pytest.mark.parametrize('backend', ['openai', 'dify_workflow'])
+@pytest.mark.parametrize('backend', ['openai', 'hiagent_workflow'])
 @pytest.mark.parametrize('fault', ['dimensions', 'embedding-redirect', 'rerank-redirect'])
 def test_worker_optional_service_failures_preserve_lexical_answers_without_retry(
         tmp_path, monkeypatch, service, backend, fault):
@@ -185,7 +224,7 @@ def test_worker_optional_service_failures_preserve_lexical_answers_without_retry
     assert result['backlog'] == (0 if fault == 'rerank-redirect' else 1)
 
 
-@pytest.mark.parametrize('backend', ['openai', 'dify_workflow'])
+@pytest.mark.parametrize('backend', ['openai', 'hiagent_workflow'])
 def test_live_smoke_defaults_to_one_turn_loop(tmp_path, monkeypatch, capsys, backend):
     settings = worker_settings(tmp_path, model_backend=backend)
     observed = []
@@ -207,7 +246,7 @@ def test_live_smoke_defaults_to_one_turn_loop(tmp_path, monkeypatch, capsys, bac
     assert json.loads(capsys.readouterr().out) == {'result': 'passed'}
 
 
-@pytest.mark.parametrize('backend', ['openai', 'dify_workflow'])
+@pytest.mark.parametrize('backend', ['openai', 'hiagent_workflow'])
 @pytest.mark.parametrize(('embedding', 'rerank'), [(False, False), (True, False), (False, True), (True, True)],
                          ids=['lexical', 'embedding', 'rerank', 'embedding-rerank'])
 def test_live_smoke_retains_checks_for_each_configured_optional_service(tmp_path, monkeypatch, service,
@@ -227,7 +266,7 @@ def test_live_smoke_retains_checks_for_each_configured_optional_service(tmp_path
             'persisted-replay'}.issubset(result['checks'])
 
 
-@pytest.mark.parametrize('backend', ['openai', 'dify_workflow'])
+@pytest.mark.parametrize('backend', ['openai', 'hiagent_workflow'])
 @pytest.mark.parametrize('failed_service', ['embedding', 'rerank'])
 def test_live_smoke_does_not_pass_when_a_configured_optional_service_fails(
         tmp_path, monkeypatch, service, backend, failed_service):

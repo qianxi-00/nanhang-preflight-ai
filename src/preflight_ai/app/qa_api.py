@@ -2,10 +2,11 @@ import asyncio
 from functools import partial
 import json
 import logging
-from secrets import compare_digest
+import sys
 from threading import Lock
 from time import monotonic
 from types import SimpleNamespace
+from typing import Any
 import weakref
 
 from fastapi import Depends, FastAPI, Request
@@ -13,24 +14,32 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
-from preflight_ai.modules.qa.knowledge import KnowledgeError
 from preflight_ai.modules.qa.sync import receive_item
 from preflight_ai.modules.qa.turns import TurnError
+from preflight_ai.platform.asgi_auth import BearerAuthMiddleware
 from preflight_ai.platform.qa_migration import check_runtime_schema
 from preflight_ai.platform.qa_provider import ProviderError
 from preflight_ai.platform.qa_sync_ledger import PgListenHub, TURN_EVENTS_CHANNEL, postgres_dsn
 from preflight_ai.platform.qa_turn_store import sync_faq_item
+from preflight_ai.platform.wakeup import AdaptivePoll, TOPIC_QA_TURN_EVENT, WakeupBus
 
 
 PREFIX = '/api/v1/qa'
 log = logging.getLogger('preflight.qa.api')
 _SSE_HEARTBEAT_SECONDS = 10.0
 _SSE_FALLBACK_POLL_SECONDS = 30.0
+_HUB_MAX_POLL_SECONDS = 1.0
+_HUB_BACKOFF_FACTOR = 1.5
 _MESSAGES = {
     'UNAUTHENTICATED': '服务凭证缺失或无效。',
     'FORBIDDEN': '服务凭证无权访问此接口。',
     'INVALID_REQUEST': '请求参数或内容无效。',
     'SERVICE_UNAVAILABLE': '知识问答暂不可用，请稍后重试。',
+}
+_AUTH_CODES = {
+    401: 'UNAUTHENTICATED',
+    403: 'FORBIDDEN',
+    503: 'SERVICE_UNAVAILABLE',
 }
 
 
@@ -43,94 +52,339 @@ def _error(status, code):
     return TurnError(status, code, _MESSAGES[code])
 
 
-class _Ingress:
-    def __init__(self, app, settings):
-        self.app = app
-        self.auth_disabled = bool(getattr(settings, 'auth_disabled', False))
-        self.share_sop_token = settings.qa_share_sop_ingress_token
-        ingress_token = settings.service_token if self.share_sop_token else settings.qa_service_token
-        self.token = ingress_token.get_secret_value().encode()
-        self.provider_token = settings.qa_provider_token.get_secret_value().encode()
-        self.sop_token = settings.service_token.get_secret_value().encode()
+def _qa_auth_error(status_code: int, _reason: str, _request_id: str) -> JSONResponse:
+    return _problem(status_code, _AUTH_CODES.get(status_code, 'SERVICE_UNAVAILABLE'))
 
-    async def __call__(self, scope, receive, send):
-        if scope['type'] != 'http':
-            await self.app(scope, receive, send)
-            return
-        started = monotonic()
-        status = 500
-        method = scope.get('method', '-')
-        path = scope.get('path', '-')
 
-        async def record_status(message):
-            nonlocal status
-            if message['type'] == 'http.response.start':
-                status = message['status']
-            await send(message)
-
-        try:
-            if self.auth_disabled:
-                await self.app(scope, receive, record_status)
-                return
-            auth = [value for name, value in scope['headers'] if name == b'authorization']
-            if (not self.token or self.token == self.provider_token or
-                    (not self.share_sop_token and self.token == self.sop_token)):
-                log.warning('qa_auth_rejected path=%s status=503 reason=token_misconfigured', path)
-                response = _problem(503, 'SERVICE_UNAVAILABLE')
-            elif len(auth) == 1 and compare_digest(auth[0], b'Bearer ' + self.token):
-                await self.app(scope, receive, record_status)
-                return
-            elif len(auth) == 1 and self.provider_token and compare_digest(auth[0], b'Bearer ' + self.provider_token):
-                log.warning('qa_auth_rejected path=%s status=403 reason=provider_token_on_ingress', path)
-                response = _problem(403, 'FORBIDDEN')
-            else:
-                log.warning('qa_auth_rejected path=%s status=401 reason=invalid_token', path)
-                response = _problem(401, 'UNAUTHENTICATED')
-            await response(scope, receive, record_status)
-        finally:
-            log.info('qa_api_access method=%s path=%s status=%s duration_ms=%.1f',
-                     method, path, status, (monotonic() - started) * 1000)
+def _qa_access_log(scope: dict[str, Any], status: int, elapsed_ms: float, _request_id: str) -> None:
+    log.info(
+        'qa_api_access method=%s path=%s status=%s duration_ms=%.1f',
+        scope.get('method', '-'),
+        scope.get('path', '-'),
+        status,
+        elapsed_ms,
+    )
 
 
 def _sse(name, data):
     return 'event: ' + name + '\ndata: ' + json.dumps(data, ensure_ascii=False, separators=(',', ':')) + '\n\n'
 
 
+class _StreamSlot:
+    __slots__ = ('key', 'event', 'events', 'error', 'done')
+
+    def __init__(self, key: tuple[str, str]) -> None:
+        self.key = key
+        self.event = asyncio.Event()
+        self.events: list[tuple[str, dict[str, Any]]] | None = None
+        self.error: BaseException | None = None
+        self.done = False
+
+
+class TurnStreamHub:
+    """Process-local O(1) batched SSE turn-event hub driven by UDP wakeup, PG LISTEN, and AdaptivePoll.
+
+    All concurrent ``/api/v1/qa/ask`` streams register ``(session_id, request_id)`` here and share
+    a single background dispatcher task that fetches new events via ``turns.events_batch(active_keys)``.
+    """
+
+    def __init__(
+        self,
+        turns: Any,
+        *,
+        poll_seconds: float = 0.25,
+        pg_dsn: str | None = None,
+        wakeup_bus: WakeupBus | None = None,
+    ) -> None:
+        self._turns = turns
+        initial = max(0.005, float(poll_seconds))
+        self._poll_cfg = AdaptivePoll(
+            initial=initial,
+            max_interval=max(initial, _HUB_MAX_POLL_SECONDS),
+            factor=_HUB_BACKOFF_FACTOR,
+            active_interval=min(initial, 0.05),
+        )
+        self._pg_dsn = pg_dsn
+        self._owns_bus = wakeup_bus is None
+        self._bus = WakeupBus() if self._owns_bus else wakeup_bus
+        self._init_lock = Lock()
+        self._udp_listener = None
+        self._pg_hub: PgListenHub | None = None
+        self._closed = False
+        self._last_wakeup_at = 0.0
+        self._wake_seq = 0
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._wake_event: asyncio.Event | None = None
+        self._runner: asyncio.Task[None] | None = None
+        self._subscribers: dict[tuple[str, str], set[_StreamSlot]] = {}
+        self._force_poll = False
+        self._current_delay = self._poll_cfg.initial
+        self.batch_calls = 0
+
+    @property
+    def last_wakeup_at(self) -> float:
+        return self._last_wakeup_at
+
+    @property
+    def udp_active(self) -> bool:
+        return bool(self._udp_listener is not None and self._udp_listener.active)
+
+    @property
+    def pg_connected(self) -> bool:
+        return bool(self._pg_hub is not None and self._pg_hub.connected)
+
+    @property
+    def active_streams(self) -> int:
+        return sum(len(bucket) for bucket in self._subscribers.values())
+
+    def ensure_listeners_started(self) -> None:
+        if self._closed:
+            return
+        if self._udp_listener is not None and (self._pg_dsn is None or self._pg_hub is not None):
+            return
+        with self._init_lock:
+            if self._closed:
+                return
+            if self._udp_listener is None:
+                self._udp_listener = self._bus.listen(TOPIC_QA_TURN_EVENT, on_wakeup=self._on_external_wakeup)
+            if self._pg_dsn is not None and self._pg_hub is None:
+                self._pg_hub = PgListenHub(self._pg_dsn, (TURN_EVENTS_CHANNEL,))
+
+    def _on_external_wakeup(self, _payload: str = '') -> None:
+        self._last_wakeup_at = monotonic()
+        self._wake_seq += 1
+        self._signal_loop()
+
+    def _signal_loop(self) -> None:
+        loop = self._loop
+        ev = self._wake_event
+        if loop is not None and ev is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
+    def _ensure_runner(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.ensure_listeners_started()
+        if self._loop is loop and self._runner is not None and not self._runner.done():
+            return
+        if self._pg_hub is not None and self._loop is not None and self._wake_event is not None:
+            self._pg_hub.unregister_async(TURN_EVENTS_CHANNEL, '', self._loop, self._wake_event)
+        self._loop = loop
+        self._wake_event = asyncio.Event()
+        if self._pg_hub is not None:
+            self._pg_hub.register_async(TURN_EVENTS_CHANNEL, '', loop, self._wake_event)
+        self._runner = loop.create_task(self._run_loop(), name='qa-turn-stream-hub')
+
+    def register(self, key: tuple[str, str], *, immediate: bool = False) -> _StreamSlot:
+        loop = asyncio.get_running_loop()
+        self._ensure_runner(loop)
+        was_empty = not self._subscribers
+        slot = _StreamSlot(key)
+        self._subscribers.setdefault(key, set()).add(slot)
+        if immediate:
+            self._force_poll = True
+            self._wake_seq += 1
+            if self._wake_event is not None:
+                self._wake_event.set()
+        elif was_empty:
+            self._current_delay = self._poll_cfg.initial
+            if self._wake_event is not None:
+                self._wake_event.set()
+        elif self._current_delay > self._poll_cfg.initial:
+            self._current_delay = self._poll_cfg.initial
+        return slot
+
+    def unregister(self, slot: _StreamSlot) -> None:
+        bucket = self._subscribers.get(slot.key)
+        if bucket is not None:
+            bucket.discard(slot)
+            if not bucket:
+                self._subscribers.pop(slot.key, None)
+
+    def _fetch_batch(
+        self,
+        keys: list[tuple[str, str]],
+    ) -> tuple[dict[tuple[str, str], tuple[str | None, list[tuple[str, dict[str, Any]]]]], dict[tuple[str, str], BaseException]]:
+        if callable(getattr(self._turns, 'events_batch', None)):
+            self.batch_calls += 1
+            return self._turns.events_batch(keys), {}
+        # Fallback for lightweight test stubs implementing only single-key events().
+        self.batch_calls += 1
+        data: dict[tuple[str, str], tuple[str | None, list[tuple[str, dict[str, Any]]]]] = {}
+        errors: dict[tuple[str, str], BaseException] = {}
+        for key in keys:
+            sid, rid = key
+            try:
+                ev = self._turns.events(sid, rid)
+            except (SQLAlchemyError, TurnError) as exc:
+                errors[key] = exc
+            else:
+                status = None
+                if ev and ev[-1][0] == 'done' and isinstance(ev[-1][1], dict):
+                    status = ev[-1][1].get('status')
+                data[key] = (status, ev)
+        return data, errors
+
+    async def _run_loop(self) -> None:
+        wake_event = self._wake_event
+        assert wake_event is not None
+        seen_seq = self._wake_seq
+        self._current_delay = self._poll_cfg.initial
+        try:
+            while not self._closed:
+                if not self._subscribers:
+                    wake_event.clear()
+                    if not self._subscribers and not self._closed:
+                        await wake_event.wait()
+                    self._current_delay = self._poll_cfg.initial
+                    continue
+
+                if self._force_poll or self._wake_seq != seen_seq:
+                    self._force_poll = False
+                    wake_event.clear()
+                else:
+                    wait_cap = _SSE_FALLBACK_POLL_SECONDS if self.pg_connected else self._current_delay
+                    wake_event.clear()
+                    if not self._force_poll and self._wake_seq == seen_seq and not self._closed:
+                        try:
+                            await asyncio.wait_for(wake_event.wait(), timeout=wait_cap)
+                        except asyncio.TimeoutError:
+                            pass
+                        else:
+                            self._current_delay = self._poll_cfg.initial
+                            self._force_poll = False
+
+                if self._closed or not self._subscribers:
+                    continue
+
+                seen_seq = self._wake_seq
+                keys = list(self._subscribers.keys())
+                try:
+                    batch_data, key_errors = await run_in_threadpool(self._fetch_batch, keys)
+                except (SQLAlchemyError, TurnError) as exc:
+                    for key in keys:
+                        for slot in list(self._subscribers.get(key, ())):
+                            slot.error = exc
+                            slot.event.set()
+                    self._current_delay = min(
+                        self._poll_cfg.max_interval,
+                        max(self._poll_cfg.initial, self._current_delay * self._poll_cfg.factor),
+                    )
+                    continue
+
+                any_progress = False
+                for key, exc in key_errors.items():
+                    for slot in list(self._subscribers.get(key, ())):
+                        slot.error = exc
+                        slot.event.set()
+                        any_progress = True
+
+                for key in keys:
+                    if key in key_errors:
+                        continue
+                    entry = batch_data.get(key)
+                    if entry is None:
+                        continue
+                    status, events = entry
+                    for slot in list(self._subscribers.get(key, ())):
+                        prev_len = -1 if slot.events is None else len(slot.events)
+                        if len(events) > prev_len or (status is not None and not slot.done):
+                            slot.events = events
+                            if status is not None:
+                                slot.done = True
+                            slot.event.set()
+                            any_progress = True
+
+                if any_progress:
+                    self._current_delay = self._poll_cfg.initial
+                else:
+                    self._current_delay = min(
+                        self._poll_cfg.max_interval,
+                        max(self._poll_cfg.initial, self._current_delay * self._poll_cfg.factor),
+                    )
+        except asyncio.CancelledError:
+            return
+
+    def close(self) -> None:
+        with self._init_lock:
+            if self._closed:
+                return
+            self._closed = True
+            udp_listener = self._udp_listener
+            self._udp_listener = None
+            pg_hub = self._pg_hub
+            self._pg_hub = None
+            loop = self._loop
+            runner = self._runner
+            wake_event = self._wake_event
+            self._runner = None
+        if pg_hub is not None and loop is not None and wake_event is not None:
+            pg_hub.unregister_async(TURN_EVENTS_CHANNEL, '', loop, wake_event)
+        if loop is not None and not loop.is_closed():
+            if wake_event is not None:
+                try:
+                    loop.call_soon_threadsafe(wake_event.set)
+                except RuntimeError:
+                    pass
+            if runner is not None and not runner.done():
+                try:
+                    loop.call_soon_threadsafe(runner.cancel)
+                except RuntimeError:
+                    pass
+        if udp_listener is not None:
+            udp_listener.close()
+        if self._owns_bus:
+            self._bus.close()
+        if pg_hub is not None:
+            pg_hub.close()
+
+
 def create_qa_app(settings, turns, knowledge):
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
-    app.add_middleware(_Ingress, settings=settings)
+
+    auth_disabled = bool(getattr(settings, 'auth_disabled', False))
+    share_sop_token = settings.qa_share_sop_ingress_token
+    ingress_token = settings.service_token if share_sop_token else settings.qa_service_token
+    token = ingress_token.get_secret_value().encode()
+    provider_token = settings.qa_provider_token.get_secret_value().encode()
+    sop_token = settings.service_token.get_secret_value().encode()
+    misconfigured = (
+        not token
+        or token == provider_token
+        or (not share_sop_token and token == sop_token)
+    )
+    app.add_middleware(
+        BearerAuthMiddleware,
+        expected_token=token,
+        auth_disabled=auth_disabled,
+        forbidden_tokens=(provider_token,) if provider_token else (),
+        misconfigured=misconfigured,
+        exempt_paths=frozenset(),
+        generate_request_id=False,
+        error_response=_qa_auth_error,
+        logger=log,
+        log_prefix='qa',
+        access_log_fn=_qa_access_log,
+    )
+
     schema_check = getattr(turns, 'check_new_work', None)
     turn_store = getattr(turns, 'store', None)
     pg_dsn = postgres_dsn(getattr(turn_store, 'engine', None))
-    hub_lock = Lock()
-    hub_holder: list[PgListenHub | None] = [None]
+    stream_hub = TurnStreamHub(turns, poll_seconds=settings.qa_poll_seconds, pg_dsn=pg_dsn)
+    weakref.finalize(app, stream_hub.close)
+    app.state.turn_stream_hub = stream_hub
+    app.state.close_qa_listener = stream_hub.close
 
-    def get_listen_hub() -> PgListenHub | None:
-        if pg_dsn is None:
-            return None
-        if hub_holder[0] is not None:
-            return hub_holder[0]
-        with hub_lock:
-            if hub_holder[0] is None:
-                hub = PgListenHub(pg_dsn, (TURN_EVENTS_CHANNEL,))
-                hub_holder[0] = hub
-                weakref.finalize(app, hub.close)
-            return hub_holder[0]
-
-    def close_listen_hub() -> None:
-        with hub_lock:
-            hub = hub_holder[0]
-            hub_holder[0] = None
-        if hub is not None:
-            hub.close()
-
-    app.state.close_qa_listener = close_listen_hub
-
-    @app.exception_handler(TurnError)
-    @app.exception_handler(KnowledgeError)
     async def known(request, exc):
         log.warning('qa_known_error path=%s status=%s code=%s', request.url.path, exc.status, exc.code)
         return _problem(exc.status, exc.code, exc.message)
+
+    app.add_exception_handler(TurnError, known)
+    knowledge_mod = sys.modules.get('preflight_ai.modules.qa.knowledge')
+    knowledge_err = getattr(knowledge_mod, 'KnowledgeError', None) if knowledge_mod is not None else None
+    if knowledge_err is not None:
+        app.add_exception_handler(knowledge_err, known)
 
     @app.exception_handler(SQLAlchemyError)
     async def database_error(request, exc):
@@ -156,40 +410,66 @@ def create_qa_app(settings, turns, knowledge):
     def ask(request: Request, body=Depends(json_body)):
         if set(body) != {'session_id', 'request_id', 'question'} or any(type(value) is not str for value in body.values()):
             raise _error(422, 'INVALID_REQUEST')
-        turns.submit(body)
+        stream_hub.ensure_listeners_started()
+        submitted_at = monotonic()
+        if callable(getattr(turns, 'submit_turn', None)):
+            created = bool(turns.submit_turn(body))
+        else:
+            turns.submit(body)
+            created = False
         session_id, request_id = body['session_id'], body['request_id']
-        notify_key = f'{session_id}:{request_id}'
+        turn_key = (session_id, request_id)
 
         async def stream():
             stream_started = monotonic()
-            hub = get_listen_hub()
-            loop = asyncio.get_running_loop()
-            waiter = asyncio.Event() if hub is not None else None
-            if hub is not None and waiter is not None:
-                hub.register_async(TURN_EVENTS_CHANNEL, notify_key, loop, waiter)
-            log.info('qa_sse_open session_id=%s request_id=%s pg_listen=%s',
-                     session_id, request_id, hub is not None)
+            log.info(
+                'qa_sse_open session_id=%s request_id=%s pg_listen=%s udp_wakeup=%s created=%s',
+                session_id,
+                request_id,
+                pg_dsn is not None,
+                stream_hub.udp_active,
+                created,
+            )
+            last = 0
+            heartbeat = monotonic()
+            if created:
+                # Emit the known initial progress frame immediately without a redundant 1ms empty DB query.
+                yield _sse('progress', {'stage': 'faq_match'})
+                last = 1
+                immediate = stream_hub.last_wakeup_at >= submitted_at
+            else:
+                immediate = True
+            slot = stream_hub.register(turn_key, immediate=immediate)
             try:
-                last = 0
-                heartbeat = monotonic()
-                last_db_check = 0.0
                 while True:
                     if await request.is_disconnected():
                         log.info('qa_sse_disconnect session_id=%s request_id=%s events=%d duration_ms=%.1f',
                                  session_id, request_id, last, (monotonic() - stream_started) * 1000)
                         return
-                    if waiter is not None:
-                        waiter.clear()
-                    try:
-                        events = await run_in_threadpool(turns.events, session_id, request_id)
-                        last_db_check = monotonic()
-                    except (SQLAlchemyError, TurnError) as exc:
+                    if not slot.event.is_set():
+                        next_hb = max(0.05, _SSE_HEARTBEAT_SECONDS - (monotonic() - heartbeat))
+                        try:
+                            await asyncio.wait_for(slot.event.wait(), timeout=next_hb)
+                        except asyncio.TimeoutError:
+                            if await request.is_disconnected():
+                                log.info('qa_sse_disconnect session_id=%s request_id=%s events=%d duration_ms=%.1f',
+                                         session_id, request_id, last, (monotonic() - stream_started) * 1000)
+                                return
+                            now = monotonic()
+                            if now - heartbeat >= _SSE_HEARTBEAT_SECONDS:
+                                yield ': heartbeat\n\n'
+                                heartbeat = now
+                            continue
+                    slot.event.clear()
+                    if slot.error is not None:
+                        exc = slot.error
                         code = exc.code if isinstance(exc, TurnError) else 'SERVICE_UNAVAILABLE'
                         message = exc.message if isinstance(exc, TurnError) else _MESSAGES['SERVICE_UNAVAILABLE']
                         log.warning('qa_sse_error session_id=%s request_id=%s code=%s error=%s duration_ms=%.1f',
                                     session_id, request_id, code, type(exc).__name__, (monotonic() - stream_started) * 1000)
                         yield _sse('error', {'code': code, 'message': message})
                         return
+                    events = slot.events or []
                     for name, data in events[last:]:
                         last += 1
                         heartbeat = monotonic()
@@ -199,33 +479,8 @@ def create_qa_app(settings, turns, knowledge):
                             log.info('qa_sse_done session_id=%s request_id=%s status=%s events=%d duration_ms=%.1f',
                                      session_id, request_id, done_status, last, (monotonic() - stream_started) * 1000)
                             return
-                    if await request.is_disconnected():
-                        return
-                    if hub is not None and hub.connected and waiter is not None:
-                        while True:
-                            now = monotonic()
-                            next_hb = max(0.05, _SSE_HEARTBEAT_SECONDS - (now - heartbeat))
-                            next_poll = max(0.05, _SSE_FALLBACK_POLL_SECONDS - (now - last_db_check))
-                            try:
-                                await asyncio.wait_for(waiter.wait(), timeout=min(next_hb, next_poll))
-                                break
-                            except asyncio.TimeoutError:
-                                if await request.is_disconnected():
-                                    return
-                                now = monotonic()
-                                if now - heartbeat >= _SSE_HEARTBEAT_SECONDS:
-                                    yield ': heartbeat\n\n'
-                                    heartbeat = now
-                                if now - last_db_check >= _SSE_FALLBACK_POLL_SECONDS or not hub.connected:
-                                    break
-                    else:
-                        if monotonic() - heartbeat >= _SSE_HEARTBEAT_SECONDS:
-                            yield ': heartbeat\n\n'
-                            heartbeat = monotonic()
-                        await asyncio.sleep(settings.qa_poll_seconds)
             finally:
-                if hub is not None and waiter is not None:
-                    hub.unregister_async(TURN_EVENTS_CHANNEL, notify_key, loop, waiter)
+                stream_hub.unregister(slot)
 
         return StreamingResponse(stream(), media_type='text/event-stream',
                                  headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})

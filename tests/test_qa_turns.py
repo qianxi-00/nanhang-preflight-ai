@@ -162,7 +162,10 @@ def test_document_answer_is_published_only_if_all_actual_references_are_valid(se
     def model(operation, payload, schema):
         assert operation == 'answer'
         assert payload['question'] == '怎么查看演示记录，能导出吗？'
-        assert payload['evidence'] == [{key: EVIDENCE[key] for key in ('chunk_id', 'quote')}]
+        assert payload['evidence'] == [{
+            'chunk_id': EVIDENCE['chunk_id'],
+            'quote': f"[文档: {EVIDENCE['file_name']} | 章节: {EVIDENCE['locator']['section']}]\n{EVIDENCE['quote']}",
+        }]
         assert turns.events(SESSION, 'ask-01')[-1] == ('progress', {'stage': 'answer_generation'})
         return schema(paragraphs=[{
             'text': '进入演示记录页即可查看。',
@@ -350,7 +353,7 @@ def test_followup_history_is_successful_same_session_only_and_supplement_uses_pi
         if len(payload['evidence']) == 1:
             return schema(paragraphs=[], uncovered=[], search_query='演示记录支持导出')
         assert payload['evidence'] == [
-            {key: item[key] for key in ('chunk_id', 'quote')} for item in (EVIDENCE, second)
+            {'chunk_id': item['chunk_id'], 'quote': qa_turns._contextual_quote(item)} for item in (EVIDENCE, second)
         ]
         return schema(paragraphs=[{
             'text': '可以导出演示记录。', 'citations': [{'chunk_id': 'chunk-02', 'quote': second['quote']}],

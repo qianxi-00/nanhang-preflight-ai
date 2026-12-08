@@ -1,11 +1,12 @@
 from array import array
-import logging
-import math
-import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
-from math import isfinite
+import inspect
+import logging
+import math
+from math import hypot, isfinite
+import re
 from threading import Event, Lock, Thread
 from time import monotonic
 from unicodedata import normalize
@@ -77,23 +78,65 @@ _CITATION_MARK = re.compile(r'\[\s*[0-9]+\s*\]')
 _POINT_ENDINGS = '。．.；;，,、？?！!：:…'
 _ALNUM_CHAR = re.compile(r'[\u3400-\u9fffa-z0-9]')
 _QUOTE_TOKEN = re.compile(r'[\u3400-\u9fff]+|[a-z0-9]+(?:\.[a-z0-9]+)*')
-_NUMERIC_TOKEN = re.compile(r'\d+(?:\.\d+)?')
+_NUMERIC_TOKEN = re.compile(r'\d+(?:\.\d+)+|\d+')
+_CN_UNIT_SUFFIX = (
+    r'(?:小时|分钟|分|秒|天|日|周|月|年|次|个|名|人|位|本|件|项|条|款|章|节|页|'
+    r'米|厘米|毫米|公里|千克|公斤|克|升|毫升|度|倍|种|类|组|排|座|块|张|份|套|台|架|'
+    r'wh|kwh|kw|kg|ml|cm|mm|%|％)'
+)
+_CN_RANGE_NUM = re.compile(
+    r'([一二两三四五六七八九十百千零〇]+)\s*(?:至|到|~|～|-|—|－)\s*([一二两三四五六七八九十百千零〇]+)'
+    + r'(?=' + _CN_UNIT_SUFFIX + r')',
+    re.I,
+)
+_CN_PERCENT = re.compile(
+    r'百分之([一二两三四五六七八九十百千零〇]+(?:点[零〇一二三四五六七八九]+)?|\d+(?:\.\d+)?)'
+)
 _CN_UNIT_NUM = re.compile(
     r'(?:第([一二两三四五六七八九十百千零〇]+))|'
-    r'([一二两三四五六七八九十百千零〇]+)(?=(?:小时|分钟|分|秒|天|日|周|月|年|次|个|名|人|位|本|件|项|条|款|章|节|页|米|厘米|毫米|公里|千克|公斤|克|升|毫升|度|倍|种|类|组|排|座|块|张|份|套|台|架|wh|kw|kg|ml|cm|mm|%|％))',
+    r'([一二两三四五六七八九十百千零〇]+(?:点[零〇一二三四五六七八九]+)?)(?=' + _CN_UNIT_SUFFIX + r')',
     re.I,
 )
 _CN_DIGITS = {'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
 _CN_UNITS = {'十': 10, '百': 100, '千': 1000}
 _BENIGN_NEGATION_COMPOUNDS = (
-    '不同', '不断', '不仅', '不只', '不止', '不时', '不定期', '无比', '无穷', '非常', '非凡', '未来', '不然',
+    '不安全事件', '无人陪伴', '无障碍', '不定期',
+    '不同', '不断', '不仅', '不只', '不止', '不时', '无比', '无穷', '非常', '非凡', '未来', '不然',
+    '是否', '无陪', '无疑',
 )
-_PROHIBITION_TERMS = ('严禁', '禁止', '不得', '不可', '不准', '不允许', '严防', '切勿', '勿')
-_OTHER_NEGATION_TERMS = ('未', '无', '非', '否', '不')
+_PROHIBITION_TERMS = ('严禁', '禁止', '不得', '不可', '不应', '不能', '不准', '不允许', '严防', '切勿', '勿')
+_ABSENCE_TERMS = ('没有', '未', '无')
+_OTHER_NEGATION_TERMS = ('非', '否', '不')
+_ELLIPSIS_RE = re.compile(r'\.{2,}|…+')
+_CONTEXT_HEADER_PREFIX = re.compile(r'^\[文档:[^\n]+\]\s*')
+_TABLE_SEP_LINE = re.compile(r'^[\s|:\-]+$')
+_UNIT_ANCHOR = re.compile(
+    r'^\s*(\d+(?:\.\d+)?)\s*'
+    r'(ms|sec|min|hr|kwh|kw|kg|mg|ml|cm|mm|km|wh|mah|kts|kt|ft|nm|°c|℃|%|％|'
+    r'小时|分钟|厘米|毫米|公里|千克|公斤|毫升|分|秒|天|日|米|克|升|度|人|名|个|块|件|次|条|排|座|[shlmwvag])\s*$',
+    re.I,
+)
+_FAQ_BOUNDARY_RE = re.compile(
+    r'(?:有什么|是什么|在哪里|怎么处理|怎么办|如何处理|怎么样|怎么说|'
+    r'怎么|怎样|如何|什么|哪里|哪儿|哪些|哪个|为什么|为何|是否|能否|'
+    r'可以吗|行吗|能吗|可以|需要|应该|应当|必须|请问|一下|一些|一个|一种|'
+    r'规定|要求|标准|流程|办法|问题|情况|内容|方面|相关|有关|关于|以及|或者|还是|'
+    r'如果|要是|时候|的话|进行|属于|包括|主要|具体|一般|通常|'
+    r'[的了吗呢吧啊呀哦嘛么从把向之等])'
+)
+_FAQ_EDGE_STRIP = '的了和与及或在是把被从由向到这那其该吗呢吧啊呀哦嘛么'
+_FAQ_SINGLE_STOPWORDS = frozenset(_FAQ_EDGE_STRIP + '有为于以对将中上下内能要可会就都也很最更才再又还只并且而但却谁')
+_FAQ_ASCII_STOPWORDS = frozenset({
+    'a', 'an', 'the', 'is', 'are', 'was', 'were', 'be', 'to', 'of', 'in', 'on', 'at',
+    'for', 'with', 'by', 'from', 'as', 'and', 'or', 'if', 'it', 'this', 'that', 'what', 'how',
+})
 _FAQ_GENERIC_TERMS = frozenset({
     '什么', '怎么', '怎样', '如何', '哪里', '哪儿', '哪些', '哪个', '可以', '能否', '是否', '需要',
-    '请问', '一下', '规定', '要求', '标准', '流程', '办法', '问题', '情况', '如何', '吗', '呢',
+    '请问', '一下', '规定', '要求', '标准', '流程', '办法', '问题', '情况', '吗', '呢',
 })
+_LOW_RETRIEVAL_SCORE = 0.25
+_LOW_SCORE_REWRITE_MIN_REMAINING = 6.0
+_SPEC_POOL_MAX_WORKERS = 4
 _SENTENCE_SPLIT = re.compile(r'(?<=[。！？；!?;])|\n+')
 _TRAILING_CLOSERS = '。．.!！?？”’」』)）]】》'
 _HISTORY_TURNS = 4
@@ -128,32 +171,84 @@ def _cn_to_int(text: str) -> int | None:
         return None
     total = 0
     current = 0
+    has_digit = False
     seen = False
     for ch in text:
         if ch in _CN_DIGITS:
             current = _CN_DIGITS[ch]
+            has_digit = True
             seen = True
         elif ch in _CN_UNITS:
             unit = _CN_UNITS[ch]
-            if not seen and unit == 10:
-                current = 1
+            if not has_digit:
+                if unit == 10 and not seen:
+                    current = 1
+                else:
+                    return None
             total += current * unit
             current = 0
+            has_digit = False
             seen = True
         else:
             return None
     return total + current if seen else None
 
 
+def _normalize_numeric_token(raw: str) -> str:
+    dots = raw.count('.')
+    if dots == 0:
+        return str(int(raw))
+    if dots >= 2:
+        # Preserve multi-level clause numbers (e.g. 2.1.1.3, 3.2.1) intact.
+        return raw
+    whole, frac = raw.split('.', 1)
+    frac_trimmed = frac.rstrip('0')
+    whole_norm = str(int(whole))
+    return f'{whole_norm}.{frac_trimmed}' if frac_trimmed else whole_norm
+
+
+def _cn_to_num_str(text: str) -> str | None:
+    if not text:
+        return None
+    if '.' in text or text.isdigit():
+        if re.fullmatch(r'\d+(?:\.\d+)?', text):
+            return _normalize_numeric_token(text)
+    if '点' in text:
+        whole_part, _, frac_part = text.partition('点')
+        whole_val = _cn_to_int(whole_part) if whole_part else 0
+        if whole_val is None or not frac_part or any(ch not in _CN_DIGITS for ch in frac_part):
+            return None
+        frac_digits = ''.join(str(_CN_DIGITS[ch]) for ch in frac_part).rstrip('0')
+        return f'{whole_val}.{frac_digits}' if frac_digits else str(whole_val)
+    val = _cn_to_int(text)
+    return str(val) if val is not None else None
+
+
 def _extract_numbers(text: str) -> set[str]:
     nums = set()
     for raw in _NUMERIC_TOKEN.findall(text):
-        nums.add(str(int(raw)) if raw.isdigit() else raw)
-    for match in _CN_UNIT_NUM.finditer(text):
-        cn = match.group(1) or match.group(2)
-        val = _cn_to_int(cn)
+        nums.add(_normalize_numeric_token(raw))
+
+    def _consume_percent(match: re.Match[str]) -> str:
+        val = _cn_to_num_str(match.group(1))
         if val is not None:
-            nums.add(str(val))
+            nums.add(val)
+        return ' '
+
+    def _consume_range(match: re.Match[str]) -> str:
+        for group in (match.group(1), match.group(2)):
+            val = _cn_to_num_str(group)
+            if val is not None:
+                nums.add(val)
+        return ' '
+
+    rem = _CN_PERCENT.sub(_consume_percent, text)
+    rem = _CN_RANGE_NUM.sub(_consume_range, rem)
+    for match in _CN_UNIT_NUM.finditer(rem):
+        cn = match.group(1) or match.group(2)
+        val = _cn_to_num_str(cn)
+        if val is not None:
+            nums.add(val)
     return nums
 
 
@@ -166,6 +261,10 @@ def _extract_negations(text: str) -> set[str]:
         if term in cleaned:
             found.add('PROHIBIT')
             cleaned = cleaned.replace(term, '')
+    for term in _ABSENCE_TERMS:
+        if term in cleaned:
+            found.add('ABSENT')
+            cleaned = cleaned.replace(term, '')
     for term in _OTHER_NEGATION_TERMS:
         if term in cleaned:
             found.add(term)
@@ -173,6 +272,7 @@ def _extract_negations(text: str) -> set[str]:
 
 
 _deadline = ContextVar('qa_turn_deadline', default=None)
+_lease_lost = ContextVar('qa_turn_lease_lost', default=None)
 
 
 @contextmanager
@@ -235,12 +335,32 @@ def _normal_question(text):
 
 
 def _terms(text):
-    tokens = set()
-    for token in re.findall(r'[\u3400-\u9fff]+|[a-z0-9]+', text.casefold()):
-        if '\u3400' <= token[0] <= '\u9fff' and len(token) > 1:
-            tokens.update(token[i:i + 2] for i in range(len(token) - 1))
+    """Extract boundary-aware domain terms without cross-stopword 2-gram leaks (zero jieba import)."""
+    normalized = normalize('NFKC', text).casefold()
+    tokens: set[str] = set()
+    for span in re.findall(r'[\u3400-\u9fff]+|[a-z0-9]+(?:[.-][a-z0-9]+)*', normalized):
+        if '\u3400' <= span[0] <= '\u9fff':
+            for raw_seg in _FAQ_BOUNDARY_RE.split(span):
+                seg = raw_seg.strip(_FAQ_EDGE_STRIP)
+                if not seg:
+                    continue
+                if len(seg) == 1:
+                    if seg not in _FAQ_SINGLE_STOPWORDS:
+                        tokens.add(seg)
+                    continue
+                if seg not in _FAQ_GENERIC_TERMS:
+                    if len(seg) <= 6:
+                        tokens.add(seg)
+                    for i in range(len(seg) - 1):
+                        gram = seg[i:i + 2]
+                        if gram not in _FAQ_GENERIC_TERMS:
+                            tokens.add(gram)
         else:
-            tokens.add(token)
+            if span not in _FAQ_ASCII_STOPWORDS:
+                tokens.add(span)
+            for sub in re.findall(r'[a-z]+|\d+', span):
+                if sub != span and sub not in _FAQ_ASCII_STOPWORDS:
+                    tokens.add(sub)
     return tokens
 
 
@@ -259,7 +379,7 @@ def _rank_faq_scored(query, items, limit):
             overlap = terms & label_terms
             if label and (query in label or (len(label) > 1 and label in query)):
                 scores.append(2 + min(len(query), len(label)) / max(len(query), len(label)))
-            elif overlap:
+            elif overlap and terms and label_terms:
                 scores.append(len(overlap) / len(terms | label_terms))
         if scores:
             ranked.append((max(scores), item))
@@ -425,7 +545,111 @@ def _sentence_windows(original):
     return windows
 
 
+def _table_row_candidates(original: str) -> list[str]:
+    """Generate virtual (header row + data row) candidates for Markdown tables with non-adjacent rows."""
+    lines = original.splitlines()
+    candidates: list[str] = []
+    block: list[str] = []
+
+    def _flush(rows: list[str]) -> None:
+        content_rows = [row.strip() for row in rows if row.strip() and not _TABLE_SEP_LINE.fullmatch(row.strip())]
+        if len(content_rows) < 2:
+            return
+        header = content_rows[0]
+        for data_row in content_rows[1:]:
+            combo = f'{header}\n{data_row}'
+            if len(combo) <= 1000:
+                candidates.append(combo)
+
+    for line in lines:
+        if '|' in line:
+            block.append(line)
+        elif block:
+            _flush(block)
+            block = []
+    if block:
+        _flush(block)
+    return candidates
+
+
+def _match_unit_anchor(original: str, cited_norm: str) -> str | None:
+    match = _UNIT_ANCHOR.fullmatch(cited_norm)
+    if not match:
+        return None
+    num_raw, unit_raw = match.group(1), match.group(2)
+    unit_escaped = re.escape(unit_raw)
+    tail_guard = r'(?![a-z0-9])' if unit_raw[-1].isascii() and unit_raw[-1].isalnum() else ''
+    pattern = re.compile(rf'(?<!\d){re.escape(num_raw)}\s*{unit_escaped}{tail_guard}', re.I)
+    orig_norm = normalize('NFKC', original)
+    found = pattern.search(orig_norm)
+    if found is None:
+        return None
+    # Map back onto original (exact substring when NFKC preserves indices, else normalized match).
+    exact = pattern.search(original)
+    return exact.group(0).strip() if exact is not None else found.group(0).strip()
+
+
+def _match_ellipsis_segments(
+    original: str,
+    orig_alnum: str,
+    alnum_positions: list[int],
+    cited: str,
+    cited_numbers: set[str],
+    cited_negations: set[str],
+    min_alnum_eff: int,
+) -> str | None:
+    if not _ELLIPSIS_RE.search(cited):
+        return None
+    raw_parts = [part.strip() for part in _ELLIPSIS_RE.split(cited) if part.strip()]
+    part_alnums = [''.join(_ALNUM_CHAR.findall(normalize('NFKC', part).casefold())) for part in raw_parts]
+    part_alnums = [part for part in part_alnums if part]
+    if len(part_alnums) < 2:
+        return None
+    if sum(len(part) for part in part_alnums) < min_alnum_eff or max(len(part) for part in part_alnums) < 2:
+        return None
+
+    best_span: tuple[int, int] | None = None
+    search_start = 0
+    first = part_alnums[0]
+    while True:
+        first_pos = orig_alnum.find(first, search_start)
+        if first_pos < 0:
+            break
+        cursor = first_pos + len(first)
+        ok = True
+        for seg in part_alnums[1:]:
+            nxt = orig_alnum.find(seg, cursor)
+            if nxt < 0:
+                ok = False
+                break
+            cursor = nxt + len(seg)
+        if ok:
+            orig_start = alnum_positions[first_pos]
+            orig_end = alnum_positions[cursor - 1] + 1
+            while orig_end < len(original) and original[orig_end] in _TRAILING_CLOSERS:
+                orig_end += 1
+            span_len = orig_end - orig_start
+            if span_len <= 800 and (best_span is None or span_len < (best_span[1] - best_span[0])):
+                best_span = (orig_start, orig_end)
+        search_start = first_pos + 1
+
+    if best_span is None:
+        return None
+    candidate = original[best_span[0]:best_span[1]].strip()
+    cand_norm = normalize('NFKC', candidate)
+    if cited_numbers and not cited_numbers.issubset(_extract_numbers(cand_norm)):
+        return None
+    if cited_negations and not cited_negations.issubset(_extract_negations(cand_norm)):
+        return None
+    return candidate
+
+
 def _ground_quote(original, cited):
+    # Strip contextual header prefix if model accidentally echoed `[文档: ... | 章节: ...]\n`.
+    stripped_cited = _CONTEXT_HEADER_PREFIX.sub('', cited.lstrip(), count=1)
+    if stripped_cited.strip():
+        cited = stripped_cited
+
     alnum_positions = []
     alnum_chars = []
     for pos, ch in enumerate(original):
@@ -434,10 +658,22 @@ def _ground_quote(original, cited):
                 alnum_positions.append(pos)
                 alnum_chars.append(sub)
     orig_alnum = ''.join(alnum_chars)
-    cited_alnum = ''.join(_ALNUM_CHAR.findall(normalize('NFKC', cited).casefold()))
+    cited_norm = normalize('NFKC', cited)
+    cited_alnum = ''.join(_ALNUM_CHAR.findall(cited_norm.casefold()))
+
+    if not orig_alnum:
+        raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'quote_too_short')
+
+    # Allow short factual unit anchors (e.g. `30s`, `2kg`, `100Wh`, `20%`) when boundary-verified in original.
+    if _UNIT_ANCHOR.fullmatch(cited_norm):
+        matched_unit = _match_unit_anchor(original, cited_norm)
+        if matched_unit is not None:
+            return matched_unit
+        raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'quote_ungrounded')
+
     min_alnum = 2 if len(orig_alnum) <= 20 else 4
     min_alnum_eff = min(min_alnum, len(orig_alnum))
-    if not orig_alnum or len(cited_alnum) < min_alnum_eff:
+    if len(cited_alnum) < min_alnum_eff:
         raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'quote_too_short')
 
     positions = [pos for pos, ch in enumerate(original) if not ch.isspace()]
@@ -456,17 +692,25 @@ def _ground_quote(original, cited):
                 orig_end += 1
             return original[orig_start:orig_end].strip()
 
-    cited_norm = normalize('NFKC', cited)
     cited_numbers = _extract_numbers(cited_norm)
     cited_negations = _extract_negations(cited_norm)
+
+    ellipsis_hit = _match_ellipsis_segments(
+        original, orig_alnum, alnum_positions, cited, cited_numbers, cited_negations, min_alnum_eff,
+    )
+    if ellipsis_hit is not None:
+        return ellipsis_hit
 
     cited_tokens = _quote_tokens(cited)
     if len(cited_tokens) < 2:
         raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'quote_tokens_too_few')
+
+    candidates = [original[win_start:win_end].strip() for win_start, win_end in _sentence_windows(original)]
+    candidates.extend(_table_row_candidates(original))
+
     best = None
     best_text = None
-    for win_start, win_end in _sentence_windows(original):
-        candidate = original[win_start:win_end].strip()
+    for candidate in candidates:
         if not candidate:
             continue
         cand_norm = normalize('NFKC', candidate)
@@ -492,6 +736,96 @@ def _ground_quote(original, cited):
     if best_text is None:
         raise _TurnFailure('SOURCE_VALIDATION_FAILED', 'quote_ungrounded')
     return best_text
+
+
+def _contextual_quote(chunk: dict) -> str:
+    """Attach lightweight document/section/clause metadata for the Answer LLM without mutating stored quote."""
+    quote = chunk['quote']
+    parts: list[str] = []
+    file_name = chunk.get('file_name')
+    if isinstance(file_name, str) and file_name.strip():
+        parts.append(f'文档: {file_name.strip()}')
+    locator = chunk.get('locator') if isinstance(chunk.get('locator'), dict) else {}
+    section = locator.get('section')
+    if isinstance(section, str) and section.strip():
+        parts.append(f'章节: {section.strip()}')
+    clause = locator.get('clause')
+    if isinstance(clause, str) and clause.strip():
+        parts.append(f'条款: {clause.strip()}')
+    if not parts:
+        return quote
+    return f"[{' | '.join(parts)}]\n{quote}"
+
+
+def _supports_kwarg(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _unit_vec(vector):
+    norm = hypot(*vector)
+    if not norm or not isfinite(norm):
+        raise ValueError('invalid query embedding norm')
+    return [value / norm for value in vector]
+
+
+def _chunk_searchable_text(chunk: dict) -> str:
+    locator = chunk.get('locator') if isinstance(chunk.get('locator'), dict) else {}
+    parts = [
+        str(chunk.get('file_name') or ''),
+        str(locator.get('section') or ''),
+        str(locator.get('clause') or ''),
+        str(chunk.get('quote') or ''),
+    ]
+    return normalize('NFKC', ' '.join(parts)).casefold()
+
+
+def _explicit_top_score(evidence: list[dict]) -> float | None:
+    scores = []
+    for chunk in evidence:
+        for key in ('score', 'retrieval_score', '_score'):
+            val = chunk.get(key)
+            if type(val) in (int, float) and isfinite(val):
+                scores.append(float(val))
+                break
+    return max(scores) if scores else None
+
+
+def _needs_low_score_rewrite(query: str, evidence: list[dict], *, is_real_store: bool) -> bool:
+    if not evidence:
+        return False
+    top_score = _explicit_top_score(evidence)
+    if top_score is not None:
+        return top_score < _LOW_RETRIEVAL_SCORE
+    if not is_real_store:
+        return False
+    q_terms = _terms(query)
+    if len(q_terms) < 2:
+        return False
+    for chunk in evidence[:3]:
+        hay = _chunk_searchable_text(chunk)
+        if any(term in hay for term in q_terms):
+            return False
+    return True
+
+
+def _new_chunks_cover_uncovered(uncovered_points: list[str], round1_evidence: list[dict], new_chunks: list[dict]) -> bool:
+    uncovered_terms: set[str] = set()
+    for point in uncovered_points:
+        uncovered_terms |= _terms(point)
+    if not uncovered_terms:
+        return False
+    round1_text = ' '.join(_chunk_searchable_text(chunk) for chunk in round1_evidence)
+    novel_terms = {term for term in uncovered_terms if term not in round1_text}
+    target_terms = novel_terms if novel_terms else uncovered_terms
+    for chunk in new_chunks:
+        hay = _chunk_searchable_text(chunk)
+        if any(term in hay for term in target_terms):
+            return True
+    return False
 
 
 def _public_chunk(citation, chunks):
@@ -585,7 +919,34 @@ class Turns:
         self.turn_timeout_seconds = turn_timeout_seconds
         self.model_retries = model_retries
         self._faq_vec_lock = Lock()
+        self._faq_vec_inflight: dict[tuple[str, str, bool], Event] = {}
         self._faq_vec_cache: tuple[str, str, bool, object, tuple[str, ...]] | None = None
+        self._spec_pool_lock = Lock()
+        self._spec_pool: ThreadPoolExecutor | None = None
+
+    def _get_spec_pool(self) -> ThreadPoolExecutor:
+        pool = self._spec_pool
+        if pool is not None:
+            return pool
+        with self._spec_pool_lock:
+            if self._spec_pool is None:
+                self._spec_pool = ThreadPoolExecutor(
+                    max_workers=_SPEC_POOL_MAX_WORKERS,
+                    thread_name_prefix='qa-spec',
+                )
+            return self._spec_pool
+
+    def close(self) -> None:
+        with self._spec_pool_lock:
+            pool = self._spec_pool
+            self._spec_pool = None
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    def _invalidate_ready_cache(self) -> None:
+        invalidate = getattr(self.check_new_work, 'invalidate', None)
+        if callable(invalidate):
+            invalidate()
 
     def sync_item(self, item, *, publish=True):
         return self.store.sync_item(item, publish=publish)
@@ -626,6 +987,7 @@ class Turns:
             self._require_ready()
             items = self.store.current_faq()
         except SQLAlchemyError:
+            self._invalidate_ready_cache()
             raise _unavailable() from None
         if items is None:
             raise _unavailable()
@@ -634,32 +996,48 @@ class Turns:
             for item in _rank_faq(keyword, items, 5)
         ]}
 
-    def submit(self, body):
+    def submit_turn(self, body) -> bool:
+        """Accept a turn and return True if newly created, False if idempotent replay of an existing turn."""
         if not isinstance(body, dict) or set(body) != {'session_id', 'request_id', 'question'}:
             raise TurnError(422, 'INVALID_REQUEST', '提问请求字段无效。')
         session_id, request_id, question = (body[name] for name in ('session_id', 'request_id', 'question'))
         if (not _matches(_SESSION, session_id) or not _matches(_IDENTIFIER, request_id)
                 or not _text(question) or len(question) > 2000):
             raise TurnError(422, 'INVALID_REQUEST', '会话 ID、发送 ID 或问题无效。')
+        created_flag: list[bool] = []
         try:
-            existing = self.store.recorded_question(session_id, request_id)
-            if existing is None:
+            try:
                 self._require_ready()
-                scope_query = getattr(self.knowledge, 'snapshot_query', None)
-                pinned = None
-                if scope_query is None:  # Non-SQL knowledge adapters supply their own snapshot.
-                    try:
-                        pinned = {'scope': self.knowledge.snapshot()}
-                    except Exception:
-                        pinned = {'error': 'RETRIEVAL_FAILED'}
-                problem = self.store.submit(session_id, request_id, question, pinned, self.turn_timeout_seconds, _timeout,
-                                            scope_query=scope_query)
-            else:
-                problem = None if existing == question else 'REQUEST_ID_CONFLICT'
+            except TurnError:
+                # Schema gate rejected new work: still allow idempotent replay / conflict detection for history.
+                existing = self.store.recorded_question(session_id, request_id)
+                if existing is None:
+                    raise
+                if existing != question:
+                    raise TurnError(409, 'REQUEST_ID_CONFLICT', _CONFLICT_MESSAGES['REQUEST_ID_CONFLICT']) from None
+                return False
+            scope_query = getattr(self.knowledge, 'snapshot_query', None)
+            pinned = None
+            if scope_query is None:  # Non-SQL knowledge adapters supply their own snapshot.
+                try:
+                    pinned = {'scope': self.knowledge.snapshot()}
+                except Exception:
+                    pinned = {'error': 'RETRIEVAL_FAILED'}
+            submit_kwargs = {'scope_query': scope_query}
+            if _supports_kwarg(self.store.submit, 'created_out'):
+                submit_kwargs['created_out'] = created_flag
+            problem = self.store.submit(
+                session_id, request_id, question, pinned, self.turn_timeout_seconds, _timeout, **submit_kwargs,
+            )
         except SQLAlchemyError:
+            self._invalidate_ready_cache()
             raise _unavailable() from None
         if problem:
             raise TurnError(409, problem, _CONFLICT_MESSAGES[problem])
+        return bool(created_flag)
+
+    def submit(self, body):
+        self.submit_turn(body)
 
     def events(self, session_id, request_id):
         try:
@@ -667,39 +1045,59 @@ class Turns:
         except SQLAlchemyError:
             raise _unavailable() from None
 
+    def events_batch(self, keys):
+        try:
+            return self.store.events_batch(keys, _timeout)
+        except SQLAlchemyError:
+            raise _unavailable() from None
+
+    def claim_next(self):
+        return self.store.claim(self.lease_seconds, _timeout)
+
+    def process_claim(self, claim):
+        started = monotonic()
+        session_id = claim.get('session_id', '-')
+        request_id = claim.get('request_id', '-')
+        log.info('qa_turn_start session_id=%s request_id=%s question_len=%d',
+                 session_id, request_id, len(claim.get('question') or ''))
+        try:
+            with _turn_deadline(claim.get('remaining')), self._heartbeat(claim):
+                try:
+                    frames = self._process(claim)
+                except _TurnFailure as failure:
+                    log.warning(
+                        'qa_turn_failed session_id=%s request_id=%s code=%s detail=%s duration_ms=%.1f',
+                        session_id, request_id, failure.code, failure.detail or '-', (monotonic() - started) * 1000,
+                    )
+                    frames = [_failure(claim['request_id'], failure.code)]
+                self.store.finish(claim, frames)
+                done_payload = next((data for name, data in reversed(frames) if name == 'done' and isinstance(data, dict)), {})
+                log.info('qa_turn_done session_id=%s request_id=%s status=%s sources=%d duration_ms=%.1f',
+                         session_id, request_id, done_payload.get('status', '-'),
+                         len(done_payload.get('sources') or ()), (monotonic() - started) * 1000)
+        except LeaseLost:
+            log.warning('qa_turn_lease_lost session_id=%s request_id=%s duration_ms=%.1f',
+                        session_id, request_id, (monotonic() - started) * 1000)
+
     def once(self):
-        claim = self.store.claim(self.lease_seconds, _timeout)
+        claim = self.claim_next()
         if claim is None:
             return False
         if claim:
-            started = monotonic()
-            session_id = claim.get('session_id', '-')
-            request_id = claim.get('request_id', '-')
-            log.info('qa_turn_start session_id=%s request_id=%s question_len=%d',
-                     session_id, request_id, len(claim.get('question') or ''))
-            try:
-                with _turn_deadline(claim.get('remaining')), self._heartbeat(claim):
-                    try:
-                        frames = self._process(claim)
-                    except _TurnFailure as failure:
-                        log.warning(
-                            'qa_turn_failed session_id=%s request_id=%s code=%s detail=%s duration_ms=%.1f',
-                            session_id, request_id, failure.code, failure.detail or '-', (monotonic() - started) * 1000,
-                        )
-                        frames = [_failure(claim['request_id'], failure.code)]
-                    self.store.finish(claim, frames)
-                    done_payload = next((data for name, data in reversed(frames) if name == 'done' and isinstance(data, dict)), {})
-                    log.info('qa_turn_done session_id=%s request_id=%s status=%s sources=%d duration_ms=%.1f',
-                             session_id, request_id, done_payload.get('status', '-'),
-                             len(done_payload.get('sources') or ()), (monotonic() - started) * 1000)
-            except LeaseLost:
-                log.warning('qa_turn_lease_lost session_id=%s request_id=%s duration_ms=%.1f',
-                            session_id, request_id, (monotonic() - started) * 1000)
+            self.process_claim(claim)
         return True
+
+    @staticmethod
+    def _check_lease_active() -> None:
+        lost = _lease_lost.get()
+        if lost is not None and lost.is_set():
+            raise LeaseLost
 
     @contextmanager
     def _heartbeat(self, claim):
         done = Event()
+        lost = Event()
+        lost_token = _lease_lost.set(lost)
         max_consecutive_errors = 5
 
         def renew():
@@ -712,6 +1110,7 @@ class Turns:
                 try:
                     self.store.renew(claim, self.lease_seconds)
                 except LeaseLost:
+                    lost.set()
                     return
                 except SQLAlchemyError as exc:
                     failures += 1
@@ -731,6 +1130,7 @@ class Turns:
         finally:
             done.set()
             thread.join(timeout=min(1.0, self.lease_seconds / 3))
+            _lease_lost.reset(lost_token)
 
     def _call(self, operation, payload, schema, error):
         policy = RetryPolicy(
@@ -767,33 +1167,83 @@ class Turns:
             detail = f'{operation}:{type(exc).__name__}:{err_code}' if err_code else f'{operation}:{type(exc).__name__}'
             raise _TurnFailure(error, detail) from None
 
-    def _faq_max_cosine(self, faq_etag, question, faqs):
+    def _embed_faq_query(self, question: str, vectors_fn):
+        embed = getattr(self.knowledge, 'embed', None)
+        embed_query = getattr(embed, 'embed_query', None)
+        if callable(embed_query):
+            return _unit_vec(embed_query(question))
+        vec, = vectors_fn([question])
+        return vec
+
+    def _faq_cosine_scores(self, faq_etag, question, faqs) -> list[tuple[float, dict]] | None:
         embed = getattr(self.knowledge, 'embed', None)
         vectors_fn = getattr(self.knowledge, '_vectors', None)
         embedding_id = getattr(self.knowledge, 'embedding_id', '')
         if embed is None or vectors_fn is None or not faqs or not faq_etag:
             return None
         use_np = np is not None
+        cache_key = (faq_etag, embedding_id, use_np)
         try:
-            with self._faq_vec_lock:
-                cached = self._faq_vec_cache
-            if cached is None or cached[0] != faq_etag or cached[1] != embedding_id or cached[2] != use_np:
-                faq_texts = [item['question'] for item in faqs]
-                faq_vecs = vectors_fn(faq_texts)
-                mat = np.asarray(faq_vecs, dtype=np.float32) if use_np else tuple(array('f', v) for v in faq_vecs)
-                ids = tuple(item['faq_id'] for item in faqs)
+            mat = None
+            ids: tuple[str, ...] = ()
+            while mat is None:
+                wait_ev = None
+                owner_ev = None
                 with self._faq_vec_lock:
-                    self._faq_vec_cache = (faq_etag, embedding_id, use_np, mat, ids)
-            else:
-                mat = cached[3]
-            q_vec, = vectors_fn([question])
+                    cached = self._faq_vec_cache
+                    if cached is not None and cached[:3] == cache_key:
+                        mat, ids = cached[3], cached[4]
+                        break
+                    wait_ev = self._faq_vec_inflight.get(cache_key)
+                    if wait_ev is None:
+                        owner_ev = Event()
+                        self._faq_vec_inflight[cache_key] = owner_ev
+                if wait_ev is not None:
+                    left = remaining_seconds()
+                    wait_ev.wait(timeout=min(15.0, left) if left is not None else 15.0)
+                    with self._faq_vec_lock:
+                        cached = self._faq_vec_cache
+                        if cached is not None and cached[:3] == cache_key:
+                            mat, ids = cached[3], cached[4]
+                            break
+                    # Leader failed or timed out; loop once more to retry or become leader.
+                    continue
+                try:
+                    faq_texts = [item['question'] for item in faqs]
+                    faq_vecs = vectors_fn(faq_texts)
+                    mat = np.asarray(faq_vecs, dtype=np.float32) if use_np else tuple(array('f', v) for v in faq_vecs)
+                    ids = tuple(item['faq_id'] for item in faqs)
+                    with self._faq_vec_lock:
+                        self._faq_vec_cache = (faq_etag, embedding_id, use_np, mat, ids)
+                finally:
+                    with self._faq_vec_lock:
+                        if self._faq_vec_inflight.get(cache_key) is owner_ev:
+                            self._faq_vec_inflight.pop(cache_key, None)
+                    if owner_ev is not None:
+                        owner_ev.set()
+
+            q_vec = self._embed_faq_query(question, vectors_fn)
             if use_np:
-                scores = mat @ np.asarray(q_vec, dtype=np.float32)
-                return float(scores.max()) if scores.size else 0.0
-            q_arr = array('f', q_vec)
-            return max((float(_dot(row, q_arr)) for row in mat), default=0.0)
+                raw_scores = (mat @ np.asarray(q_vec, dtype=np.float32)).tolist()
+            else:
+                q_arr = array('f', q_vec)
+                raw_scores = [float(_dot(row, q_arr)) for row in mat]
+            faq_by_id = {item['faq_id']: item for item in faqs}
+            scored = [
+                (float(score), faq_by_id[fid])
+                for fid, score in zip(ids, raw_scores)
+                if fid in faq_by_id
+            ]
+            scored.sort(key=lambda pair: (-pair[0], pair[1]['faq_id']))
+            return scored
         except Exception:
             return None
+
+    def _faq_max_cosine(self, faq_etag, question, faqs):
+        scored = self._faq_cosine_scores(faq_etag, question, faqs)
+        if scored is None:
+            return None
+        return scored[0][0] if scored else 0.0
 
     def _faq_candidates(self, context, faqs, faq_etag):
         question = context['question']
@@ -808,12 +1258,10 @@ class Turns:
                     existing_ids.add(item['faq_id'])
                     prior_added = True
         scored = scored[:_FAQ_CANDIDATES]
-        if not scored:
-            return []
-        best_score = max(score for score, _ in scored)
-        if best_score >= 2.0 or prior_added:
+        best_score = max((score for score, _ in scored), default=0.0)
+        if scored and (best_score >= 2.0 or prior_added):
             return [item for _, item in scored]
-        # Conservative short-circuit: skip LLM when lexical score is tiny and zero non-generic terms overlap.
+
         q_meaningful = _terms(_normal_question(question).casefold()) - _FAQ_GENERIC_TERMS
         max_meaningful_overlap = 0
         for _, item in scored:
@@ -823,12 +1271,22 @@ class Turns:
             overlap = len(q_meaningful & (cand_terms - _FAQ_GENERIC_TERMS))
             if overlap > max_meaningful_overlap:
                 max_meaningful_overlap = overlap
-        if best_score < _FAQ_SHORT_CIRCUIT_LEX and max_meaningful_overlap < 2:
-            max_cos = self._faq_max_cosine(faq_etag, question, faqs)
-            if max_cos is not None:
-                if max_cos < _FAQ_SHORT_CIRCUIT_VEC:
+
+        if not scored or (best_score < _FAQ_SHORT_CIRCUIT_LEX and max_meaningful_overlap < 2):
+            vec_scored = self._faq_cosine_scores(faq_etag, question, faqs)
+            if vec_scored is not None:
+                # Positive vector recall: surface synonym FAQs (e.g. 充电宝 <-> 移动电源) even on 0 lexical overlap.
+                vec_hits = [item for score, item in vec_scored if score >= _FAQ_SHORT_CIRCUIT_VEC]
+                if not vec_hits:
                     return []
-            elif max_meaningful_overlap == 0:
+                merged = list(vec_hits)
+                seen_ids = {item['faq_id'] for item in merged}
+                for _, item in scored:
+                    if item['faq_id'] not in seen_ids:
+                        merged.append(item)
+                        seen_ids.add(item['faq_id'])
+                return merged[:_FAQ_CANDIDATES]
+            if not scored or max_meaningful_overlap == 0:
                 return []
         return [item for _, item in scored]
 
@@ -862,7 +1320,7 @@ class Turns:
             return self._answer(claim, pinned['scope'], context, fused_query=fused_query, prefetched=prefetched)
         finally:
             if prefetched is not None:
-                prefetched[2].shutdown(wait=False, cancel_futures=True)
+                prefetched[1].cancel()
 
     def _semantic_faq(self, context, faqs, claim, pinned):
         candidates = self._faq_candidates(context, faqs, claim.get('faq_etag'))
@@ -877,24 +1335,23 @@ class Turns:
             and (hasattr(self.knowledge, 'store') or getattr(self.knowledge, 'supports_speculative_search', False))
         )
         raw_query = context['question'].strip()
-        spec_pool = None
         spec_future = None
         if can_speculate:
-            spec_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='qa-spec')
+            spec_pool = self._get_spec_pool()
             spec_ctx = copy_context()
             spec_future = spec_pool.submit(spec_ctx.run, self.knowledge.search, pinned['scope'], raw_query)
         try:
             result = self._call('faq_match', dict(context, candidates=model_candidates), _FaqMatch, 'FAQ_MATCH_FAILED')
         except Exception:
-            if spec_pool is not None:
-                spec_pool.shutdown(wait=False, cancel_futures=True)
+            if spec_future is not None:
+                spec_future.cancel()
             raise
         raw_faq_id = result.faq_id.strip() if isinstance(result.faq_id, str) else None
         if raw_faq_id and raw_faq_id.lower() in ('null', 'none'):
             raw_faq_id = None
         if raw_faq_id:
-            if spec_pool is not None:
-                spec_pool.shutdown(wait=False, cancel_futures=True)
+            if spec_future is not None:
+                spec_future.cancel()
             chosen = next((item for item in candidates if item['faq_id'] == raw_faq_id), None)
             if chosen is None:
                 raise _TurnFailure('FAQ_MATCH_FAILED', 'faq_id_not_in_candidates')
@@ -905,7 +1362,7 @@ class Turns:
         fused = None
         if _text(result.rewritten_query) and len(result.rewritten_query.strip()) <= 2000:
             fused = result.rewritten_query.strip()
-        prefetched = (raw_query, spec_future, spec_pool) if spec_future is not None else None
+        prefetched = (raw_query, spec_future) if spec_future is not None else None
         return None, fused, prefetched
 
     def _rewrite(self, context):
@@ -923,26 +1380,24 @@ class Turns:
         return evidence
 
     def _search(self, claim, scope, query, *, prefetched=None):
-        # Recheck ownership before launching or consuming downstream work after a slow step.
-        self.store.progress(claim)
+        # Rely on active heartbeat fencing instead of opening an extra FOR UPDATE transaction per search.
+        self._check_lease_active()
         if prefetched is not None and prefetched[0] == query:
-            _, future, pool = prefetched
+            _, future = prefetched
             try:
                 return self._validate_evidence(future.result())
             except Exception as exc:
                 raise _TurnFailure('RETRIEVAL_FAILED', f'spec_search:{type(exc).__name__}') from None
-            finally:
-                pool.shutdown(wait=False)
         elif prefetched is not None:
-            prefetched[2].shutdown(wait=False, cancel_futures=True)
+            prefetched[1].cancel()
         try:
             return self._validate_evidence(self.knowledge.search(scope, query))
         except Exception as exc:
             raise _TurnFailure('RETRIEVAL_FAILED', f'search:{type(exc).__name__}') from None
 
     def _draft(self, context, evidence, *, validation_feedback: str | None = None):
-        # The source registry owns URLs and locators. The model only needs quotable text and IDs.
-        sources = [{key: chunk[key] for key in ('chunk_id', 'quote')} for chunk in evidence]
+        # The source registry owns URLs and locators. Feed contextual metadata to the model; sources[].quote stays raw.
+        sources = [{'chunk_id': chunk['chunk_id'], 'quote': _contextual_quote(chunk)} for chunk in evidence]
         payload = dict(context, evidence=sources)
         if validation_feedback:
             payload['validation_feedback'] = validation_feedback
@@ -977,7 +1432,7 @@ class Turns:
                 left_after = remaining_seconds()
                 if left_after is not None and left_after <= 1.5:
                     raise
-                self.store.progress(claim)
+                self._check_lease_active()
                 feedback = _SOURCE_VALIDATION_FEEDBACK.get(failure.detail, _DEFAULT_SOURCE_VALIDATION_FEEDBACK)
                 result = self._draft(context, evidence, validation_feedback=feedback)
 
@@ -987,7 +1442,7 @@ class Turns:
         rewritten = _is_followup_question(question, context['history'])
         if rewritten:
             if prefetched is not None:
-                prefetched[2].shutdown(wait=False, cancel_futures=True)
+                prefetched[1].cancel()
                 prefetched = None
             query = fused_query if fused_query else self._rewrite(context)
         evidence = self._search(claim, scope, query, prefetched=prefetched)
@@ -998,12 +1453,35 @@ class Turns:
                 query = other_query
                 evidence = self._search(claim, scope, query)
                 supplemented = True
+        elif evidence and not rewritten and _needs_low_score_rewrite(
+            query, evidence, is_real_store=hasattr(self.knowledge, 'store'),
+        ):
+            left = remaining_seconds()
+            if left is None or left >= _LOW_SCORE_REWRITE_MIN_REMAINING:
+                try:
+                    other_query = fused_query if (fused_query and fused_query != query) else self._rewrite(context)
+                except _TurnFailure:
+                    other_query = query
+                if other_query != query:
+                    query = other_query
+                    try:
+                        rewritten_hits = self._search(claim, scope, query)
+                    except _TurnFailure:
+                        rewritten_hits = []
+                    if rewritten_hits:
+                        seen_ids = {chunk['chunk_id'] for chunk in rewritten_hits}
+                        merged = [*rewritten_hits, *(c for c in evidence if c['chunk_id'] not in seen_ids)]
+                        evidence = merged[:max(len(evidence), _MAX_COMBINED_EVIDENCE)]
+                        supplemented = True
         if not evidence:
             return [_done(claim['request_id'], 'unsupported', '不好意思，无法回复您的问题')]
         self.store.progress(claim, 'answer_generation')
         chunks = {chunk['chunk_id']: chunk for chunk in evidence}
         result = self._draft(context, evidence)
-        has_uncovered = any(item.strip().rstrip(_POINT_ENDINGS).rstrip() for item in result.uncovered)
+        uncovered_points = [
+            point for point in (item.strip().rstrip(_POINT_ENDINGS).rstrip() for item in result.uncovered) if point
+        ]
+        has_uncovered = bool(uncovered_points)
         if (not supplemented and _text(result.search_query) and (not result.paragraphs or has_uncovered)
                 and result.search_query.strip() != query):
             round1_frames = None
@@ -1019,6 +1497,14 @@ class Turns:
                 new = self._search(claim, scope, result.search_query.strip()[:2000])
                 new = [chunk for chunk in new if chunk['chunk_id'] not in chunks]
                 if new:
+                    # For partially_supported, only pay for a 2nd LLM draft if new chunks actually touch uncovered terms.
+                    if (
+                        result.paragraphs
+                        and round1_frames is not None
+                        and has_uncovered
+                        and not _new_chunks_cover_uncovered(uncovered_points, evidence, new)
+                    ):
+                        return round1_frames
                     cited_ids = {c.chunk_id for p in result.paragraphs for c in p.citations}
                     cap = max(len(evidence), _MAX_COMBINED_EVIDENCE)
                     if len(evidence) + len(new) <= cap:
@@ -1028,7 +1514,7 @@ class Turns:
                         rest_first = [c for c in evidence if c['chunk_id'] not in cited_ids]
                         combined = [*keep_first, *rest_first, *new][:cap]
                     combined_chunks = {chunk['chunk_id']: chunk for chunk in combined}
-                    self.store.progress(claim)
+                    self._check_lease_active()
                     second_result = self._draft(context, combined)
                     return self._finalize_document_answer(claim, context, combined, combined_chunks, second_result)
             except _TurnFailure:
