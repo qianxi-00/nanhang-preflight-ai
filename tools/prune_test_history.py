@@ -1,4 +1,4 @@
-"""Safe PostgreSQL/SQLite pruning utility for test-environment history tables.
+"""Safe MySQL/PostgreSQL/SQLite pruning utility for test-environment history tables.
 
 Strictly deletes only old test run rows from:
 - SOP meetings (`sop_v07_meetings` and its child tables in FK-safe order)
@@ -20,6 +20,7 @@ from typing import Any, Iterable, TypeVar
 from sqlalchemy import case, create_engine, delete, func, inspect, or_, select
 from sqlalchemy.engine import Engine
 
+from preflight_ai.platform.db_compat import normalize_database_url, server_engine_kwargs
 from preflight_ai.platform.qa_turn_store import sessions as qa_sessions, turns as qa_turns
 from preflight_ai.platform.risk_store import risk_runs
 from preflight_ai.platform.sop_v07_store import (
@@ -44,12 +45,7 @@ def _chunked(items: list[_T], size: int) -> Iterable[list[_T]]:
 
 
 def _normalize_db_url(raw: str) -> str:
-    url = (raw or '').strip()
-    if url.startswith('postgres://'):
-        return 'postgresql+psycopg://' + url[len('postgres://') :]
-    if url.startswith('postgresql://'):
-        return 'postgresql+psycopg://' + url[len('postgresql://') :]
-    return url
+    return normalize_database_url(raw)
 
 
 def _add_count(totals: dict[str, int], table_name: str, count: int) -> None:
@@ -375,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
         print('ERROR: 请至少指定 --sop-keep、--qa-keep 或 --risk-keep 之一。', file=sys.stderr)
         return 2
 
-    engine = create_engine(db_url, pool_pre_ping=True, hide_parameters=True)
+    engine = create_engine(db_url, **server_engine_kwargs(db_url, pool_size=2, max_overflow=2))
     try:
         summary = prune_history(
             engine,

@@ -10,12 +10,27 @@ from threading import Lock
 from time import monotonic
 from typing import Any
 
-from sqlalchemy import String, case, cast, create_engine, func, inspect, literal, literal_column, or_, select, text
+from sqlalchemy import (
+    String,
+    Text,
+    case,
+    cast,
+    create_engine,
+    event,
+    func,
+    inspect,
+    literal,
+    literal_column,
+    or_,
+    select,
+    text,
+)
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.pool import NullPool, QueuePool
 
 from preflight_ai.platform import qa_sync_ledger as ledger
+from preflight_ai.platform.db_compat import char_length_expr, normalize_database_url, safe_set_mysql_readonly
 from preflight_ai.platform.qa_index_store import chunks, documents, versions
 from preflight_ai.platform.qa_turn_store import (
     faq_current,
@@ -65,18 +80,14 @@ def _format_ts(ts: float | int | None) -> str | None:
 
 
 def build_readonly_engine(database_url: str) -> Engine:
-    """Create a strictly read-only SQLAlchemy engine for PostgreSQL or file-backed SQLite."""
+    """Create a strictly read-only SQLAlchemy engine for MySQL/OceanBase, PostgreSQL, or file-backed SQLite."""
     raw = (database_url or '').strip()
     if not raw:
         raise ValueError('database URL is empty')
-    if raw.startswith('postgres://'):
-        raw = 'postgresql+psycopg://' + raw[len('postgres://') :]
-    elif raw.startswith('postgresql://'):
-        raw = 'postgresql+psycopg://' + raw[len('postgresql://') :]
-
     try:
-        url = make_url(raw)
-    except ArgumentError as exc:
+        normalized = normalize_database_url(raw)
+        url = make_url(normalized)
+    except (ArgumentError, ValueError) as exc:
         raise ValueError('invalid database URL') from exc
 
     backend = url.get_backend_name()
@@ -111,15 +122,32 @@ def build_readonly_engine(database_url: str) -> Engine:
             isolation_level='REPEATABLE READ',
         )
 
+    if backend == 'mysql':
+        clean_url = url.set(drivername='mysql+pymysql')
+        engine = create_engine(
+            clean_url,
+            poolclass=QueuePool,
+            pool_size=3,
+            max_overflow=5,
+            pool_pre_ping=True,
+            pool_recycle=1800,
+            pool_timeout=10.0,
+            hide_parameters=True,
+            connect_args={'connect_timeout': 5, 'charset': 'utf8mb4'},
+        )
+        event.listen(engine, 'connect', safe_set_mysql_readonly)
+        return engine
+
     raise ValueError(f'unsupported database backend: {backend}')
 
 
 class DatabaseReader:
-    """Read-only QA database inspector supporting PostgreSQL and SQLite."""
+    """Read-only QA database inspector supporting MySQL/OceanBase, PostgreSQL, and SQLite."""
 
     def __init__(self, database_url: str):
         self._engine = build_readonly_engine(database_url)
-        self._is_sqlite = self._engine.dialect.name == 'sqlite'
+        self._dialect = self._engine.dialect.name
+        self._is_sqlite = self._dialect == 'sqlite'
         self._table_cache: dict[str, tuple[bool, float]] = {}
         self._table_cache_lock = Lock()
 
@@ -157,13 +185,14 @@ class DatabaseReader:
                     return {'connected': True, 'documents': [], 'detail': 'QA 知识库表尚未初始化'}
 
                 has_heads = self._has_table(conn, ledger.heads.name)
+                quote_len = char_length_expr(self._dialect, chunks.c.quote)
                 chunk_stats = (
                     select(
                         chunks.c.document_id.label('doc_id'),
                         chunks.c.version.label('ver'),
                         func.count().label('chunk_count'),
-                        func.max(func.length(chunks.c.quote)).label('max_chunk_chars'),
-                        func.sum(case((func.length(chunks.c.quote) > 1000, 1), else_=0)).label('over_1000'),
+                        func.max(quote_len).label('max_chunk_chars'),
+                        func.sum(case((quote_len > 1000, 1), else_=0)).label('over_1000'),
                     )
                     .group_by(chunks.c.document_id, chunks.c.version)
                     .subquery()
@@ -291,11 +320,12 @@ class DatabaseReader:
                         return None
 
                 version_str = f'v{ver_num}'
+                quote_len = char_length_expr(self._dialect, chunks.c.quote)
                 stats = conn.execute(
                     select(
                         func.count().label('total'),
-                        func.max(func.length(chunks.c.quote)).label('max_chars'),
-                        func.sum(case((func.length(chunks.c.quote) > 1000, 1), else_=0)).label('over_1000'),
+                        func.max(quote_len).label('max_chars'),
+                        func.sum(case((quote_len > 1000, 1), else_=0)).label('over_1000'),
                     ).where(chunks.c.document_id == document_id, chunks.c.version == ver_num)
                 ).mappings().one()
 
@@ -323,18 +353,12 @@ class DatabaseReader:
                     ]
                     filtered_total = total
                 else:
-                    like_pat = '%' + query_text.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
-                    chunk_id_expr = (
-                        literal(f'{document_id}/{version_str}/') + cast(chunks.c.position + 1, String)
-                    )
-                    base_where = (
-                        (chunks.c.document_id == document_id)
-                        & (chunks.c.version == ver_num)
-                        & or_(
-                            func.lower(chunks.c.quote).like(like_pat, escape='\\'),
-                            func.lower(cast(chunks.c.locator, String)).like(like_pat, escape='\\'),
-                            func.lower(chunk_id_expr).like(like_pat, escape='\\'),
-                        )
+                    base_where = _build_chunk_search_where(
+                        document_id,
+                        version_str,
+                        ver_num,
+                        query_text,
+                        dialect=self._dialect,
                     )
                     filtered_total = int(
                         conn.scalar(select(func.count()).select_from(chunks).where(base_where)) or 0
@@ -523,7 +547,7 @@ class DatabaseReader:
 
                 # SQL pushdown: filter to the 3 display stages, pick 1 winning row per (meeting_id, kind)
                 # via window function, and project ONLY tiny coverage counts (never pull full minutes/transcript JSON).
-                stage_stmt = _build_sop_stage_query(meeting_ids, is_sqlite=self._is_sqlite)
+                stage_stmt = _build_sop_stage_query(meeting_ids, dialect=self._dialect)
                 stage_rows = conn.execute(stage_stmt).mappings().all()
                 selected_by_meeting: dict[str, dict[str, dict[str, Any] | None]] = {}
                 for srow in stage_rows:
@@ -687,7 +711,7 @@ class DatabaseReader:
                 top_sids = [str(row['session_id']) for row in sess_rows]
 
                 # Fetch first & last turn metadata via window functions, and sum source counts in SQL.
-                edge_stmt, done_sources_col = _build_qa_edge_turns_query(top_sids, is_sqlite=self._is_sqlite)
+                edge_stmt, done_sources_col = _build_qa_edge_turns_query(top_sids, dialect=self._dialect)
                 edge_rows = conn.execute(edge_stmt).mappings().all()
 
                 first_q_by_sid: dict[str, str] = {}
@@ -787,7 +811,7 @@ class DatabaseReader:
             with self._engine.connect() as conn:
                 if not self._has_table(conn, risk_runs.name):
                     return {'connected': True, 'items': [], 'detail': '风险解读留痕表尚未初始化'}
-                comb_col, factor_cnt_col, point_cnt_col, ref_cnt_col = _risk_summary_projection_cols(self._is_sqlite)
+                comb_col, factor_cnt_col, point_cnt_col, ref_cnt_col = _risk_summary_projection_cols(self._dialect)
                 rows = conn.execute(
                     select(
                         risk_runs.c.run_id,
@@ -864,9 +888,43 @@ class DatabaseReader:
             return {'sop': 0, 'qa': 0, 'risk': 0, 'connected': False, 'detail': f'统计数据库记录失败（{type(exc).__name__}）'}
 
 
-def _sop_task_result_projection_cols(is_sqlite: bool) -> list[Any]:
+def _resolve_dialect(dialect: str | bool) -> str:
+    if isinstance(dialect, bool):
+        return 'sqlite' if dialect else 'postgresql'
+    return str(dialect or 'postgresql').lower()
+
+
+def _build_chunk_search_where(
+    document_id: str,
+    version_str: str,
+    ver_num: int,
+    query_text: str,
+    *,
+    dialect: str,
+):
+    like_pat = '%' + query_text.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
+    if _resolve_dialect(dialect) == 'sqlite':
+        chunk_id_expr = literal(f'{document_id}/{version_str}/') + cast(chunks.c.position + 1, String)
+    else:
+        chunk_id_expr = func.concat(
+            literal(f'{document_id}/{version_str}/'),
+            cast(chunks.c.position + 1, String(32)),
+        )
+    return (
+        (chunks.c.document_id == document_id)
+        & (chunks.c.version == ver_num)
+        & or_(
+            func.lower(chunks.c.quote).like(like_pat, escape='\\'),
+            func.lower(cast(chunks.c.locator, Text)).like(like_pat, escape='\\'),
+            func.lower(chunk_id_expr).like(like_pat, escape='\\'),
+        )
+    )
+
+
+def _sop_task_result_projection_cols(dialect: str | bool) -> list[Any]:
     """SQL JSON projections for stage task coverage counts without fetching full minutes/citations JSON."""
-    if is_sqlite:
+    resolved = _resolve_dialect(dialect)
+    if resolved == 'sqlite':
         r = sop_tasks.c.result
         return [
             case((func.json_type(r) == 'object', 1), else_=0).label('has_result_obj'),
@@ -894,6 +952,32 @@ def _sop_task_result_projection_cols(is_sqlite: bool) -> list[Any]:
                 ),
                 else_=None,
             ).label('fallback_result'),
+        ]
+
+    if resolved == 'mysql':
+        return [
+            literal_column(
+                "CASE WHEN sop_v07_tasks.result IS NOT NULL "
+                "AND JSON_TYPE(sop_v07_tasks.result) = 'OBJECT' "
+                "AND JSON_LENGTH(sop_v07_tasks.result) > 0 THEN 1 ELSE 0 END"
+            ).label('has_result_obj'),
+            literal_column(
+                "COALESCE("
+                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.final_sop_coverage.covered_rule_count')), 'null'), "
+                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.sop_coverage.covered_rule_count')), 'null'), "
+                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.sop_review.covered_rule_count')), 'null'), "
+                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.covered_rule_count')), 'null')"
+                ")"
+            ).label('cov_covered'),
+            literal_column(
+                "COALESCE("
+                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.final_sop_coverage.total_rule_count')), 'null'), "
+                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.sop_coverage.total_rule_count')), 'null'), "
+                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.sop_review.total_rule_count')), 'null'), "
+                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.total_rule_count')), 'null')"
+                ")"
+            ).label('cov_total'),
+            literal_column("NULL").label('fallback_result'),
         ]
 
     # PostgreSQL JSONB projections using literal_column(...).label(...) so SQLAlchemy registers
@@ -924,7 +1008,13 @@ def _sop_task_result_projection_cols(is_sqlite: bool) -> list[Any]:
     ]
 
 
-def _build_sop_stage_query(meeting_ids: list[str], *, is_sqlite: bool):
+def _build_sop_stage_query(
+    meeting_ids: list[str],
+    *,
+    dialect: str | None = None,
+    is_sqlite: bool = False,
+):
+    resolved = _resolve_dialect(dialect if dialect is not None else is_sqlite)
     stage_priority = case(
         ((sop_tasks.c.kind == 'supplement_review') & (sop_tasks.c.phase_final != 0), 1),
         else_=0,
@@ -953,7 +1043,7 @@ def _build_sop_stage_query(meeting_ids: list[str], *, is_sqlite: bool):
             sop_tasks.c.ended_at,
             sop_tasks.c.error_code,
             sop_tasks.c.retryable,
-            *_sop_task_result_projection_cols(is_sqlite),
+            *_sop_task_result_projection_cols(resolved),
             rn_col,
         )
         .where(
@@ -965,7 +1055,13 @@ def _build_sop_stage_query(meeting_ids: list[str], *, is_sqlite: bool):
     return select(ranked_sq).where(ranked_sq.c.rn == 1)
 
 
-def _build_qa_edge_turns_query(top_sids: list[str], *, is_sqlite: bool):
+def _build_qa_edge_turns_query(
+    top_sids: list[str],
+    *,
+    dialect: str | None = None,
+    is_sqlite: bool = False,
+):
+    resolved = _resolve_dialect(dialect if dialect is not None else is_sqlite)
     rn_asc = (
         func.row_number()
         .over(
@@ -982,7 +1078,7 @@ def _build_qa_edge_turns_query(top_sids: list[str], *, is_sqlite: bool):
         )
         .label('rn_desc')
     )
-    done_status_col, done_sources_col = _qa_turn_done_projection_cols(is_sqlite)
+    done_status_col, done_sources_col = _qa_turn_done_projection_cols(resolved)
     ranked_turns = (
         select(
             qa_turns.c.session_id,
@@ -1048,9 +1144,10 @@ def _serialize_projected_stage_task(row: Any) -> dict[str, Any]:
     return task_dict
 
 
-def _qa_turn_done_projection_cols(is_sqlite: bool) -> tuple[Any, Any]:
+def _qa_turn_done_projection_cols(dialect: str | bool) -> tuple[Any, Any]:
     """SQL JSON projections for QA turn done status & source count without transferring `events`."""
-    if is_sqlite:
+    resolved = _resolve_dialect(dialect)
+    if resolved == 'sqlite':
         ev = qa_turns.c.events
         done_status = case(
             (
@@ -1068,6 +1165,28 @@ def _qa_turn_done_projection_cols(is_sqlite: bool) -> tuple[Any, Any]:
             ),
             else_=0,
         ).label('done_sources')
+        return done_status, done_sources
+
+    if resolved == 'mysql':
+        done_status = literal_column(
+            "CASE WHEN qa_turns.events IS NOT NULL "
+            "AND JSON_TYPE(qa_turns.events) = 'ARRAY' "
+            "AND JSON_LENGTH(qa_turns.events) > 0 "
+            "THEN CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(qa_turns.events, CONCAT('$[', JSON_LENGTH(qa_turns.events) - 1, '][0]'))) = 'done' "
+            "THEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT(qa_turns.events, CONCAT('$[', JSON_LENGTH(qa_turns.events) - 1, '][1].status'))), 'null') "
+            "ELSE NULL END "
+            "ELSE NULL END"
+        ).label('done_status')
+        done_sources = literal_column(
+            "CASE WHEN qa_turns.events IS NOT NULL "
+            "AND JSON_TYPE(qa_turns.events) = 'ARRAY' "
+            "AND JSON_LENGTH(qa_turns.events) > 0 "
+            "THEN CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(qa_turns.events, CONCAT('$[', JSON_LENGTH(qa_turns.events) - 1, '][0]'))) = 'done' "
+            "AND JSON_TYPE(JSON_EXTRACT(qa_turns.events, CONCAT('$[', JSON_LENGTH(qa_turns.events) - 1, '][1].sources'))) = 'ARRAY' "
+            "THEN JSON_LENGTH(JSON_EXTRACT(qa_turns.events, CONCAT('$[', JSON_LENGTH(qa_turns.events) - 1, '][1].sources'))) "
+            "ELSE 0 END "
+            "ELSE 0 END"
+        )
         return done_status, done_sources
 
     done_status = literal_column(
@@ -1088,9 +1207,10 @@ def _qa_turn_done_projection_cols(is_sqlite: bool) -> tuple[Any, Any]:
     return done_status, done_sources
 
 
-def _risk_summary_projection_cols(is_sqlite: bool) -> tuple[Any, Any, Any, Any]:
+def _risk_summary_projection_cols(dialect: str | bool) -> tuple[Any, Any, Any, Any]:
     """SQL JSON projections for risk run list summaries without transferring 256KB request/response payloads."""
-    if is_sqlite:
+    resolved = _resolve_dialect(dialect)
+    if resolved == 'sqlite':
         req = risk_runs.c.request_payload
         resp = risk_runs.c.response_payload
         comb = func.json_extract(req, '$.rule.combination_logic').label('combination_logic')
@@ -1105,6 +1225,33 @@ def _risk_summary_projection_cols(is_sqlite: bool) -> tuple[Any, Any, Any, Any]:
         ref_cnt = case(
             (func.json_type(resp, '$.references') == 'array', func.json_array_length(resp, '$.references')),
             else_=0,
+        ).label('reference_count')
+        return comb, factor_cnt, point_cnt, ref_cnt
+
+    if resolved == 'mysql':
+        comb = literal_column(
+            "CASE WHEN risk_interpretation_runs.request_payload IS NOT NULL "
+            "AND JSON_TYPE(risk_interpretation_runs.request_payload) = 'OBJECT' "
+            "THEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT(risk_interpretation_runs.request_payload, '$.rule.combination_logic')), 'null') "
+            "ELSE NULL END"
+        ).label('combination_logic')
+        factor_cnt = literal_column(
+            "CASE WHEN risk_interpretation_runs.request_payload IS NOT NULL "
+            "AND JSON_TYPE(JSON_EXTRACT(risk_interpretation_runs.request_payload, '$.factors')) = 'ARRAY' "
+            "THEN JSON_LENGTH(JSON_EXTRACT(risk_interpretation_runs.request_payload, '$.factors')) "
+            "ELSE 0 END"
+        ).label('factor_count')
+        point_cnt = literal_column(
+            "CASE WHEN risk_interpretation_runs.response_payload IS NOT NULL "
+            "AND JSON_TYPE(JSON_EXTRACT(risk_interpretation_runs.response_payload, '$.briefing_points')) = 'ARRAY' "
+            "THEN JSON_LENGTH(JSON_EXTRACT(risk_interpretation_runs.response_payload, '$.briefing_points')) "
+            "ELSE 0 END"
+        ).label('point_count')
+        ref_cnt = literal_column(
+            "CASE WHEN risk_interpretation_runs.response_payload IS NOT NULL "
+            "AND JSON_TYPE(JSON_EXTRACT(risk_interpretation_runs.response_payload, '$.references')) = 'ARRAY' "
+            "THEN JSON_LENGTH(JSON_EXTRACT(risk_interpretation_runs.response_payload, '$.references')) "
+            "ELSE 0 END"
         ).label('reference_count')
         return comb, factor_cnt, point_cnt, ref_cnt
 

@@ -27,6 +27,7 @@ import urllib.request
 from sqlalchemy import create_engine, text
 
 from preflight_ai.platform.config import Settings
+from preflight_ai.platform.db_compat import normalize_database_url
 from preflight_ai.platform.logging_setup import configure_logging
 
 
@@ -112,11 +113,12 @@ def build_process_specs(
 
 def wait_for_database(database_url: str, *, timeout_seconds: float = 60.0) -> None:
     """Wait until the configured database answers SELECT 1."""
+    normalized_url = normalize_database_url(database_url)
     deadline = monotonic() + max(1.0, timeout_seconds)
     attempt = 0
     while True:
         attempt += 1
-        engine = create_engine(database_url, pool_pre_ping=True)
+        engine = create_engine(normalized_url, pool_pre_ping=True, hide_parameters=True)
         try:
             with engine.connect() as conn:
                 conn.execute(text('SELECT 1'))

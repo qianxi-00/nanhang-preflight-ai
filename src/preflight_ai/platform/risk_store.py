@@ -10,7 +10,6 @@ from sqlalchemy import (
     JSON,
     Boolean,
     Column,
-    Float,
     Index,
     Integer,
     MetaData,
@@ -20,10 +19,11 @@ from sqlalchemy import (
     delete,
     insert,
     select,
-    text,
 )
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import QueuePool
+
+from preflight_ai.platform.db_compat import EPOCH_FLOAT, ensure_index, schema_lock, server_engine_kwargs
 
 
 metadata = MetaData()
@@ -45,7 +45,7 @@ risk_runs = Table(
     Column('processing_duration_ms', Integer, nullable=True),
     Column('request_payload', JSON, nullable=True),
     Column('response_payload', JSON, nullable=True),
-    Column('created_at', Float, nullable=False),
+    Column('created_at', EPOCH_FLOAT, nullable=False),
 )
 Index('ix_risk_runs_created_at', risk_runs.c.created_at)
 Index('ix_risk_runs_rule_created', risk_runs.c.rule_id, risk_runs.c.created_at)
@@ -93,18 +93,15 @@ def _prepare_row(
 
 
 class RiskRunStore:
-    """Append-only run ledger for risk interpretation calls with isolated PG pool and retention pruning."""
+    """Append-only run ledger for risk interpretation calls with isolated server-DB pool and retention pruning."""
 
     def __init__(self, engine: Engine, *, dedicated_pool: bool = True):
-        if dedicated_pool and engine.dialect.name == 'postgresql':
+        if dedicated_pool and engine.dialect.name in ('postgresql', 'mysql'):
             self.engine = create_engine(
                 engine.url,
                 poolclass=QueuePool,
-                pool_size=2,
-                max_overflow=2,
-                pool_pre_ping=True,
                 pool_timeout=5.0,
-                hide_parameters=True,
+                **server_engine_kwargs(engine.url, pool_size=2, max_overflow=2),
             )
             self._owns_engine = True
         else:
@@ -113,15 +110,9 @@ class RiskRunStore:
 
     def setup(self) -> None:
         with self.engine.begin() as conn:
-            if self.engine.dialect.name == 'postgresql':
-                conn.exec_driver_sql('SELECT pg_advisory_xact_lock(1176505609)')
-            metadata.create_all(conn)
-            conn.execute(
-                text(
-                    'CREATE INDEX IF NOT EXISTS ix_risk_runs_rule_created '
-                    'ON risk_interpretation_runs (rule_id, created_at)'
-                )
-            )
+            with schema_lock(conn, 'preflight_risk_schema', 1176505609):
+                metadata.create_all(conn)
+                ensure_index(conn, risk_runs.name, 'ix_risk_runs_rule_created', 'rule_id, created_at')
 
     def close(self) -> None:
         if self._owns_engine:
