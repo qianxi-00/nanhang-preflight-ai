@@ -15,7 +15,7 @@ model:
   context_tokens: 112000
   output_tokens: 32768
   max_calls: 160
-  retries: 4
+  retries: 3
   per_meeting_concurrency: 10
   global_concurrency: 20
   structure: auto
@@ -64,6 +64,8 @@ sop:
   review_deadline_seconds: 180
   final_deadline_seconds: 300
   main_final_deadline_seconds: 120
+  main_final_reruns: 1
+  main_final_rerun_delay_seconds: 5
 
 minutes:
   deadline_seconds: 600
@@ -80,6 +82,7 @@ qa:
   file_timeout_seconds: 300
   turn_timeout_seconds: 90
   turn_concurrency: 4
+  model_retries: 3
   lease_seconds: 180
   poll_seconds: 0.25
 
@@ -94,11 +97,15 @@ qa:
     name: ""
     dimensions: null
     timeout_seconds: 15
+    retries: 3
+    ca_file: ""
 
   rerank:
     base_url: ""
     name: ""
     timeout_seconds: 10
+    retries: 3
+    ca_file: ""
 
 risk_interpretation:
   enabled: true
@@ -110,7 +117,8 @@ risk_interpretation:
   output_tokens: 2048
   max_concurrency: 16
   queue_wait_seconds: 3
-  validation_retries: 1
+  model_retries: 3
+  validation_retries: 3
   request_max_bytes: 262144
   cache_max_entries: 2048
   cache_ttl_seconds: 600

@@ -21,6 +21,7 @@ dependencies = [
     "pymupdf>=2.2",
     "jieba>=0.42.1",
     "pyyaml>=6.0.4",
+    "numpy>=2.0,<3",
 ]
 
 [dependency-groups]

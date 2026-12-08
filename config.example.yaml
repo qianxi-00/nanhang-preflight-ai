@@ -96,6 +96,8 @@ sop:
   review_deadline_seconds: 180
   final_deadline_seconds: 300
   main_final_deadline_seconds: 120
+  main_final_reruns: 1
+  main_final_rerun_delay_seconds: 5
 
 minutes:
   deadline_seconds: 600
@@ -111,6 +113,7 @@ qa:
   file_timeout_seconds: 300
   turn_timeout_seconds: 90
   turn_concurrency: 4
+  model_retries: 3
   lease_seconds: 180
   poll_seconds: 0.25
 
@@ -124,11 +127,15 @@ qa:
     name: ""
     dimensions: null
     timeout_seconds: 15
+    retries: 3
+    ca_file: ""
 
   rerank:
     base_url: ""
     name: ""
     timeout_seconds: 10
+    retries: 3
+    ca_file: ""
 
 risk_interpretation:
   enabled: false                # 默认关闭；须显式开启（可在 .env 单独配 RISK_SERVICE_TOKEN 或留空共用 SERVICE_TOKEN）
@@ -140,7 +147,8 @@ risk_interpretation:
   output_tokens: 2048
   max_concurrency: 10
   queue_wait_seconds: 3
-  validation_retries: 1
+  model_retries: 3
+  validation_retries: 3
   request_max_bytes: 262144
   cache_max_entries: 2048       # 进程内内容指纹 LRU 上限（0 关闭缓存）
   cache_ttl_seconds: 600        # 缓存 TTL（秒，0 关闭缓存）

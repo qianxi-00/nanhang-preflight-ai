@@ -9,8 +9,8 @@ import re
 from time import time
 from typing import Any
 
-from sqlalchemy import Float, Text, extract, func, inspect, select, text
-from sqlalchemy.dialects.mysql import DOUBLE, MEDIUMTEXT, insert as mysql_insert
+from sqlalchemy import Float, LargeBinary, Text, extract, func, inspect, select, text
+from sqlalchemy.dialects.mysql import DOUBLE, MEDIUMBLOB, MEDIUMTEXT, insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL, make_url
@@ -20,6 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 __all__ = [
     'EPOCH_FLOAT',
     'LONG_TEXT',
+    'LONG_BLOB',
     'normalize_database_url',
     'dialect_flags',
     'is_server_dialect',
@@ -38,6 +39,8 @@ log = logging.getLogger('preflight.db_compat')
 EPOCH_FLOAT = Float().with_variant(DOUBLE(asdecimal=False), 'mysql')
 # 16 MiB MEDIUMTEXT on MySQL/OceanBase to avoid the 64 KiB TEXT limit on chunks/terms.
 LONG_TEXT = Text().with_variant(MEDIUMTEXT(), 'mysql')
+# 16 MiB MEDIUMBLOB on MySQL/OceanBase to store compact float32 vectors without 64 KiB BLOB truncation.
+LONG_BLOB = LargeBinary().with_variant(MEDIUMBLOB(), 'mysql')
 
 _IDENT_RE = re.compile(r'^[A-Za-z0-9_]+$')
 

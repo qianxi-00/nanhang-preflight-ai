@@ -81,7 +81,8 @@ def test_config_example_yaml_loads_cleanly():
     assert settings.risk_interpretation_output_tokens == 2048
     assert settings.risk_interpretation_max_concurrency == 10
     assert settings.risk_interpretation_queue_wait_seconds == 3
-    assert settings.risk_interpretation_validation_retries == 1
+    assert settings.risk_interpretation_model_retries == 3
+    assert settings.risk_interpretation_validation_retries == 3
     assert settings.risk_interpretation_request_max_bytes == 262_144
     assert settings.risk_interpretation_cache_max_entries == 2048
     assert settings.risk_interpretation_cache_ttl_seconds == 600
@@ -592,7 +593,8 @@ def test_risk_interpretation_yaml_config_and_hiagent_routing(tmp_path):
     assert defaults.risk_interpretation_output_tokens == 2048
     assert defaults.risk_interpretation_max_concurrency == 10
     assert defaults.risk_interpretation_queue_wait_seconds == 3
-    assert defaults.risk_interpretation_validation_retries == 1
+    assert defaults.risk_interpretation_model_retries == 3
+    assert defaults.risk_interpretation_validation_retries == 3
     assert defaults.risk_interpretation_request_max_bytes == 262_144
 
     cfg = tmp_path / 'risk.yaml'

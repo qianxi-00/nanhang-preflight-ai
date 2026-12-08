@@ -81,6 +81,8 @@ _YAML_SECTION_MAP: dict[str, dict[str, str]] = {
         'review_deadline_seconds': 'v07_review_deadline_seconds',
         'final_deadline_seconds': 'v07_final_deadline_seconds',
         'main_final_deadline_seconds': 'v08_main_final_deadline_seconds',
+        'main_final_reruns': 'v08_main_final_reruns',
+        'main_final_rerun_delay_seconds': 'v08_main_final_rerun_delay_seconds',
     },
     'minutes': {
         'deadline_seconds': 'v07_minutes_deadline_seconds',
@@ -102,6 +104,7 @@ _YAML_SECTION_MAP: dict[str, dict[str, str]] = {
         'request_max_bytes': 'qa_request_max_bytes',
         'sync_max_bytes': 'qa_sync_max_bytes',
         'share_sop_ingress_token': 'qa_share_sop_ingress_token',
+        'model_retries': 'qa_model_retries',
     },
     'risk_interpretation': {
         'enabled': 'risk_interpretation_enabled',
@@ -113,6 +116,7 @@ _YAML_SECTION_MAP: dict[str, dict[str, str]] = {
         'output_tokens': 'risk_interpretation_output_tokens',
         'max_concurrency': 'risk_interpretation_max_concurrency',
         'queue_wait_seconds': 'risk_interpretation_queue_wait_seconds',
+        'model_retries': 'risk_interpretation_model_retries',
         'validation_retries': 'risk_interpretation_validation_retries',
         'request_max_bytes': 'risk_interpretation_request_max_bytes',
         'cache_max_entries': 'risk_interpretation_cache_max_entries',
@@ -153,11 +157,15 @@ _YAML_NESTED_MAP: dict[tuple[str, str], dict[str, str]] = {
         'name': 'qa_embedding_name',
         'dimensions': 'qa_embedding_dimensions',
         'timeout_seconds': 'qa_embedding_timeout_seconds',
+        'retries': 'qa_embedding_retries',
+        'ca_file': 'qa_embedding_ca_file',
     },
     ('qa', 'rerank'): {
         'base_url': 'qa_rerank_base_url',
         'name': 'qa_rerank_name',
         'timeout_seconds': 'qa_rerank_timeout_seconds',
+        'retries': 'qa_rerank_retries',
+        'ca_file': 'qa_rerank_ca_file',
     },
 }
 
@@ -363,6 +371,8 @@ class Settings(BaseSettings):
     v07_review_deadline_seconds: int = Field(180, ge=1)
     v07_final_deadline_seconds: int = Field(300, ge=1)
     v08_main_final_deadline_seconds: int = Field(120, ge=10, le=300)
+    v08_main_final_reruns: int = Field(1, ge=0, le=3)
+    v08_main_final_rerun_delay_seconds: float = Field(5, ge=0, le=120)
     v07_minutes_deadline_seconds: int = Field(600, ge=1)
     v07_max_recoveries: int = Field(2, ge=0)
     v08_final_reruns: int = Field(1, ge=0, le=3)
@@ -457,7 +467,8 @@ class Settings(BaseSettings):
     risk_interpretation_output_tokens: int = Field(2048, ge=256, le=16_384)
     risk_interpretation_max_concurrency: int = Field(10, ge=1, le=512)
     risk_interpretation_queue_wait_seconds: float = Field(3, ge=0, le=60)
-    risk_interpretation_validation_retries: int = Field(1, ge=0, le=3)
+    risk_interpretation_model_retries: int = Field(3, ge=0, le=5)
+    risk_interpretation_validation_retries: int = Field(3, ge=0, le=5)
     risk_interpretation_request_max_bytes: int = Field(262_144, ge=1024, le=4_194_304)
     risk_interpretation_cache_max_entries: int = Field(2048, ge=0, le=100_000)
     risk_interpretation_cache_ttl_seconds: float = Field(600, ge=0, le=86_400)
@@ -484,6 +495,7 @@ class Settings(BaseSettings):
     qa_lease_seconds: float = Field(180, gt=0)
     qa_turn_timeout_seconds: float = Field(90, gt=0)
     qa_turn_concurrency: int = Field(4, ge=1, le=8)
+    qa_model_retries: int = Field(3, ge=0, le=5)
     qa_request_max_bytes: int = Field(32_768, ge=8192)
     qa_sync_max_bytes: int = Field(1_048_576, ge=8192, le=16_777_216)
     qa_docreader_address: str = ''
@@ -494,10 +506,14 @@ class Settings(BaseSettings):
     qa_embedding_api_key: SecretStr = SecretStr('')
     qa_embedding_dimensions: int | None = Field(None, ge=1, le=8192)
     qa_embedding_timeout_seconds: float = Field(15, gt=0, le=120)
+    qa_embedding_retries: int = Field(3, ge=0, le=5)
+    qa_embedding_ca_file: str = ''
     qa_rerank_base_url: str = ''
     qa_rerank_name: str = ''
     qa_rerank_api_key: SecretStr = SecretStr('')
     qa_rerank_timeout_seconds: float = Field(10, gt=0, le=60)
+    qa_rerank_retries: int = Field(3, ge=0, le=5)
+    qa_rerank_ca_file: str = ''
 
     @field_validator('config_file', mode='before')
     @classmethod
