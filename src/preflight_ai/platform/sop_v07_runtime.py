@@ -8,7 +8,8 @@ from time import monotonic, sleep
 
 from langgraph.checkpoint.postgres import PostgresSaver
 from langsmith import tracing_context
-from preflight_ai.platform.sop_v07_model import CallCancelled, ExecutionError, TransportError, fit_input, model_task
+from preflight_ai.platform.retry import RetryPolicy, compute_backoff, is_retryable_model_error, sleep_with_cancel
+from preflight_ai.platform.sop_v07_model import CallCancelled, ExecutionError, fit_input, model_task
 from preflight_ai.platform.sop_v07_store import LeaseLost
 
 
@@ -130,7 +131,7 @@ class TaskRuntime:
             return value
         return self.store.save_artifact(self.claim, key, value)
 
-    def call(self, key, prompt, payload, schema, *, capability=None):
+    def call(self, key, prompt, payload, schema, *, capability=None, retry_invalid_output: bool = False):
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise LeaseLost
         input_cost = fit_input(prompt, payload, schema)
@@ -142,7 +143,9 @@ class TaskRuntime:
             extra['capability'] = capability
         if 'cancel_event' in self._model_kwargs:
             extra['cancel_event'] = self.cancel_event
-        for attempt in range(self.limits['retries'] + 1):
+        max_retries = max(0, int(self.limits['retries']))
+        policy = RetryPolicy(max_retries=max_retries, base_delay=0.8, max_delay=30.0, jitter_ratio=0.25)
+        for attempt in range(max_retries + 1):
             try:
                 with self.slots.take(self.claim['meeting_id'], self.remaining):
                     timeout = min(self.limits['timeout'], self.remaining())
@@ -158,18 +161,27 @@ class TaskRuntime:
                         raise LeaseLost from None
                     finally:
                         model_task.reset(token)
-            except TransportError as exc:
+            except ExecutionError as exc:
                 if self.cancel_event is not None and self.cancel_event.is_set():
                     raise LeaseLost from None
-                if attempt == self.limits['retries']:
+                retryable = (
+                    is_retryable_model_error(exc, include_invalid_output=retry_invalid_output)
+                    and exc.code != 'MODEL_CONFIGURATION_CHANGED'
+                )
+                if not retryable or attempt >= max_retries:
                     raise
                 # Wait outside the model slot. A gateway hint wins over jittered exponential backoff.
-                delay = exc.retry_after if exc.retry_after is not None else random.uniform(0.5, 1) * 2**attempt
-                delay = min(delay, self.remaining())
+                delay = compute_backoff(
+                    attempt,
+                    policy=policy,
+                    retry_after=getattr(exc, 'retry_after', None),
+                    remaining=self.remaining(),
+                    rng=random,
+                )
                 log.warning('model_retry task_id=%s code=%s status=%s attempt=%d delay=%.1f',
-                            self.claim.get('id'), exc.code, exc.status, attempt + 1, delay)
+                            self.claim.get('id'), exc.code, getattr(exc, 'status', None), attempt + 1, delay)
                 if self.cancel_event is not None:
-                    if self.cancel_event.wait(delay):
+                    if sleep_with_cancel(delay, self.cancel_event):
                         raise LeaseLost from None
                 else:
                     sleep(delay)

@@ -15,7 +15,10 @@ from test_sop_v08_runtime import TOKEN, ingest, open_meeting
 
 def test_competing_senders_recover_same_frozen_event(postgres_store):
     settings, store = postgres_store
-    app = create_app(settings.model_copy(update={'v08_final_reruns': 0}), protocol='0.8.0')
+    app = create_app(
+        settings.model_copy(update={'v08_final_reruns': 0, 'v08_main_final_reruns': 0}),
+        protocol='0.8.0',
+    )
     with TestClient(app, headers=TOKEN) as client:
         open_meeting(client, 'delivery-race')
         ingest(client, 'delivery-race', [1], final=True)

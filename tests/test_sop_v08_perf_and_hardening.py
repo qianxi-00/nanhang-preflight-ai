@@ -503,7 +503,7 @@ def test_v101_single_point_scan_retries_once_on_model_invalid_output(always_fail
         with pytest.raises(ExecutionError) as exc:
             review(runtime=rt, rules=rules, segments=segs, phase='main', through_seq=1, phase_final=True, phase_seal=True)
         assert exc.value.code == 'MODEL_INVALID_OUTPUT'
-        assert attempts == 2  # Strictly bounded by repair quota (1 initial + 1 retry)
+        assert attempts == 4  # Strictly bounded by repair quota (1 initial + 3 repairs)
     else:
         res = review(runtime=rt, rules=rules, segments=segs, phase='main', through_seq=1, phase_final=True, phase_seal=True)
         assert res['coverage_rate'] == 1.0

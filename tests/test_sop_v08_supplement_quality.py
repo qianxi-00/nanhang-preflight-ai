@@ -89,7 +89,7 @@ def test_main_address_is_never_evidence_for_a_new_supplement_point():
         supplement_result(runtime, rules, baseline, supplement)
 
     assert error.value.code == 'INVALID_EVIDENCE'
-    assert [payload['operation'] for _, payload in runtime.calls] == ['scan', 'reread']
+    assert [payload['operation'] for _, payload in runtime.calls] == ['scan', 'reread', 'reread', 'reread']
     assert all(payload.get('main_context') == {'duties': main_context('清单')} for _, payload in runtime.calls)
 
 

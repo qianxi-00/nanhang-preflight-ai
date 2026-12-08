@@ -491,6 +491,7 @@ def test_single_topic_targeted_retry_on_invalid_address_and_missing_anchor():
     assert [key for key, _ in bad_replay.calls if '/draft-retry/' in key] == [
         'minutes/v09/draft-retry/0',
         'minutes/v09/draft-retry/0:2',
+        'minutes/v09/draft-retry/0:3',
     ]
 
 
@@ -511,12 +512,12 @@ def test_stage1_route_validation_retries_once_then_fails_cleanly():
     assert topic(result['sections'], 'duty')['blocks'][0]['evidence'] == [ref(s)]
     assert any(key.endswith('/retry') for key, _ in replay.calls)
 
-    # Always-invalid rule_id fails with MODEL_INVALID_OUTPUT after 1 retry
+    # Always-invalid rule_id fails with MODEL_INVALID_OUTPUT after 3 retries
     bad = Replay(lambda key, payload: {'routes': [route_item('unknown-rule', main_seqs=[1])]})
     with pytest.raises(MinutesError) as err:
         generate(runtime=bad, **work)
     assert err.value.code == 'MODEL_INVALID_OUTPUT' and err.value.retryable is True
-    assert len(bad.calls) == 2
+    assert len(bad.calls) == 4
 
 
 def test_inconsistent_final_coverage_fails_before_routing():

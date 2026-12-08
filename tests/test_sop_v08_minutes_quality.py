@@ -129,6 +129,7 @@ def test_malformed_draft_schema_retries_twice_then_raises_model_invalid_output()
     assert [key for key, _ in replay.calls if '/draft-retry/' in key] == [
         'minutes/v09/draft-retry/0',
         'minutes/v09/draft-retry/0:2',
+        'minutes/v09/draft-retry/0:3',
     ]
 
 
@@ -455,6 +456,7 @@ def test_draft_final_retry_salvages_valid_blocks_when_all_required_anchors_cover
     assert [key for key, _ in replay.calls if '/draft-retry/' in key] == [
         'minutes/v09/draft-retry/0',
         'minutes/v09/draft-retry/0:2',
+        'minutes/v09/draft-retry/0:3',
     ]
     blocks = topic(result['sections'], 'door')['blocks']
     assert len(blocks) == 1 and blocks[0]['evidence'] == [ref(s1)]
@@ -471,7 +473,7 @@ def test_draft_final_retry_salvages_valid_blocks_when_all_required_anchors_cover
     with pytest.raises(MinutesError) as exc:
         generate(runtime=replay_fail, **work)
     assert exc.value.code == 'INVALID_EVIDENCE' and exc.value.retryable is True
-    assert len([key for key, _ in replay_fail.calls if '/draft-retry/' in key]) == 2
+    assert len([key for key, _ in replay_fail.calls if '/draft-retry/' in key]) == 3
 
 
 def test_route_final_retry_filters_mixed_out_of_range_seqs_while_keeping_strict_attempt0(caplog):
@@ -482,14 +484,14 @@ def test_route_final_retry_filters_mixed_out_of_range_seqs_while_keeping_strict_
     def respond_mixed(key, payload):
         if payload['operation'] == 'minutes_route':
             route_keys.append(key)
-            # Both attempt 0 and retry return valid seq 1 mixed with out-of-range seq 99.
+            # Both attempt 0 and retries return valid seq 1 mixed with out-of-range seq 99.
             return {'routes': [route_item('door', main_seqs=[1, 99])]}
         return {'blocks': [paragraph(s1, '本班确认双人操作舱门。')]}
 
     caplog.clear()
     with caplog.at_level('WARNING'):
         result = generate(runtime=Replay(respond_mixed), **work)
-    assert len(route_keys) == 2 and route_keys[1].endswith('/retry')
+    assert len(route_keys) == 4 and route_keys[1].endswith('/retry') and route_keys[-1].endswith('/retry:3')
     assert topic(result['sections'], 'door')['blocks'][0]['evidence'] == [ref(s1)]
     assert any('minutes_route_salvaged_seqs' in rec.message for rec in caplog.records)
 

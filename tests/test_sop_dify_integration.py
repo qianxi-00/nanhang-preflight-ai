@@ -156,7 +156,7 @@ def test_claim_freezes_a_credential_free_binding_and_recovery_keeps_it(tmp_path,
 ])
 @pytest.mark.parametrize('boundary', ['execute', 'complete', 'recovery'])
 def test_configuration_drift_rejects_work_without_advancing_the_meeting(tmp_path, field, value, boundary):
-    app = configured_api(tmp_path)
+    app = configured_api(tmp_path, v08_main_final_reruns=0)
     service = app.state.service
     clock = [1000.0]
     service.store.clock = lambda: clock[0]
@@ -203,7 +203,7 @@ def test_configuration_drift_rejects_work_without_advancing_the_meeting(tmp_path
 @pytest.mark.parametrize('backend', ['openai', 'dify_workflow'])
 @pytest.mark.parametrize('boundary', ['execute', 'complete'])
 def test_legacy_plan_only_continues_with_openai_even_after_recovery(tmp_path, backend, boundary):
-    app = configured_api(tmp_path, model_backend='openai')
+    app = configured_api(tmp_path, model_backend='openai', v08_main_final_reruns=0)
     service = app.state.service
     clock = [1000.0]
     service.store.clock = lambda: clock[0]
@@ -322,7 +322,7 @@ def test_dify_worker_runs_sop_final_adjudication_and_minutes_with_the_existing_c
     ('timeout', 'MODEL_TIMEOUT', 5),
     ('unavailable', 'MODEL_UNAVAILABLE', 5),
     ('profile', 'MODEL_CONFIGURATION_CHANGED', 1),
-    ('invalid_schema', 'MODEL_INVALID_OUTPUT', 2),
+    ('invalid_schema', 'MODEL_INVALID_OUTPUT', 4),
 ])
 def test_failed_dify_results_are_not_cached_and_verified_results_resume_after_lease_recovery(
         tmp_path, monkeypatch, failure, code, attempts):

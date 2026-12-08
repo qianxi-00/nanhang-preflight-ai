@@ -19,6 +19,7 @@ from preflight_ai.contracts.risk_interpretation import (
 )
 from preflight_ai.modules.risk_interpretation.budget import InputTooLargeError, assemble_budgeted_context
 from preflight_ai.modules.risk_interpretation.validator import validate_risk_output
+from preflight_ai.platform.retry import RetryPolicy, arun_with_retry, asleep_with_cancel, compute_backoff
 from preflight_ai.platform.sop_v07_model import (
     CallCancelled,
     ExecutionError,
@@ -423,46 +424,77 @@ class RiskInterpretationService:
                 retryable=True,
             )
 
+        call_deadline = monotonic() + remaining
         use_native_async = hasattr(self._model, 'ainvoke') and callable(self._model.ainvoke)
-        cancel_event = asyncio.Event() if use_native_async else Event()
+        max_retries = max(0, int(getattr(self.settings, 'risk_interpretation_model_retries', 3)))
+        policy = RetryPolicy(
+            max_retries=max_retries,
+            base_delay=0.4,
+            max_delay=4.0,
+            min_remaining_seconds=2.0,
+        )
 
-        def _call_sync() -> RiskModelOutput:
-            return self._model(
-                key,
-                prompt,
-                payload,
-                RiskModelOutput,
-                timeout=remaining,
-                output_tokens=self.settings.risk_interpretation_output_tokens,
-                capability='risk_interpretation',
-                cancel_event=cancel_event,
-            )
+        async def _attempt_once() -> RiskModelOutput:
+            left = call_deadline - monotonic()
+            if left <= 0:
+                raise TransportError('MODEL_TIMEOUT')
+            cancel_event = asyncio.Event() if use_native_async else Event()
 
-        try:
-            if use_native_async:
-                coro = self._model.ainvoke(
+            def _call_sync() -> RiskModelOutput:
+                return self._model(
                     key,
                     prompt,
                     payload,
                     RiskModelOutput,
-                    timeout=remaining,
+                    timeout=left,
                     output_tokens=self.settings.risk_interpretation_output_tokens,
                     capability='risk_interpretation',
                     cancel_event=cancel_event,
                 )
-                result = await asyncio.wait_for(coro, timeout=remaining)
-            else:
-                result = await asyncio.wait_for(asyncio.to_thread(_call_sync), timeout=remaining)
-        except TimeoutError:
-            cancel_event.set()
-            raise RiskServiceError(
-                504,
-                'MODEL_TIMEOUT',
-                '风险解读处理超时，请稍后重试或点击重新生成。',
-                retryable=True,
-            ) from None
+
+            try:
+                if use_native_async:
+                    coro = self._model.ainvoke(
+                        key,
+                        prompt,
+                        payload,
+                        RiskModelOutput,
+                        timeout=left,
+                        output_tokens=self.settings.risk_interpretation_output_tokens,
+                        capability='risk_interpretation',
+                        cancel_event=cancel_event,
+                    )
+                    return await asyncio.wait_for(coro, timeout=left)
+                return await asyncio.wait_for(asyncio.to_thread(_call_sync), timeout=left)
+            except TimeoutError:
+                cancel_event.set()
+                raise TransportError('MODEL_TIMEOUT') from None
+            except asyncio.CancelledError:
+                cancel_event.set()
+                raise
+
+        def _is_retryable_invoke_error(exc: Exception) -> bool:
+            # Never blindly retry MODEL_INVALID_OUTPUT here; interpret()'s REPAIR_PROMPT loop owns it.
+            return (
+                isinstance(exc, TransportError)
+                or (isinstance(exc, ExecutionError) and exc.code == 'MODEL_REQUEST_REJECTED' and exc.retryable)
+            )
+
+        try:
+            result = await arun_with_retry(
+                _attempt_once,
+                policy=policy,
+                is_retryable=_is_retryable_invoke_error,
+                remaining_fn=lambda: max(0.0, call_deadline - monotonic()),
+                on_retry=lambda attempt, delay, exc: log.warning(
+                    'risk_model_retry key=%s attempt=%d delay=%.2f code=%s',
+                    key,
+                    attempt,
+                    delay,
+                    getattr(exc, 'code', type(exc).__name__),
+                ),
+            )
         except asyncio.CancelledError:
-            cancel_event.set()
             raise
         except CallCancelled:
             raise RiskServiceError(
@@ -687,6 +719,12 @@ class RiskInterpretationService:
                 result_obj: _CachedRiskResult | None = None
                 try:
                     max_retries = int(self.settings.risk_interpretation_validation_retries)
+                    repair_policy = RetryPolicy(
+                        max_retries=max_retries,
+                        base_delay=0.3,
+                        max_delay=2.0,
+                        min_remaining_seconds=_MIN_REPAIR_REMAINING_SECONDS,
+                    )
                     prompt = SYSTEM_PROMPT
                     payload = base_payload
                     call_key = f'risk:{request.rule.rule_id}'
@@ -729,13 +767,21 @@ class RiskInterpretationService:
 
                         remaining_after = deadline - monotonic()
                         if attempts <= max_retries and remaining_after >= _MIN_REPAIR_REMAINING_SECONDS:
-                            prompt = REPAIR_PROMPT
-                            payload = {
-                                **base_payload,
-                                'previous_output': previous_output,
-                                'violations': list(violations),
-                            }
-                            continue
+                            delay = compute_backoff(
+                                attempts - 1,
+                                policy=repair_policy,
+                                remaining=max(0.0, remaining_after - _MIN_REPAIR_REMAINING_SECONDS),
+                            )
+                            if delay > 0:
+                                await asleep_with_cancel(delay)
+                            if deadline - monotonic() > 0:
+                                prompt = REPAIR_PROMPT
+                                payload = {
+                                    **base_payload,
+                                    'previous_output': previous_output,
+                                    'violations': list(violations),
+                                }
+                                continue
 
                         log.warning(
                             'risk_validation_failed request_id=%s rule_id=%s attempts=%d violations=%d',

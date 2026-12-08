@@ -11,6 +11,7 @@ from threading import Lock
 from time import monotonic, perf_counter
 from typing import Protocol
 
+from preflight_ai.platform.retry import RetryPolicy, is_retryable_model_error, run_with_retry
 from preflight_ai.platform.sop_v07_model import CallCancelled, ExecutionError, ProbeResult, StructuredModel, TransportError
 import httpx
 
@@ -382,8 +383,34 @@ class DifyStructuredModel:
         budget.remaining()
         return result
 
-    def probe(self, timeout, *, capability=None):
-        return self._probe(_Budget(timeout), route=_route_for(self.settings, capability))
+    def _probe_retry_policy(self) -> RetryPolicy:
+        return RetryPolicy(
+            max_retries=min(3, max(0, int(getattr(self.settings, 'v07_model_retries', 3)))),
+            base_delay=0.3,
+            max_delay=4.0,
+            min_remaining_seconds=0.5,
+        )
+
+    def probe(self, timeout, *, capability=None, cancel_event=None):
+        route = _route_for(self.settings, capability)
+        budget = _Budget(timeout)
+        return run_with_retry(
+            lambda: self._probe(budget, route=route, cancel_event=cancel_event),
+            policy=self._probe_retry_policy(),
+            is_retryable=lambda exc: (
+                is_retryable_model_error(exc, include_invalid_output=True)
+                and getattr(exc, 'code', None) != 'MODEL_CONFIGURATION_CHANGED'
+            ),
+            remaining_fn=lambda: max(0.0, budget.deadline - monotonic()),
+            cancel_event=cancel_event,
+            on_retry=lambda attempt, delay, exc: log.warning(
+                'dify_probe_retry capability=%s attempt=%d delay=%.2f code=%s',
+                route.capability or '-',
+                attempt,
+                delay,
+                getattr(exc, 'code', type(exc).__name__),
+            ),
+        )
 
     def _is_probed(self, route):
         route_key = (route.workflow_id, route.profile_id)
@@ -392,17 +419,21 @@ class DifyStructuredModel:
         default_route = _route_for(self.settings)
         return self.method is not None and route_key == (default_route.workflow_id, default_route.profile_id)
 
-    def _probe(self, budget, *, route=None):
+    def _probe(self, budget, *, route=None, cancel_event=None):
         route = route or _route_for(self.settings)
         route_key = (route.workflow_id, route.profile_id)
+        if cancel_event is not None and cancel_event.is_set():
+            raise CallCancelled
         budget.remaining()
         if self._is_probed(route):
             return PROBE_METHOD
         with _take(self.lock, budget):
             if not self._is_probed(route):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CallCancelled
                 self.client._check_app(budget, route=route)
                 self._invoke('结构化能力探测。返回 items，内含一条 status 为 ok、quote 为合成的记录。',
-                             {'sample': '合成'}, ProbeResult, budget, 512, route=route)
+                             {'sample': '合成'}, ProbeResult, budget, 512, route=route, cancel_event=cancel_event)
                 self.probed_routes.add(route_key)
                 self.method = PROBE_METHOD
             return PROBE_METHOD
@@ -411,7 +442,7 @@ class DifyStructuredModel:
         budget = _Budget(timeout)
         route = _route_for(self.settings, capability)
         if not self._is_probed(route):
-            self._probe(budget, route=route)
+            self._probe(budget, route=route, cancel_event=cancel_event)
         return self._invoke(prompt, payload, schema, budget, output_tokens, route=route, cancel_event=cancel_event)
 
 

@@ -117,7 +117,7 @@ def test_failed_v08_operation_replay_keeps_original_terminal_task(tmp_path, targ
     from preflight_ai.app.v07_worker import Worker
     from preflight_ai.platform.sop_v07_store import outbox, tasks
 
-    app = api(tmp_path, v08_final_reruns=0)
+    app = api(tmp_path, v08_final_reruns=0, v08_main_final_reruns=0)
     service = app.state.service
     worker = Worker(service, replay_model)
     seal = dict(seqs=[1], final=True, batch='seal')

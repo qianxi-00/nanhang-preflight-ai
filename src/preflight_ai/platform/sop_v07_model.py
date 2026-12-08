@@ -15,6 +15,13 @@ from langsmith import tracing_context
 from openai import APIConnectionError, APIStatusError, APITimeoutError, LengthFinishReasonError
 from pydantic import BaseModel, ValidationError
 
+from preflight_ai.platform.retry import (
+    RetryPolicy,
+    arun_with_retry,
+    is_retryable_model_error,
+    run_with_retry,
+)
+
 
 log = logging.getLogger('sop.v07.model')
 model_task = ContextVar('sop_model_task', default=None)
@@ -481,10 +488,19 @@ class StructuredModel:
                 future.cancel()
             raise
 
-    def probe(self, timeout):
-        deadline = monotonic() + timeout
+    def _probe_retry_policy(self) -> RetryPolicy:
+        return RetryPolicy(
+            max_retries=min(3, max(0, int(getattr(self.settings, 'v07_model_retries', 3)))),
+            base_delay=0.3,
+            max_delay=4.0,
+            min_remaining_seconds=0.5,
+        )
+
+    def _probe(self, deadline: float, *, capability: str | None = None, cancel_event=None, allow_retry: bool = False):
         if self.method is not None:
             return self.method
+        if _is_cancelled(cancel_event):
+            raise CallCancelled
         if not self.lock.acquire(timeout=_remaining(deadline)):
             raise TransportError('MODEL_TIMEOUT')
         try:
@@ -492,11 +508,48 @@ class StructuredModel:
                 return self.method
             configured = self.settings.v07_model_structure
             methods = ('json_schema', 'function_calling', 'json_mode') if configured == 'auto' else (configured,)
+            include_invalid = len(methods) == 1
+            policy = self._probe_retry_policy() if allow_retry else None
             last = None
             for candidate in methods:
+                def _attempt(method=candidate):
+                    if capability is None and cancel_event is None:
+                        return self._invoke(
+                            method,
+                            '结构化能力探测。返回 items，内含一条 status 为 ok、quote 为合成的记录。',
+                            {'sample': '合成'},
+                            ProbeResult,
+                            _remaining(deadline),
+                            512,
+                        )
+                    return self._invoke(
+                        method,
+                        '结构化能力探测。返回 items，内含一条 status 为 ok、quote 为合成的记录。',
+                        {'sample': '合成'},
+                        ProbeResult,
+                        _remaining(deadline),
+                        512,
+                        capability=capability,
+                        cancel_event=cancel_event,
+                    )
+
                 try:
-                    self._invoke(candidate, '结构化能力探测。返回 items，内含一条 status 为 ok、quote 为合成的记录。',
-                                 {'sample': '合成'}, ProbeResult, _remaining(deadline), 512)
+                    if policy is not None:
+                        run_with_retry(
+                            _attempt,
+                            policy=policy,
+                            is_retryable=lambda exc: is_retryable_model_error(
+                                exc, include_invalid_output=include_invalid,
+                            ),
+                            remaining_fn=lambda: max(0.0, deadline - monotonic()),
+                            cancel_event=cancel_event,
+                            on_retry=lambda attempt, delay, exc, m=candidate: log.warning(
+                                'model_probe_retry method=%s capability=%s attempt=%d delay=%.2f code=%s',
+                                m, capability or '-', attempt, delay, getattr(exc, 'code', type(exc).__name__),
+                            ),
+                        )
+                    else:
+                        _attempt()
                 except ExecutionError as exc:
                     if exc.code not in ('MODEL_STRUCTURE_UNSUPPORTED', 'MODEL_INVALID_OUTPUT'):
                         raise
@@ -508,8 +561,7 @@ class StructuredModel:
         finally:
             self.lock.release()
 
-    async def aprobe(self, timeout: float, *, capability: str | None = None, cancel_event=None):
-        deadline = monotonic() + timeout
+    async def _aprobe(self, deadline: float, *, capability: str | None = None, cancel_event=None, allow_retry: bool = False):
         if self.method is not None:
             return self.method
         if _is_cancelled(cancel_event):
@@ -524,11 +576,13 @@ class StructuredModel:
                 return self.method
             configured = self.settings.v07_model_structure
             methods = ('json_schema', 'function_calling', 'json_mode') if configured == 'auto' else (configured,)
+            include_invalid = len(methods) == 1
+            policy = self._probe_retry_policy() if allow_retry else None
             last = None
             for candidate in methods:
-                try:
-                    await self._ainvoke(
-                        candidate,
+                async def _aattempt(method=candidate):
+                    return await self._ainvoke(
+                        method,
                         '结构化能力探测。返回 items，内含一条 status 为 ok、quote 为合成的记录。',
                         {'sample': '合成'},
                         ProbeResult,
@@ -537,6 +591,24 @@ class StructuredModel:
                         capability=capability,
                         cancel_event=cancel_event,
                     )
+
+                try:
+                    if policy is not None:
+                        await arun_with_retry(
+                            _aattempt,
+                            policy=policy,
+                            is_retryable=lambda exc: is_retryable_model_error(
+                                exc, include_invalid_output=include_invalid,
+                            ),
+                            remaining_fn=lambda: max(0.0, deadline - monotonic()),
+                            cancel_event=cancel_event,
+                            on_retry=lambda attempt, delay, exc, m=candidate: log.warning(
+                                'model_probe_retry method=%s capability=%s attempt=%d delay=%.2f code=%s',
+                                m, capability or '-', attempt, delay, getattr(exc, 'code', type(exc).__name__),
+                            ),
+                        )
+                    else:
+                        await _aattempt()
                 except ExecutionError as exc:
                     if exc.code not in ('MODEL_STRUCTURE_UNSUPPORTED', 'MODEL_INVALID_OUTPUT'):
                         raise
@@ -548,9 +620,17 @@ class StructuredModel:
         finally:
             alock.release()
 
+    def probe(self, timeout, *, capability: str | None = None, cancel_event=None):
+        deadline = monotonic() + timeout
+        return self._probe(deadline, capability=capability, cancel_event=cancel_event, allow_retry=True)
+
+    async def aprobe(self, timeout: float, *, capability: str | None = None, cancel_event=None):
+        deadline = monotonic() + timeout
+        return await self._aprobe(deadline, capability=capability, cancel_event=cancel_event, allow_retry=True)
+
     def __call__(self, key, prompt, payload, schema, *, timeout, output_tokens, capability=None, cancel_event=None):
         deadline = monotonic() + timeout
-        method = self.method or self.probe(_remaining(deadline))
+        method = self.method or self._probe(deadline, capability=capability, cancel_event=cancel_event, allow_retry=False)
         if capability is None and cancel_event is None:
             return self._invoke(method, prompt, payload, schema, _remaining(deadline), output_tokens)
         return self._invoke(method, prompt, payload, schema, _remaining(deadline), output_tokens,
@@ -558,7 +638,7 @@ class StructuredModel:
 
     async def ainvoke(self, key, prompt, payload, schema, *, timeout, output_tokens, capability=None, cancel_event=None):
         deadline = monotonic() + timeout
-        method = self.method or await self.aprobe(_remaining(deadline), capability=capability, cancel_event=cancel_event)
+        method = self.method or await self._aprobe(deadline, capability=capability, cancel_event=cancel_event, allow_retry=False)
         return await self._ainvoke(
             method, prompt, payload, schema, _remaining(deadline), output_tokens,
             capability=capability, cancel_event=cancel_event,

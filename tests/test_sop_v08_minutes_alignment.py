@@ -140,7 +140,7 @@ def test_missing_required_anchor_triggers_retry_and_never_falls_back_to_literal_
         with pytest.raises(MinutesError) as exc:
             generate(runtime=replay, align_final_evidence=True, **work)
         assert exc.value.code == 'INVALID_EVIDENCE' and exc.value.retryable is True
-    assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == (1 if recovers_on_retry else 2)
+    assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == (1 if recovers_on_retry else 3)
 
 
 def test_supplement_block_rejected_when_supplement_required_is_false():
@@ -159,10 +159,10 @@ def test_supplement_block_rejected_when_supplement_required_is_false():
     with pytest.raises(MinutesError) as exc:
         generate(runtime=replay, align_final_evidence=True, **work)
     assert exc.value.code == 'INVALID_EVIDENCE' and exc.value.retryable is True
-    assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == 2
+    assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == 3
 
     # When valid main blocks cover 100% of required anchors alongside a stray supplement block,
-    # attempt 0 and retry 1 still request clean rewrite, and retry 2 salvages only the valid main block.
+    # earlier retries still request clean rewrite, and final retry 3 salvages only the valid main block.
     def respond_mixed(key, payload):
         if payload['operation'] == 'minutes_route':
             return {'routes': [route_item('door', main_seqs=[1], supplement_seqs=[1])]}
@@ -175,7 +175,7 @@ def test_supplement_block_rejected_when_supplement_required_is_false():
     document = generate(runtime=mixed_replay, align_final_evidence=True, **work)
     assert document['supplement_sections'] == []
     assert topic(document['sections'], 'door')['blocks'][0]['evidence'] == [ref(main)]
-    assert len([key for key, _ in mixed_replay.calls if '/draft-retry/' in key]) == 2
+    assert len([key for key, _ in mixed_replay.calls if '/draft-retry/' in key]) == 3
 
 
 def test_all_mode_partial_main_plus_supplement_anchors_must_both_be_covered():

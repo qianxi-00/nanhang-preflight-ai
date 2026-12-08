@@ -11,6 +11,8 @@ from pydantic import ValidationError
 from preflight_ai.contracts.sop_v07 import MeetingInfo
 from preflight_ai.modules.sop_review.v07_windows import WindowBudgetError, transcript_windows
 from preflight_ai.platform.parallel import ordered_parallel
+from preflight_ai.platform.retry import RetryPolicy, compute_backoff, sleep_with_cancel
+from preflight_ai.platform.sop_v07_model import ExecutionError
 
 from ._v07_content import (
     DRAFT_PROMPT,
@@ -40,6 +42,34 @@ from ._v07_coverage import (
 log = logging.getLogger(__name__)
 _PREFIX = 'minutes/v09'
 _OTHER = '其他会议事项'
+_MINUTES_RETRY_POLICY = RetryPolicy(
+    max_retries=3,
+    base_delay=0.5,
+    max_delay=2.0,
+    min_remaining_seconds=2.0,
+)
+
+
+def _minutes_retry_backoff(runtime, attempt: int) -> bool:
+    """Bounded backoff before route/draft validation retries; skips cleanly on bare test doubles."""
+    remaining_fn = getattr(runtime, 'remaining', None)
+    cancel_event = getattr(runtime, 'cancel_event', None)
+    if not callable(remaining_fn) and cancel_event is None:
+        return True
+    rem = None
+    if callable(remaining_fn):
+        try:
+            rem = float(remaining_fn())
+        except ExecutionError:
+            return False
+        if rem < _MINUTES_RETRY_POLICY.min_remaining_seconds:
+            return False
+    delay = compute_backoff(attempt, policy=_MINUTES_RETRY_POLICY, remaining=rem)
+    if sleep_with_cancel(delay, cancel_event):
+        if callable(remaining_fn):
+            remaining_fn()
+        return False
+    return True
 
 
 class _State(TypedDict, total=False):
@@ -241,10 +271,13 @@ def _route_window(runtime, work_key: str, rules: list[dict], include_other: bool
         try:
             output = _call_minutes(runtime, call_key, call_prompt, call_payload, RouteOutput, capability='minutes_route')
         except Exception as exc:
-            if not isinstance(exc, ValidationError) and getattr(exc, 'code', None) != 'MODEL_INVALID_OUTPUT':
+            err_code = getattr(exc, 'code', None)
+            if not isinstance(exc, ValidationError) and err_code not in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT'):
                 raise
             log.warning('minutes_route_invalid_output work_key=%s error_type=%s code=%s',
-                        call_key, type(exc).__name__, getattr(exc, 'code', None))
+                        call_key, type(exc).__name__, err_code)
+            if err_code == 'MODEL_OUTPUT_LIMIT':
+                return [], [('MODEL_OUTPUT_LIMIT', '模型输出超长被截断，请精简 notes 并严格只输出必要路由条目')]
             return [], [('MODEL_INVALID_OUTPUT', '模型输出不符合 RouteOutput JSON 结构规范')]
         return _validate_route_output(
             output, allowed, include_other, valid_main, valid_supp,
@@ -258,19 +291,32 @@ def _route_window(runtime, work_key: str, rules: list[dict], include_other: bool
     retry_prompt = route_retry_prompt if include_other else (
         route_retry_prompt + '\n本次 include_other=false：严禁返回 rule_id=null，仅路由所给 rules[*].id。'
     )
-    retry_payload = {
-        **payload,
-        'validation_errors': [msg for _, msg in errors],
-        'valid_seqs': {'main': sorted(valid_main), 'supplement': sorted(valid_supp)},
-    }
-    if not runtime.fits(retry_prompt, retry_payload, RouteOutput):
-        retry_payload = {**payload, 'validation_errors': [msg for _, msg in errors[:3]]}
-    if runtime.fits(retry_prompt, retry_payload, RouteOutput):
-        cleaned, errors = attempt(f'{work_key}/retry', retry_prompt, retry_payload, salvage_invalid_seqs=True)
+    retry_keys = (f'{work_key}/retry', f'{work_key}/retry:2', f'{work_key}/retry:3')
+    for retry_idx, current_retry_key in enumerate(retry_keys):
+        retry_payload = {
+            **payload,
+            'validation_errors': [msg for _, msg in errors],
+            'valid_seqs': {'main': sorted(valid_main), 'supplement': sorted(valid_supp)},
+        }
+        if not runtime.fits(retry_prompt, retry_payload, RouteOutput):
+            retry_payload = {**payload, 'validation_errors': [msg for _, msg in errors[:3]]}
+        if not runtime.fits(retry_prompt, retry_payload, RouteOutput):
+            break
+        if not _minutes_retry_backoff(runtime, retry_idx):
+            break
+        is_final_retry = retry_idx == len(retry_keys) - 1
+        cleaned, errors = attempt(
+            current_retry_key, retry_prompt, retry_payload, salvage_invalid_seqs=is_final_retry,
+        )
         if not errors:
             return {'routes': cleaned}
 
-    code = 'INVALID_EVIDENCE' if any(c == 'INVALID_EVIDENCE' for c, _ in errors) else 'MODEL_INVALID_OUTPUT'
+    if any(c == 'INVALID_EVIDENCE' for c, _ in errors):
+        code = 'INVALID_EVIDENCE'
+    elif any(c == 'MODEL_OUTPUT_LIMIT' for c, _ in errors):
+        code = 'MODEL_OUTPUT_LIMIT'
+    else:
+        code = 'MODEL_INVALID_OUTPUT'
     raise MinutesError(code, f'议题路由校验失败：{"; ".join(msg for _, msg in errors[:3])}', retryable=True)
 
 
@@ -379,10 +425,13 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
         try:
             output = _call_minutes(runtime, call_key, call_prompt, call_payload, DraftOutput)
         except Exception as exc:
-            if not isinstance(exc, ValidationError) and getattr(exc, 'code', None) != 'MODEL_INVALID_OUTPUT':
+            err_code = getattr(exc, 'code', None)
+            if not isinstance(exc, ValidationError) and err_code not in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT'):
                 raise
             log.warning('minutes_draft_invalid_output work_key=%s topic=%s error_type=%s code=%s',
-                        call_key, topic_label, type(exc).__name__, getattr(exc, 'code', None))
+                        call_key, topic_label, type(exc).__name__, err_code)
+            if err_code == 'MODEL_OUTPUT_LIMIT':
+                return [], [('MODEL_OUTPUT_LIMIT', '模型输出超长被截断，请精简块数与文字篇幅并输出完整合法 JSON')], None
             return [], [('MODEL_INVALID_OUTPUT', '模型输出不符合 DraftOutput JSON 结构规范')], None
         valid, errors = _validate_draft_output(
             output, call_presented, required=win_required, supplement_required=supplement_required,
@@ -394,8 +443,8 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
     if not errors:
         return {'blocks': valid}
 
-    # Up to 2 targeted rewrite retries for this window with explicit validation feedback.
-    retry_keys = (retry_key, f'{retry_key}:2')
+    # Up to 3 targeted rewrite retries for this window with explicit validation feedback and bounded backoff.
+    retry_keys = (retry_key, f'{retry_key}:2', f'{retry_key}:3')
     for retry_idx, current_retry_key in enumerate(retry_keys):
         missing_anchors = _missing_required_anchors(valid, win_required)
         retry_base = {
@@ -425,6 +474,8 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
                 raise _context_limit()
             retry_presented = Presented(compact_fallback, sources)
 
+        if not _minutes_retry_backoff(runtime, retry_idx):
+            break
         is_final_retry = retry_idx == len(retry_keys) - 1
         valid, errors, prev_output = attempt(
             current_retry_key, draft_retry_prompt, retry_payload, retry_presented, salvage=is_final_retry,
@@ -432,7 +483,12 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
         if not errors:
             return {'blocks': valid}
 
-    code = 'INVALID_EVIDENCE' if any(c == 'INVALID_EVIDENCE' for c, _ in errors) else 'MODEL_INVALID_OUTPUT'
+    if any(c == 'INVALID_EVIDENCE' for c, _ in errors):
+        code = 'INVALID_EVIDENCE'
+    elif any(c == 'MODEL_OUTPUT_LIMIT' for c, _ in errors):
+        code = 'MODEL_OUTPUT_LIMIT'
+    else:
+        code = 'MODEL_INVALID_OUTPUT'
     raise MinutesError(
         code,
         f'议题「{topic_label}」重写校验仍失败：{"; ".join(msg for _, msg in errors[:3])}',

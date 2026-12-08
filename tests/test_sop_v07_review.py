@@ -361,11 +361,12 @@ def test_v08_main_closeout_retries_one_malformed_single_point_readback(always_in
         with pytest.raises(ReviewError) as failure:
             review(**kwargs)
         assert failure.value.code == 'MODEL_INVALID_OUTPUT'
+        assert attempts == 4
     else:
         result = review(**kwargs)
         assert result['rules'][0]['status'] == 'covered'
         assert [item['seq'] for item in result['rules'][0]['evidence']] == [2]
-    assert attempts == 2
+        assert attempts == 2
 
 
 def test_budgeted_stage_subgroups_scan_every_window_and_read_distant_answer():
@@ -483,7 +484,7 @@ def test_missing_window_artifact_stops_review_even_if_siblings_succeed():
     with pytest.raises(ReviewError) as failure:
         review(runtime=runtime, rules=[rule('r', ['装备'])], segments=segments, phase='main', through_seq=4)
     assert failure.value.code == 'MODEL_INVALID_OUTPUT'
-    assert sorted(payload['segments'][0]['seq'] for _, payload in runtime.calls) == [1, 2, 2]
+    assert sorted(payload['segments'][0]['seq'] for _, payload in runtime.calls) == [1, 2, 2, 2, 2]
     assert len(runtime.artifacts) == 1
 
 
@@ -679,7 +680,7 @@ def test_single_point_structural_failure_never_sends_a_zero_point_request():
                phase='main', through_seq=1)
 
     assert failure.value.code == 'MODEL_INVALID_OUTPUT'
-    assert len(runtime.calls) == 2
+    assert len(runtime.calls) == 4
     assert all(rule['recognitionPoints'] for _, payload in runtime.calls for rule in payload['rules'])
 
 
@@ -693,15 +694,15 @@ def test_repair_budget_blocks_a_third_request_for_the_same_point():
     runtime = ModelDouble(literal_match)
     quota = {'attempted': set(), 'repair': set()}
 
-    for key in ('quota:first', 'quota:repair'):
+    for key in ('quota:first', 'quota:repair1', 'quota:repair2', 'quota:repair3'):
         assert _findings(runtime, key, prompt, payload, index, v08=False,
                          quota=quota, quota_prefix='quota')['points']
     with pytest.raises(ReviewError) as failure:
-        _findings(runtime, 'quota:third', prompt, payload, index, v08=False,
+        _findings(runtime, 'quota:fifth', prompt, payload, index, v08=False,
                   quota=quota, quota_prefix='quota')
 
     assert failure.value.code == 'MODEL_INVALID_OUTPUT'
-    assert len(runtime.calls) == 2
+    assert len(runtime.calls) == 4
 
 
 def test_split_keeps_every_point_and_shares_one_repair_budget():
@@ -721,7 +722,13 @@ def test_split_keeps_every_point_and_shares_one_repair_budget():
                segments=[segment(1, '装备和清单已确认')], phase='main', through_seq=1)
 
     assert failure.value.code == 'MODEL_INVALID_OUTPUT'
-    assert sent == [[('r', '装备'), ('r', '清单')], [('r', '装备')], [('r', '清单')]]
+    assert sent == [
+        [('r', '装备'), ('r', '清单')],
+        [('r', '装备')],
+        [('r', '清单')],
+        [('r', '清单')],
+        [('r', '清单')],
+    ]
 
 
 def test_dynamic_budget_packing_combines_multiple_stages_into_fewer_batches():

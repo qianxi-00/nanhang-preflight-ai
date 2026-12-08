@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from preflight_ai.platform.asr_glossary import format_asr_glossary_prompt, merged_asr_glossary
 from preflight_ai.platform.parallel import ordered_parallel as _ordered_parallel
+from preflight_ai.platform.retry import RetryPolicy, compute_backoff, sleep_with_cancel
 from preflight_ai.platform.sop_v07_model import ExecutionError
 
 from .v07_windows import WindowBudgetError, transcript_windows
@@ -24,6 +25,13 @@ _DEFAULT_MAIN_OVERLAP_SEGMENTS = 10
 _DEFAULT_SUPPLEMENT_OVERLAP_SEGMENTS = 2
 _SHORT_SEGMENT_QUOTE_CHARS = 80
 _SHORT_SEGMENT_BACKFILL_MAX_CHARS = 240
+_MAX_POINT_REPAIRS = 3
+_POINT_REPAIR_POLICY = RetryPolicy(
+    max_retries=_MAX_POINT_REPAIRS,
+    base_delay=0.3,
+    max_delay=1.2,
+    min_remaining_seconds=1.0,
+)
 _PUNCT_EQUIV = str.maketrans({
     '，': ',',
     '：': ':',
@@ -510,12 +518,48 @@ def _visible_refs(refs: list[_Quote], segments: list[dict], index: dict) -> list
     return checked
 
 
+def _quota_counts(quota: dict) -> dict[tuple, int]:
+    counts = quota.get('counts')
+    if counts is None:
+        counts = {}
+        for marker in quota.get('attempted', ()):
+            counts[marker] = max(counts.get(marker, 0), 1)
+        for marker in quota.get('repair', ()):
+            counts[marker] = max(counts.get(marker, 0), 2)
+        quota['counts'] = counts
+    return counts
+
+
+def _retry_backoff(runtime, attempt: int, *, policy: RetryPolicy = _POINT_REPAIR_POLICY) -> bool:
+    """Bounded exponential backoff before a repair retry; skips cleanly on bare test doubles."""
+    remaining_fn = getattr(runtime, 'remaining', None)
+    cancel_event = getattr(runtime, 'cancel_event', None)
+    if not callable(remaining_fn) and cancel_event is None:
+        return True
+    rem = None
+    if callable(remaining_fn):
+        try:
+            rem = float(remaining_fn())
+        except ExecutionError:
+            return False
+        if rem < policy.min_remaining_seconds:
+            return False
+    delay = compute_backoff(attempt, policy=policy, remaining=rem)
+    if sleep_with_cancel(delay, cancel_event):
+        if callable(remaining_fn):
+            remaining_fn()
+        return False
+    return True
+
+
 def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, v08: bool, retry: bool = True,
               retry_malformed: bool = False, quota=None, quota_prefix: str | None = None,
               full_segments: list[dict] | None = None, contexts: dict | None = None,
-              capability: str = 'sop_review', asr_glossary: dict[str, str] | None = None) -> dict:
-    quota = quota if quota is not None else {'attempted': set(), 'repair': set()}
+              capability: str = 'sop_review', asr_glossary: dict[str, str] | None = None,
+              repair_attempt: int = 0, base_key: str | None = None) -> dict:
+    quota = quota if quota is not None else {'counts': {}}
     quota_prefix = quota_prefix or key
+    root_key = base_key or key
 
     def compute():
         rules = payload['rules']
@@ -538,15 +582,19 @@ def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, v08
                 point_contexts[pair] = scope['segments'] if v08 else [base_segs[i] for i in scope['segment_indexes']]
         main_context = payload.get('main_context')
 
+        counts = _quota_counts(quota)
+        max_attempts = 1 + _MAX_POINT_REPAIRS
+
+        def has_quota(pairs, op: str) -> bool:
+            return all(counts.get((quota_prefix, rid, pname, op), 0) < max_attempts for rid, pname in pairs)
+
         def reserve():
             for rule_id, point_name in expected:
                 marker = (quota_prefix, rule_id, point_name, operation)
-                if marker in quota['repair']:
+                used = counts.get(marker, 0)
+                if used >= max_attempts:
                     raise _invalid_output('Repair budget exhausted for this point')
-                if marker in quota['attempted']:
-                    quota['repair'].add(marker)
-                else:
-                    quota['attempted'].add(marker)
+                counts[marker] = used + 1
 
         def split():
             if len(rules) > 1:
@@ -602,15 +650,19 @@ def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, v08
                 child = split()
                 if child is not None:
                     return child
-            if retry and (retry_malformed or len(expected) == 1) and exc.code == 'MODEL_INVALID_OUTPUT':
+            if (retry and (retry_malformed or len(expected) == 1) and exc.code == 'MODEL_INVALID_OUTPUT'
+                    and repair_attempt < _MAX_POINT_REPAIRS and has_quota(expected, operation)):
                 reminder = '\n请严格输出合法 JSON，只返回一个要点判断，逐字复制 point_code 与原文引文。'
-                if runtime.fits(prompt + reminder, payload, schema):
-                    log.warning('sop_review_malformed_retry operation=%s points=%d code=%s',
-                                operation, len(expected), exc.code)
-                    return _findings(runtime, f'{key}:malformed', prompt + reminder, payload, index, v08=v08,
-                                     retry=False, quota=quota, quota_prefix=quota_prefix,
-                                     full_segments=full_segments, contexts=point_contexts or None,
-                                     capability=capability, asr_glossary=asr_glossary)
+                next_prompt = prompt if reminder in prompt else prompt + reminder
+                if runtime.fits(next_prompt, payload, schema) and _retry_backoff(runtime, repair_attempt):
+                    next_attempt = repair_attempt + 1
+                    log.warning('sop_review_malformed_retry operation=%s points=%d code=%s attempt=%d',
+                                operation, len(expected), exc.code, next_attempt)
+                    return _findings(runtime, f'{root_key}:malformed:{next_attempt}', next_prompt, payload, index,
+                                     v08=v08, retry=True, retry_malformed=retry_malformed, quota=quota,
+                                     quota_prefix=quota_prefix, full_segments=full_segments,
+                                     contexts=point_contexts or None, capability=capability,
+                                     asr_glossary=asr_glossary, repair_attempt=next_attempt, base_key=root_key)
             raise
         rows = [(_finding_identity(row, code_map), row) for row in result.points]
         actual = {identity for identity, _ in rows}
@@ -622,11 +674,16 @@ def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, v08
             pair = next(iter(expected))
             code = next((c for c, p in code_map.items() if p == pair), pair[0])
             reminder = f'\n只返回一条判断，point_code={code!r}。'
-            if retry and runtime.fits(prompt + reminder, payload, schema):
-                return _findings(runtime, f'{key}:retry', prompt + reminder, payload, index, v08=v08,
-                                 retry=False, quota=quota, quota_prefix=quota_prefix,
+            next_prompt = prompt if reminder in prompt else prompt + reminder
+            if (retry and repair_attempt < _MAX_POINT_REPAIRS and has_quota(expected, operation)
+                    and runtime.fits(next_prompt, payload, schema) and _retry_backoff(runtime, repair_attempt)):
+                next_attempt = repair_attempt + 1
+                retry_key = f'{root_key}:retry' if next_attempt == 1 else f'{root_key}:retry:{next_attempt}'
+                return _findings(runtime, retry_key, next_prompt, payload, index, v08=v08, retry=True,
+                                 retry_malformed=retry_malformed, quota=quota, quota_prefix=quota_prefix,
                                  full_segments=full_segments, contexts=point_contexts or None,
-                                 capability=capability, asr_glossary=asr_glossary)
+                                 capability=capability, asr_glossary=asr_glossary,
+                                 repair_attempt=next_attempt, base_key=root_key)
             raise _invalid_output('Missing, duplicate, or unexpected model review point')
         checked = []
         segs_for_scan = full_segments if full_segments is not None else payload.get('segments', [])
@@ -639,8 +696,9 @@ def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, v08
                         or row.status == 'needs_context' and not (refs or counter)
                         or row.status == 'needs_context' and payload['operation'] == 'reread'):
                     raise _invalid_output('Point judgment lacks required evidence, reason, or final status')
-            except ReviewError:
-                if not retry:
+            except ReviewError as exc:
+                if (not retry or repair_attempt >= _MAX_POINT_REPAIRS
+                        or not has_quota([(rule_id, point_name)], 'reread')):
                     raise
                 rule = next(rule for rule in rules if rule['id'] == rule_id)
                 point = next(point for point in rule['recognitionPoints'] if point['name'] == point_name)
@@ -649,17 +707,27 @@ def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, v08
                     {(rule_id, point_name): segments}, main_context, v08=v08,
                     asr_glossary=asr_glossary,
                 )
-                repair_prompt += ('\n逐字复制 point_code。引文须是同一段的连续原话，保留标点。'
-                                  '若无法给出充分原文，输出 uncovered、说明原因，并使用空 evidence。'
-                                  '没有明确反证时 counterevidence 为 []。')
+                repair_prompt += (
+                    f'\n上次校验失败（{exc.code}）。逐字复制 point_code。引文须是同一段的连续原话，保留标点。'
+                    '若无法给出充分原文，输出 uncovered、说明原因，并使用空 evidence。'
+                    '没有明确反证时 counterevidence 为 []。'
+                )
                 repair_schema = _schema_for([{**rule, 'recognitionPoints': [point]}], allow_needs_context=False)
                 if not runtime.fits(repair_prompt, request, repair_schema):
                     raise
-                repair_key = f'{key}:validate:{_digest([rule_id, point_name])}'
-                checked.extend(_findings(runtime, repair_key, repair_prompt, request, index, v08=v08, retry=False,
-                                         quota=quota, quota_prefix=quota_prefix,
+                if not _retry_backoff(runtime, repair_attempt):
+                    raise
+                next_attempt = repair_attempt + 1
+                pt_digest = _digest([rule_id, point_name])
+                validate_root = root_key if f':validate:{pt_digest}' in root_key else f'{root_key}:validate:{pt_digest}'
+                repair_key = f'{validate_root}:{next_attempt}'
+                log.warning('sop_review_validate_retry operation=%s code=%s attempt=%d',
+                            operation, exc.code, next_attempt)
+                checked.extend(_findings(runtime, repair_key, repair_prompt, request, index, v08=v08, retry=True,
+                                         retry_malformed=retry_malformed, quota=quota, quota_prefix=quota_prefix,
                                          contexts={(rule_id, point_name): segments},
-                                         capability=capability, asr_glossary=asr_glossary)['points'])
+                                         capability=capability, asr_glossary=asr_glossary,
+                                         repair_attempt=next_attempt, base_key=validate_root)['points'])
                 continue
             checked.append(dict(rule_id=rule_id, point_name=point_name, status=row.status,
                                 explanation=row.explanation, evidence=refs, counterevidence=counter))

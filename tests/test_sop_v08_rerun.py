@@ -87,7 +87,7 @@ def test_main_final_plans_with_120s_deadline_while_supplement_and_minutes_keep_t
 
 @pytest.mark.parametrize('mode', ['fail', 'claim_deadline', 'complete_deadline'])
 def test_main_final_retryable_failure_publishes_failed_immediately_without_rerun(tmp_path, mode):
-    app, worker, clock = harness(tmp_path)
+    app, worker, clock = harness(tmp_path, v08_main_final_reruns=0)
     store, queue = app.state.service.store, worker.queue
     with TestClient(app, headers=TOKEN) as client:
         open_meeting(client, 'main-no-rerun')

@@ -119,13 +119,20 @@ class Queue:
         return None
 
     def _rerun(self, conn, task, now, code, retryable):
-        """Give a sealed V0.8 supplement or minutes task one fresh run before its failure becomes a published event."""
-        if task['phase'] == 'main':
-            return False
-        plan = task['plan']
+        """Give a sealed V0.8 main, supplement, or minutes task fresh rerun(s) before its failure becomes a published event."""
+        plan = task['plan'] or {}
         done = plan.get('reruns', [])
+        is_main = task['phase'] == 'main'
+        max_reruns = (
+            self.settings.v08_main_final_reruns if is_main else self.settings.v08_final_reruns
+        )
+        delay = (
+            self.settings.v08_main_final_rerun_delay_seconds
+            if is_main
+            else self.settings.v08_final_rerun_delay_seconds
+        )
         if (not retryable or not task['phase_final'] or plan.get('protocol') != '0.8.0'
-                or code == 'TASK_LEASE_EXHAUSTED' or len(done) >= self.settings.v08_final_reruns):
+                or code == 'TASK_LEASE_EXHAUSTED' or len(done) >= max_reruns):
             return False
         self._end_attempt(conn, task, now, code)
         record = {'error_code': code, 'started_at': task['started_at'], 'ended_at': now,
@@ -139,7 +146,7 @@ class Queue:
         }
         # Keeping the task ID reuses verified artifacts and checkpoints; a new start resets deadline and budget.
         self.store.save_task(conn, task['id'], status='queued',
-                             ready_at=now + self.settings.v08_final_rerun_delay_seconds,
+                             ready_at=now + delay,
                              lease=None, lease_until=None, started_at=None, recoveries=0, calls=0, tokens=0,
                              plan=refreshed_plan)
         log.warning('task_rerun_scheduled task_id=%s kind=%s code=%s', task['id'], task['kind'], code)

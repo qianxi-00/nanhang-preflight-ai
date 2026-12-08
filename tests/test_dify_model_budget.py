@@ -339,7 +339,7 @@ def test_injected_client_skips_initialization_lock_and_still_closes(clock):
 
 def test_failed_probe_releases_lock_and_does_not_cache_invalid_output(clock):
     sent, http = gateway(envelope(text='invalid'), envelope())
-    model = DifyStructuredModel(configured(), http_client=http)
+    model = DifyStructuredModel(configured(v07_model_retries=0), http_client=http)
     try:
         with pytest.raises(ExecutionError, match='^MODEL_INVALID_OUTPUT$'):
             model.probe(10)

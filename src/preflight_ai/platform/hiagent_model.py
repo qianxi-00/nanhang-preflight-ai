@@ -16,6 +16,12 @@ from typing import Annotated, Literal, Union, get_args, get_origin
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from preflight_ai.platform.retry import (
+    RetryPolicy,
+    arun_with_retry,
+    is_retryable_model_error,
+    run_with_retry,
+)
 from preflight_ai.platform.sop_v07_model import (
     CallCancelled,
     ExecutionError,
@@ -1459,15 +1465,49 @@ class HiAgentStructuredModel:
         budget.remaining()
         return result
 
+    def _probe_retry_policy(self) -> RetryPolicy:
+        return RetryPolicy(
+            max_retries=min(3, max(0, int(getattr(self.settings, 'v07_model_retries', 3)))),
+            base_delay=0.3,
+            max_delay=4.0,
+            min_remaining_seconds=0.5,
+        )
+
     def probe(self, timeout: float, *, capability: str | None = None, cancel_event=None):
         route = _route_for(self.settings, capability)
         budget = _Budget(self.client._effective_timeout(timeout, route))
-        return self._probe(budget, route=route, cancel_event=cancel_event)
+        return run_with_retry(
+            lambda: self._probe(budget, route=route, cancel_event=cancel_event),
+            policy=self._probe_retry_policy(),
+            is_retryable=lambda exc: is_retryable_model_error(exc, include_invalid_output=True),
+            remaining_fn=lambda: max(0.0, budget.deadline - monotonic()),
+            cancel_event=cancel_event,
+            on_retry=lambda attempt, delay, exc: log.warning(
+                'hiagent_probe_retry capability=%s attempt=%d delay=%.2f code=%s',
+                route.capability or '-',
+                attempt,
+                delay,
+                getattr(exc, 'code', type(exc).__name__),
+            ),
+        )
 
     async def aprobe(self, timeout: float, *, capability: str | None = None, cancel_event=None):
         route = _route_for(self.settings, capability)
         budget = _Budget(self.client._effective_timeout(timeout, route))
-        return await self._aprobe(budget, route=route, cancel_event=cancel_event)
+        return await arun_with_retry(
+            lambda: self._aprobe(budget, route=route, cancel_event=cancel_event),
+            policy=self._probe_retry_policy(),
+            is_retryable=lambda exc: is_retryable_model_error(exc, include_invalid_output=True),
+            remaining_fn=lambda: max(0.0, budget.deadline - monotonic()),
+            cancel_event=cancel_event,
+            on_retry=lambda attempt, delay, exc: log.warning(
+                'hiagent_probe_retry capability=%s attempt=%d delay=%.2f code=%s',
+                route.capability or '-',
+                attempt,
+                delay,
+                getattr(exc, 'code', type(exc).__name__),
+            ),
+        )
 
     def _probe(self, budget: _Budget, *, route=None, cancel_event=None):
         route = route or _route_for(self.settings)

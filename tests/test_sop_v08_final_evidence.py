@@ -214,7 +214,9 @@ def test_invalid_recheck_reply_repairs_once_then_fails_without_caching(bad_reply
     with pytest.raises(ReviewError) as exc:
         reconcile(rt, rules, parts, prior, final)
     assert exc.value.code in {'MODEL_INVALID_OUTPUT', 'INVALID_EVIDENCE'}
-    assert [key.rsplit(':', 1)[-1] for key, _ in rt.calls] == ['model', 'repair']
+    assert [key.split(':point:', 1)[-1].split(':', 1)[-1] for key, _ in rt.calls] == [
+        'model', 'repair', 'repair:2', 'repair:3',
+    ]
     assert rt.artifacts == {}
 
 

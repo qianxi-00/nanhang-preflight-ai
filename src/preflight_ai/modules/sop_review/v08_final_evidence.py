@@ -10,7 +10,7 @@ from preflight_ai.platform.sop_v07_model import ExecutionError
 from .v07_review import (
     ReviewError, _ModelOutput, _Quote, _address, _append_asr_glossary, _assemble, _digest, _evidence,
     _invalid_input, _invalid_output, _llm_segments, _locked_segments, _model_result, _ordered_parallel,
-    _parallel_limit, _read_baseline, _readback, _snapshot, _valid_text, _visible_refs,
+    _parallel_limit, _read_baseline, _readback, _retry_backoff, _snapshot, _valid_text, _visible_refs,
 )
 from .v07_windows import WindowBudgetError
 
@@ -140,9 +140,10 @@ def _recheck_point(runtime, key: str, *, rule: dict, conflict_kind: str, old_poi
     parts = _recheck_context(runtime, segments, anchors, build_payload, prompt=base_prompt)
     payload = build_payload(parts)
     prompt = base_prompt
-    for attempt in ('model', 'repair'):
+    attempt_suffixes = ('model', 'repair', 'repair:2', 'repair:3')
+    for attempt_idx, suffix in enumerate(attempt_suffixes):
         try:
-            result = _model_result(runtime, f'{key}:{attempt}', prompt, payload,
+            result = _model_result(runtime, f'{key}:{suffix}', prompt, payload,
                                    _ConflictRecheckDecision, capability='sop_final_review')
             evidence, counter = _validate_decision(result, parts, index)
             return {
@@ -153,16 +154,26 @@ def _recheck_point(runtime, key: str, *, rule: dict, conflict_kind: str, old_poi
                 'evidence': evidence,
                 'counterevidence': counter,
                 'conflict_kind': conflict_kind,
-                'repair_used': attempt == 'repair',
+                'repair_used': attempt_idx > 0,
             }
         except WindowBudgetError:
             raise ExecutionError('INPUT_BUDGET_EXCEEDED') from None
         except (ReviewError, ExecutionError) as exc:
-            if attempt == 'repair' or exc.code not in ('MODEL_INVALID_OUTPUT', 'INVALID_EVIDENCE'):
+            is_last = attempt_idx == len(attempt_suffixes) - 1
+            if is_last or exc.code not in ('MODEL_INVALID_OUTPUT', 'INVALID_EVIDENCE'):
                 raise
-            prompt = (base_prompt
-                      + f'\n上次结构校验失败（{exc}）。covered 必须提供给定 segments 内的连续逐字原话，'
-                        'uncovered 的 evidence 必须为 []。')
+            if not _retry_backoff(runtime, attempt_idx):
+                raise
+            candidate_prompt = (
+                base_prompt
+                + f'\n上次结构校验失败（{exc}）。covered 必须提供给定 segments 内的连续逐字原话，'
+                  'uncovered 的 evidence 必须为 []。'
+            )
+            prompt = (
+                candidate_prompt
+                if runtime.fits(candidate_prompt, payload, _ConflictRecheckDecision)
+                else base_prompt
+            )
 
 
 def validate_stage_prior(rules, segments, prior, *, supplement):
