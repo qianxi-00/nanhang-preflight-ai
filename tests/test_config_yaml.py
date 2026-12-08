@@ -685,9 +685,20 @@ def test_risk_interpretation_yaml_config_and_hiagent_routing(tmp_path):
 def test_model_backend_empty_fallback_and_yaml_capability_override(tmp_path, monkeypatch):
     monkeypatch.setenv('MODEL_BACKEND', '   ')
     monkeypatch.setenv('RISK_INTERPRETATION_MODEL_BACKEND', '')
+    monkeypatch.setenv('QA_EMBEDDING_DIMENSIONS', '')
     s_env = Settings(_env_file=None)
     assert s_env.model_backend == 'openai'
     assert s_env.risk_interpretation_model_backend is None
+    assert s_env.qa_embedding_dimensions is None
+
+    monkeypatch.setenv('QA_EMBEDDING_DIMENSIONS', '   ')
+    assert Settings(_env_file=None).qa_embedding_dimensions is None
+    monkeypatch.setenv('QA_EMBEDDING_DIMENSIONS', ' 1024 ')
+    assert Settings(_env_file=None).qa_embedding_dimensions == 1024
+    monkeypatch.setenv('QA_EMBEDDING_DIMENSIONS', '0')
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+    monkeypatch.delenv('QA_EMBEDDING_DIMENSIONS')
 
     monkeypatch.delenv('MODEL_BACKEND')
     monkeypatch.delenv('RISK_INTERPRETATION_MODEL_BACKEND')

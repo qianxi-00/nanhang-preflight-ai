@@ -630,14 +630,18 @@ def test_embedding_blob_compact_write_vector_search_vectors_set_embeddings_and_l
         ]
         assert store.finish(claim, records=records, embedding_id='emb-v1', dimensions=dims, actual_format='pdf') is True
 
-        # Non-PG stores compact float32 bytes (dims * 4) in embedding_blob and leaves JSON embedding NULL.
+        # Non-PG stores compact float32 bytes (dims * 4) in embedding_blob and leaves JSON embedding SQL NULL.
         with store.engine.connect() as conn:
             raw_rows = conn.execute(
                 select(chunks.c.position, chunks.c.embedding, chunks.c.embedding_blob)
                 .where(chunks.c.document_id == 'vec-doc', chunks.c.version == 1)
                 .order_by(chunks.c.position)
             ).all()
+            sql_null_flags = conn.execute(text(
+                "SELECT (embedding IS NULL) FROM qa_index_chunks WHERE document_id = 'vec-doc' AND version = 1"
+            )).scalars().all()
         assert len(raw_rows) == 3
+        assert all(int(flag) == 1 for flag in sql_null_flags)
         for _, json_emb, blob_emb in raw_rows:
             assert json_emb is None
             assert isinstance(blob_emb, bytes) and len(blob_emb) == dims * 4

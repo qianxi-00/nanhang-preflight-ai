@@ -6,13 +6,14 @@ When unset, every test in this module is skipped so local unit test runs remain 
 
 from __future__ import annotations
 
+import math
 import os
 from time import monotonic, sleep, time
 
 from fastapi.testclient import TestClient
 import httpx
 import pytest
-from sqlalchemy import create_engine, func, insert, inspect, select, text, update
+from sqlalchemy import create_engine, event, func, insert, inspect, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from preflight_ai.app import allinone, sop_primary
@@ -26,8 +27,10 @@ from preflight_ai.contracts.sop_v07 import (
     StartMeetingInfo,
     TranscriptSegment,
 )
+from preflight_ai.modules.qa.knowledge import Knowledge, _record as qa_record, _terms as qa_terms
 from preflight_ai.modules.sop_review.v07_queue import Queue
 from preflight_ai.modules.sop_review.v07_service import SopService
+from preflight_ai.platform import qa_index_store
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.db_compat import normalize_database_url, server_engine_kwargs
 from preflight_ai.platform.qa_index_store import (
@@ -35,6 +38,7 @@ from preflight_ai.platform.qa_index_store import (
     chunks as qa_chunks,
     documents as qa_documents,
     outbox as qa_index_outbox,
+    postings as qa_postings,
     versions as qa_versions,
 )
 from preflight_ai.platform.qa_migration import check_runtime_schema
@@ -86,6 +90,7 @@ _ALL_PROJECT_TABLES = (
     'qa_faq_head',
     'qa_faq_snapshots',
     'qa_index_outbox',
+    'qa_index_postings',
     'qa_index_chunks',
     'qa_index_versions',
     'qa_index_documents',
@@ -1660,4 +1665,418 @@ def test_mysql_mediumtext_vectors_timeout_and_http_bootstrap(mysql_url: str) -> 
             assert start_resp.json()['meeting_id'] == 'mtg-http-mysql-1'
     finally:
         turn_store.close()
+        index_store.close()
+
+
+# ── 9. QA Persistent Postings Table (qa_index_postings) Full Lifecycle ───────
+
+
+def _unit_vec(values: list[float]) -> list[float]:
+    norm = math.hypot(*values)
+    return [v / norm for v in values]
+
+
+def _make_qa_record(
+    quote: str,
+    *,
+    section: str | None = None,
+    clause: str | None = None,
+    page: int = 1,
+    embedding: list[float] | None = None,
+) -> dict:
+    locator: dict = {'format': 'pdf', 'page': page}
+    if section:
+        locator['section'] = section
+    if clause:
+        locator['clause'] = clause
+    rec = qa_record({'quote': quote, 'locator': locator}, 'pdf')
+    rec['embedding'] = embedding
+    return rec
+
+
+def _sync_and_claim_doc(
+    store: IndexStore,
+    document_id: str,
+    *,
+    version: str = 'v1',
+    file_name: str = 'manual.pdf',
+    file_url: str | None = None,
+    enable_version: str | None = 'v2',
+) -> dict:
+    url = file_url or f'https://files.example.internal/{document_id}-{version}.pdf'
+    assert store.sync_item({
+        'document_id': document_id,
+        'operation': 'create',
+        'version': version,
+        'file_name': file_name,
+        'file_url': url,
+        'category': '运行手册',
+    })['result'] == 'ok'
+    if enable_version is not None:
+        assert store.sync_item({
+            'document_id': document_id,
+            'operation': 'enable',
+            'version': enable_version,
+        })['result'] == 'ok'
+    claim = store.claim(60)
+    assert claim is not None
+    return claim
+
+
+def test_mysql_qa_postings_full_lifecycle_and_legacy_backfill(mysql_url: str) -> None:
+    index_store = IndexStore(mysql_url)
+    try:
+        index_store.initialize()
+
+        # 9.1 SHOW TABLES & SHOW CREATE TABLE qa_index_postings: collation + composite PK.
+        with index_store.engine.connect() as conn:
+            tables = {row[0] for row in conn.execute(text('SHOW TABLES')).all()}
+            assert 'qa_index_postings' in tables
+            create_sql = conn.execute(text('SHOW CREATE TABLE qa_index_postings')).one()[1]
+            assert 'utf8mb4_unicode_ci' in create_sql.lower()
+            assert 'primarykey(`term`,`document_id`,`version`,`position`)' in create_sql.lower().replace(' ', '')
+            assert 'ix_qa_index_postings_doc_ver' in create_sql.lower()
+
+        # 9.2 Ingest multiple documents & chunks -> postings populated & L1 _lex_cache pre-warmed.
+        claim_a = _sync_and_claim_doc(index_store, 'doc-postings-a', file_name='客舱安全手册A.pdf')
+        records_a = [
+            _make_qa_record(
+                '3.3.1.5 便携式电子设备锂电池失火时，乘务员应立即使用海伦灭火瓶灭火，并用水持续冷却防止复燃。',
+                section='3.3 锂电池失火应急处置',
+                clause='3.3.1.5',
+                page=12,
+            ),
+            _make_qa_record(
+                '3.3.1.5.1 若锂电池冒烟但未见明火，应切断电源并监控温度变化，必要时使用灭火瓶。',
+                section='3.3 锂电池失火应急处置',
+                clause='3.3.1.5.1',
+                page=13,
+            ),
+            _make_qa_record(
+                '客舱释压氧气面罩自动脱落后应立即就近佩戴并固定，待机长指令再行动。',
+                section='4.2 客舱释压处置',
+                clause='4.2.1',
+                page=20,
+            ),
+        ]
+        assert index_store.finish(claim_a, records=records_a, actual_format='pdf') is True
+
+        claim_b = _sync_and_claim_doc(index_store, 'doc-postings-b', file_name='危险品运输手册B.pdf')
+        records_b = [
+            _make_qa_record(
+                '锂电池携带限制：额定能量超过100Wh但不超过160Wh的备用锂电池须经航空公司批准。',
+                section='5.1 危险品旅客携带',
+                clause='5.1.2',
+                page=30,
+            ),
+            _make_qa_record(
+                '普通客舱巡视每三十分钟一次，关注旅客安全带系好情况。',
+                section='2.1 客舱巡视',
+                clause='2.1.1',
+                page=5,
+            ),
+        ]
+        assert index_store.finish(claim_b, records=records_b, actual_format='pdf') is True
+
+        with index_store.engine.connect() as conn:
+            total_postings = conn.scalar(select(func.count()).select_from(qa_postings))
+            postings_a = conn.scalar(
+                select(func.count()).select_from(qa_postings)
+                .where(qa_postings.c.document_id == 'doc-postings-a', qa_postings.c.version == 1)
+            )
+            ready_a = conn.scalar(text(
+                "SELECT postings_ready FROM qa_index_versions WHERE document_id = 'doc-postings-a' AND version = 1"
+            ))
+            ready_b = conn.scalar(text(
+                "SELECT postings_ready FROM qa_index_versions WHERE document_id = 'doc-postings-b' AND version = 1"
+            ))
+        assert total_postings > 0 and postings_a > 0
+        assert bool(ready_a) is True and bool(ready_b) is True
+        assert ('doc-postings-a', 1) in index_store._lex_cache
+        assert ('doc-postings-b', 1) in index_store._lex_cache
+
+        # 9.3 Cold restart simulation (clear _lex_cache) -> L2 B-Tree prefix index matches L1 100%.
+        scope = [('doc-postings-a', 1), ('doc-postings-b', 1)]
+        queries = [
+            '3.3.1.5 锂电池失火应急处置',
+            '锂电池 160Wh 携带限制',
+            '海伦灭火瓶 持续冷却 复燃',
+            '客舱释压 氧气面罩',
+            '不存在的词组xyz',
+        ]
+        for query in queries:
+            words = list(dict.fromkeys(qa_terms(query, query=True)))
+            l1_hits = index_store.lexical(scope, words, 10, query_text=query)
+
+            with index_store._cache_lock:
+                index_store._lex_cache.clear()
+                index_store._lex_cache_chunks = 0
+
+            sql_log: list[str] = []
+
+            def _capture_sql(conn, cursor, statement, parameters, context, executemany):
+                sql_log.append(statement.lower())
+
+            event.listen(index_store.engine, 'before_cursor_execute', _capture_sql)
+            try:
+                l2_hits = index_store.lexical(scope, words, 10, query_text=query)
+            finally:
+                event.remove(index_store.engine, 'before_cursor_execute', _capture_sql)
+
+            assert l2_hits == l1_hits, f'L1/L2 mismatch on real MySQL for query={query!r}'
+            assert any('from qa_index_postings' in sql for sql in sql_log)
+            chunk_sqls = [sql for sql in sql_log if 'from qa_index_chunks' in sql]
+            if l2_hits:
+                assert len(chunk_sqls) >= 1
+                assert all('qa_index_chunks.position' in sql for sql in chunk_sqls)
+            else:
+                assert chunk_sqls == []
+
+            # Re-warm L1 cache for the next query comparison.
+            index_store._get_lexical_versions(scope)
+
+        # Clause 3.3.1.5 exact match must outrank child 3.3.1.5.1 in L2 cold path too.
+        with index_store._cache_lock:
+            index_store._lex_cache.clear()
+            index_store._lex_cache_chunks = 0
+        clause_hits = index_store.lexical(scope, ['3.3.1.5', '锂电池'], 5, query_text='3.3.1.5 锂电池')
+        assert [h['locator']['clause'] for h in clause_hits[:2]] == ['3.3.1.5', '3.3.1.5.1']
+
+        # 9.4 Supersede & failure cleanup leave zero orphan rows in qa_index_postings / qa_index_chunks.
+        def _counts(doc_id: str, ver: int) -> tuple[int, int]:
+            with index_store.engine.connect() as conn:
+                c_cnt = conn.scalar(
+                    select(func.count()).select_from(qa_chunks)
+                    .where(qa_chunks.c.document_id == doc_id, qa_chunks.c.version == ver)
+                )
+                p_cnt = conn.scalar(
+                    select(func.count()).select_from(qa_postings)
+                    .where(qa_postings.c.document_id == doc_id, qa_postings.c.version == ver)
+                )
+            return int(c_cnt), int(p_cnt)
+
+        staged_rec = [_make_qa_record('临时草稿版本锂电池测试条款', section='草稿章节', page=1)]
+        claim_sup = _sync_and_claim_doc(index_store, 'doc-sup-mysql', version='v1', enable_version=None)
+        assert index_store._stage_chunks(claim_sup, 'doc-sup-mysql', 1, staged_rec) is True
+        assert _counts('doc-sup-mysql', 1)[1] > 0
+
+        # Supersede by newer URL update -> v1 chunks & postings immediately purged.
+        assert index_store.sync_item({
+            'document_id': 'doc-sup-mysql',
+            'operation': 'update',
+            'version': 'v2',
+            'file_name': 'new.pdf',
+            'file_url': 'https://files.example.internal/doc-sup-mysql-v2.pdf',
+            'category': '运行手册',
+        })['result'] == 'ok'
+        assert _counts('doc-sup-mysql', 1) == (0, 0)
+
+        # Fail v2 after staging -> v2 chunks & postings immediately purged.
+        claim_fail = index_store.claim(60)
+        assert claim_fail is not None and claim_fail['document_id'] == 'doc-sup-mysql' and claim_fail['version'] == 2
+        assert index_store._stage_chunks(claim_fail, 'doc-sup-mysql', 2, staged_rec) is True
+        assert _counts('doc-sup-mysql', 2)[1] > 0
+        assert index_store.finish(claim_fail, error={'code': 'INDEX_FAILED', 'message': '模拟失败'}) is True
+        assert _counts('doc-sup-mysql', 2) == (0, 0)
+
+        # 9.5 Simulate legacy DB upgrade: wipe postings & reset postings_ready=NULL -> ensure_schema() idempotent backfill.
+        with index_store.engine.begin() as conn:
+            conn.execute(
+                qa_postings.delete()
+                .where(qa_postings.c.document_id == 'doc-postings-a', qa_postings.c.version == 1)
+            )
+            conn.execute(text(
+                "UPDATE qa_index_versions SET postings_ready = NULL "
+                "WHERE document_id = 'doc-postings-a' AND version = 1"
+            ))
+        assert _counts('doc-postings-a', 1)[1] == 0
+
+        index_store.ensure_schema()
+        with index_store.engine.connect() as conn:
+            restored_a = _counts('doc-postings-a', 1)[1]
+            restored_ready = conn.scalar(text(
+                "SELECT postings_ready FROM qa_index_versions WHERE document_id = 'doc-postings-a' AND version = 1"
+            ))
+        assert restored_a == postings_a
+        assert bool(restored_ready) is True
+
+        # Second ensure_schema() call is completely idempotent (no duplicates or errors).
+        index_store.ensure_schema()
+        assert _counts('doc-postings-a', 1)[1] == postings_a
+
+        # Cold L2 search after backfill returns identical results.
+        with index_store._cache_lock:
+            index_store._lex_cache.clear()
+            index_store._lex_cache_chunks = 0
+        post_backfill_hits = index_store.lexical(scope, ['3.3.1.5', '锂电池'], 5, query_text='3.3.1.5 锂电池')
+        assert post_backfill_hits == clause_hits
+    finally:
+        index_store.close()
+
+
+# ── 10. MEDIUMBLOB Compact Float32 Vectors + numpy + Knowledge Backfill ──────
+
+
+def test_mysql_embedding_blob_numpy_dual_read_and_knowledge_backfill(mysql_url: str) -> None:
+    assert qa_index_store.np is not None, 'numpy must be installed in the runtime image for vectorized search'
+    index_store = IndexStore(mysql_url)
+    try:
+        index_store.initialize()
+
+        # 10.1 Verify embedding_blob column type in MySQL 8.0 is MEDIUMBLOB.
+        with index_store.engine.connect() as conn:
+            col_row = conn.execute(text("SHOW COLUMNS FROM qa_index_chunks LIKE 'embedding_blob'")).mappings().one()
+            assert str(col_row['Type']).lower() == 'mediumblob'
+
+        # 10.2 Write vectorized document -> LENGTH(embedding_blob) == dims * 4 and SQL embedding IS NULL.
+        dims = 8
+        v0 = _unit_vec([1.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        v1 = _unit_vec([0.05, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        v2 = _unit_vec([0.0, 0.05, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+        claim_vec = _sync_and_claim_doc(index_store, 'doc-blob-vec', file_name='向量测试手册.pdf')
+        vec_records = [
+            _make_qa_record('切片零：锂电池灭火瓶处置规范', section='锂电池', page=1, embedding=v0),
+            _make_qa_record('切片一：客舱释压氧气面罩佩戴要求', section='客舱释压', page=2, embedding=v1),
+            _make_qa_record('切片二：舱门滑梯预位与交叉检查程序', section='舱门操作', page=3, embedding=v2),
+        ]
+        assert index_store.finish(
+            claim_vec,
+            records=vec_records,
+            embedding_id='emb-mysql-v1',
+            dimensions=dims,
+            actual_format='pdf',
+        ) is True
+
+        with index_store.engine.connect() as conn:
+            raw_rows = conn.execute(text(
+                "SELECT position, LENGTH(embedding_blob) AS blob_len, (embedding IS NULL) AS emb_is_null "
+                "FROM qa_index_chunks WHERE document_id = 'doc-blob-vec' AND version = 1 ORDER BY position"
+            )).mappings().all()
+        assert len(raw_rows) == 3
+        for row in raw_rows:
+            assert int(row['blob_len']) == dims * 4
+            assert int(row['emb_is_null']) == 1
+
+        # 10.3 numpy-backed vector_search() ranking & vectors() returning standard list[float].
+        hits = index_store.vector_search([('doc-blob-vec', 1)], 'emb-mysql-v1', v1, 3)
+        assert [h['position'] for h in hits[:2]] == [1, 0] or hits[0]['position'] == 1
+        assert hits[0]['position'] == 1
+
+        with index_store.vectors([('doc-blob-vec', 1)], 'emb-mysql-v1', dims) as streamed:
+            streamed_items = list(streamed)
+        assert len(streamed_items) == 3
+        assert all(isinstance(item['embedding'], list) and len(item['embedding']) == dims for item in streamed_items)
+        by_pos = {item['position']: item['embedding'] for item in streamed_items}
+        assert by_pos[0] == pytest.approx(v0, abs=1e-6)
+        assert by_pos[1] == pytest.approx(v1, abs=1e-6)
+        assert by_pos[2] == pytest.approx(v2, abs=1e-6)
+
+        # 10.4 Manually insert legacy JSON-only version (embedding_blob=NULL) -> seamless dual-track read.
+        v_legacy = _unit_vec([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+        with index_store.engine.begin() as conn:
+            conn.execute(insert(qa_documents).values(
+                document_id='doc-legacy-json-vec',
+                latest_version=1,
+                disabled_through=0,
+                active_version=1,
+                enabled=True,
+                deleted=False,
+            ))
+            conn.execute(insert(qa_versions).values(
+                document_id='doc-legacy-json-vec',
+                version=1,
+                body={'file_name': '老版本JSON向量.pdf', 'file_url': 'https://files.example.internal/legacy-vec.pdf'},
+                display_name='老版本JSON向量.pdf',
+                category='历史手册',
+                actual_format='pdf',
+                status='completed',
+                queued_at=time(),
+                embedding_id='emb-mysql-v1',
+                dimensions=dims,
+            ))
+            conn.execute(insert(qa_chunks).values(
+                document_id='doc-legacy-json-vec',
+                version=1,
+                position=0,
+                quote='历史老版 JSON 向量片段：高原机场供氧程序',
+                locator={'format': 'pdf', 'page': 1, 'section': '高原运行'},
+                terms=' 历史 高原机场 供氧 ',
+                embedding=v_legacy,
+                embedding_blob=None,
+            ))
+            legacy_check = conn.execute(text(
+                "SELECT (embedding_blob IS NULL) AS blob_null, (embedding IS NOT NULL) AS emb_not_null "
+                "FROM qa_index_chunks WHERE document_id = 'doc-legacy-json-vec' AND version = 1"
+            )).mappings().one()
+            assert int(legacy_check['blob_null']) == 1 and int(legacy_check['emb_not_null']) == 1
+
+        dual_scope = [('doc-blob-vec', 1), ('doc-legacy-json-vec', 1)]
+        index_store._invalidate_version_cache('doc-blob-vec', 1)
+        index_store._invalidate_version_cache('doc-legacy-json-vec', 1)
+
+        legacy_top = index_store.vector_search(dual_scope, 'emb-mysql-v1', v_legacy, 4)
+        assert legacy_top[0]['document_id'] == 'doc-legacy-json-vec'
+        blob_top = index_store.vector_search(dual_scope, 'emb-mysql-v1', v2, 4)
+        assert blob_top[0]['document_id'] == 'doc-blob-vec' and blob_top[0]['position'] == 2
+
+        with index_store.vectors(dual_scope, 'emb-mysql-v1', dims) as dual_stream:
+            dual_items = list(dual_stream)
+        assert len(dual_items) == 4
+        legacy_item = next(item for item in dual_items if item['document_id'] == 'doc-legacy-json-vec')
+        assert isinstance(legacy_item['embedding'], list)
+        assert legacy_item['embedding'] == pytest.approx(v_legacy, abs=1e-6)
+
+        # 10.5 Knowledge.backfill_one_embedding() CAS backfill on real MySQL 8.0 for unembedded completed doc.
+        claim_unembedded = _sync_and_claim_doc(index_store, 'doc-backfill-mysql', file_name='待补算向量手册.pdf')
+        unembedded_records = [
+            _make_qa_record('补算片段零：除冰防冰液保持时间表', section='冬季运行', page=1, embedding=None),
+            _make_qa_record('补算片段一：雷雨绕飞距离与高度安全裕度', section='气象处置', page=2, embedding=None),
+        ]
+        assert index_store.finish(claim_unembedded, records=unembedded_records, actual_format='pdf') is True
+
+        embed_calls: list[list[str]] = []
+
+        def fake_embed(texts: list[str]) -> list[list[float]]:
+            embed_calls.append(list(texts))
+            out: list[list[float]] = []
+            for idx, txt in enumerate(texts):
+                vec = [0.0] * dims
+                vec[idx % dims] = 1.0
+                vec[(idx + 1) % dims] = 0.25 if '除冰' in txt else 0.1
+                out.append(vec)
+            return out
+
+        # Using the same embedding_id ('emb-mysql-v1') means only unembedded doc-backfill-mysql is in backlog.
+        knowledge = Knowledge(index_store, provider=None, parser=None, embed=fake_embed, embedding_id='emb-mysql-v1')
+        assert index_store.embedding_backlog('emb-mysql-v1') == [('doc-backfill-mysql', 1, None)]
+
+        assert knowledge.backfill_one_embedding() is True
+        assert len(embed_calls) == 1
+        # Second call sees empty backlog (CAS already updated) and immediately returns False.
+        assert knowledge.backfill_one_embedding() is False
+        assert len(embed_calls) == 1
+
+        # Confirm doc-backfill-mysql now has compact MEDIUMBLOB vectors, NULL JSON, and works in vector_search().
+        with index_store.engine.connect() as conn:
+            ver_meta = conn.execute(text(
+                "SELECT embedding_id, dimensions FROM qa_index_versions "
+                "WHERE document_id = 'doc-backfill-mysql' AND version = 1"
+            )).mappings().one()
+            assert ver_meta['embedding_id'] == 'emb-mysql-v1'
+            assert int(ver_meta['dimensions']) == dims
+            bf_rows = conn.execute(text(
+                "SELECT position, LENGTH(embedding_blob) AS blob_len, (embedding IS NULL) AS emb_is_null "
+                "FROM qa_index_chunks WHERE document_id = 'doc-backfill-mysql' AND version = 1 ORDER BY position"
+            )).mappings().all()
+        assert len(bf_rows) == 2
+        for row in bf_rows:
+            assert int(row['blob_len']) == dims * 4
+            assert int(row['emb_is_null']) == 1
+
+        bf_query_vec = _unit_vec([0.0, 1.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0])
+        bf_hits = index_store.vector_search([('doc-backfill-mysql', 1)], 'emb-mysql-v1', bf_query_vec, 2)
+        assert len(bf_hits) == 2
+        assert bf_hits[0]['position'] == 1
+    finally:
         index_store.close()

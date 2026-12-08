@@ -536,6 +536,13 @@ class Settings(BaseSettings):
             return None
         return value.strip() if isinstance(value, str) else value
 
+    @field_validator('qa_embedding_dimensions', mode='before')
+    @classmethod
+    def _coerce_optional_embedding_dimensions(cls, value: Any) -> Any:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return value.strip() if isinstance(value, str) else value
+
     @field_validator('hiagent_prefer_sync_capabilities', mode='before')
     @classmethod
     def _coerce_prefer_sync_capabilities(cls, value: Any) -> tuple[str, ...]:

@@ -288,13 +288,18 @@ def test_dify_preserves_document_answers_followup_rewrite_and_http_sse_replay(tm
 ], ids=['timeout', 'rejected', 'unavailable', 'invalid-json', 'invalid-schema', 'output-limit'])
 def test_dify_qa_failures_finish_once_without_retry_or_backend_fallback(
         tmp_path, turn_store, operation, error, phase, failure):
-    settings = worker_settings(tmp_path, model_base_url='https://unused-openai.example.test/v1',
-                               model_api_key='synthetic-unused', v07_model_retries=5)
+    settings = worker_settings(
+        tmp_path,
+        model_base_url='https://unused-openai.example.test/v1',
+        model_api_key='synthetic-unused',
+        v07_model_retries=0 if phase == 'probe' else 5,
+        qa_model_retries=0,
+    )
     outcomes = [failure] if phase == 'probe' else [envelope(), failure]
     sent, http = gateway(*outcomes)
     model = create_structured_model(settings, http_client=http)
     turns = Turns(turn_store, knowledge=Knowledge(scope='synthetic-scope', evidence=[EVIDENCE]),
-                  model=qa_worker._model_adapter(model, settings))
+                  model=qa_worker._model_adapter(model, settings), model_retries=0)
     try:
         turns.refresh_faq(snapshot(FAQ) if operation in ('faq_match', 'rewrite') else snapshot())
         if operation == 'rewrite':

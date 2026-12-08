@@ -80,7 +80,7 @@ chunks = Table(
     Column('quote', LONG_TEXT, nullable=False),
     Column('locator', JSON, nullable=False),
     Column('terms', LONG_TEXT, nullable=False),
-    Column('embedding', JSON),
+    Column('embedding', JSON(none_as_null=True)),
     Column('embedding_blob', LONG_BLOB),
     ForeignKeyConstraint(['document_id', 'version'], [versions.c.document_id, versions.c.version]),
 )
@@ -1591,7 +1591,7 @@ class IndexStore:
                     update(chunks)
                     .where(*_key(chunks, document_id, version), chunks.c.position == bindparam('p'))
                     .values(
-                        embedding=bindparam('vector', type_=JSON),
+                        embedding=bindparam('vector', type_=chunks.c.embedding.type),
                         embedding_blob=bindparam('vector_blob', type_=LONG_BLOB),
                     ),
                     [
@@ -1607,7 +1607,7 @@ class IndexStore:
                 conn.execute(
                     update(chunks)
                     .where(*_key(chunks, document_id, version), chunks.c.position == bindparam('p'))
-                    .values(embedding=bindparam('vector', type_=JSON)),
+                    .values(embedding=bindparam('vector', type_=chunks.c.embedding.type)),
                     [{'p': position, 'vector': vector} for position, vector in vectors],
                 )
             if self.postgres and caps.get('pgvector'):
