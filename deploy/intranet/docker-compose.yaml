@@ -95,11 +95,38 @@ services:
       CONSOLE_HISTORY_DIR: /var/lib/test-console/history
       CONSOLE_STATIC_SOP_PATH: /app/docs/静态SOP.json
       CONSOLE_ACCESS_PASSWORD: ${CONSOLE_ACCESS_PASSWORD:-}
+      CONSOLE_SOP_PRESETS_FILE: ${CONSOLE_SOP_PRESETS_FILE:-}
 
       # 可选：SOP/纪要异步结果回调地址（留空则自动跳过 sender，填好后重启即自动启用）
       SOP_RESULT_URL: ${SOP_RESULT_URL:-}
       SOP_RESULT_TOKEN: ${SOP_RESULT_TOKEN:-}
       SOP_RESULT_ALLOW_HTTP_URLS: ${SOP_RESULT_ALLOW_HTTP_URLS:-}
+
+      # 可选：内网向量模型（Embedding，默认留空走纯关键词检索；填好重启 app 即生效且后台自动补算存量文档向量）
+      QA_EMBEDDING_BASE_URL: ${QA_EMBEDDING_BASE_URL:-}
+      QA_EMBEDDING_NAME: ${QA_EMBEDDING_NAME:-}
+      QA_EMBEDDING_API_KEY: ${QA_EMBEDDING_API_KEY:-}
+      # 可选整数维度：未配置时保持 YAML null 透传，避免向 pydantic 注入空字符串触发 int 校验报错
+      QA_EMBEDDING_DIMENSIONS:
+      QA_EMBEDDING_TIMEOUT_SECONDS: ${QA_EMBEDDING_TIMEOUT_SECONDS:-15}
+      QA_EMBEDDING_RETRIES: ${QA_EMBEDDING_RETRIES:-3}
+      QA_EMBEDDING_CA_FILE: ${QA_EMBEDDING_CA_FILE:-}
+
+      # 可选：内网重排序模型（Rerank，默认留空走 RRF 融合排序）
+      QA_RERANK_BASE_URL: ${QA_RERANK_BASE_URL:-}
+      QA_RERANK_NAME: ${QA_RERANK_NAME:-}
+      QA_RERANK_API_KEY: ${QA_RERANK_API_KEY:-}
+      QA_RERANK_TIMEOUT_SECONDS: ${QA_RERANK_TIMEOUT_SECONDS:-10}
+      QA_RERANK_RETRIES: ${QA_RERANK_RETRIES:-3}
+      QA_RERANK_CA_FILE: ${QA_RERANK_CA_FILE:-}
+
+      # 可选：模型上下文/输出预算与全链路重试次数调优（默认 32K 输出、各模块 3 次退避重试）
+      V07_MODEL_CONTEXT_TOKENS: ${V07_MODEL_CONTEXT_TOKENS:-112000}
+      V07_MODEL_OUTPUT_TOKENS: ${V07_MODEL_OUTPUT_TOKENS:-32768}
+      V07_MODEL_RETRIES: ${V07_MODEL_RETRIES:-3}
+      QA_MODEL_RETRIES: ${QA_MODEL_RETRIES:-3}
+      RISK_INTERPRETATION_MODEL_RETRIES: ${RISK_INTERPRETATION_MODEL_RETRIES:-3}
+      RISK_INTERPRETATION_VALIDATION_RETRIES: ${RISK_INTERPRETATION_VALIDATION_RETRIES:-3}
     volumes:
       - './config.prod.yaml:/run/config/config.yaml:ro'
       - '${DATA_DIR:-./data}/console:/var/lib/test-console'

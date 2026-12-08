@@ -248,3 +248,58 @@ bash deploy.sh --no-mkdir down
 | `supervisor.log` 报 `Access denied` 或解析主机名错误 | OceanBase 用户名中的 `@` / `#` 未转义 | 核对用户名中 `@` 已写 `%40`、`#` 已写 `%23`，密码特殊字符已 URL 编码 |
 | `supervisor.log` 报 `database_wait_timeout` | 防火墙拦截目标端口，或内置 MySQL 首次初始化较慢 | 外接模式验证宿主机到 OB/MySQL 端口连通性；内置模式执行 `bash deploy.sh logs mysql` 观察初始化进度，必要时在 `.env` 调大 `DB_WAIT_SECONDS=120` |
 | `app` 容器日志报权限拒绝（`Permission denied`） | `${DATA_DIR}/console` 或 `${LOG_DIR}` 非 UID 10001 可写 | 执行 `chown -R 10001:10001 <DATA_DIR>/console <LOG_DIR>`（切勿对 `mysql` 目录执行） |
+
+---
+
+## 7. 可选进阶配置（零代码热启用）
+
+以下参数在 `.env` 中均默认注释关闭或已设生产推荐默认值，**不影响首次标准部署**；需要进阶调优或后续接入内网向量/重排模型时，直接修改 `.env` 并执行 `bash deploy.sh --no-mkdir restart` 即可生效。
+
+### 7.1 零代码热接入内网 Embedding 与 Rerank 模型
+
+- **默认状态**：未配置 `QA_EMBEDDING_*` / `QA_RERANK_*` 时，智能问答直接使用 MySQL / OceanBase 原生持久化倒排索引表（`qa_index_postings`）执行 BM25 纯关键词检索，无外部向量库依赖。
+- **零外部向量库即插即用**：
+  1. 在 `.env` 中取消注释并配置内网 OpenAI 兼容 `/v1/embeddings` 与/或 `/v1/rerank` 接口：
+     ```ini
+     QA_EMBEDDING_BASE_URL=http://10.x.x.x:8000/v1
+     QA_EMBEDDING_NAME=bge-m3
+     QA_EMBEDDING_API_KEY=YOUR_EMBEDDING_KEY
+     # 多数模型按原生维度自动工作，保持注释即可（切勿取消注释后留空值）；仅需显式截断维度时填正整数：
+     # QA_EMBEDDING_DIMENSIONS=1024
+     QA_EMBEDDING_TIMEOUT_SECONDS=15
+     QA_EMBEDDING_RETRIES=3
+
+     QA_RERANK_BASE_URL=http://10.x.x.x:8001/v1
+     QA_RERANK_NAME=bge-reranker-v2-m3
+     QA_RERANK_API_KEY=YOUR_RERANK_KEY
+     QA_RERANK_TIMEOUT_SECONDS=10
+     QA_RERANK_RETRIES=3
+     ```
+  2. 执行 `bash deploy.sh --no-mkdir restart` 重启 `app` 容器即自动开启「BM25 + 向量」混合检索（配 Rerank 则精排，未配则自动走 RRF 融合）。
+- **紧凑 `MEDIUMBLOB` 存储与自动后台补算**：
+  - 在 MySQL / OceanBase 中，向量以 IEEE-754 float32 二进制紧凑存入 `qa_index_chunks.embedding_blob`（`MEDIUMBLOB`，较 JSON 省约 5 倍存储空间），由内置 `numpy` 矩阵快速计算余弦相似度。
+  - 配置向量模型重启后，新入库手册即时生成向量；同时 `qa-worker` 会在空闲时段自动在后台逐本为历史存量手册补算向量（无需手工重导入），可通过 `grep qa_embedding_backfill_done ${LOG_DIR}/qa-worker.log` 观察进度。
+- **内网自签 HTTPS CA 证书**：若模型网关使用自签证书，可将 CA 证书文件放到宿主机 `${DATA_DIR}/console/certs/ca.pem`（容器内映射路径 `/var/lib/test-console/certs/ca.pem`，确保 UID `10001` 可读），并在 `.env` 中设置 `QA_EMBEDDING_CA_FILE=/var/lib/test-console/certs/ca.pem` 与/或 `QA_RERANK_CA_FILE=/var/lib/test-console/certs/ca.pem`（未配置时自动回退系统 CA）。
+- **故障优雅降级**：Embedding 与 Rerank 均内置默认 3 次指数退避重试；若模型服务短暂异常，系统会自动降级回纯关键词检索或跳过重排，不阻塞前台问答。
+
+### 7.2 模型 32K 上下文预算与全链路重试说明
+
+- **32K 输出与上下文窗口护栏**：
+  - `V07_MODEL_OUTPUT_TOKENS` 默认 `32768`，与生产 HiAgent 工作流（`docs/生产HiAgentDSL/南航航前协作.yaml`）中大模型节点的 `MaxTokens: 32768` 保持一致。
+  - `V07_MODEL_CONTEXT_TOKENS` 默认 `112000`（UTF-8 输入字节保守预算，约合 28K–35K tokens）。如内网实际模型总上下文窗口为 32K tokens，可在 `.env` 中调小 `V07_MODEL_CONTEXT_TOKENS`（如 `60000`–`80000`）并重启 `app`，系统内置的滑窗切分与分组拆批会自动无损适配，防止长会议溢出上下文。
+- **全链路分层重试（默认 3 次指数退避，防乘法放大）**：
+  - **HiAgent 平台工作流层**：`docs/生产HiAgentDSL/南航航前协作.yaml` 大模型节点已配置 `Retries: 2`（保持 `OutputFormat: json`、`MaxTokens: 32768`），仅兜底平台推理引擎瞬时异常；若内网已导入的工作流仍为旧版 `Retries: 0`，建议在 HiAgent 平台同步改为 `2`。
+  - **算法侧统一退避重试**：默认全模块开启 3 次指数退避重试，并严格受任务总超时预算与取消信号约束，传输层与业务语义修复层按错因分工、不叠加相乘：
+    - `V07_MODEL_RETRIES=3`：SOP 审查、终审复核、会议纪要路由/起草及模型 `probe` 传输重试。
+    - `QA_MODEL_RETRIES=3`：智能问答模型传输与输出格式纠偏重试。
+    - `RISK_INTERPRETATION_MODEL_RETRIES=3` / `RISK_INTERPRETATION_VALIDATION_RETRIES=3`：AI 风险解读传输抖动重试与反幻觉核验修复重试。
+
+### 7.3 Test Console 外置与置顶长会议标杆预设
+
+测试控制台「会议流程」的 SOP 预设按以下优先级动态热加载（无需改代码或重新构建镜像）：
+
+1. **外置预设文件（`CONSOLE_SOP_PRESETS_FILE`）**：将符合预设格式的 JSON 文件（支持 `{"presets": [...]}` 或数组格式）放到宿主机挂载目录（如 `${DATA_DIR}/console/sop-presets.json`），并在 `.env` 中配置容器内路径 `CONSOLE_SOP_PRESETS_FILE=/var/lib/test-console/sop-presets.json` 后重启 `app`，控制台即优先加载该文件。
+2. **数据目录置顶 SOP 标杆（免配置热生效）**：未设置 `CONSOLE_SOP_PRESETS_FILE` 时，控制台会自动扫描 `${DATA_DIR}/console/history` 中已置顶（`pinned`）的 SOP 历史归档记录（按记录 ID 稳定排序，最多 3 场含完整主会与补录），无需重启即可在下拉预设中一键加载。
+3. **内置长文脱敏合成预设兜底**：上述两项均不存在时，自动回退至代码内置的 3 场脱敏长会议合成预设，便于开箱压测长上下文与 32K 输出。
+
+> **合规提示**：包含真实业务录音转写的外置标杆文件仅保存在服务器数据目录，严禁提交到 Git 代码仓库。

@@ -516,3 +516,164 @@ def test_deploy_sh_redact_database_url_handles_oceanbase_unescaped_at_and_passwo
         proc = subprocess.run([bash_bin], input=script, capture_output=True, check=True)
         lines = proc.stdout.decode('utf-8').splitlines()
         assert lines == [expected for _, expected in cases]
+
+
+def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_compat(monkeypatch):
+    compose_path = REPO_ROOT / 'deploy' / 'intranet' / 'docker-compose.yaml'
+    data = yaml.safe_load(compose_path.read_text(encoding='utf-8'))
+    app_env = data['services']['app']['environment']
+
+    expected_interpolations = {
+        # Embedding
+        'QA_EMBEDDING_BASE_URL': '${QA_EMBEDDING_BASE_URL:-}',
+        'QA_EMBEDDING_NAME': '${QA_EMBEDDING_NAME:-}',
+        'QA_EMBEDDING_API_KEY': '${QA_EMBEDDING_API_KEY:-}',
+        'QA_EMBEDDING_TIMEOUT_SECONDS': '${QA_EMBEDDING_TIMEOUT_SECONDS:-15}',
+        'QA_EMBEDDING_RETRIES': '${QA_EMBEDDING_RETRIES:-3}',
+        'QA_EMBEDDING_CA_FILE': '${QA_EMBEDDING_CA_FILE:-}',
+        # Rerank
+        'QA_RERANK_BASE_URL': '${QA_RERANK_BASE_URL:-}',
+        'QA_RERANK_NAME': '${QA_RERANK_NAME:-}',
+        'QA_RERANK_API_KEY': '${QA_RERANK_API_KEY:-}',
+        'QA_RERANK_TIMEOUT_SECONDS': '${QA_RERANK_TIMEOUT_SECONDS:-10}',
+        'QA_RERANK_RETRIES': '${QA_RERANK_RETRIES:-3}',
+        'QA_RERANK_CA_FILE': '${QA_RERANK_CA_FILE:-}',
+        # Model budget & retries
+        'V07_MODEL_CONTEXT_TOKENS': '${V07_MODEL_CONTEXT_TOKENS:-112000}',
+        'V07_MODEL_OUTPUT_TOKENS': '${V07_MODEL_OUTPUT_TOKENS:-32768}',
+        'V07_MODEL_RETRIES': '${V07_MODEL_RETRIES:-3}',
+        'QA_MODEL_RETRIES': '${QA_MODEL_RETRIES:-3}',
+        'RISK_INTERPRETATION_MODEL_RETRIES': '${RISK_INTERPRETATION_MODEL_RETRIES:-3}',
+        'RISK_INTERPRETATION_VALIDATION_RETRIES': '${RISK_INTERPRETATION_VALIDATION_RETRIES:-3}',
+        # Test Console external presets
+        'CONSOLE_SOP_PRESETS_FILE': '${CONSOLE_SOP_PRESETS_FILE:-}',
+    }
+    for key, expected in expected_interpolations.items():
+        assert app_env.get(key) == expected, f'{key} mismatch: got {app_env.get(key)!r}'
+
+    # Optional int field must use YAML null pass-through (never empty-string default)
+    # so unset .env omits it instead of crashing pydantic int parsing on ''.
+    assert 'QA_EMBEDDING_DIMENSIONS' in app_env
+    assert app_env['QA_EMBEDDING_DIMENSIONS'] is None
+
+    # Verify Settings loads cleanly with the compose default environment values
+    rendered_defaults = {
+        'QA_EMBEDDING_BASE_URL': '',
+        'QA_EMBEDDING_NAME': '',
+        'QA_EMBEDDING_API_KEY': '',
+        'QA_EMBEDDING_TIMEOUT_SECONDS': '15',
+        'QA_EMBEDDING_RETRIES': '3',
+        'QA_EMBEDDING_CA_FILE': '',
+        'QA_RERANK_BASE_URL': '',
+        'QA_RERANK_NAME': '',
+        'QA_RERANK_API_KEY': '',
+        'QA_RERANK_TIMEOUT_SECONDS': '10',
+        'QA_RERANK_RETRIES': '3',
+        'QA_RERANK_CA_FILE': '',
+        'V07_MODEL_CONTEXT_TOKENS': '112000',
+        'V07_MODEL_OUTPUT_TOKENS': '32768',
+        'V07_MODEL_RETRIES': '3',
+        'QA_MODEL_RETRIES': '3',
+        'RISK_INTERPRETATION_MODEL_RETRIES': '3',
+        'RISK_INTERPRETATION_VALIDATION_RETRIES': '3',
+    }
+    monkeypatch.delenv('QA_EMBEDDING_DIMENSIONS', raising=False)
+    for key, val in rendered_defaults.items():
+        monkeypatch.setenv(key, val)
+
+    settings = Settings(
+        _env_file=None,
+        config_file=str(REPO_ROOT / 'deploy' / 'intranet' / 'config.prod.yaml'),
+        service_token=SecretStr('NH-Preflight-AI-2026'),
+    )
+    assert settings.qa_embedding_dimensions is None
+    assert settings.qa_embedding_timeout_seconds == 15
+    assert settings.qa_embedding_retries == 3
+    assert settings.qa_rerank_timeout_seconds == 10
+    assert settings.qa_rerank_retries == 3
+    assert settings.v07_model_context_tokens == 112000
+    assert settings.v07_model_output_tokens == 32768
+    assert settings.v07_model_retries == 3
+    assert settings.qa_model_retries == 3
+    assert settings.risk_interpretation_model_retries == 3
+    assert settings.risk_interpretation_validation_retries == 3
+
+
+def test_intranet_env_example_pack_offline_doc_and_hiagent_dsl_v120():
+    import shutil
+    import subprocess
+
+    env_example = REPO_ROOT / 'deploy' / 'intranet' / '.env.example'
+    pack_sh = REPO_ROOT / 'deploy' / 'intranet' / 'pack_offline.sh'
+    doc_md = REPO_ROOT / 'docs' / 'deployment' / 'intranet-production-deploy.md'
+    dsl_yaml = REPO_ROOT / 'docs' / '生产HiAgentDSL' / '南航航前协作.yaml'
+
+    required_env_keys = (
+        'QA_EMBEDDING_BASE_URL',
+        'QA_EMBEDDING_NAME',
+        'QA_EMBEDDING_API_KEY',
+        'QA_EMBEDDING_DIMENSIONS',
+        'QA_EMBEDDING_TIMEOUT_SECONDS',
+        'QA_EMBEDDING_RETRIES',
+        'QA_EMBEDDING_CA_FILE',
+        'QA_RERANK_BASE_URL',
+        'QA_RERANK_NAME',
+        'QA_RERANK_API_KEY',
+        'QA_RERANK_TIMEOUT_SECONDS',
+        'QA_RERANK_RETRIES',
+        'QA_RERANK_CA_FILE',
+        'V07_MODEL_CONTEXT_TOKENS',
+        'V07_MODEL_OUTPUT_TOKENS',
+        'V07_MODEL_RETRIES',
+        'QA_MODEL_RETRIES',
+        'RISK_INTERPRETATION_MODEL_RETRIES',
+        'RISK_INTERPRETATION_VALIDATION_RETRIES',
+        'CONSOLE_SOP_PRESETS_FILE',
+    )
+
+    env_text = env_example.read_text(encoding='utf-8')
+    pack_raw = pack_sh.read_bytes()
+    assert b'\r' not in pack_raw, 'pack_offline.sh must remain pure LF'
+    pack_text = pack_raw.decode('utf-8')
+
+    for text_name, text in (('.env.example', env_text), ('pack_offline.sh', pack_text)):
+        for key in required_env_keys:
+            assert key in text, f'{text_name} missing {key}'
+        # Ensure QA_EMBEDDING_DIMENSIONS is commented out by default, never active blank assignment
+        assert '\nQA_EMBEDDING_DIMENSIONS=\n' not in text.replace('\r\n', '\n')
+        assert '# QA_EMBEDDING_DIMENSIONS=' in text
+
+    # Check git executable mode 100755 for pack_offline.sh
+    git_bin = shutil.which('git')
+    if git_bin and (REPO_ROOT / '.git').exists():
+        stage = subprocess.run(
+            [git_bin, '-C', str(REPO_ROOT), 'ls-files', '--stage', 'deploy/intranet/pack_offline.sh'],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        assert stage.startswith('100755 '), f'expected 100755 for pack_offline.sh, got: {stage!r}'
+
+    # Check production deployment manual covers optional advanced configurations
+    doc_text = doc_md.read_text(encoding='utf-8')
+    for marker in (
+        '可选进阶配置',
+        'MEDIUMBLOB',
+        'QA_EMBEDDING_BASE_URL',
+        'QA_EMBEDDING_CA_FILE',
+        'QA_RERANK_BASE_URL',
+        'V07_MODEL_CONTEXT_TOKENS',
+        'V07_MODEL_OUTPUT_TOKENS',
+        'Retries: 2',
+        'CONSOLE_SOP_PRESETS_FILE',
+    ):
+        assert marker in doc_text, f'deployment doc missing {marker!r}'
+
+    # Check HiAgent production workflow DSL LLM node has Retries: 2 and 32K JSON output
+    dsl = yaml.safe_load(dsl_yaml.read_text(encoding='utf-8'))
+    llm_nodes = [node for node in dsl.get('Nodes', []) if node.get('Type') == 'LLM']
+    assert len(llm_nodes) == 1
+    llm_cfg = llm_nodes[0]['Configs']['LLM']
+    assert llm_cfg['Retries'] == 2
+    assert llm_cfg['MaxTokens'] == 32768
+    assert llm_cfg['OutputFormat'] == 'json'

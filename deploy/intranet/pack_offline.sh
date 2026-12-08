@@ -295,6 +295,48 @@ SOP_RESULT_URL=
 SOP_RESULT_TOKEN=
 # 若 SOP_RESULT_URL 为内网 HTTP 地址，需将同一地址填入此项放行
 SOP_RESULT_ALLOW_HTTP_URLS=
+
+# -------------------- 九、【可选】内网向量模型（Embedding）与重排序模型（Rerank）热接入 ----
+# 说明：
+#   1. 默认注释关闭，智能问答走 MySQL / OceanBase 原生倒排索引（BM25 纯关键词检索，无外部向量库依赖）。
+#   2. 未来接入内网向量/重排模型时【无需外部向量库、零代码改动】：取消下方对应项注释并填好后重启 app
+#      （bash deploy.sh --no-mkdir restart）即自动启用混合检索；MySQL/OceanBase 以紧凑 MEDIUMBLOB
+#      存储向量，且 qa-worker 空闲时会自动在后台为存量历史文档补算向量。
+#   3. 若内网模型接口使用自签 HTTPS 证书，请将 CA 文件放到 \${DATA_DIR}/console/certs/ca.pem 并填写容器内路径。
+# --- 向量模型（Embedding，OpenAI /v1/embeddings 兼容接口）---
+# QA_EMBEDDING_BASE_URL=http://10.x.x.x:8000/v1
+# QA_EMBEDDING_NAME=bge-m3
+# QA_EMBEDDING_API_KEY=
+# 可选截断维度：多数模型按原生维度自动工作，保持注释即可（切勿取消注释后留空值；仅需显式指定维度时填正整数）
+# QA_EMBEDDING_DIMENSIONS=1024
+# QA_EMBEDDING_TIMEOUT_SECONDS=15
+# QA_EMBEDDING_RETRIES=3
+# QA_EMBEDDING_CA_FILE=/var/lib/test-console/certs/ca.pem
+# --- 重排序模型（Rerank，/v1/rerank 兼容接口；留空则自动走 RRF 融合排序）---
+# QA_RERANK_BASE_URL=http://10.x.x.x:8001/v1
+# QA_RERANK_NAME=bge-reranker-v2-m3
+# QA_RERANK_API_KEY=
+# QA_RERANK_TIMEOUT_SECONDS=10
+# QA_RERANK_RETRIES=3
+# QA_RERANK_CA_FILE=/var/lib/test-console/certs/ca.pem
+
+# -------------------- 十、【可选】模型上下文预算与重试次数调优 -------------------
+# 说明：
+#   - V07_MODEL_OUTPUT_TOKENS=32768 对应 32K 输出上限（与 HiAgent 工作流 MaxTokens: 32768 一致）。
+#   - V07_MODEL_CONTEXT_TOKENS=112000 为 UTF-8 输入字节保守预算（约 28K-35K tokens）；
+#     若内网实际模型总上下文窗口为 32K tokens，可按现场实测调为 60000-80000，系统自动滑窗拆批不溢出。
+#   - 算法侧全链路默认均开启 3 次指数退避重试，一般保持默认即可。
+# V07_MODEL_CONTEXT_TOKENS=112000
+# V07_MODEL_OUTPUT_TOKENS=32768
+# V07_MODEL_RETRIES=3
+# QA_MODEL_RETRIES=3
+# RISK_INTERPRETATION_MODEL_RETRIES=3
+# RISK_INTERPRETATION_VALIDATION_RETRIES=3
+
+# -------------------- 十一、【可选】测试控制台外部 SOP 标杆预设文件 --------------
+# 优先级：外置 JSON 文件（本项） > 数据目录已置顶 SOP 标杆 > 代码内置脱敏长文合成预设。
+# 需填写容器内路径（如将文件放入宿主机 \${DATA_DIR}/console/sop-presets.json，则填 /var/lib/test-console/sop-presets.json）
+# CONSOLE_SOP_PRESETS_FILE=/var/lib/test-console/sop-presets.json
 EOF
   chmod 600 "${STAGE_DIR}/.env"
 
