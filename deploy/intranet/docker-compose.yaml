@@ -1,0 +1,108 @@
+# 南航航前协作 AI 平台 — 内网生产双容器编排（方案 B）
+# 架构：
+#   1. postgres（私有内置 PG 16 + pgvector）：不暴露任何宿主机端口，数据持久挂载至 ${DATA_DIR}/pgdata
+#   2. app（一体化应用容器）：内含 API(SOP/纪要/QA/风险) + Worker + QA Worker + Test Console + 可选 Sender
+# 升级只重建 app 容器，永不触碰 postgres 容器与 ${DATA_DIR}/pgdata，确保零数据丢失。
+
+name: ${COMPOSE_PROJECT_NAME:-nanhang-preflight-ai}
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-pgvector/pgvector:0.8.2-pg16}
+    restart: unless-stopped
+    # 关键：不配置 ports，数据库仅在容器内部私有网互通，宿主机外部无法扫描或直连
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-preflight}
+      POSTGRES_USER: ${POSTGRES_USER:-preflight}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-NH_Pg_Internal_2026}
+      TZ: Asia/Shanghai
+    volumes:
+      - '${DATA_DIR:-./data}/pgdata:/var/lib/postgresql/data'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: '20m'
+        max-file: '5'
+
+  app:
+    image: ${APP_IMAGE:-nanhang-preflight-ai}:${APP_VERSION:-latest}
+    restart: unless-stopped
+    stop_grace_period: 35s
+    command: ['python', '-m', 'preflight_ai.app.allinone']
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      # 对外直接暴露 HTTP（无 Nginx）：端口号均可在 .env 中自定义
+      - '${API_BIND:-0.0.0.0}:${API_PORT:-18117}:8443'
+      - '${CONSOLE_BIND:-0.0.0.0}:${CONSOLE_PORT:-18118}:18118'
+    environment:
+      TZ: Asia/Shanghai
+      CONFIG_FILE: /run/config/config.yaml
+      DATABASE_URL: 'postgresql+psycopg://${POSTGRES_USER:-preflight}:${POSTGRES_PASSWORD:-NH_Pg_Internal_2026}@postgres:5432/${POSTGRES_DB:-preflight}'
+      LOG_DIR: /var/log/preflight-ai
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_MAX_BYTES: ${LOG_MAX_BYTES:-20971520}
+      LOG_BACKUP_COUNT: ${LOG_BACKUP_COUNT:-10}
+
+      # 服务内部固定端口（对外映射见上方 ports）
+      API_INTERNAL_PORT: '8443'
+      CONSOLE_INTERNAL_PORT: '18118'
+      SOP_PROTOCOL: '0.8.0'
+      QA_ENABLED: 'true'
+      RISK_INTERPRETATION_ENABLED: 'true'
+      CONSOLE_ENABLED: ${CONSOLE_ENABLED:-true}
+
+      # 三模块统一服务凭证（SOP / QA / AI 风险解读共用 SERVICE_TOKEN）
+      AUTH_DISABLED: ${AUTH_DISABLED:-false}
+      SERVICE_TOKEN: ${SERVICE_TOKEN:-NH-Preflight-AI-2026}
+      QA_SHARE_SOP_INGRESS_TOKEN: 'true'
+
+      # 生产统一 HiAgent 工作流接入
+      MODEL_BACKEND: hiagent_workflow
+      HIAGENT_BASE_URL: ${HIAGENT_BASE_URL:-https://test-agent.csair.com/api/proxy/api/v1}
+      HIAGENT_API_KEY: ${HIAGENT_API_KEY:?请在 .env 中配置 HIAGENT_API_KEY}
+      HIAGENT_USER_ID: ${HIAGENT_USER_ID:-nanhang-preflight-ai}
+
+      # QA 内部文件与回执默认指向同容器测试控制台（对接正式业务文件源时可在 .env 覆盖）
+      QA_PROVIDER_BASE_URL: ${QA_PROVIDER_BASE_URL:-http://127.0.0.1:18118}
+      QA_PROVIDER_TOKEN: ${QA_PROVIDER_TOKEN:-NH-Preflight-AI-2026-provider}
+      QA_FILE_ORIGIN: ${QA_FILE_ORIGIN:-http://127.0.0.1:18118}
+      QA_FILE_TOKEN: ${QA_FILE_TOKEN:-NH-Preflight-AI-2026-file}
+
+      # 测试控制台内置连线（自动使用同容器 API、统一 Token 与只读 DB 连接）
+      CONSOLE_API_BASE_URL: 'http://127.0.0.1:8443'
+      CONSOLE_SOP_TOKEN: ${SERVICE_TOKEN:-NH-Preflight-AI-2026}
+      CONSOLE_DATABASE_URL: 'postgresql+psycopg://${POSTGRES_USER:-preflight}:${POSTGRES_PASSWORD:-NH_Pg_Internal_2026}@postgres:5432/${POSTGRES_DB:-preflight}'
+      CONSOLE_FILE_HOST_ORIGIN: 'http://127.0.0.1:18118'
+      CONSOLE_FILE_TOKEN: ${QA_FILE_TOKEN:-NH-Preflight-AI-2026-file}
+      CONSOLE_UPLOAD_DIR: /var/lib/test-console/uploads
+      CONSOLE_HISTORY_DIR: /var/lib/test-console/history
+      CONSOLE_STATIC_SOP_PATH: /app/docs/静态SOP.json
+      CONSOLE_ACCESS_PASSWORD: ${CONSOLE_ACCESS_PASSWORD:-}
+
+      # 可选：SOP/纪要异步结果回调地址（留空则自动跳过 sender，填好后重启即自动启用）
+      SOP_RESULT_URL: ${SOP_RESULT_URL:-}
+      SOP_RESULT_TOKEN: ${SOP_RESULT_TOKEN:-}
+      SOP_RESULT_ALLOW_HTTP_URLS: ${SOP_RESULT_ALLOW_HTTP_URLS:-}
+    volumes:
+      - './config.prod.yaml:/run/config/config.yaml:ro'
+      - '${DATA_DIR:-./data}/console:/var/lib/test-console'
+      - '${LOG_DIR:-./logs}:/var/log/preflight-ai'
+    healthcheck:
+      test: ['CMD', 'python', '-m', 'preflight_ai.app.allinone', '--healthcheck']
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 25s
+    logging:
+      driver: json-file
+      options:
+        max-size: '20m'
+        max-file: '5'

@@ -7,6 +7,7 @@ import logging
 from math import hypot, isfinite
 import re
 from threading import Event, Lock, Thread
+from time import monotonic
 from unicodedata import normalize
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
@@ -461,7 +462,11 @@ class Knowledge:
             thread.join(timeout=min(1.0, self.lease_seconds / 3))
 
     def _index(self, claim):
+        started = monotonic()
         body = claim['body']
+        doc_id = claim.get('document_id', '-')
+        ver = claim.get('version', '-')
+        log.debug('qa_index_start document_id=%s version=v%s file_name=%r', doc_id, ver, body.get('file_name', '-'))
         try:
             data = self.provider.file(body['file_url'])
             if not isinstance(data, bytes) or not data:
@@ -469,6 +474,8 @@ class Knowledge:
             if 'sha256' in body and sha256(data).hexdigest() != body['sha256']:
                 raise ValueError('file digest mismatch')
         except Exception as exc:
+            log.warning('qa_index_fetch_failed document_id=%s version=v%s error=%s duration_ms=%.1f',
+                        doc_id, ver, type(exc).__name__, (monotonic() - started) * 1000)
             return self._failed(claim, 'FILE_FETCH_FAILED', exc)
         self._keep(claim)
         fmt = None
@@ -502,6 +509,9 @@ class Knowledge:
         try:
             self.store.finish(claim, records=records, dimensions=dimensions, actual_format=fmt,
                               embedding_id=self.embedding_id if dimensions is not None else None)
+            log.debug('qa_index_done document_id=%s version=v%s format=%s chunks=%d dims=%s duration_ms=%.1f',
+                      doc_id, ver, fmt, len(records), dimensions if dimensions is not None else 'lexical',
+                      (monotonic() - started) * 1000)
         except SQLAlchemyError as exc:
             attempts = (claim['error'] or {}).get('attempts', 0) + 1
             if attempts <= len(_RETRY_DELAYS):

@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 import json
 import logging
 from secrets import compare_digest
+from time import monotonic
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Request
@@ -64,6 +65,7 @@ def _request_id_for(request: Request) -> str:
 class _Ingress:
     def __init__(self, app, settings):
         self.app = app
+        self.auth_disabled = bool(getattr(settings, 'auth_disabled', False))
         explicit_risk = settings.risk_service_token.get_secret_value().encode()
         self.sop_token = settings.service_token.get_secret_value().encode()
         self.qa_token = settings.qa_service_token.get_secret_value().encode()
@@ -80,20 +82,42 @@ class _Ingress:
             request_id = f'req-{uuid4().hex}'
             state['request_id'] = request_id
 
-        auth = [value for name, value in scope['headers'] if name == b'authorization']
-        if not self.token:
-            response = _problem(503, 'SERVICE_UNAVAILABLE', request_id, retryable=True)
-        elif len(auth) == 1 and compare_digest(auth[0], b'Bearer ' + self.token):
-            await self.app(scope, receive, send)
-            return
-        elif len(auth) == 1 and (
-            (bool(self.sop_token) and compare_digest(auth[0], b'Bearer ' + self.sop_token))
-            or (bool(self.qa_token) and compare_digest(auth[0], b'Bearer ' + self.qa_token))
-        ):
-            response = _problem(403, 'FORBIDDEN', request_id, retryable=False)
-        else:
-            response = _problem(401, 'UNAUTHENTICATED', request_id, retryable=False)
-        await response(scope, receive, send)
+        started = monotonic()
+        status = 500
+        method = scope.get('method', '-')
+        path = scope.get('path', '-')
+
+        async def record_status(message):
+            nonlocal status
+            if message['type'] == 'http.response.start':
+                status = message['status']
+            await send(message)
+
+        try:
+            if self.auth_disabled:
+                await self.app(scope, receive, record_status)
+                return
+            auth = [value for name, value in scope['headers'] if name == b'authorization']
+            if not self.token:
+                log.warning('risk_auth_rejected request_id=%s path=%s status=503 reason=token_unconfigured', request_id, path)
+                response = _problem(503, 'SERVICE_UNAVAILABLE', request_id, retryable=True)
+            elif len(auth) == 1 and compare_digest(auth[0], b'Bearer ' + self.token):
+                await self.app(scope, receive, record_status)
+                return
+            elif len(auth) == 1 and (
+                (bool(self.sop_token) and compare_digest(auth[0], b'Bearer ' + self.sop_token))
+                or (bool(self.qa_token) and compare_digest(auth[0], b'Bearer ' + self.qa_token))
+            ):
+                log.warning('risk_auth_rejected request_id=%s path=%s status=403 reason=wrong_module_token', request_id, path)
+                response = _problem(403, 'FORBIDDEN', request_id, retryable=False)
+            else:
+                log.warning('risk_auth_rejected request_id=%s path=%s status=401 reason=invalid_token', request_id, path)
+                response = _problem(401, 'UNAUTHENTICATED', request_id, retryable=False)
+            await response(scope, receive, record_status)
+        finally:
+            final_req_id = scope.get('state', {}).get('request_id') or request_id
+            log.info('risk_api_access method=%s path=%s status=%s request_id=%s duration_ms=%.1f',
+                     method, path, status, final_req_id, (monotonic() - started) * 1000)
 
 
 async def shutdown_risk_service(service_or_app: RiskInterpretationService | FastAPI | None) -> None:
@@ -156,7 +180,7 @@ def create_risk_app(
     @app.exception_handler(Exception)
     async def unexpected_error(request: Request, exc: Exception):
         req_id = _request_id_for(request)
-        log.warning('risk_api_unexpected_error request_id=%s error_type=%s', req_id, type(exc).__name__)
+        log.error('risk_api_unexpected_error request_id=%s error_type=%s', req_id, type(exc).__name__, exc_info=True)
         return _problem(503, 'SERVICE_UNAVAILABLE', req_id, retryable=True)
 
     async def parsed_request(request: Request) -> RiskInterpretRequest:
@@ -201,7 +225,9 @@ def create_risk_app(
 
         try:
             return RiskInterpretRequest.model_validate(decoded)
-        except ValidationError:
+        except ValidationError as exc:
+            locs = ['.'.join(str(p) for p in err.get('loc', ())) for err in exc.errors()[:5]]
+            log.warning('risk_api_validation_error request_id=%s fields=%s', req_id, locs)
             flight_raw = decoded.get('flight') if isinstance(decoded.get('flight'), dict) else {}
             rule_raw = decoded.get('rule') if isinstance(decoded.get('rule'), dict) else {}
             await active_service.record_run_best_effort(

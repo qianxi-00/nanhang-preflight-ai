@@ -18,6 +18,7 @@ from sqlalchemy import exists, func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from preflight_ai.platform.config import Settings
+from preflight_ai.platform.logging_setup import configure_logging
 from preflight_ai.platform.sop_v07_store import Store, outbox, tasks
 
 
@@ -119,7 +120,10 @@ class Sender:
             conn.execute(update(outbox).where(outbox.c.id == event['event_id'], outbox.c.lease == lease).values(
                 status=status, ready_at=self.store.now(conn) + delay, lease=None,
                 last_error=None if status == 'confirmed' else (f'HTTP_{code}' if code else 'NETWORK_ERROR')))
-        if status != 'confirmed':
+        if status == 'confirmed':
+            log.info('sender_delivered event=%s meeting_id=%r code=%s attempt=%d',
+                     event['event_id'], event['task']['meeting_id'], code, attempt)
+        else:
             level = logging.ERROR if status == 'quarantined' else logging.WARNING
             log.log(level, 'delivery_%s event=%s meeting_id=%r code=%s',
                     status, event['event_id'], event['task']['meeting_id'], code)
@@ -252,10 +256,11 @@ def main():
     commands.add_argument('--status', action='store_true')
     args = parser.parse_args()
     settings = Settings()
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
     if args.status:
         print(json.dumps(backlog(Store(settings.database_url)), ensure_ascii=False))
         return
+    configure_logging('sender')
+    log.info('sender_boot url=%s', settings.sop_result_url or '-')
     token = settings.sop_result_token.get_secret_value()
     if token and token == settings.service_token.get_secret_value():
         parser.error('Use independent inbound and receiver credentials')

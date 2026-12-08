@@ -15,11 +15,13 @@ from preflight_ai.contracts.sop_v07 import (
 )
 from preflight_ai.modules.sop_review.v07_service import MAIN_FINAL, MESSAGES, MINUTES, Problem, SopService
 from preflight_ai.platform.config import Settings
+from preflight_ai.platform.logging_setup import configure_api_logging
 from preflight_ai.platform.sop_v07_store import Store
 
 
 PREFIX = '/api/v1/sop'
 log = logging.getLogger('sop.v07.api')
+lifecycle_log = logging.getLogger('preflight.api.lifecycle')
 
 
 def problem_response(request_id, problem):
@@ -36,6 +38,7 @@ class Ingress:
         self.app = app
         self.legacy = legacy
         self.token = settings.service_token.get_secret_value().encode()
+        self.auth_disabled = bool(getattr(settings, 'auth_disabled', False))
         self.max_bytes = settings.v07_request_max_bytes
 
     async def __call__(self, scope, receive, send):
@@ -72,9 +75,13 @@ class Ingress:
     async def handle(self, scope, receive, send):
         request_id = scope['state']['request_id']
         headers = Headers(scope=scope)
-        if not self.token:
+        if self.auth_disabled:
+            problem = None
+        elif not self.token:
+            log.warning('sop_auth_rejected request_id=%s path=%s status=503 reason=token_unconfigured', request_id, scope['path'])
             problem = Problem(503, 'SERVICE_UNAVAILABLE')
         elif not compare_digest(headers.get('authorization', '').encode(), b'Bearer ' + self.token):
+            log.warning('sop_auth_rejected request_id=%s path=%s status=401 reason=invalid_token', request_id, scope['path'])
             problem = Problem(401, 'UNAUTHORIZED')
         else:
             problem = None
@@ -113,12 +120,15 @@ class Ingress:
 
 
 def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None, risk_model=None):
-    log.setLevel(logging.INFO)
-    if not log.hasHandlers():
-        handler = logging.StreamHandler()
-        handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(name)s %(message)s'))
-        log.addHandler(handler)
+    configure_api_logging('api')
     settings = settings or Settings()
+    if getattr(settings, 'auth_disabled', False):
+        lifecycle_log.warning('api_auth_disabled=true protocol=%s qa_enabled=%s risk_enabled=%s',
+                              protocol or settings.sop_protocol, settings.qa_enabled, settings.risk_interpretation_enabled)
+    else:
+        lifecycle_log.info('api_app_init protocol=%s backend=%s qa_enabled=%s risk_enabled=%s qa_share_token=%s',
+                           protocol or settings.sop_protocol, settings.model_backend, settings.qa_enabled,
+                           settings.risk_interpretation_enabled, settings.qa_share_sop_ingress_token)
     owns_store = store is None
     store = store or Store(settings.database_url)
     if not store.postgres:
@@ -170,7 +180,8 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
     @app.exception_handler(SQLAlchemyError)
     async def unavailable(request: Request, exc: SQLAlchemyError):
         request_id = _request_id(request)
-        log.warning('api_storage_error request_id=%s error=%s', request_id, type(exc).__name__)
+        log.warning('api_storage_error request_id=%s path=%s error=%s',
+                    request_id, request.url.path, type(exc).__name__)
         return problem_response(request_id, Problem(503, 'SERVICE_UNAVAILABLE'))
 
     @app.exception_handler(RequestValidationError)
@@ -180,6 +191,7 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
             candidate = exc.body.get('meeting_id')
         meeting_id = candidate if isinstance(candidate, str) and 0 < len(candidate) <= 256 else None
         request.state.meeting_id = meeting_id
+        locs = ['.'.join(str(p) for p in err.get('loc', ())) for err in exc.errors()[:5]]
         if request.url.path == PREFIX + '/transcripts' and any(
             error['type'] == 'too_long' and error['loc'] == ('body', 'segments') for error in exc.errors()
         ):
@@ -187,6 +199,8 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
         else:
             code = 'INVALID_RULE' if request.url.path == PREFIX + '/meetings/start' else 'INVALID_REQUEST'
             problem = Problem(422, code, meeting_id)
+        log.warning('api_validation_error request_id=%s path=%s meeting_id=%r code=%s fields=%s',
+                    _request_id(request), request.url.path, meeting_id, problem.code, locs)
         return problem_response(_request_id(request), problem)
 
     Start = PhaseMeetingStart if service.phase_seal else MeetingStart

@@ -53,6 +53,7 @@ _YAML_SECTION_MAP: dict[str, dict[str, str]] = {
         'v07_lease_seconds': 'v07_lease_seconds',
         'v07_max_recoveries': 'v07_max_recoveries',
         'v07_request_max_bytes': 'v07_request_max_bytes',
+        'auth_disabled': 'auth_disabled',
     },
     'model': {
         'backend': 'model_backend',
@@ -337,6 +338,7 @@ class Settings(BaseSettings):
     config_file: str = ''
     database_url: str = 'sqlite:///./preflight.db'
     service_token: SecretStr = SecretStr('')
+    auth_disabled: bool = False
     model_base_url: str = ''
     model_name: str = ''
     model_api_key: SecretStr = SecretStr('')

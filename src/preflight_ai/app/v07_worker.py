@@ -55,6 +55,7 @@ from preflight_ai.modules.sop_review.v08_final_evidence import (
 )
 from preflight_ai.platform.asr_glossary import merged_asr_glossary
 from preflight_ai.platform.config import Settings
+from preflight_ai.platform.logging_setup import configure_logging
 from preflight_ai.platform.sop_v07_model import ExecutionError, create_structured_model
 from preflight_ai.platform.sop_v07_runtime import ModelSlots, TaskRuntime
 from preflight_ai.platform.sop_v07_store import LeaseLost, Store
@@ -548,8 +549,10 @@ class Worker:
 
     def execute(self, claim):
         task_id, kind = claim['id'], claim['kind']
-        log.info('task_start task_id=%s kind=%s through=%s recovery=%s',
-                 task_id, kind, claim['target'], claim['recoveries'])
+        meeting_id = claim.get('meeting_id', '-')
+        started = monotonic()
+        log.info('task_start task_id=%s meeting_id=%r kind=%s through=%s recovery=%s',
+                 task_id, meeting_id, kind, claim['target'], claim['recoveries'])
         cancel_event = Event()
         if self.stop_event.is_set():
             cancel_event.set()
@@ -566,22 +569,28 @@ class Worker:
                     else:
                         result = self.build_result(claim)
                 except (ReviewError, MinutesError, ExecutionError) as exc:
-                    log.warning('task_failure task_id=%s kind=%s code=%s', task_id, kind, exc.code)
+                    log.warning('task_failure task_id=%s meeting_id=%r kind=%s code=%s retryable=%s duration_ms=%.1f',
+                                task_id, meeting_id, kind, exc.code, exc.retryable, (monotonic() - started) * 1000)
                     self._settle_with_retry(self.queue.fail, claim, exc.code, exc.retryable, cancel_event=cancel_event)
                 except (SQLAlchemyError, psycopg.Error, LeaseLost):
                     raise
                 except Exception as exc:
-                    log.error('task_failure task_id=%s kind=%s code=INTERNAL_ERROR error=%s', task_id, kind, stack(exc))
+                    log.error('task_failure task_id=%s meeting_id=%r kind=%s code=INTERNAL_ERROR duration_ms=%.1f error=%s',
+                              task_id, meeting_id, kind, (monotonic() - started) * 1000, stack(exc))
                     self._settle_with_retry(self.queue.fail, claim, 'INTERNAL_ERROR', True, cancel_event=cancel_event)
                 else:
                     self._settle_with_retry(self.queue.complete, claim, result, cancel_event=cancel_event)
-                    log.info('task_done task_id=%s kind=%s', task_id, kind)
+                    log.info('task_done task_id=%s meeting_id=%r kind=%s duration_ms=%.1f',
+                             task_id, meeting_id, kind, (monotonic() - started) * 1000)
         except LeaseLost:
-            log.info('task_lease_lost task_id=%s kind=%s', task_id, kind)
+            log.info('task_lease_lost task_id=%s meeting_id=%r kind=%s duration_ms=%.1f',
+                     task_id, meeting_id, kind, (monotonic() - started) * 1000)
         except (SQLAlchemyError, psycopg.Error) as exc:
-            log.warning('task_storage_error task_id=%s kind=%s error=%s', task_id, kind, type(exc).__name__)
+            log.warning('task_storage_error task_id=%s meeting_id=%r kind=%s error=%s duration_ms=%.1f',
+                        task_id, meeting_id, kind, type(exc).__name__, (monotonic() - started) * 1000)
         except Exception as exc:
-            log.error('task_settle_error task_id=%s kind=%s error=%s', task_id, kind, stack(exc))
+            log.error('task_settle_error task_id=%s meeting_id=%r kind=%s duration_ms=%.1f error=%s',
+                      task_id, meeting_id, kind, (monotonic() - started) * 1000, stack(exc))
         finally:
             with self._cancels_lock:
                 self._active_cancels.discard(cancel_event)
@@ -697,8 +706,11 @@ def main():
     commands.add_argument('--init-db', action='store_true')
     commands.add_argument('--probe-model', action='store_true')
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
+    configure_logging('worker')
     settings = Settings()
+    log.info('worker_boot protocol=%s backend=%s concurrency=%d init_db=%s probe_only=%s',
+             settings.sop_protocol, settings.model_backend, settings.worker_concurrency,
+             args.init_db, args.probe_model)
     try:
         if args.init_db:
             store = Store(settings.database_url)

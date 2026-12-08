@@ -1,0 +1,119 @@
+# 南航航前协作 AI 平台 — 内网生产环境默认配置（非敏感参数）
+# 全部模型能力统一走 HiAgent 工作流；QA 采用纯关键词检索（无外部 Embedding/Rerank 依赖）。
+# 优先级：环境变量 (.env) > 本文件 > 代码默认值。严禁在此文件写入密钥或 Token。
+
+project:
+  worker_concurrency: 2
+  sop_protocol: "0.8.0"
+  v07_lease_seconds: 75
+  v07_max_recoveries: 2
+  auth_disabled: false
+
+model:
+  backend: hiagent_workflow
+  timeout_seconds: 180
+  context_tokens: 112000
+  output_tokens: 32768
+  max_calls: 160
+  retries: 4
+  per_meeting_concurrency: 10
+  global_concurrency: 20
+  structure: auto
+  thinking: null
+
+  hiagent:
+    base_url: "https://test-agent.csair.com/api/proxy/api/v1"
+    user_id: "nanhang-preflight-ai"
+    transport_mode: async
+    prefer_sync_capabilities:
+      - risk_interpretation
+      - qa
+      - minutes_route
+    poll_interval_seconds: 0.5
+    poll_initial_interval_seconds: 0.15
+    poll_max_interval_seconds: 0.5
+    no_debug: true
+    ca_file: ""
+
+  capabilities:
+    sop_live_review:
+      thinking: disabled
+    sop_review:
+      thinking: disabled
+    sop_final_review:
+      thinking: enabled
+    minutes_route:
+      thinking: disabled
+    minutes_compose:
+      thinking: enabled
+    qa:
+      thinking: disabled
+    risk_interpretation:
+      thinking: disabled
+
+sop:
+  group_max_points: 6
+  final_group_max_points: 6
+  asr_glossary: {}
+  main_min_segments: 50
+  main_max_wait_seconds: 300
+  main_overlap_segments: 10
+  supplement_min_segments: 5
+  supplement_max_wait_seconds: 30
+  supplement_overlap_segments: 2
+  review_deadline_seconds: 180
+  final_deadline_seconds: 300
+  main_final_deadline_seconds: 120
+
+minutes:
+  deadline_seconds: 600
+  final_reruns: 1
+  final_rerun_delay_seconds: 30
+
+qa:
+  enabled: true
+  share_sop_ingress_token: true
+  chunk_max_chars: 1000
+  chunk_overlap_chars: 100
+  retrieval_top_k: 10
+  file_max_bytes: 100000000
+  file_timeout_seconds: 300
+  turn_timeout_seconds: 90
+  turn_concurrency: 4
+  lease_seconds: 180
+  poll_seconds: 0.25
+
+  # 本地纯关键词解析与检索（后续若接入向量/重排模型，填写对应地址与名称即可）
+  docreader:
+    address: ""
+    engine: ""
+    timeout_seconds: 45
+
+  embedding:
+    base_url: ""
+    name: ""
+    dimensions: null
+    timeout_seconds: 15
+
+  rerank:
+    base_url: ""
+    name: ""
+    timeout_seconds: 10
+
+risk_interpretation:
+  enabled: true
+  record_history: true
+  timeout_seconds: 30
+  context_budget_bytes: 48000
+  fact_max_bytes: 44000
+  knowledge_max_bytes: 24000
+  output_tokens: 2048
+  max_concurrency: 16
+  queue_wait_seconds: 3
+  validation_retries: 1
+  request_max_bytes: 262144
+  cache_max_entries: 2048
+  cache_ttl_seconds: 600
+  audit_queue_max_size: 2000
+  audit_retention_days: 30
+  audit_max_rows: 50000

@@ -16,6 +16,7 @@
 | `compose.hiagent-net.yaml` | 将主栈 `worker` / `qa-worker` 接入 `nanhang-hiagent-net` | 与独立 `hiagent-mock` 联调时叠加 |
 | `compose.console.yaml` | 离线统一测试控制台（端口 `18118`，覆盖 SOP/纪要、QA 与 HiAgent 日志抽屉） | 本地开发与测试服可视化联调 |
 | `compose.v08.yaml` | 隔离合成端到端验收专用编排（供 `evals/sop_review/v08_synthetic_e2e.py` 调用） | 自动化 E2E 验收 |
+| `intranet/` | **内网生产双容器离线部署包**（一体化 `app` 容器 + 无对外端口私有 `postgres` + 参数化运维/打包脚本） | **内网生产环境交付（详见 `docs/deployment/intranet-production-deploy.md`）** |
 
 ## 本地开发一键启停（单编排组，不自启动）
 

@@ -1,0 +1,156 @@
+"""Centralized structured logging with host file rotation and secret redaction."""
+
+from __future__ import annotations
+
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import re
+
+
+_DEFAULT_FORMAT = '%(asctime)s.%(msecs)03d %(levelname)s [%(processName)s:%(threadName)s] %(name)s %(message)s'
+_DEFAULT_DATEFMT = '%Y-%m-%d %H:%M:%S'
+_NOISY_LOGGERS = ('httpx', 'httpcore', 'openai', 'urllib3', 'multipart')
+
+_BEARER_RE = re.compile(r'(?i)\b(Bearer|Apikey)\s+([^\s,;\]}"\']+)')
+_KV_SECRET_RE = re.compile(
+    r'(?i)\b(api[_-]?key|service[_-]?token|provider[_-]?token|file[_-]?token|password|passwd|secret|authorization)'
+    r'(\s*[:=]\s*)(["\']?)([^\s,;\'"}]+)\3'
+)
+_DSN_CRED_RE = re.compile(r'(?i)\b(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)([^@\s]+)(@)')
+
+
+def redact_secrets(text: str) -> str:
+    """Mask bearer tokens, API keys, passwords, and DB credentials in log lines."""
+    if not text:
+        return text
+    masked = _BEARER_RE.sub(r'\1 ***', text)
+    masked = _KV_SECRET_RE.sub(r'\1\2\3***\3', masked)
+    masked = _DSN_CRED_RE.sub(r'\1***\3', masked)
+    return masked
+
+
+class SecretRedactFilter(logging.Filter):
+    """Logging filter that redacts credentials from formatted messages and args."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            rendered = str(record.msg)
+        masked = redact_secrets(rendered)
+        if masked != rendered:
+            record.msg = masked
+            record.args = ()
+        return True
+
+
+def _resolve_level(raw: str | None) -> int:
+    value = (raw if raw is not None else os.environ.get('LOG_LEVEL', 'INFO')).strip().upper()
+    return getattr(logging, value, logging.INFO)
+
+
+def _resolve_int_env(name: str, default: int, *, minimum: int) -> int:
+    raw = os.environ.get(name, '').strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
+
+def configure_logging(
+    service: str,
+    *,
+    level: str | None = None,
+    log_dir: str | None = None,
+    max_bytes: int | None = None,
+    backup_count: int | None = None,
+    force: bool = False,
+) -> logging.Logger:
+    """Configure root logging once with stdout + optional rotating file output and secret redaction."""
+    root = logging.getLogger()
+    resolved_level = _resolve_level(level)
+    resolved_dir = (log_dir if log_dir is not None else os.environ.get('LOG_DIR', '')).strip()
+    configured_key = (service, resolved_dir, resolved_level)
+
+    if not force and getattr(root, '_preflight_log_key', None) == configured_key and root.handlers:
+        return root
+
+    if force or getattr(root, '_preflight_log_key', None) is not None:
+        for existing in list(root.handlers):
+            if getattr(existing, '_preflight_managed', False):
+                root.removeHandler(existing)
+                try:
+                    existing.close()
+                except Exception:
+                    pass
+
+    formatter = logging.Formatter(_DEFAULT_FORMAT, datefmt=_DEFAULT_DATEFMT)
+    redact_filter = SecretRedactFilter()
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setLevel(resolved_level)
+    stream_handler.setFormatter(formatter)
+    stream_handler.addFilter(redact_filter)
+    stream_handler._preflight_managed = True  # type: ignore[attr-defined]
+    root.addHandler(stream_handler)
+
+    file_error: str | None = None
+    if resolved_dir:
+        safe_name = re.sub(r'[^A-Za-z0-9._-]+', '_', service.strip() or 'app')
+        target_dir = Path(resolved_dir)
+        file_max = max_bytes if max_bytes is not None else _resolve_int_env('LOG_MAX_BYTES', 20 * 1024 * 1024, minimum=1024 * 1024)
+        file_backups = backup_count if backup_count is not None else _resolve_int_env('LOG_BACKUP_COUNT', 10, minimum=1)
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            log_path = target_dir / f'{safe_name}.log'
+            file_handler = RotatingFileHandler(
+                log_path,
+                maxBytes=file_max,
+                backupCount=file_backups,
+                encoding='utf-8',
+                delay=True,
+            )
+            file_handler.setLevel(resolved_level)
+            file_handler.setFormatter(formatter)
+            file_handler.addFilter(redact_filter)
+            file_handler._preflight_managed = True  # type: ignore[attr-defined]
+            root.addHandler(file_handler)
+        except OSError as exc:
+            file_error = f'{type(exc).__name__}: {exc}'
+
+    root.setLevel(resolved_level)
+    root._preflight_log_key = configured_key  # type: ignore[attr-defined]
+
+    third_party_level = logging.INFO if resolved_level <= logging.DEBUG else logging.WARNING
+    for noisy in _NOISY_LOGGERS:
+        logging.getLogger(noisy).setLevel(third_party_level)
+
+    if file_error:
+        logging.getLogger('preflight.logging').warning(
+            'log_file_init_failed service=%s log_dir=%s error=%s fallback=stderr',
+            service,
+            resolved_dir,
+            file_error,
+        )
+    return root
+
+
+def configure_api_logging(service: str = 'api') -> None:
+    """Configure API logging without mutating root level when LOG_DIR/LOG_LEVEL are unset."""
+    if os.environ.get('LOG_DIR', '').strip() or os.environ.get('LOG_LEVEL', '').strip():
+        configure_logging(service)
+        return
+    formatter = logging.Formatter(_DEFAULT_FORMAT, datefmt=_DEFAULT_DATEFMT)
+    redact_filter = SecretRedactFilter()
+    for name in ('sop.v07.api', 'preflight'):
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.INFO)
+        if not logger.hasHandlers():
+            handler = logging.StreamHandler()
+            handler.setFormatter(formatter)
+            handler.addFilter(redact_filter)
+            logger.addHandler(handler)

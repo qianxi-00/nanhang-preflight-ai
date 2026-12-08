@@ -5,5 +5,8 @@
 !src/
 !src/**
 !tools/prune_test_history.py
+!tools/test_console/
+!tools/test_console/**
+!docs/静态SOP.json
 **/__pycache__/
 **/*.pyc

@@ -17,11 +17,24 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument('--port', type=int, default=int(os.environ.get('CONSOLE_PORT', '18118')))
     args = parser.parse_args(argv)
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s %(levelname)s %(name)s %(message)s',
+    try:
+        from preflight_ai.platform.logging_setup import configure_logging
+    except ImportError:
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s %(levelname)s %(name)s %(message)s',
+        )
+    else:
+        configure_logging('console')
+    cfg = ConsoleConfig.from_env()
+    logging.getLogger('test_console.server').info(
+        'console_boot host=%s port=%d api_base_url=%s auth_enabled=%s',
+        args.host,
+        args.port,
+        cfg.api_base_url or '-',
+        bool(cfg.access_password),
     )
-    app = create_app(ConsoleConfig.from_env())
+    app = create_app(cfg)
     uvicorn.run(app, host=args.host, port=args.port, access_log=False)
 
 

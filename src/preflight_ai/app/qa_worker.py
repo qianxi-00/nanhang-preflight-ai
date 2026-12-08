@@ -16,6 +16,7 @@ from langsmith import tracing_context
 from preflight_ai.modules.qa.knowledge import Knowledge
 from preflight_ai.modules.qa.turns import PROMPTS, Turns, remaining_seconds
 from preflight_ai.platform.config import Settings
+from preflight_ai.platform.logging_setup import configure_logging
 from preflight_ai.platform.qa_docreader import DocReader
 from preflight_ai.platform.qa_index_store import IndexStore
 from preflight_ai.platform.qa_migration import check_runtime_schema
@@ -189,9 +190,16 @@ def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads
         'index': hub.signal(WORKER_WAKE_CHANNEL, 'index') if hub is not None else None,
         'callback': hub.signal(WORKER_WAKE_CHANNEL, 'callback') if hub is not None else None,
     }
+    def _index_step():
+        started = monotonic()
+        busy = knowledge.once()
+        if busy:
+            log.info('qa_index_step_done duration_ms=%.1f', (monotonic() - started) * 1000)
+        return busy
+
     jobs = (
         [(turns.once, 'turn')] * turn_threads
-        + [(knowledge.once, 'index')] * idx_workers
+        + [(_index_step, 'index')] * idx_workers
         + [(knowledge.notify_once, 'callback')]
     )
     try:
@@ -216,10 +224,10 @@ def main():
     actions.add_argument('--embedding-status', action='store_true',
                          help='只读统计缺少当前模型向量的已完成内容版本数量，不调用模型。')
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
-    for name in ('httpx', 'openai'):
-        logging.getLogger(name).setLevel(logging.ERROR)
+    configure_logging('qa-worker')
     settings = Settings()
+    log.info('qa_worker_boot backend=%s turn_concurrency=%d init_db=%s',
+             settings.model_backend, settings.qa_turn_concurrency, args.init_db)
     turn_store, index_store = _stores(settings)
     try:
         check_runtime_schema(turn_store.engine, require_initialized=not args.init_db)
@@ -273,6 +281,9 @@ def main():
                 stop = Event()
                 for signum in (signal.SIGINT, signal.SIGTERM):
                     signal.signal(signum, lambda *_: stop.set())
+                log.info('qa_worker_ready embedding_mode=%s turn_threads=%d file_origin=%s',
+                         'lexical' if embed is None else 'vector', settings.qa_turn_concurrency,
+                         settings.qa_file_origin)
                 serve(stop, turns=turns, knowledge=knowledge, poll_seconds=settings.qa_poll_seconds,
                       turn_threads=settings.qa_turn_concurrency)
             finally:

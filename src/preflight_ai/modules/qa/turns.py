@@ -615,15 +615,27 @@ class Turns:
         if claim is None:
             return False
         if claim:
+            started = monotonic()
+            session_id = claim.get('session_id', '-')
+            request_id = claim.get('request_id', '-')
+            log.info('qa_turn_start session_id=%s request_id=%s question_len=%d',
+                     session_id, request_id, len(claim.get('question') or ''))
             try:
                 with _turn_deadline(claim.get('remaining')), self._heartbeat(claim):
                     try:
                         frames = self._process(claim)
                     except _TurnFailure as failure:
+                        log.warning('qa_turn_failed session_id=%s request_id=%s code=%s duration_ms=%.1f',
+                                    session_id, request_id, str(failure), (monotonic() - started) * 1000)
                         frames = [_failure(claim['request_id'], str(failure))]
                     self.store.finish(claim, frames)
+                    done_payload = next((data for name, data in reversed(frames) if name == 'done' and isinstance(data, dict)), {})
+                    log.info('qa_turn_done session_id=%s request_id=%s status=%s sources=%d duration_ms=%.1f',
+                             session_id, request_id, done_payload.get('status', '-'),
+                             len(done_payload.get('sources') or ()), (monotonic() - started) * 1000)
             except LeaseLost:
-                pass
+                log.warning('qa_turn_lease_lost session_id=%s request_id=%s duration_ms=%.1f',
+                            session_id, request_id, (monotonic() - started) * 1000)
         return True
 
     @contextmanager

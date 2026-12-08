@@ -1,6 +1,7 @@
 import asyncio
 from functools import partial
 import json
+import logging
 from secrets import compare_digest
 from threading import Lock
 from time import monotonic
@@ -22,6 +23,7 @@ from preflight_ai.platform.qa_turn_store import sync_faq_item
 
 
 PREFIX = '/api/v1/qa'
+log = logging.getLogger('preflight.qa.api')
 _SSE_HEARTBEAT_SECONDS = 10.0
 _SSE_FALLBACK_POLL_SECONDS = 30.0
 _MESSAGES = {
@@ -44,6 +46,7 @@ def _error(status, code):
 class _Ingress:
     def __init__(self, app, settings):
         self.app = app
+        self.auth_disabled = bool(getattr(settings, 'auth_disabled', False))
         self.share_sop_token = settings.qa_share_sop_ingress_token
         ingress_token = settings.service_token if self.share_sop_token else settings.qa_service_token
         self.token = ingress_token.get_secret_value().encode()
@@ -54,18 +57,39 @@ class _Ingress:
         if scope['type'] != 'http':
             await self.app(scope, receive, send)
             return
-        auth = [value for name, value in scope['headers'] if name == b'authorization']
-        if (not self.token or self.token == self.provider_token or
-                (not self.share_sop_token and self.token == self.sop_token)):
-            response = _problem(503, 'SERVICE_UNAVAILABLE')
-        elif len(auth) == 1 and compare_digest(auth[0], b'Bearer ' + self.token):
-            await self.app(scope, receive, send)
-            return
-        elif len(auth) == 1 and self.provider_token and compare_digest(auth[0], b'Bearer ' + self.provider_token):
-            response = _problem(403, 'FORBIDDEN')
-        else:
-            response = _problem(401, 'UNAUTHENTICATED')
-        await response(scope, receive, send)
+        started = monotonic()
+        status = 500
+        method = scope.get('method', '-')
+        path = scope.get('path', '-')
+
+        async def record_status(message):
+            nonlocal status
+            if message['type'] == 'http.response.start':
+                status = message['status']
+            await send(message)
+
+        try:
+            if self.auth_disabled:
+                await self.app(scope, receive, record_status)
+                return
+            auth = [value for name, value in scope['headers'] if name == b'authorization']
+            if (not self.token or self.token == self.provider_token or
+                    (not self.share_sop_token and self.token == self.sop_token)):
+                log.warning('qa_auth_rejected path=%s status=503 reason=token_misconfigured', path)
+                response = _problem(503, 'SERVICE_UNAVAILABLE')
+            elif len(auth) == 1 and compare_digest(auth[0], b'Bearer ' + self.token):
+                await self.app(scope, receive, record_status)
+                return
+            elif len(auth) == 1 and self.provider_token and compare_digest(auth[0], b'Bearer ' + self.provider_token):
+                log.warning('qa_auth_rejected path=%s status=403 reason=provider_token_on_ingress', path)
+                response = _problem(403, 'FORBIDDEN')
+            else:
+                log.warning('qa_auth_rejected path=%s status=401 reason=invalid_token', path)
+                response = _problem(401, 'UNAUTHENTICATED')
+            await response(scope, receive, record_status)
+        finally:
+            log.info('qa_api_access method=%s path=%s status=%s duration_ms=%.1f',
+                     method, path, status, (monotonic() - started) * 1000)
 
 
 def _sse(name, data):
@@ -105,10 +129,12 @@ def create_qa_app(settings, turns, knowledge):
     @app.exception_handler(TurnError)
     @app.exception_handler(KnowledgeError)
     async def known(request, exc):
+        log.warning('qa_known_error path=%s status=%s code=%s', request.url.path, exc.status, exc.code)
         return _problem(exc.status, exc.code, exc.message)
 
     @app.exception_handler(SQLAlchemyError)
     async def database_error(request, exc):
+        log.warning('qa_storage_error path=%s error=%s', request.url.path, type(exc).__name__)
         return _problem(503, 'SERVICE_UNAVAILABLE')
 
     async def json_body(request: Request):
@@ -135,17 +161,22 @@ def create_qa_app(settings, turns, knowledge):
         notify_key = f'{session_id}:{request_id}'
 
         async def stream():
+            stream_started = monotonic()
             hub = get_listen_hub()
             loop = asyncio.get_running_loop()
             waiter = asyncio.Event() if hub is not None else None
             if hub is not None and waiter is not None:
                 hub.register_async(TURN_EVENTS_CHANNEL, notify_key, loop, waiter)
+            log.info('qa_sse_open session_id=%s request_id=%s pg_listen=%s',
+                     session_id, request_id, hub is not None)
             try:
                 last = 0
                 heartbeat = monotonic()
                 last_db_check = 0.0
                 while True:
                     if await request.is_disconnected():
+                        log.info('qa_sse_disconnect session_id=%s request_id=%s events=%d duration_ms=%.1f',
+                                 session_id, request_id, last, (monotonic() - stream_started) * 1000)
                         return
                     if waiter is not None:
                         waiter.clear()
@@ -155,6 +186,8 @@ def create_qa_app(settings, turns, knowledge):
                     except (SQLAlchemyError, TurnError) as exc:
                         code = exc.code if isinstance(exc, TurnError) else 'SERVICE_UNAVAILABLE'
                         message = exc.message if isinstance(exc, TurnError) else _MESSAGES['SERVICE_UNAVAILABLE']
+                        log.warning('qa_sse_error session_id=%s request_id=%s code=%s error=%s duration_ms=%.1f',
+                                    session_id, request_id, code, type(exc).__name__, (monotonic() - stream_started) * 1000)
                         yield _sse('error', {'code': code, 'message': message})
                         return
                     for name, data in events[last:]:
@@ -162,6 +195,9 @@ def create_qa_app(settings, turns, knowledge):
                         heartbeat = monotonic()
                         yield _sse(name, data)
                         if name == 'done':
+                            done_status = data.get('status') if isinstance(data, dict) else '-'
+                            log.info('qa_sse_done session_id=%s request_id=%s status=%s events=%d duration_ms=%.1f',
+                                     session_id, request_id, done_status, last, (monotonic() - stream_started) * 1000)
                             return
                     if await request.is_disconnected():
                         return
@@ -223,10 +259,12 @@ def create_qa_app(settings, turns, knowledge):
                     'faq', item, SimpleNamespace(sync_item=partial(sync_faq_item, conn, publish=False)), None,
                 ),
             )
+            log.info('qa_sync_faqs count=%d', len(receipts))
             return {'items': receipts}
         deferred = SimpleNamespace(sync_item=partial(turns.sync_item, publish=False))
         receipts = [receive_item('faq', item, deferred, None) for item in items]
         turns.publish_faq()
+        log.info('qa_sync_faqs count=%d', len(receipts))
         return {'items': receipts}
 
     @app.post('/sync/documents')
@@ -242,9 +280,13 @@ def create_qa_app(settings, turns, knowledge):
                         settings.qa_file_origin,
                     ),
                 )
+                log.info('qa_sync_documents count=%d', len(receipts))
                 return {'items': receipts}
-            return {'items': [receive_item('document', item, knowledge, settings.qa_file_origin) for item in items]}
-        except ProviderError:
+            receipts = [receive_item('document', item, knowledge, settings.qa_file_origin) for item in items]
+            log.info('qa_sync_documents count=%d', len(receipts))
+            return {'items': receipts}
+        except ProviderError as exc:
+            log.warning('qa_sync_documents_provider_error error=%s', type(exc).__name__)
             raise _error(503, 'SERVICE_UNAVAILABLE') from None
 
     return app
