@@ -21,7 +21,7 @@ services:
         format: raw
     volumes:
       - '${SOP_V07_RUNTIME_DIR:-../.runtime}/config:/run/config:ro'
-    command: [python, -m, preflight_ai.app.qa_worker, --init-db]
+    command: [python, -m, preflight_ai.app.qa_worker, --init-db, --bootstrap-empty-faq]
     depends_on:
       migrate:
         condition: service_completed_successfully

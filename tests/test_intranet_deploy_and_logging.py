@@ -148,17 +148,69 @@ def test_allinone_process_specs_toggle_sender_and_console():
     assert [s.name for s in with_sender] == ['api', 'worker', 'qa-worker', 'sender']
 
 
-def test_intranet_compose_double_container_and_no_exposed_pg_port():
+def test_intranet_compose_dual_mode_mysql_and_no_exposed_db_port():
     compose_path = REPO_ROOT / 'deploy' / 'intranet' / 'docker-compose.yaml'
-    data = yaml.safe_load(compose_path.read_text(encoding='utf-8'))
+    raw_text = compose_path.read_text(encoding='utf-8')
+    data = yaml.safe_load(raw_text)
     services = data['services']
-    assert set(services.keys()) == {'postgres', 'app'}
-    assert 'ports' not in services['postgres']
-    assert any('/var/lib/postgresql/data' in v for v in services['postgres']['volumes'])
-    app_ports = services['app']['ports']
+    assert set(services.keys()) == {'mysql', 'app'}
+
+    mysql = services['mysql']
+    assert mysql['profiles'] == ['embedded-mysql']
+    assert 'ports' not in mysql
+    assert 'mysql:8.0.39' in mysql['image']
+    assert '--character-set-server=utf8mb4' in mysql['command']
+    assert '--collation-server=utf8mb4_unicode_ci' in mysql['command']
+    assert '--max-allowed-packet=67108864' in mysql['command']
+    assert '--default-authentication-plugin=mysql_native_password' in mysql['command']
+    assert any('/var/lib/mysql' in v for v in mysql['volumes'])
+    hc_cmd = ' '.join(mysql['healthcheck']['test'])
+    assert 'mysqladmin ping' in hc_cmd and 'MYSQL_PWD' in hc_cmd
+
+    app = services['app']
+    assert 'depends_on' not in app
+    app_env = app['environment']
+    for key in ('DATABASE_URL', 'CONSOLE_DATABASE_URL'):
+        val = str(app_env[key])
+        assert val.startswith('${DATABASE_URL:-mysql+pymysql://')
+        # Guard against nested ${...${...}...} interpolation edge cases in Docker Compose
+        assert val.count('${') == 1, f'{key} must not use nested variable interpolation: {val}'
+    app_ports = app['ports']
     assert any('18117' in p and ':8443' in p for p in app_ports)
     assert any('18118' in p and ':18118' in p for p in app_ports)
-    assert any('/var/log/preflight-ai' in v for v in services['app']['volumes'])
+    assert any('/var/log/preflight-ai' in v for v in app['volumes'])
+
+
+def test_dev_mysql_and_qa_compose_overlays():
+    class _ComposeLoader(yaml.SafeLoader):
+        pass
+
+    _ComposeLoader.add_constructor('!reset', lambda loader, node: ('!reset', loader.construct_scalar(node)))
+
+    mysql_overlay_path = REPO_ROOT / 'deploy' / 'compose.mysql.yaml'
+    mysql_raw = mysql_overlay_path.read_text(encoding='utf-8')
+    assert 'depends_on: !reset' not in mysql_raw, (
+        'Parent-level `depends_on: !reset` drops all child dependencies in Docker Compose; '
+        'use key-level `postgres: !reset null` instead.'
+    )
+    assert 'postgres: !reset null' in mysql_raw
+    mysql_data = yaml.load(mysql_raw, Loader=_ComposeLoader)
+
+    services = mysql_data['services']
+    assert services['postgres']['profiles'] == ['legacy-pg']
+    assert 'mysql:8.0.39' in services['mysql']['image']
+    assert 'mysql_data:/var/lib/mysql' in services['mysql']['volumes']
+    assert '--character-set-server=utf8mb4' in services['mysql']['command']
+    assert '--max-allowed-packet=67108864' in services['mysql']['command']
+    assert services['migrate']['depends_on']['postgres'] == ('!reset', 'null')
+    assert services['migrate']['depends_on']['mysql'] == {'condition': 'service_healthy'}
+    assert 'mysql_data' in mysql_data['volumes']
+    assert 'data' not in mysql_data['volumes']
+
+    qa_data = yaml.safe_load((REPO_ROOT / 'deploy' / 'compose.qa.yaml').read_text(encoding='utf-8'))
+    qa_cmd = qa_data['services']['qa-migrate']['command']
+    assert '--init-db' in qa_cmd
+    assert '--bootstrap-empty-faq' in qa_cmd
 
 
 def test_fresh_db_ensure_fresh_faq_ready_allows_immediate_qa_and_preserves_003_cutover(tmp_path):
@@ -350,11 +402,12 @@ def test_allinone_supervise_non_critical_worker_backoff_and_recovery(monkeypatch
 def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
     deploy_sh = REPO_ROOT / 'deploy' / 'intranet' / 'deploy.sh'
     pack_sh = REPO_ROOT / 'deploy' / 'intranet' / 'pack_offline.sh'
+    env_example = REPO_ROOT / 'deploy' / 'intranet' / '.env.example'
     doc_md = REPO_ROOT / 'docs' / 'deployment' / 'intranet-production-deploy.md'
 
     for script in (deploy_sh, pack_sh):
         raw = script.read_bytes()
-        assert b'\r\n' not in raw, f'{script.name} must use LF line endings for Linux bash'
+        assert b'\r' not in raw, f'{script.name} must use pure LF line endings for Linux bash'
 
     deploy_text = deploy_sh.read_text(encoding='utf-8')
     assert 'bash deploy.sh' in deploy_text
@@ -362,12 +415,32 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
     assert 'elif [[ -d "$target" ]]; then' in deploy_text
     assert '"${target}/images/"*.tar' not in deploy_text
     assert 'if [[ ${#candidates[@]} -gt 1 ]]; then' in deploy_text
+    assert '--profile embedded-mysql' in deploy_text
+    assert 'redact_database_url' in deploy_text
+    assert 'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u"$MYSQL_USER" --single-transaction --routines --triggers --hex-blob "$MYSQL_DATABASE"' in deploy_text
+    assert '-p"$MYSQL_PASSWORD"' not in deploy_text
+    assert 'supervisor|api|worker|qa-worker|sender|console|mysql|docker' in deploy_text
 
     pack_text = pack_sh.read_text(encoding='utf-8')
     assert 'chmod 0755 "${STAGE_DIR}/deploy.sh"' in pack_text
+    assert 'core|mysql-addon|full' in pack_text
+    assert 'MYSQL_ADDON_README.txt' in pack_text
     assert 'if [[ "$APP_ONLY" -eq 0 ]]; then' in pack_text
+    assert 'REPLACE_WITH_YOUR_HIAGENT_API_KEY' in pack_text
+
+    env_text = env_example.read_text(encoding='utf-8')
+    assert 'DB_MODE=external' in env_text
+    assert 'DATABASE_URL=mysql+pymysql://' in env_text
+    assert '%40' in env_text and '%23' in env_text
+    assert 'MYSQL_IMAGE=mysql:8.0.39' in env_text
+    assert 'SERVICE_TOKEN=NH-Preflight-AI-2026' in env_text
 
     doc_text = doc_md.read_text(encoding='utf-8')
     assert 'bash deploy.sh --no-mkdir up' in doc_text
     assert 'bash deploy.sh --no-mkdir upgrade' in doc_text
     assert './deploy.sh' not in doc_text
+    assert 'DB_MODE=external' in doc_text
+    assert 'DB_MODE=embedded' in doc_text
+    assert '%40' in doc_text and '%23' in doc_text
+    assert 'CREATE DATABASE IF NOT EXISTS preflight' in doc_text
+    assert 'GRANT SELECT, INSERT, UPDATE, DELETE' in doc_text

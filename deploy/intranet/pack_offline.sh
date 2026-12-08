@@ -1,26 +1,34 @@
 #!/usr/bin/env bash
-# 南航航前协作 AI 平台 — 离线交付包构建脚本（在有 Docker 的构建机运行，如 69 构建机）
-# 生成可直接拷入内网的单压缩包：
-#   nanhang-preflight-ai-<version>-offline.tar.gz
-# 敏感密钥（HIAGENT_API_KEY）通过环境变量注入，绝不写入 Git 仓库或命令行历史。
+# 南航航前协作 AI 平台 — 离线交付包构建脚本（v1.1.0 MySQL / OceanBase 双模式）
+# 在有 Docker 的构建机（如 69 构建机）运行，支持 4 种打包模式：
+#   --mode core        （默认）核心交付包：仅含 app 镜像 + 双模式编排 + deploy.sh + .env + 手册（外接 OceanBase/MySQL 开箱即用，~445MB）
+#   --mode mysql-addon 可选 MySQL 附加包：仅含 mysql:8.0.39 离线镜像 + SHA256SUMS + 导入说明（~210MB）
+#   --mode full        合包：app 镜像 + mysql:8.0.39 镜像 + 双模式编排 + deploy.sh + .env（默认 DB_MODE=embedded）+ 手册
+#   --app-only         向后兼容增量升级包：仅含 app 镜像 + 编排/脚本/手册，故意不生成 .env 防止覆盖线上配置
 #
-# 用法示例（全量首次交付包，含 PG 镜像 + 应用镜像）:
+# 敏感密钥（HIAGENT_API_KEY）仅通过环境变量注入离线产物，绝不写入 Git 仓库或命令行历史。
+#
+# 用法示例：
 #   export HIAGENT_API_KEY='<你的HiAgentKey>'
-#   bash deploy/intranet/pack_offline.sh --version v1.0.0 --out /tmp/releases
-#
-# 用法示例（后续轻量增量升级包，仅含应用镜像）:
-#   bash deploy/intranet/pack_offline.sh --version v1.0.1 --app-only --out /tmp/releases
+#   bash deploy/intranet/pack_offline.sh --mode core --version v1.1.0 --out /tmp/releases
+#   bash deploy/intranet/pack_offline.sh --mode mysql-addon --out /tmp/releases
+#   bash deploy/intranet/pack_offline.sh --mode full --version v1.1.0 --out /tmp/releases
+#   bash deploy/intranet/pack_offline.sh --app-only --version v1.1.1 --out /tmp/releases
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
+MODE="core"
+MODE_EXPLICIT=0
+APP_ONLY=0
 VERSION="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || date +%Y%m%d)"
 OUT_DIR="${REPO_ROOT}/.runtime/offline-bundles"
 APP_IMAGE="nanhang-preflight-ai"
-POSTGRES_IMAGE="pgvector/pgvector:0.8.2-pg16"
-APP_ONLY=0
+MYSQL_IMAGE="mysql:8.0.39"
+DB_MODE_OVERRIDE=""
+DATABASE_URL_OVERRIDE=""
 API_PORT="18117"
 CONSOLE_PORT="18118"
 SERVICE_TOKEN="NH-Preflight-AI-2026"
@@ -30,13 +38,41 @@ DATA_DIR="./data"
 LOG_DIR="./logs"
 BACKUP_DIR="./backups"
 
+usage() {
+  cat <<'EOF'
+用法: bash deploy/intranet/pack_offline.sh [参数]
+
+模式参数:
+  --mode <core|mysql-addon|full>  打包模式（默认: core）
+  --app-only                      增量升级模式（向后兼容，仅打 app 镜像且不生成 .env）
+
+常用参数:
+  --version <版本号>              应用镜像版本号（默认当前 git 短提交号）
+  --out <输出目录>                产物输出目录（默认 .runtime/offline-bundles）
+  --app-image <镜像名>            应用镜像名（默认 nanhang-preflight-ai）
+  --mysql-image <镜像:标签>       内置 MySQL 镜像（默认 mysql:8.0.39）
+  --db-mode <external|embedded>   覆盖预置 .env 中的 DB_MODE（默认 core=external, full=embedded）
+  --database-url <连接串>         覆盖预置 .env 中的 DATABASE_URL
+  --api-port <端口>               默认 API 端口（默认 18117）
+  --console-port <端口>           默认控制台端口（默认 18118）
+  --service-token <Token>         默认统一鉴权 Token（默认 NH-Preflight-AI-2026）
+  --hiagent-base-url <URL>        默认 HiAgent 网关地址
+  --hiagent-user-id <ID>          默认 HiAgent 调用方标识
+  --data-dir / --log-dir / --backup-dir  预置 .env 中的默认目录路径
+  -h, --help                      显示此帮助
+EOF
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --mode)             MODE="$2"; MODE_EXPLICIT=1; shift 2 ;;
+    --app-only)         APP_ONLY=1; shift ;;
     --version)          VERSION="$2"; shift 2 ;;
     --out)              OUT_DIR="$2"; shift 2 ;;
     --app-image)        APP_IMAGE="$2"; shift 2 ;;
-    --postgres-image)   POSTGRES_IMAGE="$2"; shift 2 ;;
-    --app-only)         APP_ONLY=1; shift ;;
+    --mysql-image)      MYSQL_IMAGE="$2"; shift 2 ;;
+    --db-mode)          DB_MODE_OVERRIDE="$2"; shift 2 ;;
+    --database-url)     DATABASE_URL_OVERRIDE="$2"; shift 2 ;;
     --api-port)         API_PORT="$2"; shift 2 ;;
     --console-port)     CONSOLE_PORT="$2"; shift 2 ;;
     --service-token)    SERVICE_TOKEN="$2"; shift 2 ;;
@@ -45,15 +81,104 @@ while [[ $# -gt 0 ]]; do
     --data-dir)         DATA_DIR="$2"; shift 2 ;;
     --log-dir)          LOG_DIR="$2"; shift 2 ;;
     --backup-dir)       BACKUP_DIR="$2"; shift 2 ;;
+    -h|--help)          usage; exit 0 ;;
     *)
       echo "[ERROR] 未知参数: $1" >&2
+      usage >&2
       exit 1
       ;;
   esac
 done
 
+case "$MODE" in
+  core|mysql-addon|full) ;;
+  *)
+    echo "[ERROR] 无效的 --mode='${MODE}'，仅支持 core | mysql-addon | full。" >&2
+    exit 1
+    ;;
+esac
+
+if [[ "$APP_ONLY" -eq 1 && "$MODE_EXPLICIT" -eq 1 && "$MODE" != "core" ]]; then
+  echo "[ERROR] --app-only 不能与 --mode ${MODE} 同时使用。" >&2
+  exit 1
+fi
+
+MYSQL_TAG="${MYSQL_IMAGE##*:}"
+if [[ "$MYSQL_TAG" == "$MYSQL_IMAGE" || -z "$MYSQL_TAG" ]]; then
+  MYSQL_TAG="latest"
+fi
+MYSQL_TAG="$(printf '%s' "$MYSQL_TAG" | tr -c 'A-Za-z0-9._-' '-')"
+MYSQL_TAR_NAME="mysql-${MYSQL_TAG}.tar"
+
 mkdir -p "$OUT_DIR"
-BUNDLE_NAME="nanhang-preflight-ai-${VERSION}-offline"
+
+export_mysql_image() {
+  local dest_tar="$1"
+  echo "=== 导出私有内置 MySQL 镜像 (${MYSQL_IMAGE}) -> $(basename "$dest_tar") ==="
+  if ! docker image inspect "$MYSQL_IMAGE" >/dev/null 2>&1; then
+    docker pull "$MYSQL_IMAGE"
+  fi
+  docker save -o "$dest_tar" "$MYSQL_IMAGE"
+}
+
+if [[ "$MODE" == "mysql-addon" ]]; then
+  BUNDLE_NAME="nanhang-preflight-ai-mysql-addon-${MYSQL_TAG}"
+  STAGE_DIR="${OUT_DIR}/${BUNDLE_NAME}"
+  rm -rf "$STAGE_DIR"
+  mkdir -p "${STAGE_DIR}/images"
+
+  export_mysql_image "${STAGE_DIR}/images/${MYSQL_TAR_NAME}"
+
+  cat > "${STAGE_DIR}/MYSQL_ADDON_README.txt" <<EOF
+南航航前协作 AI 平台 — 可选内置 MySQL 8.0 离线镜像附加包（${MYSQL_IMAGE}）
+========================================================================
+
+适用场景：
+  仅当内网环境【未提供外部 OceanBase / MySQL 8.0】、需要启用平台自带的私有内置
+  MySQL 容器（DB_MODE=embedded）时，才需要导入本附加包。
+  若内网已提供 OceanBase / MySQL 8.0（DB_MODE=external），请直接跳过本包。
+
+使用步骤：
+  1. 校验离线镜像完整性：
+     sha256sum -c SHA256SUMS
+
+  2. 导入离线 MySQL 镜像（二选一）：
+     方式 A（推荐）：直接导入到宿主机 Docker：
+       docker load -i images/${MYSQL_TAR_NAME}
+     方式 B：将 images/${MYSQL_TAR_NAME} 拷入核心交付包的 images/ 目录，由 deploy.sh up 自动导入。
+
+  3. 切换核心交付包为内置 MySQL 模式（在核心包部署目录中编辑 .env）：
+     - 将 DB_MODE 改为：DB_MODE=embedded
+     - 确认 DATABASE_URL 指向内置容器（默认值即可）：
+       DATABASE_URL=mysql+pymysql://preflight:NH_Mysql_Internal_2026@mysql:3306/preflight?charset=utf8mb4
+     - 确认 MYSQL_IMAGE=${MYSQL_IMAGE}
+
+  4. 预先创建宿主机 MySQL 数据目录（切勿对其执行 chown 10001）：
+     mkdir -p <DATA_DIR>/mysql
+
+  5. 启动双容器并等待健康检查：
+     bash deploy.sh --no-mkdir check
+     bash deploy.sh --no-mkdir up
+EOF
+
+  echo "=== 生成校验和并打包压缩 ==="
+  (cd "$STAGE_DIR" && sha256sum "images/${MYSQL_TAR_NAME}" MYSQL_ADDON_README.txt > SHA256SUMS)
+  ARCHIVE="${OUT_DIR}/${BUNDLE_NAME}.tar.gz"
+  tar -C "$OUT_DIR" -czf "$ARCHIVE" "$BUNDLE_NAME"
+  rm -rf "$STAGE_DIR"
+  echo "[OK] 可选 MySQL 离线镜像包构建完成: ${ARCHIVE} ($(du -h "$ARCHIVE" | awk '{print $1}'))"
+  exit 0
+fi
+
+# 以下处理 core / full / --app-only 三种包含应用镜像的模式
+if [[ "$APP_ONLY" -eq 1 ]]; then
+  BUNDLE_NAME="nanhang-preflight-ai-${VERSION}-offline"
+elif [[ "$MODE" == "full" ]]; then
+  BUNDLE_NAME="nanhang-preflight-ai-${VERSION}-full-offline"
+else
+  BUNDLE_NAME="nanhang-preflight-ai-${VERSION}-core-offline"
+fi
+
 STAGE_DIR="${OUT_DIR}/${BUNDLE_NAME}"
 rm -rf "$STAGE_DIR"
 mkdir -p "${STAGE_DIR}/images"
@@ -65,14 +190,13 @@ echo "=== 2. 导出离线应用镜像 ==="
 APP_TAR="${STAGE_DIR}/images/${APP_IMAGE}-${VERSION}.tar"
 docker save -o "$APP_TAR" "${APP_IMAGE}:${VERSION}"
 
-if [[ "$APP_ONLY" -eq 0 ]]; then
-  echo "=== 3. 导出私有内置 PostgreSQL 镜像 (${POSTGRES_IMAGE}) ==="
-  if ! docker image inspect "$POSTGRES_IMAGE" >/dev/null 2>&1; then
-    docker pull "$POSTGRES_IMAGE"
-  fi
-  docker save -o "${STAGE_DIR}/images/pgvector-0.8.2-pg16.tar" "$POSTGRES_IMAGE"
+if [[ "$APP_ONLY" -eq 0 && "$MODE" == "full" ]]; then
+  echo "=== 3. (--mode full) 附带导出私有内置 MySQL 镜像 (${MYSQL_IMAGE}) ==="
+  export_mysql_image "${STAGE_DIR}/images/${MYSQL_TAR_NAME}"
+elif [[ "$APP_ONLY" -eq 1 ]]; then
+  echo "=== 3. (--app-only) 增量升级模式，仅包含应用镜像 ==="
 else
-  echo "=== 3. (--app-only) 跳过导出 PostgreSQL 镜像，仅生成应用增量升级包 ==="
+  echo "=== 3. (--mode core) 核心包不含 MySQL 镜像（外接 OceanBase/MySQL 开箱即用；内置模式请另导 mysql-addon） ==="
 fi
 
 echo "=== 4. 拷贝编排、默认配置、运维脚本与部署文档 ==="
@@ -86,16 +210,38 @@ if [[ -f "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" ]]; then
 fi
 
 if [[ "$APP_ONLY" -eq 0 ]]; then
-  # 全量首次交付包生成开箱即用且带完整中文注释的 .env（仅留在离线产物中，不进 Git）
+  # core / full 交付包生成开箱即用且带完整中文注释的 .env（仅留在离线产物中，不进 Git）
   # --app-only 增量升级包故意不打包 .env，避免运维解压或同步时误覆盖线上已有 .env
   KEY_VALUE="${HIAGENT_API_KEY:-REPLACE_WITH_YOUR_HIAGENT_API_KEY}"
+  if [[ -n "$DB_MODE_OVERRIDE" ]]; then
+    DEFAULT_DB_MODE="$DB_MODE_OVERRIDE"
+  elif [[ "$MODE" == "full" ]]; then
+    DEFAULT_DB_MODE="embedded"
+  else
+    DEFAULT_DB_MODE="external"
+  fi
+  DEFAULT_DATABASE_URL="${DATABASE_URL_OVERRIDE:-mysql+pymysql://preflight:NH_Mysql_Internal_2026@mysql:3306/preflight?charset=utf8mb4}"
+
   cat > "${STAGE_DIR}/.env" <<EOF
 # =============================================================================
-# 南航航前协作 AI 平台 — 内网生产环境配置文件
-# 说明：常规部署只需核对【一、对外端口】与【二、宿主机持久化目录】，其余项默认已配置。
+# 南航航前协作 AI 平台 — 内网生产环境配置文件（v1.1.0 MySQL / OceanBase 双模式）
+# 说明：常规部署只需核对【一、数据库模式与连接】、【二、对外端口】与【三、持久化目录】。
 # =============================================================================
 
-# -------------------- 一、对外暴露端口（按内网规范自由修改） --------------------
+# -------------------- 一、数据库模式与连接配置（核心必填） ----------------------
+# external : [推荐] 外接内网 OceanBase（MySQL 兼容模式）或 MySQL 8.0，仅启动单 app 容器
+# embedded : 启用内置私有 MySQL 8.0.39 容器（双容器、零宿主机端口，需导入可选 MySQL 镜像包）
+DB_MODE=${DEFAULT_DB_MODE}
+
+# 数据库连接串（统一使用 mysql+pymysql:// 且带 charset=utf8mb4）：
+#   1) 外接 OceanBase 示例（注意：用户名中的 @ 写 %40，# 写 %23；密码特殊字符需 URL 编码）：
+#      DATABASE_URL=mysql+pymysql://user%40tenant%23cluster:YOUR_PASSWORD@10.x.x.x:2881/preflight?charset=utf8mb4
+#   2) 外接标准 MySQL 8.0 示例：
+#      DATABASE_URL=mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:3306/preflight?charset=utf8mb4
+#   3) 内置私有 MySQL 8.0（DB_MODE=embedded）直接使用下方默认值即可：
+DATABASE_URL=${DEFAULT_DATABASE_URL}
+
+# -------------------- 二、对外暴露端口（按内网规范自由修改） --------------------
 # 测试控制台 Web 页面对外暴露的 HTTP 端口（默认 18118）
 CONSOLE_PORT=${CONSOLE_PORT}
 # 算法服务统一 HTTP API 对外暴露端口，供业务后端调用 /api/v1/*（默认 18117）
@@ -105,21 +251,21 @@ CONSOLE_ENABLED=true
 # [可选] 测试控制台登录密码；留空表示内网免密直开
 CONSOLE_ACCESS_PASSWORD=
 
-# -------------------- 二、宿主机持久化目录（由运维自行规划路径） ----------------
-# 数据根目录（PG 数据存在 \${DATA_DIR}/pgdata，测试台文件存在 \${DATA_DIR}/console）
+# -------------------- 三、宿主机持久化目录（由运维自行规划路径） ----------------
+# 数据根目录（external 模式使用 \${DATA_DIR}/console；embedded 模式同时使用 \${DATA_DIR}/mysql）
 DATA_DIR=${DATA_DIR}
-# 各服务滚动排查日志目录（需对容器用户 UID 10001 可写）
+# 各服务滚动排查日志目录（需对容器用户 UID 10001 可写；切勿对 \${DATA_DIR}/mysql 执行 chown 10001）
 LOG_DIR=${LOG_DIR}
-# 数据库自动/手动备份存放目录（.sql.gz）
+# 本地数据库备份存放目录（仅 embedded 模式生成 .sql.gz）
 BACKUP_DIR=${BACKUP_DIR}
 
-# -------------------- 三、统一接口鉴权（SOP / QA / AI风险解读共用） ------------
+# -------------------- 四、统一接口鉴权（SOP / QA / AI风险解读共用） ------------
 # 是否关闭接口鉴权（false 开启鉴权[推荐] / true 关闭鉴权）
 AUTH_DISABLED=false
 # 三模块统一的 Bearer Token，业务后端调用 SOP、QA、风险解读接口均共用此值
 SERVICE_TOKEN=${SERVICE_TOKEN}
 
-# -------------------- 四、HiAgent 工作流接入（默认已配置，换网关时再改） --------
+# -------------------- 五、HiAgent 工作流接入（默认已配置，换网关时再改） --------
 # HiAgent 工作流代理网关地址
 HIAGENT_BASE_URL=${HIAGENT_BASE_URL}
 # HiAgent 工作流访问密钥
@@ -127,22 +273,22 @@ HIAGENT_API_KEY=${KEY_VALUE}
 # HiAgent 调用方用户标识
 HIAGENT_USER_ID=${HIAGENT_USER_ID}
 
-# -------------------- 五、镜像版本与日志级别 ------------------------------------
+# -------------------- 六、镜像版本与日志级别 ------------------------------------
 # 应用镜像名称（一般无需修改）
 APP_IMAGE=${APP_IMAGE}
 # 应用镜像版本号（后续版本升级时改为新版本号即可）
 APP_VERSION=${VERSION}
-# 私有内置 PostgreSQL 镜像名称（不对外暴露端口，一般无需修改）
-POSTGRES_IMAGE=${POSTGRES_IMAGE}
 # 日志输出级别（默认 INFO；排查故障时可临时改为 DEBUG 并重启 app）
 LOG_LEVEL=INFO
 
-# -------------------- 六、私有内置数据库凭据（仅容器内网使用，首次建库后勿改） --
-POSTGRES_DB=preflight
-POSTGRES_USER=preflight
-POSTGRES_PASSWORD=NH_Pg_Internal_2026
+# -------------------- 七、私有内置 MySQL 8.0 配置（仅 DB_MODE=embedded 生效） ---
+MYSQL_IMAGE=${MYSQL_IMAGE}
+MYSQL_DATABASE=preflight
+MYSQL_USER=preflight
+MYSQL_PASSWORD=NH_Mysql_Internal_2026
+MYSQL_ROOT_PASSWORD=NH_Mysql_Root_2026
 
-# -------------------- 七、[可选] 业务后端异步回调配置（联调测试期可留空） -------
+# -------------------- 八、[可选] 业务后端异步回调配置（联调测试期可留空） -------
 # 业务后端接收 SOP/纪要结果的回调地址；留空时自动跳过推送进程且不报错
 SOP_RESULT_URL=
 # 回调接口鉴权 Token（不可与上方 SERVICE_TOKEN 相同）
