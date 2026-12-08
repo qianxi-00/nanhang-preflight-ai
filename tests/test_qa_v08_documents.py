@@ -86,7 +86,7 @@ def test_metadata_reuses_work_and_freezes_titles_in_new_and_legacy_scopes(system
     with qa.store.engine.connect() as conn:
         row, = conn.execute(select(versions.c.actual_format, versions.c.display_name, versions.c.category))
         assert tuple(row) == ('txt', 'last.txt', 'other')
-    assert files.downloads == [URL] and batches.count(['original checklist']) == 1
+    assert files.downloads == [URL] and batches.count(['[文档: guide.txt]\noriginal checklist']) == 1
     assert files.notices == notices
     accept(qa, 'delete', 6)
     accept(qa, 'enable', 2)

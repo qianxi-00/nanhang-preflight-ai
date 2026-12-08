@@ -171,12 +171,12 @@ def test_registered_qa_worker_and_sop_minute_worker_use_same_http_app(integratio
                 worker = Worker(client.app.state.service, replay_model)
                 assert start(client, meeting).status_code == 201
                 assert ingest(client, meeting, [], segments=[source(1, '已确认核对岗位。')]).status_code == 200
-                closed = end(client, meeting, 1).json()['task_id']
+                closed = end(client, meeting, 1).json()['review_task_id']
                 assert worker.run_one()
                 main = client.get(BASE + '/tasks/' + closed).json()
                 assert main['status'] == 'succeeded' and main['result']['coverage_rate'] == 1, main
-                generated = minutes(client, meeting, False).json()['task_id']
-                assert worker.run_one()
+                generated = main['next_minutes_task_id']
+                assert generated and worker.run_one()
                 result = client.get(BASE + '/tasks/' + generated).json()
                 assert result['status'] == 'succeeded' and result['result']['minutes']['sections']
             finally:

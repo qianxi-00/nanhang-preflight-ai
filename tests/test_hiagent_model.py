@@ -1097,7 +1097,7 @@ def test_schema_guided_coercion_recovers_benign_format_drift_and_rejects_invalid
                 'phase': ' main ',
                 'kind': 'paragraph ',
                 'text': '会上明确分工。',
-                'evidence': [{'phase': 'main', 'seq': '3'}],
+                'evidence': [{'phase': 'main', 'seq': '3', 'quote': '会上明确分工。'}],
                 'turns': None,
                 'source_mode': 'null',
                 'extra': True,
@@ -1108,6 +1108,21 @@ def test_schema_guided_coercion_recovers_benign_format_drift_and_rejects_invalid
     assert draft_parsed.blocks[0].turns is None
     assert draft_parsed.blocks[0].source_mode is None
     assert draft_parsed.blocks[0].evidence[0].seq == 3
+    assert draft_parsed.blocks[0].evidence[0].quote == '会上明确分工。'
+    # Missing required SourceRef.quote must be rejected strictly.
+    draft_missing_quote = {
+        'blocks': [
+            {
+                'phase': 'main',
+                'kind': 'paragraph',
+                'text': '会上明确分工。',
+                'evidence': [{'phase': 'main', 'seq': '3'}],
+            }
+        ]
+    }
+    with pytest.raises(ExecutionError) as quote_err:
+        _validate_output(draft_missing_quote, DraftOutput, capability='minutes_compose')
+    assert quote_err.value.code == 'MODEL_INVALID_OUTPUT'
 
     # 4. QA _Answer: non-nullable list fields uncovered=null, citations=null -> [], search_query="" -> None.
     qa_raw = {

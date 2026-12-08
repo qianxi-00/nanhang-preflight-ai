@@ -10,7 +10,6 @@ import subprocess
 import sys
 from threading import Event, Thread
 from time import monotonic, sleep
-from typing import Annotated, TypedDict
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -24,8 +23,8 @@ from preflight_ai.platform.asgi_auth import BearerAuthMiddleware, check_bearer_a
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.hiagent_model import HiAgentStructuredModel, HiAgentWorkflowClient, _strip_fence
 from preflight_ai.platform.qa_embedding import DEFAULT_QWEN3_QUERY_INSTRUCTION, EmbeddingClient, EmbeddingError
+from preflight_ai.platform import sop_v07_runtime
 from preflight_ai.platform.sop_v07_model import ProbeResult, StructuredModel, schema_json
-from preflight_ai.platform.sop_v07_runtime import END, START, Send, StateGraph
 from preflight_ai.platform.wakeup import (
     TOPIC_ENV_VARS,
     TOPIC_QA_TURN_EVENT,
@@ -497,39 +496,24 @@ def test_openai_native_function_calling_and_schema_json_cache():
         model.close()
 
 
-# ── 8. sop_v07_runtime.py transitional StateGraph without langgraph ──────────
+# ── 8. sop_v07_runtime.py zero transitional StateGraph/Send & v07_api slim import ─
 
 
-def _merge_test_map(left: dict[str, int], right: dict[str, int]) -> dict[str, int]:
-    return {**left, **right}
+def test_sop_v07_runtime_has_no_transitional_state_graph_and_v07_api_imports_zero_heavy_libs():
+    for removed in ('StateGraph', 'Send', 'START', 'END', '_CompiledGraph'):
+        assert not hasattr(sop_v07_runtime, removed), f'unexpected transitional symbol: {removed}'
+    assert not hasattr(sop_v07_runtime.TaskRuntime, 'run_graph')
 
-
-class _ParallelState(TypedDict, total=False):
-    keys: list[str]
-    results: Annotated[dict[str, int], _merge_test_map]
-    total: int
-
-
-def test_transitional_state_graph_supports_parallel_send_and_reducers():
-    def dispatch(state: _ParallelState):
-        return [Send('worker', {'key': k}) for k in state['keys']] or 'reduce'
-
-    def worker(inp: dict):
-        return {'results': {inp['key']: len(inp['key'])}}
-
-    def reduce(state: _ParallelState):
-        return {'total': sum(state.get('results', {}).values())}
-
-    g = StateGraph(_ParallelState)
-    g.add_node(worker)
-    g.add_node(reduce)
-    g.add_conditional_edges(START, dispatch, ['worker', 'reduce'])
-    g.add_edge('worker', 'reduce')
-    g.add_edge('reduce', END)
-
-    out = g.compile().invoke({'keys': ['a', 'bb', 'ccc']}, {'max_concurrency': 2})
-    assert out['results'] == {'a': 1, 'bb': 2, 'ccc': 3}
-    assert out['total'] == 6
+    code = (
+        "import sys, preflight_ai.app.v07_api; "
+        "forbidden = ('pymupdf', 'fitz', 'jieba', "
+        "'preflight_ai.platform.qa_docreader', 'preflight_ai.platform.qa_embedding', "
+        "'preflight_ai.platform.qa_rerank', 'preflight_ai.app.qa_worker'); "
+        "loaded = [m for m in forbidden if m in sys.modules]; "
+        "assert not loaded, f'heavy modules imported by v07_api: {loaded}'"
+    )
+    proc = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
 
 
 # ── 9. allinone.py stdlib-only healthcheck, v07_api target, wakeup injection ─

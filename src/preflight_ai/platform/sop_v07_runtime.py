@@ -1,131 +1,17 @@
 from contextlib import contextmanager
-from dataclasses import dataclass
 from hashlib import sha256
 import inspect
 import logging
 import random
 from threading import BoundedSemaphore, Lock
 from time import monotonic, sleep
-from typing import Annotated, Any, NotRequired, Required, get_args, get_origin, get_type_hints
 
-from preflight_ai.platform.parallel import ordered_parallel
 from preflight_ai.platform.retry import RetryPolicy, compute_backoff, is_retryable_model_error, sleep_with_cancel
 from preflight_ai.platform.sop_v07_model import CallCancelled, ExecutionError, fit_input, model_task
 from preflight_ai.platform.sop_v07_store import LeaseLost
 
 
 log = logging.getLogger('sop.v07.runtime')
-
-START = '__start__'
-END = '__end__'
-
-
-@dataclass(frozen=True)
-class Send:
-    """Transitional fan-out descriptor replacing langgraph.types.Send."""
-
-    node: str
-    arg: Any
-
-
-class _CompiledGraph:
-    def __init__(self, state_schema, nodes, edges, conditional_edges):
-        self._nodes = nodes
-        self._edges = edges
-        self._conditional = conditional_edges
-        self._reducers = self._extract_reducers(state_schema)
-
-    @staticmethod
-    def _extract_reducers(state_schema) -> dict[str, Any]:
-        reducers: dict[str, Any] = {}
-        try:
-            hints = get_type_hints(state_schema, include_extras=True)
-        except Exception:
-            hints = getattr(state_schema, '__annotations__', {}) or {}
-        for field_name, ann in hints.items():
-            while get_origin(ann) in (Required, NotRequired):
-                args = get_args(ann)
-                if not args:
-                    break
-                ann = args[0]
-            if get_origin(ann) is Annotated:
-                meta = get_args(ann)[1:]
-                if meta and callable(meta[0]):
-                    reducers[field_name] = meta[0]
-        return reducers
-
-    def _merge(self, state: dict, update: dict | None) -> None:
-        if not update:
-            return
-        for key, val in update.items():
-            reducer = self._reducers.get(key)
-            if reducer is not None:
-                prev = state.get(key)
-                if prev is None:
-                    prev = {} if isinstance(val, dict) else [] if isinstance(val, list) else val
-                    state[key] = reducer(prev, val) if prev is not val else val
-                else:
-                    state[key] = reducer(prev, val)
-            else:
-                state[key] = val
-
-    def invoke(self, initial: dict, config: dict | None = None) -> dict:
-        state = dict(initial or {})
-        max_conc = max(1, int((config or {}).get('max_concurrency') or 1))
-        current: str | list[Send] = START
-        while current != END:
-            if current in self._conditional:
-                routed = self._conditional[current](state)
-                if isinstance(routed, list):
-                    if not routed:
-                        break
-                    sends = [item for item in routed if isinstance(item, Send)]
-                    results = ordered_parallel(
-                        sends,
-                        lambda item: self._nodes[item.node](item.arg),
-                        limit=max_conc,
-                    )
-                    for update in results:
-                        self._merge(state, update)
-                    next_nodes = {self._edges.get(item.node, END) for item in sends}
-                    if len(next_nodes) != 1:
-                        raise RuntimeError(f'fan-out targets diverge: {next_nodes}')
-                    current = next(iter(next_nodes))
-                else:
-                    current = routed
-                continue
-            if current == START:
-                current = self._edges.get(START, END)
-                continue
-            update = self._nodes[current](state)
-            self._merge(state, update)
-            current = self._edges.get(current, END)
-        return state
-
-
-class StateGraph:
-    """Minimal pure-Python transitional graph runner replacing langgraph.graph.StateGraph."""
-
-    def __init__(self, state_schema: Any) -> None:
-        self.state_schema = state_schema
-        self._nodes: dict[str, Any] = {}
-        self._edges: dict[str, str] = {}
-        self._conditional: dict[str, Any] = {}
-
-    def add_node(self, node_or_name: Any, action: Any = None) -> None:
-        if action is None:
-            self._nodes[node_or_name.__name__] = node_or_name
-        else:
-            self._nodes[str(node_or_name)] = action
-
-    def add_edge(self, source: str, target: str) -> None:
-        self._edges[source] = target
-
-    def add_conditional_edges(self, source: str, path: Any, _path_map: Any = None) -> None:
-        self._conditional[source] = path
-
-    def compile(self, *, checkpointer: Any = None, name: str | None = None) -> _CompiledGraph:
-        return _CompiledGraph(self.state_schema, dict(self._nodes), dict(self._edges), dict(self._conditional))
 
 
 class ModelSlots:
@@ -281,12 +167,3 @@ class TaskRuntime:
                         raise LeaseLost from None
                 else:
                     sleep(delay)
-
-    def run_graph(self, name, builder, initial):
-        self.remaining()
-        config = {
-            'max_concurrency': self.slots.per_meeting,
-            'configurable': {'thread_id': f"{self.claim['id']}:1:{name}"},
-        }
-        graph = builder.compile(name=name)
-        return graph.invoke(initial, config)

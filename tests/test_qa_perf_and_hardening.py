@@ -695,7 +695,8 @@ def test_speculative_search_propagates_deadline_and_cleans_up_pool_on_error(tmp_
         assert turns.once()
         assert len(observed_remaining) == 1 and observed_remaining[0] is not None and 0 < observed_remaining[0] <= 30
 
-        # Now force progress('document_search') to raise LeaseLost after speculative search starts -> pool must still shutdown.
+        # Force progress('document_search') to raise LeaseLost after speculative search starts:
+        # instance-level shared pool stays alive across turns and is closed cleanly in turns.close().
         shutdown_calls.clear()
         orig_progress = store.progress
 
@@ -707,7 +708,9 @@ def test_speculative_search_propagates_deadline_and_cleans_up_pool_on_error(tmp_
         monkeypatch.setattr(store, 'progress', fail_doc_search)
         turns.submit(ask('ctx-2', '演示手册怎么查看记录？'))
         assert turns.once()
-        assert shutdown_calls  # finally block closed the speculative ThreadPoolExecutor!
+        assert not shutdown_calls
+        turns.close()
+        assert shutdown_calls  # Turns.close() shut down the shared speculative ThreadPoolExecutor!
     finally:
         store.close()
 

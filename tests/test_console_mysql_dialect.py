@@ -50,8 +50,14 @@ def test_risk_store_mysql_ddl_uses_double_and_explicit_varchar_lengths():
 
 
 def test_risk_store_dedicated_pool_for_mysql_and_postgresql_only():
+    from importlib.util import find_spec
+
     mysql_base = create_engine('mysql+pymysql://u:secret@mysql.internal:3306/preflight?charset=utf8mb4')
-    pg_base = create_engine('postgresql+psycopg://u:secret@pg.internal:5432/preflight')
+    pg_base = (
+        create_engine('postgresql+psycopg://u:secret@pg.internal:5432/preflight')
+        if find_spec('psycopg') is not None
+        else None
+    )
     sqlite_base = create_engine('sqlite:///:memory:')
     try:
         mysql_store = RiskRunStore(mysql_base, dedicated_pool=True)
@@ -68,17 +74,18 @@ def test_risk_store_dedicated_pool_for_mysql_and_postgresql_only():
         finally:
             mysql_store.close()
 
-        pg_store = RiskRunStore(pg_base, dedicated_pool=True)
-        try:
-            assert pg_store._owns_engine is True
-            assert pg_store.engine is not pg_base
-            assert isinstance(pg_store.engine.pool, QueuePool)
-            assert pg_store.engine.pool.size() == 2
-            assert pg_store.engine.pool._max_overflow == 2
-            assert pg_store.engine.pool._timeout == 5.0
-            assert pg_store.engine.hide_parameters is True
-        finally:
-            pg_store.close()
+        if pg_base is not None:
+            pg_store = RiskRunStore(pg_base, dedicated_pool=True)
+            try:
+                assert pg_store._owns_engine is True
+                assert pg_store.engine is not pg_base
+                assert isinstance(pg_store.engine.pool, QueuePool)
+                assert pg_store.engine.pool.size() == 2
+                assert pg_store.engine.pool._max_overflow == 2
+                assert pg_store.engine.pool._timeout == 5.0
+                assert pg_store.engine.hide_parameters is True
+            finally:
+                pg_store.close()
 
         shared_mysql = RiskRunStore(mysql_base, dedicated_pool=False)
         assert shared_mysql._owns_engine is False
@@ -89,7 +96,8 @@ def test_risk_store_dedicated_pool_for_mysql_and_postgresql_only():
         assert sqlite_store.engine is sqlite_base
     finally:
         mysql_base.dispose()
-        pg_base.dispose()
+        if pg_base is not None:
+            pg_base.dispose()
         sqlite_base.dispose()
 
 
@@ -152,7 +160,9 @@ def test_allinone_wait_for_database_normalizes_mysql_oceanbase_and_postgres_urls
         seen_calls.append((str(url), kwargs))
         return FakeEngine()
 
-    monkeypatch.setattr(allinone, 'create_engine', fake_create_engine)
+    import sqlalchemy
+
+    monkeypatch.setattr(sqlalchemy, 'create_engine', fake_create_engine)
 
     allinone.wait_for_database('mysql://user%40tenant%23cluster:pw@ob.internal:2881/preflight')
     allinone.wait_for_database('postgres://u:pw@pg.internal:5432/preflight')
@@ -166,15 +176,17 @@ def test_allinone_wait_for_database_normalizes_mysql_oceanbase_and_postgres_urls
         'hide_parameters': True,
         'pool_size': 1,
         'max_overflow': 0,
+        'pool_timeout': 15,
         'pool_recycle': 1800,
         'isolation_level': 'READ COMMITTED',
-        'connect_args': {'connect_timeout': 5, 'charset': 'utf8mb4'},
+        'connect_args': {'connect_timeout': 5, 'read_timeout': 30, 'write_timeout': 30, 'charset': 'utf8mb4'},
     }
     assert seen_calls[1][1] == {
         'pool_pre_ping': True,
         'hide_parameters': True,
         'pool_size': 1,
         'max_overflow': 0,
+        'pool_timeout': 15,
     }
     assert executed == ['SELECT 1', 'SELECT 1']
     assert disposed['count'] == 2
@@ -225,7 +237,12 @@ def test_prune_test_history_url_normalization_and_cli_engine_kwargs(tmp_path, mo
     assert captured['kwargs']['pool_recycle'] == 1800
     assert captured['kwargs']['pool_pre_ping'] is True
     assert captured['kwargs']['hide_parameters'] is True
-    assert captured['kwargs']['connect_args'] == {'connect_timeout': 10, 'charset': 'utf8mb4'}
+    assert captured['kwargs']['connect_args'] == {
+        'connect_timeout': 10,
+        'read_timeout': 30,
+        'write_timeout': 30,
+        'charset': 'utf8mb4',
+    }
     assert captured['disposed'] is True
 
 
@@ -244,7 +261,7 @@ def test_build_readonly_engine_mysql_and_oceanbase_config_and_readonly_listener(
         assert engine.url.query.get('charset') == 'utf8mb4'
         assert isinstance(engine.pool, QueuePool)
         assert engine.pool.size() == 3
-        assert engine.pool._max_overflow == 5
+        assert engine.pool._max_overflow == 3
         assert engine.pool._recycle == 1800
         assert engine.pool._timeout == 10.0
         assert engine.pool._pre_ping is True
@@ -434,15 +451,24 @@ def test_db_reader_mysql_json_projections_compile_and_avoid_oceanbase_incompatib
 
 
 def test_db_reader_projection_helpers_remain_backward_compatible_with_bool_is_sqlite():
+    mysql_d = mysql.dialect()
     pg_d = postgresql.dialect()
     sqlite_d = sqlite.dialect()
 
-    # Bool False -> PostgreSQL JSONB
-    pg_sop = str(select(*_sop_task_result_projection_cols(False)).compile(dialect=pg_d))
+    # Bool False -> MySQL JSON (v2.0.0 default server dialect)
+    my_sop = str(select(*_sop_task_result_projection_cols(False)).compile(dialect=mysql_d))
+    assert 'JSON_TYPE' in my_sop
+    my_qa_status, _ = _qa_turn_done_projection_cols(False)
+    assert 'JSON_LENGTH' in str(select(my_qa_status).compile(dialect=mysql_d))
+    my_risk = str(select(*_risk_summary_projection_cols(False)).compile(dialect=mysql_d))
+    assert 'JSON_TYPE' in my_risk
+
+    # Explicit 'postgresql' -> PostgreSQL JSONB
+    pg_sop = str(select(*_sop_task_result_projection_cols('postgresql')).compile(dialect=pg_d))
     assert 'jsonb_typeof' in pg_sop
-    pg_qa_status, _ = _qa_turn_done_projection_cols(False)
+    pg_qa_status, _ = _qa_turn_done_projection_cols('postgresql')
     assert 'jsonb_array_length' in str(select(pg_qa_status).compile(dialect=pg_d))
-    pg_risk = str(select(*_risk_summary_projection_cols(False)).compile(dialect=pg_d))
+    pg_risk = str(select(*_risk_summary_projection_cols('postgresql')).compile(dialect=pg_d))
     assert 'jsonb_typeof' in pg_risk
 
     # Bool True -> SQLite json_extract

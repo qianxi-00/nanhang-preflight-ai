@@ -246,7 +246,13 @@ def test_async_submit_poll_thinking_branches_and_telemetry():
             upstream_model='deepseek-flash',
         )
         with _RunningProxy(cfg) as proxy:
-            settings = _settings(proxy.base_url, hiagent_transport_mode='async')
+            settings = _settings(
+                proxy.base_url,
+                hiagent_transport_mode='async',
+                hiagent_prefer_sync_capabilities=(),
+                sop_final_review_thinking='enabled',
+                minutes_thinking='enabled',
+            )
             model = create_structured_model(settings, observer=events.append)
             try:
                 assert isinstance(model, HiAgentStructuredModel)
@@ -264,8 +270,8 @@ def test_async_submit_poll_thinking_branches_and_telemetry():
             'retain',
         )
 
-        # Probe runs once + 4 capability calls = 5 upstream requests
-        assert len(upstream.requests) == 5
+        # Zero implicit probe calls + 4 capability calls = 4 upstream requests
+        assert len(upstream.requests) == 4
         assert all(r['path'] == '/v1/chat/completions' for r in upstream.requests)
         assert all(r['authorization'] == 'Bearer upstream-secret' for r in upstream.requests)
         assert all(r['body']['model'] == 'deepseek-flash' for r in upstream.requests)
@@ -281,8 +287,8 @@ def test_async_submit_poll_thinking_branches_and_telemetry():
         ]
 
         # Telemetry checks
-        assert len(events) == 5
-        for ev in events[1:]:
+        assert len(events) == 4
+        for ev in events:
             assert ev['mode'] == 'async'
             assert ev['outcome'] == 'ok'
             assert ev['cost_token'] == 432
@@ -300,7 +306,7 @@ def test_sync_call_end_to_end():
             upstream_model='deepseek-flash',
         )
         with _RunningProxy(cfg) as proxy:
-            settings = _settings(proxy.base_url, hiagent_transport_mode='sync')
+            settings = _settings(proxy.base_url, hiagent_transport_mode='sync', minutes_thinking='enabled')
             model = create_structured_model(settings, observer=events.append)
             try:
                 res_min = model('k1', '纪要。', {'x': 1}, Choice, timeout=5, output_tokens=512, capability='minutes_compose')
@@ -339,7 +345,12 @@ def test_stop_run_app_workflow_active_cancel():
         try:
             with _RunningProxy(cfg) as proxy:
                 client = HiAgentWorkflowClient(
-                    _settings(proxy.base_url, hiagent_transport_mode='async', hiagent_poll_interval_seconds=0.05),
+                    _settings(
+                        proxy.base_url,
+                        hiagent_transport_mode='async',
+                        hiagent_prefer_sync_capabilities=(),
+                        hiagent_poll_interval_seconds=0.05,
+                    ),
                     observer=events.append,
                 )
                 try:

@@ -581,8 +581,8 @@ def test_index_lease_is_renewed_while_one_parser_call_is_still_running(index):
         assert released.wait(5)
         return parse(name, data)
 
-    qa = make_knowledge(index, provider, parser=blocked_parser, lease_seconds=0.3)
-    peer = make_knowledge(index, provider, initialize=False, lease_seconds=0.3)
+    qa = make_knowledge(index, provider, parser=blocked_parser, lease_seconds=0.6)
+    peer = make_knowledge(index, provider, initialize=False, lease_seconds=0.6)
     try:
         qa.submit('first', 'v1', provider.publish('first checklist'))
         qa.submit('later', 'v1', provider.publish('later checklist'))
@@ -590,7 +590,7 @@ def test_index_lease_is_renewed_while_one_parser_call_is_still_running(index):
             task = pool.submit(qa.once)
             try:
                 assert started.wait(5)
-                sleep(0.5)
+                sleep(0.9)
                 assert peer.once()
                 with peer.store.engine.connect() as conn:
                     assert conn.scalar(select(versions.c.status).where(

@@ -77,6 +77,12 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, risk_model=
                     close_qa()
                 except Exception as exc:
                     log.warning('qa_listener_close_failed error_type=%s', type(exc).__name__)
+            close_qa_services = getattr(application.state, 'close_qa_services', None)
+            if callable(close_qa_services):
+                try:
+                    close_qa_services()
+                except Exception as exc:
+                    log.warning('qa_services_close_failed error_type=%s', type(exc).__name__)
             risk_service = getattr(application.state, 'risk_service', None)
             if risk_service is not None:
                 try:
@@ -174,15 +180,15 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, risk_model=
     if settings.qa_enabled:
         from preflight_ai.app.qa_api import PREFIX as QA_PREFIX, create_qa_app
 
+        close_qa_services = None
         if qa is None:
-            try:
-                from preflight_ai.app.qa_services import api_services
-            except ImportError:
-                from preflight_ai.app.qa_worker import api_services
+            from preflight_ai.app.qa_services import create_api_services
 
-            qa = api_services(settings)
+            qa_turns_svc, qa_sync_svc, close_qa_services = create_api_services(settings)
+            qa = (qa_turns_svc, qa_sync_svc)
         qa_app = create_qa_app(settings, *qa)
         app.state.close_qa_listener = getattr(qa_app.state, 'close_qa_listener', None)
+        app.state.close_qa_services = close_qa_services
         app.mount(QA_PREFIX, qa_app)
     if settings.risk_interpretation_enabled:
         from preflight_ai.app.risk_api import PREFIX as RISK_PREFIX, create_risk_app

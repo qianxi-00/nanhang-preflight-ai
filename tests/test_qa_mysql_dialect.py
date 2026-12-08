@@ -595,26 +595,23 @@ def test_qa_worker_index_threads_for_mysql_pg_and_sqlite(monkeypatch):
     assert qa_worker._resolved_index_threads(is_server_db=False) == 4
     monkeypatch.delenv('QA_INDEX_CONCURRENCY', raising=False)
 
-    # Verify serve() starts 2 index threads for a MySQL store without spawning PgListenHub
+    # Verify serve() uses single-dispatcher threads for MySQL without spawning PgListenHub
     mysql_engine = create_engine('mysql+pymysql://u:p@127.0.0.1:3306/preflight?charset=utf8mb4')
     pg_target = SimpleNamespace(dialect=pg_dialect.dialect())
     sq_engine = create_engine('sqlite:///:memory:')
     try:
-        recorded_jobs = []
+        recorded_loops = []
+        started_threads = []
 
-        class FakePool:
-            def __init__(self, max_workers, thread_name_prefix):
-                self.max_workers = max_workers
+        def fake_loop(stop_ev, interval, step, name, *, wake=None, poll=None, **_kw):
+            recorded_loops.append((name, interval, wake, poll))
 
-            def __enter__(self):
-                return self
+        orig_thread = qa_worker.Thread
 
-            def __exit__(self, *args):
-                return False
-
-            def submit(self, fn, stop, interval, step, name, wake=None):
-                recorded_jobs.append((name, interval, wake))
-                return SimpleNamespace(result=lambda: None)
+        class SpyThread(orig_thread):
+            def __init__(self, *args, **kwargs):
+                started_threads.append(kwargs.get('name'))
+                super().__init__(*args, **kwargs)
 
         stop = Event()
         stop.set()
@@ -626,19 +623,19 @@ def test_qa_worker_index_threads_for_mysql_pg_and_sqlite(monkeypatch):
         )
         listen_mock = MagicMock()
         with (
-            patch.object(qa_worker, 'ThreadPoolExecutor', FakePool),
+            patch.object(qa_worker, '_loop', fake_loop),
+            patch.object(qa_worker, 'Thread', SpyThread),
             patch.object(qa_worker, 'PgListenHub', listen_mock),
         ):
-            qa_worker.serve(stop, turns=turns_stub, knowledge=knowledge_stub, poll_seconds=0.25, turn_threads=1)
+            qa_worker.serve(stop, turns=turns_stub, knowledge=knowledge_stub, poll_seconds=0.25, turn_threads=4)
         listen_mock.assert_not_called()
-        assert [name for name, _, _ in recorded_jobs].count('index') == 2
-        assert all(wake is None for _, _, wake in recorded_jobs)
-        intervals_by_name = {}
-        for name, interval, _ in recorded_jobs:
-            intervals_by_name.setdefault(name, []).append(interval)
-        assert intervals_by_name == {'turn': [0.25], 'index': [1.0, 1.0], 'callback': [1.0]}
+        # Single dispatcher thread per queue (turn / index / callback), eliminating N-thread idle polling
+        assert started_threads == ['qa-turn-dispatch', 'qa-index-dispatch', 'qa-callback-dispatch']
+        assert [name for name, _, _, _ in recorded_loops] == ['turn', 'index', 'callback']
+        assert all(wake is None for _, _, wake, _ in recorded_loops)
+        assert all(poll is not None for _, _, _, poll in recorded_loops)
 
-        # Sanity check PG dialect still spawns 2 index threads and SQLite spawns 1
+        # Sanity check PG dialect still resolves 2 index workers and SQLite resolves 1
         assert qa_worker._resolved_index_threads(is_server_db=qa_worker.is_server_dialect(pg_target)) == 2
         assert qa_worker._resolved_index_threads(is_server_db=qa_worker.is_server_dialect(sq_engine)) == 1
     finally:

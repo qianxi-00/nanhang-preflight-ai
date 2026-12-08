@@ -120,7 +120,7 @@ def test_partial_rerank_settings_are_rejected(values):
 
 @pytest.mark.parametrize('status, results', [
     (500, []),
-    (200, [{'index': 0, 'relevance_score': 0.5}]),
+    (200, []),
     (200, [{'index': 0, 'relevance_score': 0.5}, {'index': 0, 'relevance_score': 0.4}]),
     (200, [{'index': 0, 'relevance_score': 0.5}, {'index': 2, 'relevance_score': 0.4}]),
     (200, [{'index': 0, 'relevance_score': 0.5}, {'index': True, 'relevance_score': 0.4}]),
@@ -135,6 +135,17 @@ def test_reranker_rejects_failed_incomplete_or_ambiguous_scores(status, results)
     with pytest.raises(RerankError):
         reranker('query', ['a', 'b'])
     reranker.close()
+
+
+def test_reranker_pads_missing_items_with_zero_for_partial_provider_results():
+    def handler(request):
+        return httpx.Response(200, content=json.dumps({'results': [{'index': 0, 'relevance_score': 0.5}]}).encode())
+
+    reranker = Reranker('http://rerank.test/v1', 'model', 'key', timeout=5, transport=httpx.MockTransport(handler))
+    try:
+        assert reranker('query', ['a', 'b']) == [0.5, 0.0]
+    finally:
+        reranker.close()
 
 
 def test_backfill_command_adds_vectors_through_the_configured_service(service, tmp_path, monkeypatch, capsys):
@@ -157,7 +168,7 @@ def test_backfill_command_adds_vectors_through_the_configured_service(service, t
     monkeypatch.setattr(sys, 'argv', ['qa_worker', '--backfill-embeddings'])
     main()
     assert json.loads(capsys.readouterr().out) == {'embedded': 1, 'skipped': 0, 'failed': []}
-    assert [body['input'] for path, _, body in requests] == [['alpha', 'beta']]
+    assert [body['input'] for path, _, body in requests] == [['[文档: guide.txt]\nalpha', '[文档: guide.txt]\nbeta']]
     store = IndexStore(database)
     with store.engine.connect() as conn:
         assert tuple(conn.execute(select(versions.c.embedding_id, versions.c.dimensions)).one()) == (

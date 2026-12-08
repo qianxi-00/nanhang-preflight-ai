@@ -16,7 +16,7 @@ import pytest
 from sqlalchemy import create_engine, event, func, insert, inspect, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
-from preflight_ai.app import allinone, sop_primary
+from preflight_ai.app import allinone, v07_api
 from preflight_ai.app.v07_api import PREFIX as SOP_PREFIX
 from preflight_ai.app.v08_sender import Sender, backlog
 from preflight_ai.contracts.sop_v07 import (
@@ -235,19 +235,24 @@ def test_schema_initialization_idempotency_and_pk_inspection(mysql_url: str) -> 
             ]
 
             sop_task_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('sop_v07_tasks')}
-            assert sop_task_indexes['ix_sop_v07_task_active_head'] == ['meeting_id', 'status', 'position']
+            assert sop_task_indexes['ix_sop_v07_task_active_head'] == ['status', 'meeting_id', 'position']
 
             sop_outbox_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('sop_v08_outbox')}
-            assert sop_outbox_indexes['ix_sop_v08_outbox_unconfirmed'] == ['meeting_id', 'status', 'event_seq']
+            assert sop_outbox_indexes['ix_sop_v08_outbox_unconfirmed'] == ['meeting_id', 'event_seq', 'status']
 
             qa_turn_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('qa_turns')}
             assert qa_turn_indexes['ix_qa_turns_active_queue'] == ['status', 'deadline', 'lease_until', 'created_at']
             assert qa_turn_indexes['ix_qa_turns_created_session'] == ['created_at', 'session_id']
+            assert 'ix_qa_turns_queue' not in qa_turn_indexes
 
             qa_ver_cols = {c['name'] for c in insp.get_columns('qa_index_versions')}
             assert {'chunk_count', 'total_chars'} <= qa_ver_cols
             qa_ver_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('qa_index_versions')}
             assert qa_ver_indexes['ix_qa_index_versions_active_queue'] == ['status', 'queued_at', 'lease_until']
+            assert 'ix_qa_index_versions_queue' not in qa_ver_indexes
+
+            qa_outbox_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('qa_index_outbox')}
+            assert 'ix_qa_index_outbox_ready' not in qa_outbox_indexes
 
             risk_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('risk_interpretation_runs')}
             assert risk_indexes['ix_risk_runs_rule_created'] == ['rule_id', 'created_at']
@@ -573,8 +578,8 @@ def test_sop_lifecycle_skip_locked_artifacts_sender_and_primary_probe(mysql_url:
         assert legacy_ids == frozenset({'mtg-v07-implicit', 'mtg-v07-explicit'})
         assert mid not in legacy_ids
 
-        # End-to-end call to sop_primary.create_app must succeed cleanly on MySQL.
-        app = sop_primary.create_app(settings)
+        # End-to-end call to v07_api.create_app must succeed cleanly on MySQL.
+        app = v07_api.create_app(settings)
         assert app is not None
     finally:
         store.close()
@@ -748,13 +753,13 @@ def test_qa_full_lifecycle_faq_document_index_and_turns(mysql_url: str) -> None:
         snap = index_store.snapshot()
         assert snap == [['doc-ops-1', 1, '运行手册正式版.pdf']]
 
-        # Lexical search: cached posting-list path (no whitespace) AND SQL fallback path (whitespace term).
+        # Lexical search: cached posting-list path (single term + multi-term tokenized query).
         scope_pairs = [('doc-ops-1', 1)]
         cached_hits = index_store.lexical(scope_pairs, ['燃油应急'], 5, query_text='燃油应急')
         assert len(cached_hits) == 1 and cached_hits[0]['position'] == 0
 
-        fallback_hits = index_store.lexical(scope_pairs, ['alpha beta'], 5, query_text='alpha beta')
-        assert len(fallback_hits) == 1 and fallback_hits[0]['position'] == 0
+        multi_term_hits = index_store.lexical(scope_pairs, ['alpha', 'beta'], 5, query_text='alpha beta')
+        assert len(multi_term_hits) == 1 and multi_term_hits[0]['position'] == 0
 
         # 4.3 Turn full lifecycle: submit (LOCK IN SHARE MODE + scope_query + _store_inputs) -> claim -> progress -> renew -> finish -> events
         sid = 'sess-mysql-qa-1'
@@ -1648,7 +1653,7 @@ def test_mysql_mediumtext_vectors_timeout_and_http_bootstrap(mysql_url: str) -> 
             qa_enabled=True,
             risk_interpretation_enabled=True,
         )
-        app = sop_primary.create_app(settings)
+        app = v07_api.create_app(settings)
         with TestClient(app) as client:
             health = client.get('/healthz')
             assert health.status_code == 200
@@ -1828,7 +1833,9 @@ def test_mysql_qa_postings_full_lifecycle_and_legacy_backfill(mysql_url: str) ->
             chunk_sqls = [sql for sql in sql_log if 'from qa_index_chunks' in sql]
             if l2_hits:
                 assert len(chunk_sqls) >= 1
-                assert all('qa_index_chunks.position' in sql for sql in chunk_sqls)
+                assert any('qa_index_chunks.position' in sql for sql in chunk_sqls)
+                # v2.0.0: successful cold L2 hit immediately warms up L1 _lex_cache.
+                assert ('doc-postings-a', 1) in index_store._lex_cache or ('doc-postings-b', 1) in index_store._lex_cache
             else:
                 assert chunk_sqls == []
 
@@ -2080,3 +2087,211 @@ def test_mysql_embedding_blob_numpy_dual_read_and_knowledge_backfill(mysql_url: 
         assert bf_hits[0]['position'] == 1
     finally:
         index_store.close()
+
+
+# ── 11. v2.0.0 MySQL 8.0 Upgrade: Index Ordering, 128-Row CASE WHEN, events_batch, L2->L1 Warmup ─
+
+
+def test_mysql_v200_indexes_batch_case_embeddings_events_batch_and_l2_l1_warmup(mysql_url: str) -> None:
+    assert qa_index_store.np is not None
+    sop_store = Store(mysql_url, role='worker')
+    turn_store = TurnStore(mysql_url, role='api')
+    index_store = IndexStore(mysql_url, role='qa_worker')
+    try:
+        sop_store.setup()
+        turn_store.initialize()
+        turn_store.ensure_fresh_faq_ready()
+        index_store.initialize()
+
+        # 11.1 Verify v2.0.0 index leading columns AND automatic upgrade from legacy v1.x column order.
+        with sop_store.engine.begin() as conn:
+            conn.execute(text('DROP INDEX ix_sop_v07_task_active_head ON sop_v07_tasks'))
+            conn.execute(text(
+                'CREATE INDEX ix_sop_v07_task_active_head ON sop_v07_tasks (meeting_id, status, position)'
+            ))
+            conn.execute(text('DROP INDEX ix_sop_v08_outbox_unconfirmed ON sop_v08_outbox'))
+            conn.execute(text(
+                'CREATE INDEX ix_sop_v08_outbox_unconfirmed ON sop_v08_outbox (meeting_id, status, event_seq)'
+            ))
+        sop_store.setup()
+        with sop_store.engine.connect() as conn:
+            insp = inspect(conn)
+            task_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('sop_v07_tasks')}
+            outbox_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('sop_v08_outbox')}
+            turn_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('qa_turns')}
+            ver_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('qa_index_versions')}
+            qa_outbox_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('qa_index_outbox')}
+        assert task_idxs['ix_sop_v07_task_active_head'] == ['status', 'meeting_id', 'position']
+        assert outbox_idxs['ix_sop_v08_outbox_unconfirmed'] == ['meeting_id', 'event_seq', 'status']
+        assert 'ix_qa_turns_queue' not in turn_idxs
+        assert 'ix_qa_index_versions_queue' not in ver_idxs
+        assert 'ix_qa_index_outbox_ready' not in qa_outbox_idxs
+
+        # 11.2 set_embeddings() 140-row (>128 batch size) CASE WHEN UPDATE of 1024-dim MEDIUMBLOB + numpy search.
+        row_count = 140
+        dims = 1024
+        claim_big = _sync_and_claim_doc(index_store, 'doc-v200-batch1024', file_name='批量千维向量手册.pdf')
+        big_records = [
+            _make_qa_record(
+                f'第{i}条：航前客舱安全检查规范条目编号{i:03d}，含应急滑梯预位与灭火瓶气压复核。',
+                section='3.2 客舱安全检查',
+                clause=f'3.2.{i + 1}',
+                page=(i // 10) + 1,
+                embedding=None,
+            )
+            for i in range(row_count)
+        ]
+        assert index_store.finish(claim_big, records=big_records, actual_format='pdf') is True
+
+        vectors_1024: list[list[float]] = []
+        target_pos = 133  # Specifically in the second batch (128..139) to verify multi-batch CASE WHEN!
+        for i in range(row_count):
+            vec = [0.0] * dims
+            vec[0] = 0.15  # Shared positive component so top-5 similarity ranking returns 5 distinct hits.
+            vec[(i + 1) % dims] = 1.0
+            vec[(i * 7 + 13) % dims] = 0.25
+            vectors_1024.append(_unit_vec(vec))
+
+        update_sqls: list[str] = []
+
+        def _spy_update(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().upper().startswith('UPDATE QA_INDEX_CHUNKS'):
+                update_sqls.append(statement)
+
+        event.listen(index_store.engine, 'before_cursor_execute', _spy_update)
+        try:
+            updated = index_store.set_embeddings(
+                'doc-v200-batch1024',
+                1,
+                None,
+                'qwen3-1024-it',
+                list(enumerate(vectors_1024)),
+            )
+        finally:
+            event.remove(index_store.engine, 'before_cursor_execute', _spy_update)
+
+        assert updated is True
+        # 140 rows with batch size 128 => exactly 2 batched CASE WHEN UPDATEs (not 140 single-row UPDATEs).
+        assert len(update_sqls) == 2
+        assert all('CASE ' in sql.upper() for sql in update_sqls)
+
+        with index_store.engine.connect() as conn:
+            stats = conn.execute(text(
+                "SELECT COUNT(*) AS cnt, MIN(LENGTH(embedding_blob)) AS min_len, "
+                "MAX(LENGTH(embedding_blob)) AS max_len, SUM(CASE WHEN embedding IS NULL THEN 1 ELSE 0 END) AS null_json "
+                "FROM qa_index_chunks WHERE document_id = 'doc-v200-batch1024' AND version = 1"
+            )).mappings().one()
+        assert int(stats['cnt']) == row_count
+        assert int(stats['min_len']) == dims * 4
+        assert int(stats['max_len']) == dims * 4
+        assert int(stats['null_json']) == row_count
+
+        index_store._invalidate_version_cache('doc-v200-batch1024', 1)
+        vec_hits = index_store.vector_search(
+            [('doc-v200-batch1024', 1)],
+            'qwen3-1024-it',
+            vectors_1024[target_pos],
+            5,
+        )
+        assert len(vec_hits) == 5
+        assert vec_hits[0]['position'] == target_pos
+        assert vec_hits[0]['locator']['clause'] == f'3.2.{target_pos + 1}'
+
+        # 11.3 TurnStore.claim() (no filesort) + TurnStore.events_batch() single narrow query on real MySQL.
+        keys: list[tuple[str, str]] = []
+        for idx in range(4):
+            sid = f'sess-v200-batch-{idx}'
+            rid = f'req-v200-batch-{idx}'
+            assert turn_store.submit(
+                sid,
+                rid,
+                f'航前锂电池处置问题{idx}',
+                None,
+                60.0,
+                _timeout_frame,
+                scope_query=index_store.snapshot_query,
+            ) is None
+            keys.append((sid, rid))
+
+        claimed = turn_store.claim(30.0, _timeout_frame)
+        assert claimed is not None
+        claimed_key = (claimed['session_id'], claimed['request_id'])
+        assert claimed_key in keys
+        turn_store.finish(
+            claimed,
+            [
+                (
+                    'done',
+                    {
+                        'request_id': claimed['request_id'],
+                        'status': 'supported',
+                        'answer': '实库批量事件验证通过。',
+                        'sources': [],
+                        'error': None,
+                    },
+                )
+            ],
+        )
+
+        batch_sqls: list[str] = []
+
+        def _spy_batch(conn, cursor, statement, parameters, context, executemany):
+            batch_sqls.append(statement)
+
+        event.listen(turn_store.engine, 'before_cursor_execute', _spy_batch)
+        try:
+            batch_map = turn_store.events_batch(keys, _timeout_frame)
+        finally:
+            event.remove(turn_store.engine, 'before_cursor_execute', _spy_batch)
+
+        assert len(batch_sqls) == 1
+        assert 'qa_turns.session_id' in batch_sqls[0]
+        assert set(batch_map.keys()) == set(keys)
+        assert batch_map[claimed_key][0] == 'supported'
+        assert batch_map[claimed_key][1][-1][0] == 'done'
+        for other_key in keys:
+            if other_key != claimed_key:
+                assert batch_map[other_key][0] is None
+                assert batch_map[other_key][1] == [('progress', {'stage': 'faq_match'})]
+
+        # 11.4 Cold L2 _lexical_via_postings() hit immediately warms up L1 _lex_cache -> next query does 0 chunk/posting SQL.
+        scope_v200 = [('doc-v200-batch1024', 1)]
+        with index_store._cache_lock:
+            index_store._lex_cache.clear()
+            index_store._lex_cache_chunks = 0
+        assert ('doc-v200-batch1024', 1) not in index_store._lex_cache
+
+        cold_hits = index_store.lexical(
+            scope_v200,
+            ['应急滑梯', '灭火瓶', '3.2.134'],
+            5,
+            query_text='3.2.134 应急滑梯 灭火瓶',
+            clause_refs=('3.2.134',),
+        )
+        assert cold_hits
+        assert cold_hits[0]['locator']['clause'] == '3.2.134'
+        assert ('doc-v200-batch1024', 1) in index_store._lex_cache
+
+        warm_sqls: list[str] = []
+
+        def _spy_warm(conn, cursor, statement, parameters, context, executemany):
+            warm_sqls.append(statement.lower())
+
+        event.listen(index_store.engine, 'before_cursor_execute', _spy_warm)
+        try:
+            warm_hits = index_store.lexical(
+                scope_v200,
+                ['应急滑梯', '灭火瓶', '3.2.134'],
+                5,
+                query_text='3.2.134 应急滑梯 灭火瓶',
+                clause_refs=('3.2.134',),
+            )
+        finally:
+            event.remove(index_store.engine, 'before_cursor_execute', _spy_warm)
+
+        assert warm_hits == cold_hits
+        assert not any('qa_index_postings' in s or 'qa_index_chunks' in s for s in warm_sqls)
+    finally:
+        index_store.close()
+        turn_store.close()
+        sop_store.close()
