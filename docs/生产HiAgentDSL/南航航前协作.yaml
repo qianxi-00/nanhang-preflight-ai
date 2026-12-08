@@ -120,7 +120,7 @@ Nodes:
       ReasoningMode: null
       ReasoningSwitch: null
       ReasoningSwitchType: null
-      Retries: 2
+      Retries: 1
       SystemPrompt: '{{system_prompt}}'
       SystemPromptConfig: null
       Temperature: 0

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import date
 import json
 import logging
 from pathlib import Path
@@ -14,6 +15,7 @@ from .parsers import format_segments_as_text
 log = logging.getLogger('test_console.presets')
 
 _MAX_PRESETS_FILE_BYTES = 50 * 1024 * 1024
+_DEFAULT_FLIGHT_NO = 'CZ3101'
 _MEETING_INFO_KEYS = (
     'flight_no',
     'flight_date',
@@ -36,6 +38,7 @@ def _make_segments(
     start_seq: int = 1,
     start_ms: int = 0,
     gap_ms: int = 600,
+    id_prefix: str = 'seg',
 ) -> list[dict[str, Any]]:
     """Build sequential SOP 0.8 TranscriptSegment dicts with realistic synthetic audio timings."""
     segments: list[dict[str, Any]] = []
@@ -45,7 +48,7 @@ def _make_segments(
         end_ms = cursor + duration_ms
         segments.append(
             {
-                'segment_id': f'seg-{seq:04d}',
+                'segment_id': f'{id_prefix}-{seq:04d}',
                 'seq': seq,
                 'text': text,
                 'speaker_id': speaker_id,
@@ -144,7 +147,7 @@ def _build_sop_presets() -> list[dict[str, Any]]:
         ('Speaker0', '我明确要求各位，登机开始后如果发现摆渡车迟滞、轮椅旅客上下客梯车受阻、团体旅客行李超件需要卡控或任何正在处置的特殊情况可能影响零九点四十分按时关门，必须第一时间向我报告，严禁拖到最后三分钟才反馈。', 9200),
         ('Speaker3', '收到乘务长，前后舱会提前二十分钟互通登机进度和行李架余量，加强与地服和机务的联动配合，共同保障零九点四十分准点关门。', 6100),
     ]
-    p1_sup = _make_segments(p1_sup_entries, start_seq=len(p1_main) + 1, start_ms=p1_sup_start)
+    p1_sup = _make_segments(p1_sup_entries, start_seq=1, start_ms=p1_sup_start, id_prefix='supp')
 
     # Preset 2: ~72 segments / ~6,600+ chars long-haul complex flight (B787-9 CAN -> URC)
     # Full coverage of all 13 rules + heavy multi-turn Q&A + complex weather/MEL/special pax/mentoring
@@ -236,7 +239,7 @@ def _build_sop_presets() -> list[dict[str, Any]]:
         ('Speaker0', '复述得非常标准！最后再强调一遍，今天十一点二十分目标关门时间不变，新增的49C轮椅旅客如果摆渡衔接晚点，二号位和四号位务必第一时间向我报告联动地服，确保准点关门。', 7800),
         ('Speaker1', '全组完全清楚，所有补充变更项均已记牢，现在按分工整队出发登机。', 3800),
     ]
-    p2_sup = _make_segments(p2_sup_entries, start_seq=len(p2_main) + 1, start_ms=p2_sup_start)
+    p2_sup = _make_segments(p2_sup_entries, start_seq=1, start_ms=p2_sup_start, id_prefix='supp')
 
     # Preset 3: ~64 segments / ~5,100+ chars meeting focused on 3 multi-turn Q->A->Q spot-checks
     # + 2 deep safety risk cases (door misoperation & lithium battery thermal runaway)
@@ -330,7 +333,7 @@ def _build_sop_presets() -> list[dict[str, Any]]:
         ('Speaker0', '最后再次确认，本班目标关门时间十六点零五分维持不变，如优先登机的盲人旅客或无陪儿童地面交接出现任何迟滞，一二号位务必第一时间向我报告联动地服提速。', 7200),
         ('Speaker1', '全组全部清楚，补录事项确认无误，立刻登机各就各位。', 3400),
     ]
-    p3_sup = _make_segments(p3_sup_entries, start_seq=len(p3_main) + 1, start_ms=p3_sup_start)
+    p3_sup = _make_segments(p3_sup_entries, start_seq=1, start_ms=p3_sup_start, id_prefix='supp')
 
     presets = [
         {
@@ -419,6 +422,18 @@ def _normalize_meeting_info(raw_info: Any) -> dict[str, Any]:
     for key in _MEETING_INFO_KEYS:
         val = raw.get(key)
         info[key] = '' if val is None else str(val).strip()
+    if not info['flight_no']:
+        info['flight_no'] = _DEFAULT_FLIGHT_NO
+    raw_date = info['flight_date']
+    valid_date = False
+    if re.fullmatch(r'\d{4}-\d{2}-\d{2}', raw_date):
+        try:
+            date.fromisoformat(raw_date)
+            valid_date = True
+        except ValueError:
+            valid_date = False
+    if not valid_date:
+        info['flight_date'] = date.today().isoformat()
     return info
 
 
@@ -436,8 +451,9 @@ def _normalize_segments(
     *,
     start_seq: int = 1,
     used_segment_ids: set[str] | None = None,
+    id_prefix: str = 'seg',
 ) -> list[dict[str, Any]]:
-    """Normalize raw segment dicts into contract-compliant TranscriptSegment records."""
+    """Normalize raw segment dicts into strictly contiguous TranscriptSegment records."""
     if not isinstance(raw_segments, list):
         return []
     seen_ids = used_segment_ids if used_segment_ids is not None else set()
@@ -453,17 +469,13 @@ def _normalize_segments(
         if not text:
             continue
 
-        raw_seq = item.get('seq')
-        if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= next_seq:
-            seq = raw_seq
-        else:
-            seq = next_seq
-        next_seq = seq + 1
+        seq = next_seq
+        next_seq += 1
 
         raw_sid = item.get('segment_id')
         candidate_sid = raw_sid.strip()[:256] if isinstance(raw_sid, str) and raw_sid.strip() else ''
         if not candidate_sid or candidate_sid in seen_ids:
-            candidate_sid = f'seg-{seq:04d}'
+            candidate_sid = f'{id_prefix}-{seq:04d}'
         segment_id = _make_unique_id(candidate_sid, seen_ids)
 
         seg: dict[str, Any] = {
@@ -540,14 +552,20 @@ def _load_presets_from_file(presets_file: Path | str) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         seen_seg_ids: set[str] = set()
-        main_segs = _normalize_segments(item.get('main_segments'), start_seq=1, used_segment_ids=seen_seg_ids)
+        main_segs = _normalize_segments(
+            item.get('main_segments'),
+            start_seq=1,
+            used_segment_ids=seen_seg_ids,
+            id_prefix='seg',
+        )
         if not main_segs:
             log.warning('Skipping preset entry #%d in %s: empty or invalid main_segments', idx, path)
             continue
         supp_segs = _normalize_segments(
             item.get('supplement_segments'),
-            start_seq=main_segs[-1]['seq'] + 1,
+            start_seq=1,
             used_segment_ids=seen_seg_ids,
+            id_prefix='supp',
         )
 
         raw_id = item.get('id')
@@ -646,14 +664,20 @@ def _load_presets_from_history(history_store: Any, *, max_items: int) -> list[di
             continue
 
         seen_seg_ids: set[str] = set()
-        main_segs = _normalize_segments(snapshot.get('main_segments'), start_seq=1, used_segment_ids=seen_seg_ids)
+        main_segs = _normalize_segments(
+            snapshot.get('main_segments'),
+            start_seq=1,
+            used_segment_ids=seen_seg_ids,
+            id_prefix='seg',
+        )
         if not main_segs:
             log.warning('Skipping pinned SOP snapshot %s: empty main_segments', record_id)
             continue
         supp_segs = _normalize_segments(
             snapshot.get('supplement_segments'),
-            start_seq=main_segs[-1]['seq'] + 1,
+            start_seq=1,
             used_segment_ids=seen_seg_ids,
+            id_prefix='supp',
         )
 
         main_chars = _count_segment_chars(main_segs)

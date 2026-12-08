@@ -41,7 +41,7 @@ usage() {
   restore <sql.gz>       从 .sql.gz 恢复内置 MySQL（仅 embedded 模式；先停 app 防写入冲突）
   status                 查看容器状态、端口映射、资源占用与 /healthz
   logs [服务名]          查看日志（可选: supervisor|api|worker|qa-worker|sender|console|mysql|docker）
-  restart                平滑重启 app 容器（不动数据库，不丢数据）
+  restart                重建并重启 app 容器以应用 .env 新配置（不动数据库，不丢数据）
   down                   停止并移除容器（绝不加 -v，绝不删除宿主机数据目录）
 EOF
 }
@@ -514,7 +514,7 @@ case "$CMD" in
   restore)  cmd_restore "$@" ;;
   status)   cmd_status ;;
   logs)     cmd_logs "$@" ;;
-  restart)  dc restart app && wait_healthy 120 ;;
+  restart)  dc up -d --no-deps --force-recreate app && wait_healthy 120 ;;
   down)     echo "[INFO] 停止并移除容器（宿主机数据目录 ${DATA_DIR} 保持完整不删）..."; dc down ;;
   *)        echo "[ERROR] 未知命令: $CMD" >&2; usage; exit 1 ;;
 esac

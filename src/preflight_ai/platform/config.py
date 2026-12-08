@@ -1,7 +1,8 @@
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+import types
+from typing import Any, Literal, Union, get_args, get_origin
 
 import yaml
 from pydantic import Field, SecretStr, field_validator
@@ -307,6 +308,39 @@ def _load_yaml_config(path: Path | None, *, explicit: bool = False) -> dict[str,
     return _flatten_yaml_config(raw)
 
 
+def _is_numeric_annotation(annotation: Any) -> bool:
+    if annotation in (int, float):
+        return True
+    origin = get_origin(annotation)
+    if origin in (types.UnionType, Union):
+        args = [arg for arg in get_args(annotation) if arg is not type(None)]
+        return bool(args) and all(arg in (int, float) for arg in args)
+    return False
+
+
+class _BlankNumericFilteringSource(PydanticBaseSettingsSource):
+    """Ignore blank env/dotenv strings for numeric fields so YAML and code defaults apply."""
+
+    def __init__(self, settings_cls: type[BaseSettings], inner: PydanticBaseSettingsSource):
+        super().__init__(settings_cls)
+        self._inner = inner
+        self._numeric_fields = frozenset(
+            name for name, info in settings_cls.model_fields.items()
+            if _is_numeric_annotation(info.annotation)
+        )
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        return self._inner.get_field_value(field, field_name)
+
+    def __call__(self) -> dict[str, Any]:
+        raw = self._inner()
+        return {
+            key: val
+            for key, val in raw.items()
+            if not (key in self._numeric_fields and isinstance(val, str) and not val.strip())
+        }
+
+
 class _YamlConfigSettingsSource(PydanticBaseSettingsSource):
     def __init__(self, settings_cls: type[BaseSettings], yaml_data: dict[str, Any]):
         super().__init__(settings_cls)
@@ -577,8 +611,8 @@ class Settings(BaseSettings):
         yaml_data = _load_yaml_config(yaml_path, explicit=explicit)
         return (
             init_settings,
-            env_settings,
-            dotenv_settings,
+            _BlankNumericFilteringSource(settings_cls, env_settings),
+            _BlankNumericFilteringSource(settings_cls, dotenv_settings),
             _YamlConfigSettingsSource(settings_cls, yaml_data),
             file_secret_settings,
         )

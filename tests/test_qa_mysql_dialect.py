@@ -84,6 +84,7 @@ def test_all_qa_tables_compile_valid_mysql_ddl():
     assert 'lease_until DOUBLE' in ddls['qa_index_versions']
     assert 'quote MEDIUMTEXT NOT NULL' in ddls['qa_index_chunks']
     assert 'terms MEDIUMTEXT NOT NULL' in ddls['qa_index_chunks']
+    assert 'term VARCHAR(64) COLLATE utf8mb4_bin NOT NULL' in ddls['qa_index_postings']
     assert 'ready_at DOUBLE' in ddls['qa_index_outbox']
     assert 'lease_until DOUBLE' in ddls['qa_index_outbox']
 
@@ -392,22 +393,32 @@ def test_index_store_mysql_sql_compilation_ensure_schema_and_char_length():
         assert notice_sql[0].startswith('INSERT IGNORE INTO qa_index_outbox')
         assert 'ON CONFLICT' not in notice_sql[0]
 
-        # ensure_schema() on MySQL: schema_lock + MySQL indexes + CHAR_LENGTH backfill + no PG tsv/pgvector
+        # ensure_schema() on MySQL: schema_lock + MySQL indexes + CHAR_LENGTH backfill + postings backfill outside lock
         schema_sql = []
         scalar_calls = []
+        timeline = []
 
         class SchemaConn:
             dialect = mysql_dialect.dialect()
 
             def scalar(self, stmt, params=None):
-                scalar_calls.append((str(stmt), params))
+                sql = str(stmt)
+                scalar_calls.append((sql, params))
+                if 'GET_LOCK' in sql:
+                    timeline.append('GET_LOCK')
+                elif 'RELEASE_LOCK' in sql:
+                    timeline.append('RELEASE_LOCK')
                 return 1
 
             def execute(self, stmt, params=None):
                 sql = _compile_mysql(stmt) if hasattr(stmt, 'compile') else str(stmt)
                 schema_sql.append((sql, params))
+                if sql.startswith('INSERT IGNORE INTO qa_index_postings'):
+                    timeline.append('INSERT_POSTINGS')
                 if sql.startswith('SELECT document_id, version FROM qa_index_versions'):
                     return SimpleNamespace(all=lambda: [('d1', 1)])
+                if sql.startswith('SELECT qa_index_versions.status, postings_ready'):
+                    return SimpleNamespace(first=lambda: ('completed', False))
                 if sql.startswith('SELECT COUNT(*)'):
                     return SimpleNamespace(one=lambda: (2, 18))
                 if 'FROM qa_index_chunks' in sql and 'qa_index_chunks.terms' in sql:
@@ -425,8 +436,12 @@ def test_index_store_mysql_sql_compilation_ensure_schema_and_char_length():
                     )
                 return SimpleNamespace()
 
+        tx_count = [0]
+
         @contextmanager
         def fake_tx():
+            tx_count[0] += 1
+            timeline.append(f'TX_{tx_count[0]}')
             yield SchemaConn()
 
         insp = MagicMock()
@@ -442,12 +457,16 @@ def test_index_store_mysql_sql_compilation_ensure_schema_and_char_length():
 
         assert any('GET_LOCK' in s for s, _ in scalar_calls)
         assert any('RELEASE_LOCK' in s for s, _ in scalar_calls)
+        # Postings backfill MUST run strictly after RELEASE_LOCK in its own transaction!
+        assert timeline.index('RELEASE_LOCK') < timeline.index('INSERT_POSTINGS')
+        assert tx_count[0] == 3  # 1: DDL under schema_lock, 2: list missing versions, 3: per-version postings backfill
         sql_texts = [s for s, _ in schema_sql]
         assert 'CREATE INDEX ix_qa_index_versions_active_queue ON qa_index_versions (status, queued_at, lease_until)' in sql_texts
         assert 'CREATE INDEX ix_qa_index_outbox_pending ON qa_index_outbox (ready_at, lease_until)' in sql_texts
         assert 'CREATE INDEX ix_qa_index_postings_doc_ver ON qa_index_postings (document_id, version)' in sql_texts
         assert 'ALTER TABLE qa_index_versions ADD COLUMN postings_ready BOOLEAN' in sql_texts
         assert 'ALTER TABLE qa_index_chunks ADD COLUMN embedding_blob MEDIUMBLOB' in sql_texts
+        assert any('FOR UPDATE' in s and 'postings_ready' in s for s in sql_texts)
         assert any(s.startswith('INSERT IGNORE INTO qa_index_postings') for s in sql_texts)
         assert any('CHAR_LENGTH(quote)' in s for s in sql_texts)
         assert not any(re.search(r'(?<!CHAR_)LENGTH\(quote\)', s) for s in sql_texts)
@@ -627,3 +646,54 @@ def test_pg_dialect_expressions_remain_intact():
         .compile(dialect=pg)
     )
     assert 'FOR KEY SHARE' in pin_sql
+
+
+def test_index_store_cache_deepcopy_and_post_commit_invalidation(tmp_path):
+    store = IndexStore(f'sqlite:///{(tmp_path / "cache_safe.sqlite").as_posix()}', initialize=True)
+    try:
+        store.submit('doc-1', 1, {'file_name': 'manual.txt', 'file_url': 'https://files.example/m.txt'})
+        claim = store.claim(60)
+        assert claim is not None
+        rec = {
+            'quote': '客舱安全检查规范',
+            'locator': {'format': 'txt', 'start_line': 1, 'end_line': 2, 'section': '安全检查'},
+            'terms': ' 客舱 安全 检查 规范 ',
+            'embedding': None,
+        }
+        assert store.finish(claim, records=[rec], actual_format='txt') is True
+
+        # Mutating caller's input dict must NOT corrupt _lex_cache.
+        rec['locator']['section'] = 'MUTATED_INPUT'
+        cached = store._lex_cache[('doc-1', 1)]
+        assert cached['rows'][0]['locator']['section'] == '安全检查'
+
+        # Mutating returned lexical row must NOT corrupt _lex_cache.
+        hits = store._rank_lexical_blocks([cached], ['客舱', '安全'], 5)
+        assert len(hits) == 1
+        hits[0]['locator']['section'] = 'MUTATED_OUTPUT'
+        hits[0]['body']['file_name'] = 'MUTATED_BODY'
+        assert store._lex_cache[('doc-1', 1)]['rows'][0]['locator']['section'] == '安全检查'
+        assert store._lex_cache[('doc-1', 1)]['rows'][0]['body']['file_name'] == 'manual.txt'
+
+        # set_embeddings() must invalidate cache strictly AFTER transaction commit.
+        events = []
+        orig_tx = store._transaction
+        orig_inv = store._invalidate_version_cache
+
+        @contextmanager
+        def spy_tx():
+            events.append('tx_enter')
+            with orig_tx() as conn:
+                yield conn
+            events.append('tx_exit')
+
+        def spy_inv(doc_id, ver):
+            events.append(('invalidate', doc_id, ver))
+            orig_inv(doc_id, ver)
+
+        store._transaction = spy_tx
+        store._invalidate_version_cache = spy_inv
+        assert store.set_embeddings('doc-1', 1, None, 'emb-v1', [(0, [1.0, 0.0])]) is True
+        assert events == ['tx_enter', 'tx_exit', ('invalidate', 'doc-1', 1)]
+    finally:
+        store.close()

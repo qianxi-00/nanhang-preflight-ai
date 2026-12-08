@@ -1,6 +1,7 @@
 from array import array
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from functools import lru_cache
 from heapq import nsmallest
 import math
@@ -22,6 +23,7 @@ from sqlalchemy import (
     String, Table, Text, bindparam, case, column, create_engine, event, false, func,
     insert, inspect, or_, select, text, true, tuple_, update,
 )
+from sqlalchemy.dialects.mysql import VARCHAR as MYSQL_VARCHAR
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import StaticPool
@@ -86,7 +88,11 @@ chunks = Table(
 )
 postings = Table(
     'qa_index_postings', metadata,
-    Column('term', String(64), primary_key=True),
+    Column(
+        'term',
+        String(64).with_variant(MYSQL_VARCHAR(64, collation='utf8mb4_bin'), 'mysql'),
+        primary_key=True,
+    ),
     Column('document_id', String(128), primary_key=True),
     Column('version', Integer, primary_key=True),
     Column('position', Integer, primary_key=True),
@@ -322,8 +328,8 @@ def _public_row(row):
         'version': row['version'],
         'position': row['position'],
         'quote': row['quote'],
-        'locator': row['locator'],
-        'body': row['body'],
+        'locator': deepcopy(row['locator']),
+        'body': deepcopy(row['body']),
     }
 
 
@@ -521,23 +527,6 @@ class IndexStore:
                             'WHERE document_id = :d AND version = :v'
                         ), {'c': int(row[0]), 't': int(row[1]), 'd': doc_id, 'v': ver})
 
-                # Backfill persistent inverted-index postings for existing completed versions (idempotent).
-                missing_postings = conn.execute(text(
-                    'SELECT document_id, version FROM qa_index_versions '
-                    "WHERE status = 'completed' AND (postings_ready IS NULL OR postings_ready = FALSE)"
-                )).all()
-                for doc_id, ver in missing_postings:
-                    chunk_rows = conn.execute(
-                        select(chunks.c.position, chunks.c.quote, chunks.c.locator, chunks.c.terms)
-                        .where(*_key(chunks, doc_id, ver))
-                        .order_by(chunks.c.position)
-                    ).mappings().all()
-                    _replace_postings(conn, doc_id, ver, chunk_rows)
-                    conn.execute(text(
-                        'UPDATE qa_index_versions SET postings_ready = TRUE '
-                        'WHERE document_id = :d AND version = :v'
-                    ), {'d': doc_id, 'v': ver})
-
                 has_tsv = False
                 has_pgvector = False
                 if self.postgres:
@@ -568,6 +557,33 @@ class IndexStore:
                         if 'embedding_vec' not in chunk_cols:
                             conn.execute(text('ALTER TABLE qa_index_chunks ADD COLUMN embedding_vec vector'))
                         has_pgvector = True
+
+        # Per-version idempotent backfill of persistent inverted-index postings outside schema_lock.
+        with self._transaction() as conn:
+            missing_postings = conn.execute(text(
+                'SELECT document_id, version FROM qa_index_versions '
+                "WHERE status = 'completed' AND (postings_ready IS NULL OR postings_ready = FALSE)"
+            )).all()
+        for doc_id, ver in missing_postings:
+            with self._transaction() as conn:
+                ver_row = conn.execute(
+                    select(versions.c.status, column('postings_ready'))
+                    .select_from(versions)
+                    .where(*_key(versions, doc_id, ver))
+                    .with_for_update()
+                ).first()
+                if ver_row is None or ver_row[0] != 'completed' or bool(ver_row[1]):
+                    continue
+                chunk_rows = conn.execute(
+                    select(chunks.c.position, chunks.c.quote, chunks.c.locator, chunks.c.terms)
+                    .where(*_key(chunks, doc_id, ver))
+                    .order_by(chunks.c.position)
+                ).mappings().all()
+                _replace_postings(conn, doc_id, ver, chunk_rows)
+                conn.execute(text(
+                    'UPDATE qa_index_versions SET postings_ready = TRUE '
+                    'WHERE document_id = :d AND version = :v'
+                ), {'d': doc_id, 'v': ver})
 
         # Incremental batched backfill of terms_tsv on PG outside the schema advisory lock.
         if self.postgres and has_tsv:
@@ -897,6 +913,7 @@ class IndexStore:
                 return False
             staged = True
         version_body = None
+        aborted_stale = False
         with self._transaction() as conn:
             head = self._document(conn, document_id)
             row, now = self._leased_row(conn, versions, claim)
@@ -912,60 +929,63 @@ class IndexStore:
                 if has_postings:
                     conn.execute(postings.delete().where(*_key(postings, document_id, version)))
                 conn.execute(chunks.delete().where(*_key(chunks, document_id, version)))
-                self._invalidate_version_cache(document_id, version)
-                return False
-            status = 'failed' if error else 'completed'
-            if not error:
-                if not staged and records:
-                    has_blob = bool(caps.get('embedding_blob'))
-                    keep_json = (not has_blob) or (self.postgres and bool(caps.get('pgvector')))
-                    conn.execute(insert(chunks), [
-                        _prepare_chunk_row(
-                            document_id, version, position, record,
-                            has_blob=has_blob, keep_json=keep_json,
-                        )
-                        for position, record in enumerate(records)
-                    ])
-                    if has_postings:
-                        _replace_postings(conn, document_id, version, records)
-                if head['enabled']:
-                    conn.execute(update(documents).where(documents.c.document_id == document_id)
-                                 .values(active_version=version))
+                aborted_stale = True
             else:
-                if has_postings:
-                    conn.execute(postings.delete().where(*_key(postings, document_id, version)))
-                conn.execute(chunks.delete().where(*_key(chunks, document_id, version)))
-            conn.execute(update(versions).where(*_version_key(versions, row)).values(
-                status=status, error=error, lease=None, lease_until=None,
-                embedding_id=embedding_id, dimensions=dimensions, actual_format=actual_format,
-            ))
-            if not error and caps.get('stats'):
-                conn.execute(text(
-                    'UPDATE qa_index_versions SET chunk_count = :c, total_chars = :t '
-                    'WHERE document_id = :d AND version = :v'
-                ), {
-                    'c': len(records),
-                    't': sum(len(r['quote']) for r in records),
-                    'd': document_id,
-                    'v': version,
-                })
-            if not error and has_postings:
-                conn.execute(text(
-                    'UPDATE qa_index_versions SET postings_ready = TRUE '
-                    'WHERE document_id = :d AND version = :v'
-                ), {'d': document_id, 'v': version})
-            self._queue_notice(conn, row, status, now, error)
-            version_body = row['body']
-            self._invalidate_version_cache(document_id, version)
+                status = 'failed' if error else 'completed'
+                if not error:
+                    if not staged and records:
+                        has_blob = bool(caps.get('embedding_blob'))
+                        keep_json = (not has_blob) or (self.postgres and bool(caps.get('pgvector')))
+                        conn.execute(insert(chunks), [
+                            _prepare_chunk_row(
+                                document_id, version, position, record,
+                                has_blob=has_blob, keep_json=keep_json,
+                            )
+                            for position, record in enumerate(records)
+                        ])
+                        if has_postings:
+                            _replace_postings(conn, document_id, version, records)
+                    if head['enabled']:
+                        conn.execute(update(documents).where(documents.c.document_id == document_id)
+                                     .values(active_version=version))
+                else:
+                    if has_postings:
+                        conn.execute(postings.delete().where(*_key(postings, document_id, version)))
+                    conn.execute(chunks.delete().where(*_key(chunks, document_id, version)))
+                conn.execute(update(versions).where(*_version_key(versions, row)).values(
+                    status=status, error=error, lease=None, lease_until=None,
+                    embedding_id=embedding_id, dimensions=dimensions, actual_format=actual_format,
+                ))
+                if not error and caps.get('stats'):
+                    conn.execute(text(
+                        'UPDATE qa_index_versions SET chunk_count = :c, total_chars = :t '
+                        'WHERE document_id = :d AND version = :v'
+                    ), {
+                        'c': len(records),
+                        't': sum(len(r['quote']) for r in records),
+                        'd': document_id,
+                        'v': version,
+                    })
+                if not error and has_postings:
+                    conn.execute(text(
+                        'UPDATE qa_index_versions SET postings_ready = TRUE '
+                        'WHERE document_id = :d AND version = :v'
+                    ), {'d': document_id, 'v': version})
+                self._queue_notice(conn, row, status, now, error)
+                version_body = row['body']
+        self._invalidate_version_cache(document_id, version)
+        if aborted_stale:
+            return False
         if not error and len(records) <= _LEX_CACHE_MAX_CHUNKS:
+            cached_body = deepcopy(version_body)
             raw_rows = [
                 {
                     'document_id': document_id,
                     'version': version,
                     'position': pos,
                     'quote': rec['quote'],
-                    'locator': rec['locator'],
-                    'body': version_body,
+                    'locator': deepcopy(rec['locator']),
+                    'body': cached_body,
                     'terms': rec['terms'],
                 }
                 for pos, rec in enumerate(records)
@@ -1619,5 +1639,5 @@ class IndexStore:
                 ), {'d': document_id, 'v': version})
             conn.execute(update(versions).where(*_key(versions, document_id, version)).values(
                 embedding_id=embedding_id, dimensions=len(vectors[0][1])))
-            self._invalidate_version_cache(document_id, version)
-            return True
+        self._invalidate_version_cache(document_id, version)
+        return True

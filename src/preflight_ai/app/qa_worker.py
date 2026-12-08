@@ -74,12 +74,16 @@ def api_services(settings):
     return turns, knowledge
 
 
-def _supports_capability(model) -> bool:
+def _supports_kwarg(fn, name: str) -> bool:
     try:
-        params = inspect.signature(model).parameters
+        params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    return 'capability' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _supports_capability(model) -> bool:
+    return _supports_kwarg(model, 'capability')
 
 
 def _model_adapter(model, settings):
@@ -193,10 +197,16 @@ def _embeddings(settings):
             attempt, delay, type(exc).__name__, status if status is not None else '-',
         )
 
+    base_timeout = float(settings.qa_embedding_timeout_seconds)
+
     def embed(texts):
         def _once():
+            left = remaining_seconds()
+            if left is not None and left <= 0:
+                raise TimeoutError('qa turn deadline exceeded')
+            req_timeout = min(base_timeout, left) if left is not None else base_timeout
             with tracing_context(enabled=False):
-                return client.embed_documents(texts)
+                return client.embed_documents(texts, timeout=req_timeout)
 
         vectors = run_with_retry(
             _once,
@@ -297,9 +307,16 @@ def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads
             log.info('qa_index_step_done duration_ms=%.1f', (monotonic() - started) * 1000)
         return busy
 
+    backfill_fn = getattr(knowledge, 'backfill_one_embedding', None)
+    pass_backfill_stop = callable(backfill_fn) and _supports_kwarg(backfill_fn, 'stop')
+
     def _backfill_step():
         started = monotonic()
-        busy = knowledge.backfill_one_embedding()
+        busy = (
+            knowledge.backfill_one_embedding(stop=stop)
+            if pass_backfill_stop
+            else knowledge.backfill_one_embedding()
+        )
         if busy:
             log.info('qa_embedding_backfill_step duration_ms=%.1f', (monotonic() - started) * 1000)
         return busy

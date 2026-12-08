@@ -85,9 +85,10 @@ def test_model_adapter_retries_transport_and_hiagent_errors_without_retrying_inv
     assert len(invalid_calls) == 1
     assert fast_retry_sleep == []
 
-    # Non-retryable ExecutionError (e.g. 403/content_filter) and MODEL_OUTPUT_LIMIT must NOT be retried.
+    # Non-retryable ExecutionError (e.g. 403/content_filter), MODEL_CONFIGURATION_CHANGED, and MODEL_OUTPUT_LIMIT must NOT be retried.
     for exc in (
         ExecutionError('MODEL_REQUEST_REJECTED', retryable=False),
+        ExecutionError('MODEL_CONFIGURATION_CHANGED', retryable=True),
         ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True),
     ):
         err_calls = []
@@ -615,6 +616,72 @@ def test_reranker_retry_transient_skip_4xx_custom_ca_and_degrade_to_rrf(
         down_rr.close()
         store.close()
 
+    # 5. QA turn deadline enforcement: expired budget makes 0 HTTP calls; tight budget clamps timeout and halts retries.
+    seen_timeouts = []
+
+    def timeout_capture_handler(request):
+        seen_timeouts.append(request.extensions.get('timeout'))
+        return httpx.Response(503)
+
+    fast_retry_sleep.clear()
+    rr_dl = Reranker(
+        'https://rerank.example/v1', 'rr-m', 'rk', timeout=10.0,
+        transport=httpx.MockTransport(timeout_capture_handler), max_retries=3,
+    )
+    try:
+        # Expired deadline -> 0 HTTP calls, immediate RerankError.
+        with qa_turns._turn_deadline(0.0):
+            with pytest.raises(RerankError):
+                rr_dl('q', ['a', 'b'])
+        assert seen_timeouts == []
+        assert fast_retry_sleep == []
+
+        # Remaining 0.3s (<= min_remaining_seconds=0.5) -> 1 call with clamped timeout <= 0.3s, 0 retries.
+        monkeypatch.setattr(qa_turns, 'remaining_seconds', lambda: 0.3)
+        with pytest.raises(RerankError):
+            rr_dl('q', ['a', 'b'])
+        assert len(seen_timeouts) == 1
+        assert seen_timeouts[0]['read'] == pytest.approx(0.3)
+        assert fast_retry_sleep == []
+    finally:
+        rr_dl.close()
+
+    # Same deadline enforcement on _embeddings(): expired -> 0 HTTP calls; tight -> clamped timeout & 0 retries.
+    emb_timeouts = []
+    real_client_cls = httpx.Client
+
+    class TimeoutSpyClient(real_client_cls):
+        def __init__(self, *args, **kwargs):
+            def _h(req):
+                emb_timeouts.append(req.extensions.get('timeout'))
+                return httpx.Response(503, json={'error': {'message': 'busy'}})
+            super().__init__(transport=httpx.MockTransport(_h), trust_env=False)
+
+    monkeypatch.setattr(qa_worker.httpx, 'Client', TimeoutSpyClient)
+    emb_dl, _ = qa_worker._embeddings(_settings(
+        qa_embedding_base_url='https://embed.example/v1',
+        qa_embedding_name='emb-m',
+        qa_embedding_api_key='k',
+        qa_embedding_timeout_seconds=15.0,
+        qa_embedding_retries=3,
+    ))
+    try:
+        monkeypatch.setattr(qa_worker, 'remaining_seconds', lambda: 0.0)
+        fast_retry_sleep.clear()
+        with pytest.raises(TimeoutError, match='qa turn deadline exceeded'):
+            emb_dl(['客舱安全'])
+        assert emb_timeouts == []
+        assert fast_retry_sleep == []
+
+        monkeypatch.setattr(qa_worker, 'remaining_seconds', lambda: 0.3)
+        with pytest.raises(APIStatusError):
+            emb_dl(['客舱安全'])
+        assert len(emb_timeouts) == 1
+        assert emb_timeouts[0]['read'] == pytest.approx(0.3)
+        assert fast_retry_sleep == []
+    finally:
+        emb_dl.close()
+
 
 def test_qa_provider_file_short_retries_transient_skips_4xx_and_digest_and_respects_deadline(
     fast_retry_sleep, monkeypatch,
@@ -753,6 +820,30 @@ def test_knowledge_backfill_one_embedding_cas_cooldown_and_recovery(tmp_path, mo
         assert ('doc-a', 1) not in qa._embed_backfill_cooldowns
         assert store.embedding_backlog_count('emb-v1') == 0
         assert qa.backfill_one_embedding() is False
+
+        # 6. Multi-batch document interrupted via stop Event stops between batches without entering cooldown.
+        big_lines = '\n'.join(f'batch safety chunk line {i}' for i in range(160))
+        lexical.submit('doc-big', 'v1', provider.publish(big_lines))
+        assert lexical.once() is True
+        assert store.embedding_backlog_count('emb-v1') == 1
+
+        stop_ev = Event()
+        batch_calls = []
+
+        def interruptible_embed(texts):
+            batch_calls.append(len(texts))
+            stop_ev.set()
+            return [[1.0, 0.0] for _ in texts]
+
+        qa_stop = Knowledge(
+            store, provider=provider, parser=parse,
+            embed=interruptible_embed, embedding_id='emb-v1', lease_seconds=10,
+        )
+        assert qa_stop.backfill_one_embedding(stop=stop_ev) is False
+        # 160 chunks = 5 batches of 32; stopping after batch 1 must abort before embedding all 5 batches.
+        assert len(batch_calls) == 1
+        assert ('doc-big', 1) not in qa_stop._embed_backfill_cooldowns
+        assert store.embedding_backlog_count('emb-v1') == 1
     finally:
         store.close()
 

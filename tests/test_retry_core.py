@@ -168,6 +168,7 @@ def test_is_retryable_model_error_classification():
     for code in (
         'MODEL_NOT_CONFIGURED',
         'MODEL_STRUCTURE_UNSUPPORTED',
+        'MODEL_CONFIGURATION_CHANGED',
         'INPUT_BUDGET_EXCEEDED',
         'TASK_DEADLINE',
         'TASK_BUDGET_EXHAUSTED',
@@ -179,7 +180,6 @@ def test_is_retryable_model_error_classification():
     assert is_retryable_model_error(ExecutionError('MODEL_REQUEST_REJECTED', retryable=False)) is False
     # Retryable HiAgent WorkflowError / ToolError -> True
     assert is_retryable_model_error(ExecutionError('MODEL_REQUEST_REJECTED', retryable=True)) is True
-    assert is_retryable_model_error(ExecutionError('MODEL_CONFIGURATION_CHANGED', retryable=True)) is True
 
     # MODEL_INVALID_OUTPUT respects include_invalid_output (default True)
     invalid_out = ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
@@ -675,12 +675,12 @@ def test_v120_config_defaults_bounds_and_yaml_loading(tmp_path, monkeypatch):
 # --- HiAgent YAML node retries ---
 
 
-def test_hiagent_dsl_yaml_retries_set_to_two():
+def test_hiagent_dsl_yaml_retries_set_to_one():
     dsl_path = REPO_ROOT / 'docs' / '生产HiAgentDSL' / '南航航前协作.yaml'
     doc = yaml.safe_load(dsl_path.read_text(encoding='utf-8'))
     llm_nodes = [node['Configs']['LLM'] for node in doc['Nodes'] if node['Type'] == 'LLM']
     assert len(llm_nodes) == 1
     llm_cfg = llm_nodes[0]
-    assert llm_cfg['Retries'] == 2
+    assert llm_cfg['Retries'] == 1
     assert llm_cfg['OutputFormat'] == 'json'
     assert llm_cfg['MaxTokens'] == 32768

@@ -52,6 +52,7 @@ class Reranker:
         url = http_url(base_url)
         self.url = url.copy_with(path=url.path.rstrip('/') + '/rerank')
         self.model = model
+        self.timeout = float(timeout)
         self.max_retries = max(0, int(max_retries))
         ca_path = (ca_file or '').strip()
         verify = ssl.create_default_context(cafile=ca_path) if ca_path else True
@@ -64,13 +65,28 @@ class Reranker:
 
     def __call__(self, query, documents):
         """Return one relevance score per document, in input order."""
-        policy = RetryPolicy(max_retries=self.max_retries, base_delay=0.3, max_delay=2.0)
+        from preflight_ai.modules.qa.turns import remaining_seconds
+
+        policy = RetryPolicy(
+            max_retries=self.max_retries,
+            base_delay=0.3,
+            max_delay=2.0,
+            min_remaining_seconds=0.5,
+        )
 
         def _once():
-            response = self.client.post(self.url, json={
-                'model': self.model, 'query': query, 'documents': documents,
-                'top_n': len(documents), 'return_documents': False,
-            })
+            left = remaining_seconds()
+            if left is not None and left <= 0:
+                raise RerankError('重排服务暂不可用。')
+            req_timeout = min(self.timeout, left) if left is not None else self.timeout
+            response = self.client.post(
+                self.url,
+                json={
+                    'model': self.model, 'query': query, 'documents': documents,
+                    'top_n': len(documents), 'return_documents': False,
+                },
+                timeout=req_timeout,
+            )
             if response.status_code != 200:
                 if is_retryable_http_status(response.status_code):
                     raise _TransientRerankError(response.status_code, _retry_after_seconds(response))
@@ -89,6 +105,7 @@ class Reranker:
                 _once,
                 policy=policy,
                 is_retryable=lambda exc: isinstance(exc, (httpx.TransportError, httpx.TimeoutException, _TransientRerankError)),
+                remaining_fn=remaining_seconds,
                 on_retry=_on_retry,
             )
         except (httpx.HTTPError, _TransientRerankError, KeyError, TypeError, ValueError):

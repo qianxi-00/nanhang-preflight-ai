@@ -3,6 +3,7 @@ from hashlib import sha256
 import inspect
 import json
 import logging
+from threading import Lock
 from typing import Annotated, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -557,7 +558,8 @@ def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, v08
               full_segments: list[dict] | None = None, contexts: dict | None = None,
               capability: str = 'sop_review', asr_glossary: dict[str, str] | None = None,
               repair_attempt: int = 0, base_key: str | None = None) -> dict:
-    quota = quota if quota is not None else {'counts': {}}
+    quota = quota if quota is not None else {'counts': {}, '_lock': Lock()}
+    quota_lock = quota.setdefault('_lock', Lock())
     quota_prefix = quota_prefix or key
     root_key = base_key or key
 
@@ -582,19 +584,24 @@ def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, v08
                 point_contexts[pair] = scope['segments'] if v08 else [base_segs[i] for i in scope['segment_indexes']]
         main_context = payload.get('main_context')
 
-        counts = _quota_counts(quota)
+        with quota_lock:
+            counts = _quota_counts(quota)
         max_attempts = 1 + _MAX_POINT_REPAIRS
 
         def has_quota(pairs, op: str) -> bool:
-            return all(counts.get((quota_prefix, rid, pname, op), 0) < max_attempts for rid, pname in pairs)
+            with quota_lock:
+                return all(counts.get((quota_prefix, rid, pname, op), 0) < max_attempts for rid, pname in pairs)
 
         def reserve():
-            for rule_id, point_name in expected:
-                marker = (quota_prefix, rule_id, point_name, operation)
-                used = counts.get(marker, 0)
-                if used >= max_attempts:
-                    raise _invalid_output('Repair budget exhausted for this point')
-                counts[marker] = used + 1
+            with quota_lock:
+                for rule_id, point_name in expected:
+                    marker = (quota_prefix, rule_id, point_name, operation)
+                    used = counts.get(marker, 0)
+                    if used >= max_attempts:
+                        raise _invalid_output('Repair budget exhausted for this point')
+                for rule_id, point_name in expected:
+                    marker = (quota_prefix, rule_id, point_name, operation)
+                    counts[marker] = counts.get(marker, 0) + 1
 
         def split():
             if len(rules) > 1:

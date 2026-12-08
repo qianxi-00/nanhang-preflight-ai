@@ -281,14 +281,17 @@ def test_synthetic_sop_and_qa_presets_validate_against_formal_contracts():
         sup_chars = sum(len(s['text']) for s in sup_segs)
         assert len(sup_segs) >= 8
         assert sup_chars >= 400
-        assert sup_segs[0]['seq'] == main_segs[-1]['seq'] + 1
+        assert sup_segs[0]['seq'] == 1
         assert sup_segs[0]['audio_start_ms'] >= main_segs[-1]['audio_end_ms']
+        main_ids = {s['segment_id'] for s in main_segs}
+        sup_prev_seq = 0
         for seg in sup_segs:
-            assert seg['seq'] == prev_seq + 1
-            assert seg['segment_id'] == f'seg-{seg["seq"]:04d}'
+            assert seg['seq'] == sup_prev_seq + 1
+            assert seg['segment_id'] == f'supp-{seg["seq"]:04d}'
+            assert seg['segment_id'] not in main_ids
             assert seg['audio_start_ms'] > prev_end
             assert seg['audio_end_ms'] > seg['audio_start_ms']
-            prev_seq = seg['seq']
+            sup_prev_seq = seg['seq']
             prev_end = seg['audio_end_ms']
 
         PhaseBatch.model_validate(
@@ -304,7 +307,7 @@ def test_synthetic_sop_and_qa_presets_validate_against_formal_contracts():
         # Re-parsing the generated text produces identical segment counts.
         reparsed_main = parse_transcript(preset['main_transcript_text'])
         assert reparsed_main['count'] == len(main_segs)
-        reparsed_sup = parse_transcript(preset['supplement_transcript_text'], start_seq=sup_segs[0]['seq'])
+        reparsed_sup = parse_transcript(preset['supplement_transcript_text'], start_seq=1)
         assert reparsed_sup['count'] == len(sup_segs)
 
     # Preset 1 intentionally omits rules 06, 12, 13 in main and covers all 3 in supplement.
@@ -408,6 +411,8 @@ def test_sop_presets_hot_reload_from_pinned_benchmarks_and_ordering(tmp_path: Pa
         assert '主会 2 段' in presets[0]['description']
         assert '合成补录 1 段' in presets[0]['description']
         assert presets[0]['meeting_info']['flight_no'] == 'CZ3105'
+        assert [s['seq'] for s in presets[0]['main_segments']] == [1, 2]
+        assert [s['seq'] for s in presets[0]['supplement_segments']] == [1]
         assert '主会合成第一句内容' in presets[0]['main_transcript_text']
         assert '合成补录内容' in presets[0]['supplement_transcript_text']
         for seg in presets[0]['main_segments'] + presets[0]['supplement_segments']:
@@ -454,11 +459,13 @@ def test_sop_presets_external_file_priority_normalization_and_safe_fallback(
                         'name': '外置场景 01',
                         'meeting_info': {'flight_no': 'CZ8001', 'flight_date': '2026-12-08'},
                         'main_segments': [
-                            {'text': '外置主会第一句。', 'speaker_id': 0, 'audio_start_ms': 0, 'audio_end_ms': 2000},
-                            {'text': '外置主会第二句。', 'speaker_id': 'Speaker1'},
+                            {'seq': 1, 'text': '外置主会第一句。', 'speaker_id': 0, 'audio_start_ms': 0, 'audio_end_ms': 2000},
+                            {'seq': 2, 'text': '   ', 'speaker_id': 0},
+                            {'seq': 7, 'text': '外置主会第二句。', 'speaker_id': 'Speaker1'},
                         ],
                         'supplement_segments': [
-                            {'segment_id': 'seg-0001', 'seq': 1, 'text': '外置补录重置序号测试。', 'speaker_id': ''},
+                            {'segment_id': 'seg-0001', 'seq': 99, 'text': '外置补录重置序号测试。', 'speaker_id': ''},
+                            {'segment_id': 'supp-custom', 'seq': 105, 'text': '外置补录第二句。', 'speaker_id': 'Speaker0'},
                         ],
                     }
                 ]
@@ -486,9 +493,9 @@ def test_sop_presets_external_file_priority_normalization_and_safe_fallback(
         assert [s['seq'] for s in item['main_segments']] == [1, 2]
         assert [s['segment_id'] for s in item['main_segments']] == ['seg-0001', 'seg-0002']
         assert item['main_segments'][0]['speaker_id'] == 'Speaker0'
-        # Supplement seq starting at 1 is automatically renumbered after main_segments[-1]['seq'].
-        assert item['supplement_segments'][0]['seq'] == 3
-        assert item['supplement_segments'][0]['segment_id'] == 'seg-0003'
+        # Supplement always starts at seq=1 (SOP 0.8 per-phase cursor) and avoids colliding segment_ids with main.
+        assert [s['seq'] for s in item['supplement_segments']] == [1, 2]
+        assert [s['segment_id'] for s in item['supplement_segments']] == ['supp-0001', 'supp-custom']
         assert item['supplement_segments'][0]['speaker_id'] is None
         assert '外置主会第一句' in item['main_transcript_text']
         assert '外置补录重置序号测试' in item['supplement_transcript_text']
@@ -514,6 +521,9 @@ def test_sop_presets_external_file_priority_normalization_and_safe_fallback(
         assert len(arr_list) == 1
         assert arr_list[0]['id'] == 'preset-file-1'
         assert arr_list[0]['mode'] == 'main_only'
+        # Missing meeting_info / flight_no gets safe non-empty fallback so StartMeetingInfo never fails 422.
+        assert arr_list[0]['meeting_info']['flight_no'] == 'CZ3101'
+        assert len(arr_list[0]['meeting_info']['flight_date']) == 10
 
         # 3. Corrupt / empty / invalid presets file never returns 500 -> safely falls back to pinned benchmark.
         for bad_content in ('{not-valid-json', '[]', json.dumps({'presets': [{'main_segments': []}]})):
@@ -542,6 +552,104 @@ def test_sop_presets_external_file_priority_normalization_and_safe_fallback(
     # Direct helper check with no file and no store also returns built-in synthetic presets cleanly.
     direct = load_sop_presets()
     assert len(direct) == 3
+
+
+def test_sop_presets_end_to_end_ingest_with_real_sop_v08_service(tmp_path: Path):
+    from preflight_ai.modules.sop_review.v07_service import SopService
+    from preflight_ai.platform.config import Settings
+
+    rules = json.loads(STATIC_SOP_PATH.read_text(encoding='utf-8'))
+    store = sop_v07_store.Store(f'sqlite:///{(tmp_path / "preset_e2e.sqlite").as_posix()}')
+    store.setup()
+    try:
+        settings = Settings(_env_file=None, sop_protocol='0.8.0')
+        service = SopService(store, settings, protocol='0.8.0')
+
+        # Build an external preset with gapped seqs, colliding segment_ids, and omitted meeting_info.
+        ext_file = tmp_path / 'ext_e2e.json'
+        ext_file.write_text(
+            json.dumps(
+                [
+                    {
+                        'id': 'ext-e2e',
+                        'name': '外置端到端契约测试',
+                        'meeting_info': {'flight_no': ''},
+                        'main_segments': [
+                            {'segment_id': 'seg-0001', 'seq': 1, 'text': '主会第一句内容。', 'speaker_id': 'Speaker0'},
+                            {'segment_id': 'seg-0002', 'seq': 5, 'text': '主会跳号第二句。', 'speaker_id': 'Speaker1'},
+                        ],
+                        'supplement_segments': [
+                            {'segment_id': 'seg-0001', 'seq': 10, 'text': '补录碰撞编号第一句。', 'speaker_id': 'Speaker0'},
+                            {'seq': 20, 'text': '补录跳号第二句。', 'speaker_id': 'Speaker1'},
+                        ],
+                    }
+                ],
+                ensure_ascii=False,
+            ),
+            encoding='utf-8',
+        )
+
+        # Also build a pinned history snapshot with legacy continuation seq=3 and empty meeting_info.
+        hist = HistoryStore(tmp_path / 'hist_e2e')
+        snap = _synthetic_snapshot(meeting_id='mtg-pin-e2e', title='置顶端到端', pinned=True, flight_no='')
+        snap['meeting_info'] = {}
+        hist.save_snapshot(snap, record_id='arch-pin-e2e')
+
+        all_presets = (
+            get_sop_presets()
+            + load_sop_presets(presets_file=ext_file)
+            + load_sop_presets(history_store=hist)
+        )
+        assert len(all_presets) == 5
+
+        for idx, preset in enumerate(all_presets):
+            mid = f'mtg-preset-e2e-{idx}'
+            start_req = PhaseMeetingStart.model_validate({
+                'meeting_id': mid,
+                'rules': rules,
+                'meeting_info': preset['meeting_info'],
+            })
+            status, _ = service.start(start_req)
+            assert status == 201
+
+            main_segs = preset['main_segments']
+            main_receipt = None
+            for off in range(0, len(main_segs), 20):
+                chunk = main_segs[off : off + 20]
+                is_final = off + 20 >= len(main_segs)
+                batch_req = PhaseBatch.model_validate({
+                    'meeting_id': mid,
+                    'phase': 'main',
+                    'batch_id': f'batch-main-{off}',
+                    'is_final': is_final,
+                    'segments': chunk,
+                })
+                main_receipt = service.ingest(batch_req)
+                assert main_receipt['ack'] == 'accepted'
+            assert main_receipt is not None and main_receipt['review_task_id']
+
+            # Simulate main_final_review completing with an omission so supplement phase opens.
+            with store.transaction() as conn:
+                row = store.meeting(conn, mid)
+                st = row['state']
+                st['main_baseline'] = main_receipt['review_task_id']
+                st['main_has_omissions'] = True
+                store.save_state(conn, mid, st)
+
+            supp_segs = preset['supplement_segments']
+            assert supp_segs
+            supp_req = PhaseBatch.model_validate({
+                'meeting_id': mid,
+                'phase': 'supplement',
+                'batch_id': 'batch-supp-0',
+                'is_final': True,
+                'segments': supp_segs,
+            })
+            supp_receipt = service.ingest(supp_req)
+            assert supp_receipt['ack'] == 'accepted'
+            assert supp_receipt['through_seq'] == len(supp_segs)
+    finally:
+        store.close()
 
 
 # ── 2. Auth, Config & Static Assets ──────────────────────────────────────────

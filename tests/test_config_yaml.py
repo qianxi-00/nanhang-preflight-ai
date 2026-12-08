@@ -856,3 +856,76 @@ def test_deploy_compose_ingress_and_dockerfile_hardening():
     assert 'listen 127.0.0.1:8081 proxy_protocol;' in nginx_conf
     assert 'OPTIONAL PRODUCTION HTTPS-ONLY OVERRIDE' in nginx_conf
     assert 'tools/prune_test_history.py' in dockerfile
+
+
+def test_blank_numeric_env_and_dotenv_fallback_to_yaml_and_defaults(tmp_path, monkeypatch):
+    yaml_path = tmp_path / 'config.yaml'
+    yaml_path.write_text(
+        yaml.safe_dump({
+            'model': {'context_tokens': 70_000, 'output_tokens': 16_384, 'retries': 2},
+            'qa': {
+                'model_retries': 4,
+                'embedding': {'dimensions': 512, 'timeout_seconds': 22.5, 'retries': 1},
+                'rerank': {'timeout_seconds': 12.5, 'retries': 2},
+            },
+            'risk_interpretation': {'model_retries': 1, 'validation_retries': 2},
+        }),
+        encoding='utf-8',
+    )
+    dotenv_path = tmp_path / '.env'
+    dotenv_path.write_text(
+        '\n'.join([
+            f'CONFIG_FILE={yaml_path}',
+            'QA_EMBEDDING_DIMENSIONS=',
+            'QA_EMBEDDING_TIMEOUT_SECONDS=   ',
+            'QA_EMBEDDING_RETRIES=',
+            'QA_RERANK_TIMEOUT_SECONDS=',
+            'QA_RERANK_RETRIES=4',
+            'V07_MODEL_CONTEXT_TOKENS=',
+            'V07_MODEL_OUTPUT_TOKENS=',
+            'V07_MODEL_RETRIES=',
+            'QA_MODEL_RETRIES=',
+            'RISK_INTERPRETATION_MODEL_RETRIES=',
+            'RISK_INTERPRETATION_VALIDATION_RETRIES=',
+        ]),
+        encoding='utf-8',
+    )
+    # Blank OS env vars must NOT crash pydantic int/float parsing and must fall through to .env -> YAML -> defaults.
+    for env_key in (
+        'QA_EMBEDDING_DIMENSIONS',
+        'QA_EMBEDDING_TIMEOUT_SECONDS',
+        'QA_EMBEDDING_RETRIES',
+        'QA_RERANK_TIMEOUT_SECONDS',
+        'QA_RERANK_RETRIES',
+        'V07_MODEL_CONTEXT_TOKENS',
+        'V07_MODEL_OUTPUT_TOKENS',
+        'V07_MODEL_RETRIES',
+        'QA_MODEL_RETRIES',
+        'RISK_INTERPRETATION_MODEL_RETRIES',
+        'RISK_INTERPRETATION_VALIDATION_RETRIES',
+    ):
+        monkeypatch.setenv(env_key, '')
+
+    s = Settings(_env_file=dotenv_path)
+    assert s.qa_embedding_dimensions == 512      # YAML (env & .env both blank)
+    assert s.qa_embedding_timeout_seconds == 22.5
+    assert s.qa_embedding_retries == 1
+    assert s.qa_rerank_timeout_seconds == 12.5
+    assert s.qa_rerank_retries == 4              # .env wins over YAML when OS env is blank
+    assert s.v07_model_context_tokens == 70_000
+    assert s.v07_model_output_tokens == 16_384
+    assert s.v07_model_retries == 2
+    assert s.qa_model_retries == 4
+    assert s.risk_interpretation_model_retries == 1
+    assert s.risk_interpretation_validation_retries == 2
+
+    # Non-empty OS env still beats .env and YAML; non-numeric env still raises ValidationError.
+    monkeypatch.setenv('QA_EMBEDDING_DIMENSIONS', '1024')
+    monkeypatch.setenv('QA_RERANK_RETRIES', '5')
+    s_override = Settings(_env_file=dotenv_path)
+    assert s_override.qa_embedding_dimensions == 1024
+    assert s_override.qa_rerank_retries == 5
+
+    monkeypatch.setenv('QA_MODEL_RETRIES', 'not-a-number')
+    with pytest.raises(ValidationError):
+        Settings(_env_file=dotenv_path)

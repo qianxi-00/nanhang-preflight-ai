@@ -23,6 +23,16 @@ def test_redact_secrets_masks_tokens_keys_and_dsn_passwords():
         'Authorization: Bearer NH-SuperSecret-123 '
         'Apikey dcbn0secretkey '
         'api_key=my_secret_val password="topsecret" '
+        'QA_EMBEDDING_API_KEY=sk-emb-secret-111 '
+        'QA_RERANK_API_KEY="rk-rerank-222" '
+        'HIAGENT_API_KEY=dcbn0-hiagent-333 '
+        'MODEL_API_KEY=sk-model-444 '
+        'DIFY_API_KEY=app-dify-555 '
+        'SERVICE_TOKEN=NH-ServiceTok-666 '
+        'MYSQL_PASSWORD=MySqlSecret777 '
+        'TENCENTCLOUD_SECRET_KEY=TcSecret888 '
+        'cost_token=123 costToken=456 input_tokens=50 output_tokens=20 '
+        'reasoning_tokens=15 max_tokens=32768 tokens=10 qa_share_token=True has_qa_token=True '
         'dsn=postgresql+psycopg://preflight:NH_Pg_Pass@postgres:5432/preflight '
         'mysql=mysql://preflight:NH_Mysql_Pass@10.0.0.1:3306/preflight '
         'ob_enc=mysql+pymysql://user%40tenant%23cluster:Ob%40Pass%231@10.0.0.8:2881/preflight?charset=utf8mb4 '
@@ -31,15 +41,39 @@ def test_redact_secrets_masks_tokens_keys_and_dsn_passwords():
         'nopw=mysql://10.0.0.11:3306/preflight'
     )
     redacted = redact_secrets(sample)
-    assert 'NH-SuperSecret-123' not in redacted
-    assert 'dcbn0secretkey' not in redacted
-    assert 'my_secret_val' not in redacted
-    assert 'topsecret' not in redacted
-    assert 'NH_Pg_Pass' not in redacted
-    assert 'NH_Mysql_Pass' not in redacted
-    assert 'Ob%40Pass%231' not in redacted
-    assert 'SecretPass' not in redacted
-    assert 'P@ss@word' not in redacted
+    for leaked in (
+        'NH-SuperSecret-123',
+        'dcbn0secretkey',
+        'my_secret_val',
+        'topsecret',
+        'sk-emb-secret-111',
+        'rk-rerank-222',
+        'dcbn0-hiagent-333',
+        'sk-model-444',
+        'app-dify-555',
+        'NH-ServiceTok-666',
+        'MySqlSecret777',
+        'TcSecret888',
+        'NH_Pg_Pass',
+        'NH_Mysql_Pass',
+        'Ob%40Pass%231',
+        'SecretPass',
+        'P@ss@word',
+    ):
+        assert leaked not in redacted, f'secret leaked: {leaked}'
+    assert 'QA_EMBEDDING_API_KEY=***' in redacted
+    assert 'QA_RERANK_API_KEY="***"' in redacted
+    assert 'HIAGENT_API_KEY=***' in redacted
+    assert 'SERVICE_TOKEN=***' in redacted
+    assert 'cost_token=123' in redacted
+    assert 'costToken=456' in redacted
+    assert 'input_tokens=50' in redacted
+    assert 'output_tokens=20' in redacted
+    assert 'reasoning_tokens=15' in redacted
+    assert 'max_tokens=32768' in redacted
+    assert 'tokens=10' in redacted
+    assert 'qa_share_token=True' in redacted
+    assert 'has_qa_token=True' in redacted
     assert 'Authorization: ***' in redacted
     assert 'Apikey ***' in redacted
     assert redact_secrets('header=Bearer Tok999') == 'header=Bearer ***'
@@ -443,6 +477,8 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
     ) in deploy_text
     assert '-p"$MYSQL_PASSWORD"' not in deploy_text
     assert 'supervisor|api|worker|qa-worker|sender|console|mysql|docker' in deploy_text
+    assert 'restart)  dc up -d --no-deps --force-recreate app && wait_healthy 120 ;;' in deploy_text
+    assert 'dc restart app' not in deploy_text
 
     pack_text = pack_sh.read_text(encoding='utf-8')
     assert 'chmod 0755 "${STAGE_DIR}/deploy.sh"' in pack_text
@@ -518,7 +554,7 @@ def test_deploy_sh_redact_database_url_handles_oceanbase_unescaped_at_and_passwo
         assert lines == [expected for _, expected in cases]
 
 
-def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_compat(monkeypatch):
+def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_compat(tmp_path, monkeypatch):
     compose_path = REPO_ROOT / 'deploy' / 'intranet' / 'docker-compose.yaml'
     data = yaml.safe_load(compose_path.read_text(encoding='utf-8'))
     app_env = data['services']['app']['environment']
@@ -528,58 +564,35 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
         'QA_EMBEDDING_BASE_URL': '${QA_EMBEDDING_BASE_URL:-}',
         'QA_EMBEDDING_NAME': '${QA_EMBEDDING_NAME:-}',
         'QA_EMBEDDING_API_KEY': '${QA_EMBEDDING_API_KEY:-}',
-        'QA_EMBEDDING_TIMEOUT_SECONDS': '${QA_EMBEDDING_TIMEOUT_SECONDS:-15}',
-        'QA_EMBEDDING_RETRIES': '${QA_EMBEDDING_RETRIES:-3}',
+        'QA_EMBEDDING_DIMENSIONS': '${QA_EMBEDDING_DIMENSIONS:-}',
+        'QA_EMBEDDING_TIMEOUT_SECONDS': '${QA_EMBEDDING_TIMEOUT_SECONDS:-}',
+        'QA_EMBEDDING_RETRIES': '${QA_EMBEDDING_RETRIES:-}',
         'QA_EMBEDDING_CA_FILE': '${QA_EMBEDDING_CA_FILE:-}',
         # Rerank
         'QA_RERANK_BASE_URL': '${QA_RERANK_BASE_URL:-}',
         'QA_RERANK_NAME': '${QA_RERANK_NAME:-}',
         'QA_RERANK_API_KEY': '${QA_RERANK_API_KEY:-}',
-        'QA_RERANK_TIMEOUT_SECONDS': '${QA_RERANK_TIMEOUT_SECONDS:-10}',
-        'QA_RERANK_RETRIES': '${QA_RERANK_RETRIES:-3}',
+        'QA_RERANK_TIMEOUT_SECONDS': '${QA_RERANK_TIMEOUT_SECONDS:-}',
+        'QA_RERANK_RETRIES': '${QA_RERANK_RETRIES:-}',
         'QA_RERANK_CA_FILE': '${QA_RERANK_CA_FILE:-}',
         # Model budget & retries
-        'V07_MODEL_CONTEXT_TOKENS': '${V07_MODEL_CONTEXT_TOKENS:-112000}',
-        'V07_MODEL_OUTPUT_TOKENS': '${V07_MODEL_OUTPUT_TOKENS:-32768}',
-        'V07_MODEL_RETRIES': '${V07_MODEL_RETRIES:-3}',
-        'QA_MODEL_RETRIES': '${QA_MODEL_RETRIES:-3}',
-        'RISK_INTERPRETATION_MODEL_RETRIES': '${RISK_INTERPRETATION_MODEL_RETRIES:-3}',
-        'RISK_INTERPRETATION_VALIDATION_RETRIES': '${RISK_INTERPRETATION_VALIDATION_RETRIES:-3}',
+        'V07_MODEL_CONTEXT_TOKENS': '${V07_MODEL_CONTEXT_TOKENS:-}',
+        'V07_MODEL_OUTPUT_TOKENS': '${V07_MODEL_OUTPUT_TOKENS:-}',
+        'V07_MODEL_RETRIES': '${V07_MODEL_RETRIES:-}',
+        'QA_MODEL_RETRIES': '${QA_MODEL_RETRIES:-}',
+        'RISK_INTERPRETATION_MODEL_RETRIES': '${RISK_INTERPRETATION_MODEL_RETRIES:-}',
+        'RISK_INTERPRETATION_VALIDATION_RETRIES': '${RISK_INTERPRETATION_VALIDATION_RETRIES:-}',
         # Test Console external presets
         'CONSOLE_SOP_PRESETS_FILE': '${CONSOLE_SOP_PRESETS_FILE:-}',
     }
     for key, expected in expected_interpolations.items():
         assert app_env.get(key) == expected, f'{key} mismatch: got {app_env.get(key)!r}'
 
-    # Optional int field must use YAML null pass-through (never empty-string default)
-    # so unset .env omits it instead of crashing pydantic int parsing on ''.
-    assert 'QA_EMBEDDING_DIMENSIONS' in app_env
-    assert app_env['QA_EMBEDDING_DIMENSIONS'] is None
-
-    # Verify Settings loads cleanly with the compose default environment values
-    rendered_defaults = {
-        'QA_EMBEDDING_BASE_URL': '',
-        'QA_EMBEDDING_NAME': '',
-        'QA_EMBEDDING_API_KEY': '',
-        'QA_EMBEDDING_TIMEOUT_SECONDS': '15',
-        'QA_EMBEDDING_RETRIES': '3',
-        'QA_EMBEDDING_CA_FILE': '',
-        'QA_RERANK_BASE_URL': '',
-        'QA_RERANK_NAME': '',
-        'QA_RERANK_API_KEY': '',
-        'QA_RERANK_TIMEOUT_SECONDS': '10',
-        'QA_RERANK_RETRIES': '3',
-        'QA_RERANK_CA_FILE': '',
-        'V07_MODEL_CONTEXT_TOKENS': '112000',
-        'V07_MODEL_OUTPUT_TOKENS': '32768',
-        'V07_MODEL_RETRIES': '3',
-        'QA_MODEL_RETRIES': '3',
-        'RISK_INTERPRETATION_MODEL_RETRIES': '3',
-        'RISK_INTERPRETATION_VALIDATION_RETRIES': '3',
-    }
-    monkeypatch.delenv('QA_EMBEDDING_DIMENSIONS', raising=False)
-    for key, val in rendered_defaults.items():
-        monkeypatch.setenv(key, val)
+    # Blank strings injected by Compose ${VAR:-} must fall back cleanly to config.prod.yaml / defaults
+    # without raising pydantic int/float ValidationError or clobbering ops edits to config.prod.yaml.
+    for key in expected_interpolations:
+        if key != 'CONSOLE_SOP_PRESETS_FILE':
+            monkeypatch.setenv(key, '')
 
     settings = Settings(
         _env_file=None,
@@ -597,6 +610,22 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
     assert settings.qa_model_retries == 3
     assert settings.risk_interpretation_model_retries == 3
     assert settings.risk_interpretation_validation_retries == 3
+
+    # Ops edits to config.yaml stay effective when env vars are blank, and non-empty env still overrides YAML.
+    custom_yaml = tmp_path / 'ops-config.yaml'
+    custom_yaml.write_text(
+        yaml.safe_dump({
+            'model': {'retries': 2, 'context_tokens': 64000},
+            'qa': {'embedding': {'dimensions': 512, 'timeout_seconds': 25}},
+        }),
+        encoding='utf-8',
+    )
+    monkeypatch.setenv('QA_EMBEDDING_DIMENSIONS', '1024')
+    custom_settings = Settings(_env_file=None, config_file=str(custom_yaml))
+    assert custom_settings.v07_model_retries == 2
+    assert custom_settings.v07_model_context_tokens == 64000
+    assert custom_settings.qa_embedding_timeout_seconds == 25
+    assert custom_settings.qa_embedding_dimensions == 1024
 
 
 def test_intranet_env_example_pack_offline_doc_and_hiagent_dsl_v120():
@@ -643,16 +672,17 @@ def test_intranet_env_example_pack_offline_doc_and_hiagent_dsl_v120():
         assert '\nQA_EMBEDDING_DIMENSIONS=\n' not in text.replace('\r\n', '\n')
         assert '# QA_EMBEDDING_DIMENSIONS=' in text
 
-    # Check git executable mode 100755 for pack_offline.sh
+    # Check git executable mode 100755 for deploy.sh and pack_offline.sh
     git_bin = shutil.which('git')
     if git_bin and (REPO_ROOT / '.git').exists():
-        stage = subprocess.run(
-            [git_bin, '-C', str(REPO_ROOT), 'ls-files', '--stage', 'deploy/intranet/pack_offline.sh'],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-        assert stage.startswith('100755 '), f'expected 100755 for pack_offline.sh, got: {stage!r}'
+        for script_rel in ('deploy/intranet/deploy.sh', 'deploy/intranet/pack_offline.sh'):
+            stage = subprocess.run(
+                [git_bin, '-C', str(REPO_ROOT), 'ls-files', '--stage', script_rel],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            assert stage.startswith('100755 '), f'expected 100755 for {script_rel}, got: {stage!r}'
 
     # Check production deployment manual covers optional advanced configurations
     doc_text = doc_md.read_text(encoding='utf-8')
@@ -664,16 +694,16 @@ def test_intranet_env_example_pack_offline_doc_and_hiagent_dsl_v120():
         'QA_RERANK_BASE_URL',
         'V07_MODEL_CONTEXT_TOKENS',
         'V07_MODEL_OUTPUT_TOKENS',
-        'Retries: 2',
+        'Retries: 1',
         'CONSOLE_SOP_PRESETS_FILE',
     ):
         assert marker in doc_text, f'deployment doc missing {marker!r}'
 
-    # Check HiAgent production workflow DSL LLM node has Retries: 2 and 32K JSON output
+    # Check HiAgent production workflow DSL LLM node has Retries: 1 and 32K JSON output
     dsl = yaml.safe_load(dsl_yaml.read_text(encoding='utf-8'))
     llm_nodes = [node for node in dsl.get('Nodes', []) if node.get('Type') == 'LLM']
     assert len(llm_nodes) == 1
     llm_cfg = llm_nodes[0]['Configs']['LLM']
-    assert llm_cfg['Retries'] == 2
+    assert llm_cfg['Retries'] == 1
     assert llm_cfg['MaxTokens'] == 32768
     assert llm_cfg['OutputFormat'] == 'json'

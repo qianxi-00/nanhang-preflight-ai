@@ -288,7 +288,7 @@ bash deploy.sh --no-mkdir down
   - `V07_MODEL_OUTPUT_TOKENS` 默认 `32768`，与生产 HiAgent 工作流（`docs/生产HiAgentDSL/南航航前协作.yaml`）中大模型节点的 `MaxTokens: 32768` 保持一致。
   - `V07_MODEL_CONTEXT_TOKENS` 默认 `112000`（UTF-8 输入字节保守预算，约合 28K–35K tokens）。如内网实际模型总上下文窗口为 32K tokens，可在 `.env` 中调小 `V07_MODEL_CONTEXT_TOKENS`（如 `60000`–`80000`）并重启 `app`，系统内置的滑窗切分与分组拆批会自动无损适配，防止长会议溢出上下文。
 - **全链路分层重试（默认 3 次指数退避，防乘法放大）**：
-  - **HiAgent 平台工作流层**：`docs/生产HiAgentDSL/南航航前协作.yaml` 大模型节点已配置 `Retries: 2`（保持 `OutputFormat: json`、`MaxTokens: 32768`），仅兜底平台推理引擎瞬时异常；若内网已导入的工作流仍为旧版 `Retries: 0`，建议在 HiAgent 平台同步改为 `2`。
+  - **HiAgent 平台工作流层**：`docs/生产HiAgentDSL/南航航前协作.yaml` 大模型节点已配置 `Retries: 1`（保持 `OutputFormat: json`、`MaxTokens: 32768`），仅兜底平台推理引擎瞬时异常并避免与算法侧退避重试过度叠加；若内网已导入的工作流仍为旧版 `Retries: 0`，建议在 HiAgent 平台同步改为 `1`。
   - **算法侧统一退避重试**：默认全模块开启 3 次指数退避重试，并严格受任务总超时预算与取消信号约束，传输层与业务语义修复层按错因分工、不叠加相乘：
     - `V07_MODEL_RETRIES=3`：SOP 审查、终审复核、会议纪要路由/起草及模型 `probe` 传输重试。
     - `QA_MODEL_RETRIES=3`：智能问答模型传输与输出格式纠偏重试。

@@ -15,8 +15,11 @@ _NOISY_LOGGERS = ('httpx', 'httpcore', 'openai', 'urllib3', 'multipart')
 
 _BEARER_RE = re.compile(r'(?i)\b(Bearer|Apikey)\s+([^\s,;\]}"\']+)')
 _KV_SECRET_RE = re.compile(
-    r'(?i)\b(api[_-]?key|service[_-]?token|provider[_-]?token|file[_-]?token|password|passwd|secret|authorization)'
-    r'(\s*[:=]\s*)(["\']?)([^\s,;\'"}]+)\3'
+    r'(?i)(?<![a-z0-9_-])('
+    r'(?!has[_-])[a-z0-9_-]*(?:api[_-]?key|password|passwd|secret(?:[_-]?key)?)'
+    r'|(?!(?:cost|input|output|prompt|completion|total|reasoning|max|context|qa_share|has(?:[_-][a-z0-9-]+)*)[_-]?token\b)[a-z0-9_-]*token'
+    r'|authorization'
+    r')(\s*[:=]\s*)(["\']?)([^\s,;\'"}]+)\3'
 )
 _DSN_CRED_RE = re.compile(r'(?i)\b((?:postgres(?:ql)?|mysql)(?:\+\w+)?://[^:/\s]+:)([^/\s]+)(@)')
 

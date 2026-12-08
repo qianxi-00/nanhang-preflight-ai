@@ -88,6 +88,10 @@ class _JobTaken(Exception):
     """Another worker owns the version now, or a newer change ended it."""
 
 
+class _BackfillStopped(Exception):
+    """Idle embedding backfill was interrupted by worker shutdown."""
+
+
 def _invalid():
     return KnowledgeError(422, 'INVALID_REQUEST', '文档标识、版本或原件信息有误。')
 
@@ -358,15 +362,31 @@ class Knowledge:
 
         results: list[list[list[float]] | None] = [None] * len(batches)
         max_workers = min(4, len(batches))
+        aborted = Event()
+
+        def _run_batch(batch):
+            if aborted.is_set():
+                return None
+            return self.embed(batch)
+
         with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='qa-embed') as pool:
-            future_to_idx = {pool.submit(self.embed, batch): idx for idx, batch in enumerate(batches)}
+            future_to_idx = {pool.submit(_run_batch, batch): idx for idx, batch in enumerate(batches)}
             completed = 0
-            for future in as_completed(future_to_idx):
-                idx = future_to_idx[future]
-                results[idx] = _unit_vectors(future.result(), len(batches[idx]))
-                completed += 1
-                if keep is not None and completed < len(batches):
-                    keep()
+            try:
+                for future in as_completed(future_to_idx):
+                    idx = future_to_idx[future]
+                    raw = future.result()
+                    if raw is None:
+                        continue
+                    results[idx] = _unit_vectors(raw, len(batches[idx]))
+                    completed += 1
+                    if keep is not None and completed < len(batches):
+                        keep()
+            except BaseException:
+                aborted.set()
+                for fut in future_to_idx:
+                    fut.cancel()
+                raise
         vectors = []
         for chunk_vecs in results:
             vectors.extend(chunk_vecs)
@@ -595,9 +615,9 @@ class Knowledge:
         order = sorted(range(len(pool)), key=lambda i: (-scores[i], i))
         return [pool[i] for i in order[:self.retrieval_top_k]]
 
-    def backfill_one_embedding(self) -> bool:
+    def backfill_one_embedding(self, *, stop=None) -> bool:
         """Backfill vectors for at most one searchable completed version; intended for idle background execution."""
-        if self.embed is None:
+        if self.embed is None or (stop is not None and stop.is_set()):
             return False
         now = monotonic()
         expired = [key for key, until in self._embed_backfill_cooldowns.items() if until <= now]
@@ -612,8 +632,13 @@ class Knowledge:
         if target is None:
             return False
 
+        def _check_stop() -> None:
+            if stop is not None and stop.is_set():
+                raise _BackfillStopped
+
         document_id, version, previous = target
         try:
+            _check_stop()
             chunks = self.store.chunk_quotes(document_id, version)
             if not chunks:
                 self._embed_backfill_cooldowns[(document_id, version)] = monotonic() + _EMBED_BACKFILL_COOLDOWN_SECONDS
@@ -622,11 +647,22 @@ class Knowledge:
                     document_id, version, _EMBED_BACKFILL_COOLDOWN_SECONDS,
                 )
                 return False
-            vectors = self._vectors([quote for _, quote in chunks])
+            _check_stop()
+            vectors = self._vectors(
+                [quote for _, quote in chunks],
+                keep=_check_stop if stop is not None else None,
+            )
+            _check_stop()
             stored = bool(vectors) and self.store.set_embeddings(
                 document_id, version, previous, self.embedding_id,
                 [(position, vector) for (position, _), vector in zip(chunks, vectors)],
             )
+        except _BackfillStopped:
+            log.info(
+                'qa_embedding_backfill_interrupted document_id=%s version=v%s',
+                document_id, version,
+            )
+            return False
         except Exception as exc:
             self._embed_backfill_cooldowns[(document_id, version)] = monotonic() + _EMBED_BACKFILL_COOLDOWN_SECONDS
             log.warning(
