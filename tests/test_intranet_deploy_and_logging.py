@@ -23,7 +23,12 @@ def test_redact_secrets_masks_tokens_keys_and_dsn_passwords():
         'Authorization: Bearer NH-SuperSecret-123 '
         'Apikey dcbn0secretkey '
         'api_key=my_secret_val password="topsecret" '
-        'dsn=postgresql+psycopg://preflight:NH_Pg_Pass@postgres:5432/preflight'
+        'dsn=postgresql+psycopg://preflight:NH_Pg_Pass@postgres:5432/preflight '
+        'mysql=mysql://preflight:NH_Mysql_Pass@10.0.0.1:3306/preflight '
+        'ob_enc=mysql+pymysql://user%40tenant%23cluster:Ob%40Pass%231@10.0.0.8:2881/preflight?charset=utf8mb4 '
+        'ob_raw=mysql+pymysql://user@tenant#cluster:SecretPass@10.0.0.9:2881/preflight '
+        'ob_at_pw=mysql+pymysql://user@tenant#cluster:P@ss@word@10.0.0.10:2881/preflight '
+        'nopw=mysql://10.0.0.11:3306/preflight'
     )
     redacted = redact_secrets(sample)
     assert 'NH-SuperSecret-123' not in redacted
@@ -31,10 +36,19 @@ def test_redact_secrets_masks_tokens_keys_and_dsn_passwords():
     assert 'my_secret_val' not in redacted
     assert 'topsecret' not in redacted
     assert 'NH_Pg_Pass' not in redacted
+    assert 'NH_Mysql_Pass' not in redacted
+    assert 'Ob%40Pass%231' not in redacted
+    assert 'SecretPass' not in redacted
+    assert 'P@ss@word' not in redacted
     assert 'Authorization: ***' in redacted
     assert 'Apikey ***' in redacted
     assert redact_secrets('header=Bearer Tok999') == 'header=Bearer ***'
     assert 'postgresql+psycopg://preflight:***@postgres:5432/preflight' in redacted
+    assert 'mysql://preflight:***@10.0.0.1:3306/preflight' in redacted
+    assert 'mysql+pymysql://user%40tenant%23cluster:***@10.0.0.8:2881/preflight?charset=utf8mb4' in redacted
+    assert 'mysql+pymysql://user@tenant#cluster:***@10.0.0.9:2881/preflight' in redacted
+    assert 'mysql+pymysql://user@tenant#cluster:***@10.0.0.10:2881/preflight' in redacted
+    assert 'nopw=mysql://10.0.0.11:3306/preflight' in redacted
 
 
 def test_configure_logging_writes_rotating_redacted_file(tmp_path):
@@ -417,7 +431,16 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
     assert 'if [[ ${#candidates[@]} -gt 1 ]]; then' in deploy_text
     assert '--profile embedded-mysql' in deploy_text
     assert 'redact_database_url' in deploy_text
-    assert 'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u"$MYSQL_USER" --single-transaction --routines --triggers --hex-blob "$MYSQL_DATABASE"' in deploy_text
+    assert r"sed -E 's|^([a-zA-Z0-9+._-]+://[^:/]+):[^/]*@|\1:***@|'" in deploy_text
+    assert (
+        'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u"$MYSQL_USER" --single-transaction '
+        '--no-tablespaces --set-gtid-purged=OFF --default-character-set=utf8mb4 '
+        '--routines --triggers --hex-blob "$MYSQL_DATABASE"'
+    ) in deploy_text
+    assert (
+        'MYSQL_PWD="$MYSQL_PASSWORD" mysql -u"$MYSQL_USER" '
+        '--default-character-set=utf8mb4 "$MYSQL_DATABASE"'
+    ) in deploy_text
     assert '-p"$MYSQL_PASSWORD"' not in deploy_text
     assert 'supervisor|api|worker|qa-worker|sender|console|mysql|docker' in deploy_text
 
@@ -442,5 +465,54 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
     assert 'DB_MODE=external' in doc_text
     assert 'DB_MODE=embedded' in doc_text
     assert '%40' in doc_text and '%23' in doc_text
+    assert '%24' in doc_text and '单引号' in doc_text
+    assert '--no-tablespaces --set-gtid-purged=OFF --default-character-set=utf8mb4' in doc_text
     assert 'CREATE DATABASE IF NOT EXISTS preflight' in doc_text
     assert 'GRANT SELECT, INSERT, UPDATE, DELETE' in doc_text
+
+
+def test_deploy_sh_redact_database_url_handles_oceanbase_unescaped_at_and_passwordless():
+    import re
+    import shutil
+    import subprocess
+
+    deploy_sh = REPO_ROOT / 'deploy' / 'intranet' / 'deploy.sh'
+    deploy_text = deploy_sh.read_text(encoding='utf-8')
+    match = re.search(r"sed -E 's\|([^|]+)\|([^|]+)\|'", deploy_text)
+    assert match is not None
+    py_pattern = re.compile(match.group(1))
+    py_repl = match.group(2)
+
+    cases = [
+        (
+            'mysql+pymysql://user%40tenant%23cluster:SecretPass@10.0.0.8:2881/preflight?charset=utf8mb4',
+            'mysql+pymysql://user%40tenant%23cluster:***@10.0.0.8:2881/preflight?charset=utf8mb4',
+        ),
+        (
+            'mysql+pymysql://user@tenant#cluster:SecretPass@10.0.0.8:2881/preflight?charset=utf8mb4',
+            'mysql+pymysql://user@tenant#cluster:***@10.0.0.8:2881/preflight?charset=utf8mb4',
+        ),
+        (
+            'mysql+pymysql://user@tenant#cluster:P@ss@word@10.0.0.8:2881/preflight',
+            'mysql+pymysql://user@tenant#cluster:***@10.0.0.8:2881/preflight',
+        ),
+        ('sqlite:///tmp/preflight.db', 'sqlite:///tmp/preflight.db'),
+        ('mysql://10.0.0.1:3306/preflight', 'mysql://10.0.0.1:3306/preflight'),
+        ('mysql://10.0.0.1/preflight', 'mysql://10.0.0.1/preflight'),
+        ('mysql+pymysql://preflight@10.0.0.1:3306/preflight', 'mysql+pymysql://preflight@10.0.0.1:3306/preflight'),
+    ]
+    for raw, expected in cases:
+        assert py_pattern.sub(py_repl, raw) == expected
+
+    bash_bin = shutil.which('bash')
+    if bash_bin:
+        import shlex
+
+        fn_match = re.search(r'redact_database_url\(\)\s*\{.*?\n\}', deploy_text, re.DOTALL)
+        assert fn_match is not None
+        fn_src = fn_match.group(0)
+        calls = '\n'.join(f'redact_database_url {shlex.quote(raw)}' for raw, _ in cases)
+        script = f'{fn_src}\n{calls}\n'.encode('utf-8')
+        proc = subprocess.run([bash_bin], input=script, capture_output=True, check=True)
+        lines = proc.stdout.decode('utf-8').splitlines()
+        assert lines == [expected for _, expected in cases]

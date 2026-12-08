@@ -18,7 +18,7 @@ _KV_SECRET_RE = re.compile(
     r'(?i)\b(api[_-]?key|service[_-]?token|provider[_-]?token|file[_-]?token|password|passwd|secret|authorization)'
     r'(\s*[:=]\s*)(["\']?)([^\s,;\'"}]+)\3'
 )
-_DSN_CRED_RE = re.compile(r'(?i)\b(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)([^@\s]+)(@)')
+_DSN_CRED_RE = re.compile(r'(?i)\b((?:postgres(?:ql)?|mysql)(?:\+\w+)?://[^:/\s]+:)([^/\s]+)(@)')
 
 
 def redact_secrets(text: str) -> str:

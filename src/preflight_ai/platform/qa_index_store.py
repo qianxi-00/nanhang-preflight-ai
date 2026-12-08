@@ -21,6 +21,7 @@ from sqlalchemy import (
     inspect, or_, select, text, true, tuple_, update,
 )
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
 from preflight_ai.platform import qa_sync_ledger
@@ -276,6 +277,15 @@ def _version_key(table, row):
     return [col == row[col.name] for col in table.primary_key.columns]
 
 
+def _is_mysql_duplicate_column_error(exc: Exception) -> bool:
+    orig = getattr(exc, 'orig', exc)
+    args = getattr(orig, 'args', ())
+    if args and args[0] == 1060:
+        return True
+    msg = str(orig).lower()
+    return '1060' in msg and 'duplicate column name' in msg
+
+
 class IndexStore:
     include_workbench = False
     max_outbox_attempts = _MAX_OUTBOX_ATTEMPTS
@@ -341,10 +351,13 @@ class IndexStore:
                 )
                 # Precomputed chunk_count & total_chars on qa_index_versions.
                 ver_cols = {c['name'] for c in inspect(conn).get_columns(versions.name)}
-                if 'chunk_count' not in ver_cols:
-                    conn.execute(text('ALTER TABLE qa_index_versions ADD COLUMN chunk_count INTEGER'))
-                if 'total_chars' not in ver_cols:
-                    conn.execute(text('ALTER TABLE qa_index_versions ADD COLUMN total_chars INTEGER'))
+                for col_name in ('chunk_count', 'total_chars'):
+                    if col_name not in ver_cols:
+                        try:
+                            conn.execute(text(f'ALTER TABLE qa_index_versions ADD COLUMN {col_name} INTEGER'))
+                        except SQLAlchemyError as exc:
+                            if not (self.mysql and _is_mysql_duplicate_column_error(exc)):
+                                raise
                 # Backfill stats for existing completed versions (idempotent).
                 if self.postgres:
                     conn.execute(text(

@@ -732,10 +732,14 @@ class Worker:
                     if active:
                         wait_for = 0.2
                     else:
-                        try:
-                            wait_for = self.queue.next_wakeup_delay(NON_PG_IDLE_POLL_SECONDS)
-                        except (SQLAlchemyError, psycopg.Error):
-                            wait_for = 1.0
+                        remaining_backoff = self.storage_retry_at - monotonic()
+                        if remaining_backoff > 0:
+                            wait_for = min(NON_PG_IDLE_POLL_SECONDS, max(0.05, remaining_backoff))
+                        else:
+                            try:
+                                wait_for = self.queue.next_wakeup_delay(NON_PG_IDLE_POLL_SECONDS)
+                            except (SQLAlchemyError, psycopg.Error):
+                                wait_for = 1.0
                     self._wait(wait_for)
                 return
 

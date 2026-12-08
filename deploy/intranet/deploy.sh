@@ -82,7 +82,7 @@ redact_database_url() {
     echo "<未配置>"
     return 0
   fi
-  printf '%s\n' "$raw" | sed -E 's|^([a-zA-Z0-9+._-]+://[^:/@]+):[^/]*@|\1:***@|'
+  printf '%s\n' "$raw" | sed -E 's|^([a-zA-Z0-9+._-]+://[^:/]+):[^/]*@|\1:***@|'
 }
 
 load_env() {
@@ -314,7 +314,7 @@ cmd_backup() {
   ts="$(date +%Y%m%d-%H%M%S)"
   outfile="${BACKUP_DIR}/mysql-${MYSQL_DATABASE}-${ts}.sql.gz"
   echo "[INFO] 正在热备份内置 MySQL -> ${outfile} ..."
-  if ! (docker exec "$mysql_cid" sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u"$MYSQL_USER" --single-transaction --routines --triggers --hex-blob "$MYSQL_DATABASE"' | gzip > "$outfile"); then
+  if ! (docker exec "$mysql_cid" sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u"$MYSQL_USER" --single-transaction --no-tablespaces --set-gtid-purged=OFF --default-character-set=utf8mb4 --routines --triggers --hex-blob "$MYSQL_DATABASE"' | gzip > "$outfile"); then
     rm -f "$outfile"
     echo "[ERROR] MySQL 备份失败，已清理不完整文件: ${outfile}" >&2
     exit 1
@@ -447,7 +447,7 @@ cmd_restore() {
   echo "[INFO] 暂停 app 容器避免恢复期间并发写入..."
   dc stop app || true
   echo "[INFO] 正在恢复内置 MySQL <- ${backup_file} ..."
-  if ! (gunzip -c "$backup_file" | docker exec -i "$mysql_cid" sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -u"$MYSQL_USER" "$MYSQL_DATABASE"'); then
+  if ! (gunzip -c "$backup_file" | docker exec -i "$mysql_cid" sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -u"$MYSQL_USER" --default-character-set=utf8mb4 "$MYSQL_DATABASE"'); then
     echo "[ERROR] 内置 MySQL 恢复失败（app 保持停止以防数据错乱），请排查备份文件后重试。" >&2
     exit 1
   fi

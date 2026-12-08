@@ -46,7 +46,7 @@ FLUSH PRIVILEGES;
 OceanBase 用户名通常包含租户与集群标识（格式 `user@tenant#cluster`），写入 SQLAlchemy `DATABASE_URL` 时**必须进行 URL 编码**：
 - 用户名中的 `@` → **`%40`**
 - 用户名中的 `#` → **`%23`**
-- 密码中若含 `@`、`#`、`:`、`/`、`%` 等特殊字符，同样必须先做 URL 编码。
+- 密码中若含 `@`、`#`、`:`、`/`、`%`、`$` 等特殊字符，同样必须先做 URL 编码（如 `$` → `%24`），并在 `.env` 中用单引号包裹该值（如 `DATABASE_URL='...'`），防止 `deploy.sh` 加载 `.env` 时误触发 Shell 变量展开。
 
 连接串对照示例：
 ```ini
@@ -228,7 +228,7 @@ bash deploy.sh --no-mkdir upgrade /tmp/nanhang-preflight-ai-v1.1.1-offline v1.1.
 
 ### 6.3 备份、恢复与启停
 ```bash
-# 内置 MySQL 模式（DB_MODE=embedded）：热备与恢复（采用 mysqldump --single-transaction --routines --triggers --hex-blob）
+# 内置 MySQL 模式（DB_MODE=embedded）：热备与恢复（采用 mysqldump --single-transaction --no-tablespaces --set-gtid-purged=OFF --default-character-set=utf8mb4 --routines --triggers --hex-blob）
 bash deploy.sh --no-mkdir backup
 bash deploy.sh --no-mkdir restore /你的备份目录/mysql-preflight-20261208-120000.sql.gz
 

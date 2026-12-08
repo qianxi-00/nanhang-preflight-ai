@@ -166,8 +166,10 @@ def test_server_engine_kwargs():
         'pool_size': 8,
         'max_overflow': 12,
         'pool_recycle': 1800,
+        'isolation_level': 'READ COMMITTED',
         'connect_args': {'connect_timeout': 6, 'charset': 'utf8mb4'},
     }
+    assert my['isolation_level'] == 'READ COMMITTED'
 
     # Verify create_engine accepts normalized OceanBase URL + server_engine_kwargs cleanly
     eng = create_engine(normalize_database_url(my_url), **my)
@@ -387,19 +389,25 @@ def test_schema_lock_all_dialects(caplog):
     assert 'RELEASE_LOCK' in str(my_conn.scalar.call_args_list[1][0][0])
     assert my_conn.scalar.call_args_list[1][0][1] == {'name': 'preflight_qa_turn_schema'}
 
-    # MySQL GET_LOCK returns 0 (not acquired): logs warning, proceeds, skips RELEASE_LOCK
+    # MySQL GET_LOCK returns 0 (timed out waiting for another holder): raises TimeoutError, skips body and RELEASE_LOCK
     my_timeout = SimpleNamespace(dialect=mysql_dialect.dialect(), scalar=MagicMock(return_value=0))
     ran = False
-    with caplog.at_level(logging.WARNING, logger='preflight.db_compat'):
-        with schema_lock(my_timeout, 'preflight_timeout', 1):
+    with pytest.raises(TimeoutError, match=r"failed to acquire MySQL schema lock 'preflight_timeout' within 12s"):
+        with schema_lock(my_timeout, 'preflight_timeout', 1, timeout_seconds=12):
             ran = True
-    assert ran is True
+    assert ran is False
     assert my_timeout.scalar.call_count == 1
 
-    # MySQL / OceanBase GET_LOCK raises: logs warning, degrades without failing, skips RELEASE_LOCK
+    # MySQL / OceanBase GET_LOCK raises SQLAlchemyError: logs warning, degrades without failing, skips RELEASE_LOCK
     my_denied = SimpleNamespace(
         dialect=mysql_dialect.dialect(),
-        scalar=MagicMock(side_effect=RuntimeError('GET_LOCK not supported')),
+        scalar=MagicMock(
+            side_effect=OperationalError(
+                'SELECT GET_LOCK(:name, :timeout)',
+                {},
+                Exception(1305, 'FUNCTION GET_LOCK does not exist'),
+            )
+        ),
     )
     ran = False
     with caplog.at_level(logging.WARNING, logger='preflight.db_compat'):
@@ -407,6 +415,16 @@ def test_schema_lock_all_dialects(caplog):
             ran = True
     assert ran is True
     assert my_denied.scalar.call_count == 1
+    assert 'GET_LOCK' in caplog.text
+
+    # MySQL GET_LOCK returns None (unexpected NULL): logs warning, proceeds idempotently, skips RELEASE_LOCK
+    my_null = SimpleNamespace(dialect=mysql_dialect.dialect(), scalar=MagicMock(return_value=None))
+    ran = False
+    with caplog.at_level(logging.WARNING, logger='preflight.db_compat'):
+        with schema_lock(my_null, 'preflight_null', 1):
+            ran = True
+    assert ran is True
+    assert my_null.scalar.call_count == 1
 
     # SQLite: no-op
     eng = create_engine('sqlite:///:memory:')

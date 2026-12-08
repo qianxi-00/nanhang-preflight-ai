@@ -127,7 +127,7 @@ def test_risk_store_setup_uses_schema_lock_and_ensure_index(tmp_path, monkeypatc
 
 
 def test_allinone_wait_for_database_normalizes_mysql_oceanbase_and_postgres_urls(monkeypatch):
-    seen_urls: list[str] = []
+    seen_calls: list[tuple[str, dict]] = []
     executed: list[str] = []
     disposed = {'count': 0}
 
@@ -148,8 +148,8 @@ def test_allinone_wait_for_database_normalizes_mysql_oceanbase_and_postgres_urls
         def dispose(self):
             disposed['count'] += 1
 
-    def fake_create_engine(url, **_kwargs):
-        seen_urls.append(str(url))
+    def fake_create_engine(url, **kwargs):
+        seen_calls.append((str(url), kwargs))
         return FakeEngine()
 
     monkeypatch.setattr(allinone, 'create_engine', fake_create_engine)
@@ -157,10 +157,25 @@ def test_allinone_wait_for_database_normalizes_mysql_oceanbase_and_postgres_urls
     allinone.wait_for_database('mysql://user%40tenant%23cluster:pw@ob.internal:2881/preflight')
     allinone.wait_for_database('postgres://u:pw@pg.internal:5432/preflight')
 
-    assert seen_urls == [
+    assert [u for u, _ in seen_calls] == [
         'mysql+pymysql://user%40tenant%23cluster:pw@ob.internal:2881/preflight?charset=utf8mb4',
         'postgresql+psycopg://u:pw@pg.internal:5432/preflight',
     ]
+    assert seen_calls[0][1] == {
+        'pool_pre_ping': True,
+        'hide_parameters': True,
+        'pool_size': 1,
+        'max_overflow': 0,
+        'pool_recycle': 1800,
+        'isolation_level': 'READ COMMITTED',
+        'connect_args': {'connect_timeout': 5, 'charset': 'utf8mb4'},
+    }
+    assert seen_calls[1][1] == {
+        'pool_pre_ping': True,
+        'hide_parameters': True,
+        'pool_size': 1,
+        'max_overflow': 0,
+    }
     assert executed == ['SELECT 1', 'SELECT 1']
     assert disposed['count'] == 2
 
@@ -338,8 +353,9 @@ def test_db_reader_char_length_and_chunk_search_sql_across_three_dialects():
     assert 'length(' in pg_len_sql.lower() and 'char_length(' not in pg_len_sql.lower()
     assert 'length(' in sqlite_len_sql.lower() and 'char_length(' not in sqlite_len_sql.lower()
 
-    # Chunk keyword search WHERE clause across all 3 dialects
-    mysql_where = _build_chunk_search_where('doc-1', 'v2', 2, '3.2.1', dialect='mysql')
+    # Chunk keyword search WHERE clause across all 3 dialects (uses ESCAPE '/' to stay immune to NO_BACKSLASH_ESCAPES)
+    mysql_where = _build_chunk_search_where('doc-1', 'v2', 2, 'doc-1/v2/2%_x', dialect='mysql')
+    mysql_compiled = select(chunks.c.position).where(mysql_where).compile(dialect=mysql_d)
     mysql_sql = str(
         select(chunks.c.position).where(mysql_where).compile(dialect=mysql_d, compile_kwargs={'literal_binds': True})
     )
@@ -347,7 +363,8 @@ def test_db_reader_char_length_and_chunk_search_sql_across_three_dialects():
     assert 'CAST(qa_index_chunks.locator AS CHAR)' in mysql_sql
     assert 'AS VARCHAR' not in mysql_sql.upper()
     assert "'doc-1/v2/' +" not in mysql_sql
-    assert "ESCAPE '\\\\'" in mysql_sql
+    assert "ESCAPE '/'" in mysql_sql
+    assert '%doc-1//v2//2/%/_x%' in mysql_compiled.params.values()
 
     pg_where = _build_chunk_search_where('doc-1', 'v2', 2, '3.2.1', dialect='postgresql')
     pg_sql = str(
@@ -355,14 +372,17 @@ def test_db_reader_char_length_and_chunk_search_sql_across_three_dialects():
     )
     assert "concat('doc-1/v2/', CAST(qa_index_chunks.position + 1 AS VARCHAR(32)))" in pg_sql
     assert 'CAST(qa_index_chunks.locator AS TEXT)' in pg_sql
+    assert "ESCAPE '/'" in pg_sql
 
-    sqlite_where = _build_chunk_search_where('doc-1', 'v2', 2, '3.2.1', dialect='sqlite')
+    sqlite_where = _build_chunk_search_where('doc-1', 'v2', 2, 'doc-1/v2/2%_x', dialect='sqlite')
     sqlite_sql = str(
         select(chunks.c.position).where(sqlite_where).compile(dialect=sqlite_d, compile_kwargs={'literal_binds': True})
     )
     assert "'doc-1/v2/' || CAST(qa_index_chunks.position + 1 AS VARCHAR)" in sqlite_sql
     assert 'CAST(qa_index_chunks.locator AS TEXT)' in sqlite_sql
     assert 'concat(' not in sqlite_sql.lower()
+    assert "ESCAPE '/'" in sqlite_sql
+    assert "'%doc-1//v2//2/%/_x%'" in sqlite_sql
 
 
 def test_db_reader_mysql_json_projections_compile_and_avoid_oceanbase_incompatible_syntax():

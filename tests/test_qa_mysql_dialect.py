@@ -9,9 +9,11 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.dialects import mysql as mysql_dialect
 from sqlalchemy.dialects import postgresql as pg_dialect
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from preflight_ai.app import qa_worker
@@ -459,6 +461,73 @@ def test_index_store_mysql_sql_compilation_ensure_schema_and_char_length():
         store.close()
 
 
+def test_index_store_ensure_schema_ignores_mysql_1060_duplicate_column_race():
+    store = IndexStore('mysql://u:p@127.0.0.1:3306/preflight')
+    try:
+        altered = []
+
+        class RaceConn:
+            dialect = mysql_dialect.dialect()
+
+            def scalar(self, stmt, params=None):
+                # Simulate OceanBase without GET_LOCK support -> degrades to lockless DDL
+                raise OperationalError(str(stmt), params or {}, Exception(1305, 'FUNCTION GET_LOCK does not exist'))
+
+            def execute(self, stmt, params=None):
+                sql = str(stmt)
+                if sql.startswith('ALTER TABLE qa_index_versions ADD COLUMN'):
+                    altered.append(sql)
+                    raise OperationalError(sql, {}, Exception(1060, "Duplicate column name 'chunk_count'"))
+                if sql.startswith('SELECT document_id, version FROM qa_index_versions'):
+                    return SimpleNamespace(all=lambda: [])
+                return SimpleNamespace()
+
+        @contextmanager
+        def fake_tx():
+            yield RaceConn()
+
+        insp = MagicMock()
+        insp.get_indexes.return_value = [
+            {'name': 'ix_qa_index_versions_active_queue'},
+            {'name': 'ix_qa_index_outbox_pending'},
+        ]
+        insp.get_columns.return_value = [{'name': 'document_id'}, {'name': 'version'}]
+
+        store._transaction = fake_tx
+        with (
+            patch('preflight_ai.platform.db_compat.inspect', return_value=insp),
+            patch('preflight_ai.platform.qa_index_store.inspect', return_value=insp),
+        ):
+            store.ensure_schema()
+
+        assert altered == [
+            'ALTER TABLE qa_index_versions ADD COLUMN chunk_count INTEGER',
+            'ALTER TABLE qa_index_versions ADD COLUMN total_chars INTEGER',
+        ]
+
+        # Non-1060 MySQL error must still propagate.
+        class DeniedConn(RaceConn):
+            def execute(self, stmt, params=None):
+                sql = str(stmt)
+                if sql.startswith('ALTER TABLE qa_index_versions ADD COLUMN'):
+                    raise OperationalError(sql, {}, Exception(1142, 'ALTER command denied'))
+                return SimpleNamespace(all=lambda: [])
+
+        @contextmanager
+        def fake_denied_tx():
+            yield DeniedConn()
+
+        store._transaction = fake_denied_tx
+        with (
+            patch('preflight_ai.platform.db_compat.inspect', return_value=insp),
+            patch('preflight_ai.platform.qa_index_store.inspect', return_value=insp),
+            pytest.raises(OperationalError),
+        ):
+            store.ensure_schema()
+    finally:
+        store.close()
+
+
 def test_qa_worker_index_threads_for_mysql_pg_and_sqlite(monkeypatch):
     monkeypatch.delenv('QA_INDEX_CONCURRENCY', raising=False)
     assert qa_worker._resolved_index_threads(is_server_db=True) == 2
@@ -488,7 +557,7 @@ def test_qa_worker_index_threads_for_mysql_pg_and_sqlite(monkeypatch):
                 return False
 
             def submit(self, fn, stop, interval, step, name, wake=None):
-                recorded_jobs.append((name, wake))
+                recorded_jobs.append((name, interval, wake))
                 return SimpleNamespace(result=lambda: None)
 
         stop = Event()
@@ -506,8 +575,12 @@ def test_qa_worker_index_threads_for_mysql_pg_and_sqlite(monkeypatch):
         ):
             qa_worker.serve(stop, turns=turns_stub, knowledge=knowledge_stub, poll_seconds=0.25, turn_threads=1)
         listen_mock.assert_not_called()
-        assert [name for name, _ in recorded_jobs].count('index') == 2
-        assert all(wake is None for _, wake in recorded_jobs)
+        assert [name for name, _, _ in recorded_jobs].count('index') == 2
+        assert all(wake is None for _, _, wake in recorded_jobs)
+        intervals_by_name = {}
+        for name, interval, _ in recorded_jobs:
+            intervals_by_name.setdefault(name, []).append(interval)
+        assert intervals_by_name == {'turn': [0.25], 'index': [1.0, 1.0], 'callback': [1.0]}
 
         # Sanity check PG dialect still spawns 2 index threads and SQLite spawns 1
         assert qa_worker._resolved_index_threads(is_server_db=qa_worker.is_server_dialect(pg_engine)) == 2

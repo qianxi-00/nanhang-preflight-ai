@@ -14,6 +14,7 @@ from sqlalchemy.dialects.mysql import DOUBLE, MEDIUMTEXT, insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import SQLAlchemyError
 
 
 __all__ = [
@@ -104,6 +105,7 @@ def server_engine_kwargs(
             pool_size=pool_size,
             max_overflow=max_overflow,
             pool_recycle=1800,
+            isolation_level='READ COMMITTED',
             connect_args={'connect_timeout': connect_timeout, 'charset': 'utf8mb4'},
         )
     return kwargs
@@ -227,11 +229,17 @@ def schema_lock(
                 text('SELECT GET_LOCK(:name, :timeout)'),
                 {'name': lock_name, 'timeout': int(timeout_seconds)},
             )
-            acquired = result == 1
-            if not acquired:
-                log.warning('MySQL GET_LOCK(%r) returned %r; proceeding idempotently', lock_name, result)
-        except Exception as exc:
+        except SQLAlchemyError as exc:
             log.warning('MySQL GET_LOCK(%r) unavailable (%s); proceeding without advisory lock', lock_name, exc)
+        else:
+            if result == 1:
+                acquired = True
+            elif result == 0:
+                raise TimeoutError(
+                    f'failed to acquire MySQL schema lock {lock_name!r} within {timeout_seconds}s'
+                )
+            else:
+                log.warning('MySQL GET_LOCK(%r) returned %r; proceeding idempotently', lock_name, result)
         try:
             yield
         finally:

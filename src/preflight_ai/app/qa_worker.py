@@ -211,7 +211,14 @@ def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads
     try:
         with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix='qa') as pool:
             futures = [
-                pool.submit(_loop, stop, poll_seconds, step, name, wake=wakes[name])
+                pool.submit(
+                    _loop,
+                    stop,
+                    max(poll_seconds, 1.0) if wakes[name] is None and name in ('index', 'callback') else poll_seconds,
+                    step,
+                    name,
+                    wake=wakes[name],
+                )
                 for step, name in jobs
             ]
             for future in futures:

@@ -8,6 +8,7 @@ from time import monotonic
 import httpx
 from sqlalchemy import select
 from sqlalchemy.dialects import mysql, postgresql, sqlite
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from preflight_ai.app.v07_api import create_app
@@ -496,5 +497,61 @@ def test_next_wakeup_delay_and_sender_next_ready_delay_handle_decimal_aggregates
         with httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(204))) as http:
             sender = Sender(store, http, 'https://receiver.test/results', 'tok')
             assert abs(sender._next_ready_delay(1.0) - 0.5) < 1e-6
+    finally:
+        store.close()
+
+
+def test_worker_non_pg_storage_backoff_skips_next_wakeup_delay(tmp_path, monkeypatch):
+    from preflight_ai.app import v07_worker
+
+    store = Store(f'sqlite:///{tmp_path / "backoff.db"}')
+    store.setup()
+    try:
+        settings = Settings(
+            _env_file=None,
+            database_url=f'sqlite:///{tmp_path / "backoff.db"}',
+            service_token='tok',
+            qa_enabled=False,
+            risk_interpretation_enabled=False,
+        )
+        worker = Worker(SopService(store, settings), lambda *a, **kw: None)
+        now = [100.0]
+        waits = []
+        wakeup_calls = []
+
+        monkeypatch.setattr(v07_worker, 'monotonic', lambda: now[0])
+
+        def fail_candidates(limit=32):
+            raise OperationalError('SELECT', {}, Exception('connection lost'))
+
+        def track_wakeup(max_wait=30.0):
+            wakeup_calls.append(max_wait)
+            return max_wait
+
+        def fake_wait(seconds):
+            waits.append(seconds)
+            if len(waits) == 1:
+                # Still inside backoff window -> next iteration must stay in backoff without querying DB
+                now[0] += 0.99
+            elif len(waits) == 2:
+                # Advance past backoff -> next iteration fails again (delay=2s), capped at NON_PG_IDLE_POLL_SECONDS
+                now[0] += 0.5
+            else:
+                worker.request_stop()
+
+        monkeypatch.setattr(worker.queue, 'candidates', fail_candidates)
+        monkeypatch.setattr(worker.queue, 'next_wakeup_delay', track_wakeup)
+        monkeypatch.setattr(worker, '_wait', fake_wait)
+
+        worker.run()
+
+        assert wakeup_calls == []
+        # 1st failure sets storage_retry_at=101.0 (remaining=1.0 -> 1.0s);
+        # 2nd tick at 100.99 has remaining=0.01 -> floored to 0.05s;
+        # 3rd tick at 101.49 fails again -> delay=2s -> capped at NON_PG_IDLE_POLL_SECONDS (1.0s).
+        assert len(waits) == 3
+        assert abs(waits[0] - NON_PG_IDLE_POLL_SECONDS) < 1e-6
+        assert abs(waits[1] - 0.05) < 1e-6
+        assert abs(waits[2] - NON_PG_IDLE_POLL_SECONDS) < 1e-6
     finally:
         store.close()

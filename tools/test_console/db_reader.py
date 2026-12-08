@@ -902,7 +902,7 @@ def _build_chunk_search_where(
     *,
     dialect: str,
 ):
-    like_pat = '%' + query_text.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
+    like_pat = '%' + query_text.replace('/', '//').replace('%', '/%').replace('_', '/_') + '%'
     if _resolve_dialect(dialect) == 'sqlite':
         chunk_id_expr = literal(f'{document_id}/{version_str}/') + cast(chunks.c.position + 1, String)
     else:
@@ -914,9 +914,9 @@ def _build_chunk_search_where(
         (chunks.c.document_id == document_id)
         & (chunks.c.version == ver_num)
         & or_(
-            func.lower(chunks.c.quote).like(like_pat, escape='\\'),
-            func.lower(cast(chunks.c.locator, Text)).like(like_pat, escape='\\'),
-            func.lower(chunk_id_expr).like(like_pat, escape='\\'),
+            func.lower(chunks.c.quote).like(like_pat, escape='/'),
+            func.lower(cast(chunks.c.locator, Text)).like(like_pat, escape='/'),
+            func.lower(chunk_id_expr).like(like_pat, escape='/'),
         )
     )
 
