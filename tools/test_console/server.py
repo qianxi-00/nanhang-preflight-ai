@@ -41,7 +41,7 @@ from .history_store import (
     summarize_snapshot,
 )
 from .parsers import parse_transcript
-from .presets import get_qa_presets, get_risk_presets, get_sop_presets
+from .presets import get_qa_presets, get_risk_presets, load_sop_presets
 from .storage import (
     DEFAULT_MAX_UPLOAD_BYTES,
     UploadError,
@@ -346,6 +346,7 @@ class ConsoleConfig:
     history_dir: Path | str | None = None
     allowed_target_origins: tuple[str, ...] = ()
     callback_secret: str = ''
+    sop_presets_file: str = ''
 
     def __post_init__(self) -> None:
         if self.history_dir is None or (isinstance(self.history_dir, str) and not self.history_dir.strip()):
@@ -421,6 +422,7 @@ class ConsoleConfig:
             history_dir=history_dir,
             allowed_target_origins=tuple(allowed_origins),
             callback_secret=os.environ.get('CONSOLE_CALLBACK_SECRET', '').strip(),
+            sop_presets_file=os.environ.get('CONSOLE_SOP_PRESETS_FILE', '').strip(),
         )
 
 
@@ -930,7 +932,12 @@ def create_app(
 
     @app.get('/api/sop/presets')
     async def api_sop_presets() -> dict[str, Any]:
-        return {'presets': get_sop_presets()}
+        presets = await run_in_threadpool(
+            load_sop_presets,
+            presets_file=cfg.sop_presets_file or None,
+            history_store=history_store,
+        )
+        return {'presets': presets}
 
     @app.post('/api/sop/parse-transcript')
     async def api_sop_parse_transcript(request: Request) -> Response:

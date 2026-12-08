@@ -27,7 +27,7 @@ from tools.test_console.history_store import (
     validate_record_id,
 )
 from tools.test_console.parsers import parse_transcript
-from tools.test_console.presets import get_qa_presets, get_risk_presets, get_sop_presets
+from tools.test_console.presets import get_qa_presets, get_risk_presets, get_sop_presets, load_sop_presets
 from tools.test_console.server import ConsoleConfig, create_app
 
 
@@ -239,7 +239,7 @@ def test_synthetic_sop_and_qa_presets_validate_against_formal_contracts():
     presets = get_sop_presets()
     assert len(presets) == 3
     ids = {p['id'] for p in presets}
-    assert ids == {'preset-main-and-supplement', 'preset-main-direct-minutes', 'preset-qa-and-case'}
+    assert ids == {'preset-main-and-supplement', 'preset-long-complex-flight', 'preset-qa-and-case'}
 
     for preset in presets:
         PhaseMeetingStart.model_validate(
@@ -250,7 +250,20 @@ def test_synthetic_sop_and_qa_presets_validate_against_formal_contracts():
             }
         )
         main_segs = preset['main_segments']
-        assert len(main_segs) >= 24
+        main_chars = sum(len(s['text']) for s in main_segs)
+        assert len(main_segs) >= 55
+        assert main_chars >= 4000
+
+        prev_seq = 0
+        prev_end = -1
+        for seg in main_segs:
+            assert seg['seq'] == prev_seq + 1
+            assert seg['segment_id'] == f'seg-{seg["seq"]:04d}'
+            assert seg['audio_start_ms'] > prev_end
+            assert seg['audio_end_ms'] > seg['audio_start_ms']
+            prev_seq = seg['seq']
+            prev_end = seg['audio_end_ms']
+
         # Chunk into <=20 segments per batch and validate PhaseBatch contract.
         for idx in range(0, len(main_segs), 20):
             chunk = main_segs[idx : idx + 20]
@@ -263,28 +276,272 @@ def test_synthetic_sop_and_qa_presets_validate_against_formal_contracts():
                     'segments': chunk,
                 }
             )
+
         sup_segs = preset['supplement_segments']
-        if preset['id'] == 'preset-main-and-supplement':
-            assert len(sup_segs) == 6
-            assert sup_segs[0]['seq'] == main_segs[-1]['seq'] + 1
-            PhaseBatch.model_validate(
-                {
-                    'meeting_id': f'test-{preset["id"]}',
-                    'phase': 'supplement',
-                    'batch_id': 'batch-sup-0',
-                    'is_final': True,
-                    'segments': sup_segs,
-                }
-            )
+        sup_chars = sum(len(s['text']) for s in sup_segs)
+        assert len(sup_segs) >= 8
+        assert sup_chars >= 400
+        assert sup_segs[0]['seq'] == main_segs[-1]['seq'] + 1
+        assert sup_segs[0]['audio_start_ms'] >= main_segs[-1]['audio_end_ms']
+        for seg in sup_segs:
+            assert seg['seq'] == prev_seq + 1
+            assert seg['segment_id'] == f'seg-{seg["seq"]:04d}'
+            assert seg['audio_start_ms'] > prev_end
+            assert seg['audio_end_ms'] > seg['audio_start_ms']
+            prev_seq = seg['seq']
+            prev_end = seg['audio_end_ms']
+
+        PhaseBatch.model_validate(
+            {
+                'meeting_id': f'test-{preset["id"]}',
+                'phase': 'supplement',
+                'batch_id': 'batch-sup-0',
+                'is_final': True,
+                'segments': sup_segs,
+            }
+        )
+
         # Re-parsing the generated text produces identical segment counts.
-        reparsed = parse_transcript(preset['main_transcript_text'])
-        assert reparsed['count'] == len(main_segs)
+        reparsed_main = parse_transcript(preset['main_transcript_text'])
+        assert reparsed_main['count'] == len(main_segs)
+        reparsed_sup = parse_transcript(preset['supplement_transcript_text'], start_seq=sup_segs[0]['seq'])
+        assert reparsed_sup['count'] == len(sup_segs)
+
+    # Preset 1 intentionally omits rules 06, 12, 13 in main and covers all 3 in supplement.
+    p1 = next(p for p in presets if p['id'] == 'preset-main-and-supplement')
+    p1_main_joined = ''.join(s['text'] for s in p1['main_segments'])
+    p1_sup_joined = ''.join(s['text'] for s in p1['supplement_segments'])
+    for omitted_kw in ('党员', '服务地图', '投诉', '目标关门时间'):
+        assert omitted_kw not in p1_main_joined
+        assert omitted_kw in p1_sup_joined
 
     qa_presets = get_qa_presets()
     assert [q['id'] for q in qa_presets['questions']] == ['Q1', 'Q2', 'Q3']
     assert len(qa_presets['faqs']) == 3
     for faq in qa_presets['faqs']:
         validate_item('faq', {**faq, 'operation': 'create', 'version': 'v1'}, None)
+
+
+def test_sop_presets_hot_reload_from_pinned_benchmarks_and_ordering(tmp_path: Path):
+    history_dir = tmp_path / 'history'
+    store = HistoryStore(history_dir)
+
+    # Non-pinned record sorting alphabetically first must never appear in presets.
+    store.save_snapshot(
+        _synthetic_snapshot(meeting_id='mtg-unpinned', title='未置顶记录', pinned=False, flight_no='CZ0000'),
+        record_id='arch-00-unpinned',
+    )
+    # Pinned record with empty main_segments must be safely skipped without taking a slot.
+    empty_snap = _synthetic_snapshot(meeting_id='mtg-empty', title='空主会置顶', pinned=True, flight_no='CZ0001')
+    empty_snap['main_segments'] = []
+    store.save_snapshot(empty_snap, record_id='arch-00-empty')
+
+    # Save 4 pinned benchmarks out of order (03, 01, 04, 02) to verify stable record_id ascending sort + max_items=3.
+    bench_specs = [
+        ('arch-benchmark-03-0919-33', '【标杆实测 03】0919-33 · CZ3109', 'CZ3109', False),
+        ('arch-benchmark-01-0919-23', '【标杆实测 01】0919-23 · CZ3105', 'CZ3105', True),
+        ('arch-benchmark-04-0919-44', '【标杆实测 04】0919-44 · CZ3111', 'CZ3111', True),
+        ('arch-benchmark-02-0919-15', '【标杆实测 02】0919-15 · CZ3107', 'CZ3107', True),
+    ]
+    for rid, title, flight_no, has_supp in bench_specs:
+        snap = _synthetic_snapshot(
+            meeting_id=f'mtg-{rid}',
+            title=title,
+            pinned=True,
+            flight_no=flight_no,
+            supp_cov=(10, 13) if has_supp else None,
+        )
+        snap['main_segments'] = [
+            {
+                'segment_id': f'{rid}-m1',
+                'seq': 1,
+                'text': f'{title}主会合成第一句内容。',
+                'speaker_id': 'Speaker0',
+                'audio_start_ms': 0,
+                'audio_end_ms': 4000,
+            },
+            {
+                'segment_id': f'{rid}-m2',
+                'seq': 2,
+                'text': f'{title}主会合成第二句内容。',
+                'speaker_id': 'Speaker1',
+                'audio_start_ms': 4600,
+                'audio_end_ms': 8600,
+            },
+        ]
+        snap['supplement_segments'] = (
+            [
+                {
+                    'segment_id': f'{rid}-s1',
+                    'seq': 3,
+                    'text': f'{title}合成补录内容。',
+                    'speaker_id': 'Speaker0',
+                    'audio_start_ms': 20000,
+                    'audio_end_ms': 24000,
+                }
+            ]
+            if has_supp
+            else []
+        )
+        store.save_snapshot(snap, record_id=rid)
+
+    cfg = ConsoleConfig(upload_dir=str(tmp_path / 'uploads'), history_dir=history_dir)
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        resp = client.get('/api/sop/presets')
+        assert resp.status_code == 200
+        presets = resp.json()['presets']
+        assert len(presets) == 3
+        assert [p['source_record_id'] for p in presets] == [
+            'arch-benchmark-01-0919-23',
+            'arch-benchmark-02-0919-15',
+            'arch-benchmark-03-0919-33',
+        ]
+        assert [p['id'] for p in presets] == [
+            'preset-pinned-arch-benchmark-01-0919-23',
+            'preset-pinned-arch-benchmark-02-0919-15',
+            'preset-pinned-arch-benchmark-03-0919-33',
+        ]
+        assert presets[0]['name'] == '【标杆实测 01】0919-23 · CZ3105'
+        assert presets[0]['source'] == 'pinned_benchmark'
+        assert presets[0]['mode'] == 'main_and_supplement'
+        assert '主会 2 段' in presets[0]['description']
+        assert '合成补录 1 段' in presets[0]['description']
+        assert presets[0]['meeting_info']['flight_no'] == 'CZ3105'
+        assert '主会合成第一句内容' in presets[0]['main_transcript_text']
+        assert '合成补录内容' in presets[0]['supplement_transcript_text']
+        for seg in presets[0]['main_segments'] + presets[0]['supplement_segments']:
+            TranscriptSegment.model_validate(seg)
+
+        # Benchmark 03 has no supplement -> mode='main_only' & empty supplement text.
+        assert presets[2]['mode'] == 'main_only'
+        assert presets[2]['supplement_segments'] == []
+        assert presets[2]['supplement_transcript_text'] == ''
+        assert '合成补录' not in presets[2]['description']
+
+        # Hot reload: deleting pinned benchmark 01 immediately promotes 04 on the very next request.
+        assert store.delete_snapshot('arch-benchmark-01-0919-23') is True
+        reloaded = client.get('/api/sop/presets').json()['presets']
+        assert [p['source_record_id'] for p in reloaded] == [
+            'arch-benchmark-02-0919-15',
+            'arch-benchmark-03-0919-33',
+            'arch-benchmark-04-0919-44',
+        ]
+
+
+def test_sop_presets_external_file_priority_normalization_and_safe_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    presets_path = tmp_path / 'external_presets.json'
+    monkeypatch.setenv('CONSOLE_SOP_PRESETS_FILE', str(presets_path))
+    env_cfg = ConsoleConfig.from_env()
+    assert env_cfg.sop_presets_file == str(presets_path)
+
+    history_dir = tmp_path / 'history'
+    store = HistoryStore(history_dir)
+    store.save_snapshot(
+        _synthetic_snapshot(meeting_id='mtg-pin-1', title='置顶标杆兜底', pinned=True, flight_no='CZ9999'),
+        record_id='arch-pin-01',
+    )
+
+    # 1. External file {"presets": [...]} takes priority over pinned history & fills missing seq/segment_id/transcript text.
+    presets_path.write_text(
+        json.dumps(
+            {
+                'presets': [
+                    {
+                        'id': 'ext/custom 01',
+                        'name': '外置场景 01',
+                        'meeting_info': {'flight_no': 'CZ8001', 'flight_date': '2026-12-08'},
+                        'main_segments': [
+                            {'text': '外置主会第一句。', 'speaker_id': 0, 'audio_start_ms': 0, 'audio_end_ms': 2000},
+                            {'text': '外置主会第二句。', 'speaker_id': 'Speaker1'},
+                        ],
+                        'supplement_segments': [
+                            {'segment_id': 'seg-0001', 'seq': 1, 'text': '外置补录重置序号测试。', 'speaker_id': ''},
+                        ],
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding='utf-8',
+    )
+    cfg = ConsoleConfig(
+        upload_dir=str(tmp_path / 'uploads'),
+        history_dir=history_dir,
+        sop_presets_file=str(presets_path),
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        r1 = client.get('/api/sop/presets')
+        assert r1.status_code == 200
+        ext_list = r1.json()['presets']
+        assert len(ext_list) == 1
+        item = ext_list[0]
+        assert item['id'] == 'ext-custom-01'
+        assert item['name'] == '外置场景 01'
+        assert item['mode'] == 'main_and_supplement'
+        assert item['source'] == 'presets_file'
+        assert [s['seq'] for s in item['main_segments']] == [1, 2]
+        assert [s['segment_id'] for s in item['main_segments']] == ['seg-0001', 'seg-0002']
+        assert item['main_segments'][0]['speaker_id'] == 'Speaker0'
+        # Supplement seq starting at 1 is automatically renumbered after main_segments[-1]['seq'].
+        assert item['supplement_segments'][0]['seq'] == 3
+        assert item['supplement_segments'][0]['segment_id'] == 'seg-0003'
+        assert item['supplement_segments'][0]['speaker_id'] is None
+        assert '外置主会第一句' in item['main_transcript_text']
+        assert '外置补录重置序号测试' in item['supplement_transcript_text']
+        for seg in item['main_segments'] + item['supplement_segments']:
+            TranscriptSegment.model_validate(seg)
+
+        # 2. Direct top-level JSON list `[...]` format is also supported and hot-reloaded.
+        presets_path.write_text(
+            json.dumps(
+                [
+                    {
+                        'name': '顶层数组预设',
+                        'main_segments': [{'text': '数组格式主会内容。', 'speaker_id': 'Speaker0'}],
+                    }
+                ],
+                ensure_ascii=False,
+            ),
+            encoding='utf-8',
+        )
+        r2 = client.get('/api/sop/presets')
+        assert r2.status_code == 200
+        arr_list = r2.json()['presets']
+        assert len(arr_list) == 1
+        assert arr_list[0]['id'] == 'preset-file-1'
+        assert arr_list[0]['mode'] == 'main_only'
+
+        # 3. Corrupt / empty / invalid presets file never returns 500 -> safely falls back to pinned benchmark.
+        for bad_content in ('{not-valid-json', '[]', json.dumps({'presets': [{'main_segments': []}]})):
+            presets_path.write_text(bad_content, encoding='utf-8')
+            r_bad = client.get('/api/sop/presets')
+            assert r_bad.status_code == 200
+            fb = r_bad.json()['presets']
+            assert len(fb) == 1
+            assert fb[0]['source'] == 'pinned_benchmark'
+            assert fb[0]['source_record_id'] == 'arch-pin-01'
+
+        # 4. Missing external file + no pinned benchmarks -> falls back to built-in 3 long synthetic presets.
+        presets_path.unlink()
+        assert store.delete_snapshot('arch-pin-01') is True
+        r_builtin = client.get('/api/sop/presets')
+        assert r_builtin.status_code == 200
+        builtin = r_builtin.json()['presets']
+        assert len(builtin) == 3
+        assert {p['id'] for p in builtin} == {
+            'preset-main-and-supplement',
+            'preset-long-complex-flight',
+            'preset-qa-and-case',
+        }
+        assert all(len(p['main_segments']) >= 55 for p in builtin)
+
+    # Direct helper check with no file and no store also returns built-in synthetic presets cleanly.
+    direct = load_sop_presets()
+    assert len(direct) == 3
 
 
 # ── 2. Auth, Config & Static Assets ──────────────────────────────────────────
