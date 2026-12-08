@@ -85,37 +85,67 @@ if [[ -f "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" ]]; then
   cp "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" "${STAGE_DIR}/DEPLOY_README.md"
 fi
 
-# 生成开箱即用 .env（仅留在离线产物中，不进 Git）
+# 生成开箱即用且带完整中文注释的 .env（仅留在离线产物中，不进 Git）
 KEY_VALUE="${HIAGENT_API_KEY:-REPLACE_WITH_YOUR_HIAGENT_API_KEY}"
 cat > "${STAGE_DIR}/.env" <<EOF
-APP_IMAGE=${APP_IMAGE}
-APP_VERSION=${VERSION}
-POSTGRES_IMAGE=${POSTGRES_IMAGE}
+# =============================================================================
+# 南航航前协作 AI 平台 — 内网生产环境配置文件
+# 说明：常规部署只需核对【一、对外端口】与【二、宿主机持久化目录】，其余项默认已配置。
+# =============================================================================
 
+# -------------------- 一、对外暴露端口（按内网规范自由修改） --------------------
+# 测试控制台 Web 页面对外暴露的 HTTP 端口（默认 18118）
 CONSOLE_PORT=${CONSOLE_PORT}
+# 算法服务统一 HTTP API 对外暴露端口，供业务后端调用 /api/v1/*（默认 18117）
 API_PORT=${API_PORT}
+# 是否启用测试控制台（true 开启 / false 关闭，改完重启 app 生效）
 CONSOLE_ENABLED=true
+# [可选] 测试控制台登录密码；留空表示内网免密直开
 CONSOLE_ACCESS_PASSWORD=
 
+# -------------------- 二、宿主机持久化目录（由运维自行规划路径） ----------------
+# 数据根目录（PG 数据存在 \${DATA_DIR}/pgdata，测试台文件存在 \${DATA_DIR}/console）
 DATA_DIR=${DATA_DIR}
+# 各服务滚动排查日志目录（需对容器用户 UID 10001 可写）
 LOG_DIR=${LOG_DIR}
+# 数据库自动/手动备份存放目录（.sql.gz）
 BACKUP_DIR=${BACKUP_DIR}
 
+# -------------------- 三、统一接口鉴权（SOP / QA / AI风险解读共用） ------------
+# 是否关闭接口鉴权（false 开启鉴权[推荐] / true 关闭鉴权）
 AUTH_DISABLED=false
+# 三模块统一的 Bearer Token，业务后端调用 SOP、QA、风险解读接口均共用此值
 SERVICE_TOKEN=${SERVICE_TOKEN}
 
+# -------------------- 四、HiAgent 工作流接入（默认已配置，换网关时再改） --------
+# HiAgent 工作流代理网关地址
 HIAGENT_BASE_URL=${HIAGENT_BASE_URL}
+# HiAgent 工作流访问密钥
 HIAGENT_API_KEY=${KEY_VALUE}
+# HiAgent 调用方用户标识
 HIAGENT_USER_ID=${HIAGENT_USER_ID}
 
+# -------------------- 五、镜像版本与日志级别 ------------------------------------
+# 应用镜像名称（一般无需修改）
+APP_IMAGE=${APP_IMAGE}
+# 应用镜像版本号（后续版本升级时改为新版本号即可）
+APP_VERSION=${VERSION}
+# 私有内置 PostgreSQL 镜像名称（不对外暴露端口，一般无需修改）
+POSTGRES_IMAGE=${POSTGRES_IMAGE}
+# 日志输出级别（默认 INFO；排查故障时可临时改为 DEBUG 并重启 app）
 LOG_LEVEL=INFO
 
+# -------------------- 六、私有内置数据库凭据（仅容器内网使用，首次建库后勿改） --
 POSTGRES_DB=preflight
 POSTGRES_USER=preflight
 POSTGRES_PASSWORD=NH_Pg_Internal_2026
 
+# -------------------- 七、[可选] 业务后端异步回调配置（联调测试期可留空） -------
+# 业务后端接收 SOP/纪要结果的回调地址；留空时自动跳过推送进程且不报错
 SOP_RESULT_URL=
+# 回调接口鉴权 Token（不可与上方 SERVICE_TOKEN 相同）
 SOP_RESULT_TOKEN=
+# 若 SOP_RESULT_URL 为内网 HTTP 地址，需将同一地址填入此项放行
 SOP_RESULT_ALLOW_HTTP_URLS=
 EOF
 chmod 600 "${STAGE_DIR}/.env"
