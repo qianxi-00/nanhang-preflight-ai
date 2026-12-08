@@ -630,7 +630,7 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
     assert app_env.get('QA_CHUNK_OVERLAP_CHARS') == '${QA_CHUNK_OVERLAP_CHARS:-}'
     assert app_env.get('HIAGENT_TRANSPORT_MODE') == '${HIAGENT_TRANSPORT_MODE:-async}'
     assert app_env.get('HIAGENT_PREFER_SYNC_CAPABILITIES') == (
-        '${HIAGENT_PREFER_SYNC_CAPABILITIES:-["risk_interpretation","minutes_route","qa","sop_live_review","sop_review"]}'
+        '${HIAGENT_PREFER_SYNC_CAPABILITIES:-["risk_interpretation","minutes_route","qa"]}'
     )
 
     # Blank strings injected by Compose ${VAR:-} must fall back cleanly to config.prod.yaml / defaults
@@ -643,7 +643,7 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
     monkeypatch.setenv('HIAGENT_TRANSPORT_MODE', 'async')
     monkeypatch.setenv(
         'HIAGENT_PREFER_SYNC_CAPABILITIES',
-        '["risk_interpretation","minutes_route","qa","sop_live_review","sop_review"]',
+        '["risk_interpretation","minutes_route","qa"]',
     )
 
     settings = Settings(
@@ -658,8 +658,6 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
         'risk_interpretation',
         'minutes_route',
         'qa',
-        'sop_live_review',
-        'sop_review',
     )
     assert settings.qa_embedding_dimensions is None
     assert settings.qa_embedding_timeout_seconds == 15

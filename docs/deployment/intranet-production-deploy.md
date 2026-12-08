@@ -112,7 +112,7 @@ DATABASE_URL='mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:3306/preflight?ch
 | `HIAGENT_API_KEY` | 见交付包 | 首次核对 | HiAgent 工作流访问密钥；也支持按能力单独设 `HIAGENT_{SOP_REVIEW,SOP_FINAL_REVIEW,MINUTES_ROUTE,MINUTES_COMPOSE,QA,RISK_INTERPRETATION}_API_KEY` |
 | `HIAGENT_USER_ID` | `nanhang-preflight-ai` | 一般不改 | HiAgent 调用方标识（保持既有默认不变） |
 | `HIAGENT_CA_FILE` | 留空 | 自签 HTTPS 填 | HiAgent 自签证书 CA 容器内路径（如 `/var/lib/test-console/certs/ca.pem`） |
-| `HIAGENT_TRANSPORT_MODE` / `HIAGENT_PREFER_SYNC_CAPABILITIES` | `async` / 5 项同步优先 | 一般不改 | 传输模式与同步优先能力（覆写列表须使用 JSON 数组格式，如 `'["risk_interpretation","qa"]'`，切勿写空串） |
+| `HIAGENT_TRANSPORT_MODE` / `HIAGENT_PREFER_SYNC_CAPABILITIES` | `async` / 3 项同步优先 | 一般不改 | 传输模式与同步优先能力（默认 `risk_interpretation`/`minutes_route`/`qa`；覆写列表须使用 JSON 数组格式，如 `'["risk_interpretation","qa"]'`，切勿写空串） |
 | `QA_CHUNK_MAX_CHARS` / `QA_CHUNK_OVERLAP_CHARS` | `600` / `80` | 一般不改 | 知识库文档单切片最大字符数与重叠字符数（测试控制台动态同步该阈值） |
 | `APP_IMAGE` / `APP_VERSION` | `nanhang-preflight-ai` / `v2.0.0` | 升级时改 | 应用镜像名与版本号 |
 | `LOG_LEVEL` | `INFO` | 排障时改 | 日志级别；排查问题可临时改 `DEBUG` 并 `restart` |
@@ -439,7 +439,7 @@ bash deploy.sh --no-mkdir down
   - **原有 `HIAGENT_BASE_URL`、应用 `HIAGENT_API_KEY`、`HIAGENT_USER_ID` 均无需任何变更**；在 HiAgent 平台直接修改该工作流 LLM 节点的 `Retries` 为 `0`、`MaxTokens` 为 `16384` 并重新发布即可生效（或重新导入最新版 YAML）。
 - **算法侧上下文预算与分层重试参数**：
   - `V07_MODEL_CONTEXT_TOKENS` 默认 `112000`（UTF-8 输入字节保守预算，约合 28K–35K tokens）；如内网实际模型总上下文窗口为 32K tokens，可在 `.env` 中调小为 `60000`–`80000` 并 `restart`，系统自动滑窗拆批不溢出。
-  - `V07_MODEL_OUTPUT_TOKENS` 默认 `32768`（算法侧输出预算上限），全链路重试默认 `V07_MODEL_RETRIES=3`、`QA_MODEL_RETRIES=3`、`RISK_INTERPRETATION_MODEL_RETRIES=3`、`RISK_INTERPRETATION_VALIDATION_RETRIES=3`。
+  - `V07_MODEL_OUTPUT_TOKENS` 默认 `16384`（算法侧输出预算上限），全链路重试默认 `V07_MODEL_RETRIES=3`、`QA_MODEL_RETRIES=3`、`RISK_INTERPRETATION_MODEL_RETRIES=3`、`RISK_INTERPRETATION_VALIDATION_RETRIES=3`。
 
 ### 9.3 Test Console 外置与置顶长会议标杆预设
 
