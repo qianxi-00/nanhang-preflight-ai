@@ -64,7 +64,17 @@
 
 ## `192.168.16.69` 测试环境上线与零真实大模型调用验收
 
-（待本轮部署上线与无模型验收完成后回填实测指标。）
+69 测试环境（`/data/caoke/nanhang-preflight-ai` `test` 分支、发布目录 `/data/caoke/.nanhang-sop-v07/releases/fb8b82c`，保留原 MySQL 数据卷 `nanhang-sop-v07_mysql_data`、原 PG 回滚卷 `nanhang-sop-v07_data`/`nanhang-sop-v07_pgvector_data` 与全部 `env` 凭证，其中 `qa-release-worker.env` 保持 `QA_FILE_ORIGIN=http://test-console:18118,http://192.168.16.102:8088`）已平滑滚动升级至镜像 **`nanhang-sop-primary:fb8b82c`**（ID `5dc2e08da407`，含 `numpy==2.5.5` / `pymysql==1.2.4` / `cryptography==46.0.7`），并完成全项**零业务大模型调用**验收：
+
+| 验收维度 | 实测结果与精确证据 |
+|---|---|
+| **MySQL 8.0.39 自动迁移与存量倒排回填** | `migrate` / `qa-migrate` 均 **`Exited (0)`**；`preflight` 总表数 `20 → 21`；`SHOW CREATE TABLE qa_index_postings` 确认 `` `term` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL `` + 联合主键 + `ix_qa_index_postings_doc_ver`；`SHOW COLUMNS FROM qa_index_chunks LIKE 'embedding_blob'` 确认 `Type=mediumblob`；存量 PDF **`doc-e2e-mysql-v110-pdf`**（`v1`, `completed`, `chunk_count=27`）自动完成出锁回填 **`postings_ready=1`**、**`postings_cnt=5035`**（原历史 `failed` 版本 `doc-e2e-mysql-v110` 精准跳过保持 `0`） |
+| **容器健康、`numpy` 与探活** | `api` / `test-console` / `mysql` / `ingress` / `hiagent-mock` 全 `Up (healthy)`，`worker` / `qa-worker` / `sender` 全 `Up`；容器内 `api` / `qa-worker` / `test-console` `numpy.__version__` 均为 **`2.5.5`**；`127.0.0.1:18118/healthz`、`127.0.0.1:18118/`、`https://192.168.16.69:18117/healthz` 及容器内 `api:8080/healthz` 全部 **`HTTP 200`** |
+| **日志卫生与零业务推理核验** | 全 9 个 `nanhang-sop-v07-*` 容器日志巡检：**`traceback=0`、`mysql_err=0`、`secret_leaks=0`**；全程零业务大模型/Embedding/Rerank 调用（注：`worker-1` 启动自带能力探活 `probe()` 触发 1 次 `hiagent-mock` 握手并经重试机制返回 `200 OK`） |
+| **测试控制台标杆长文预设热加载（`/api/sop/presets`）** | `HTTP 200`，返回 **3 场置顶标杆长会议**（`source="pinned_benchmark"`，仅核对元数据）：<br>• `preset-pinned-arch-benchmark-01-0919-23`：`CZ3105`（`2026-09-19`），主会 `82` 段 / `4983` 字（`seq=1..82` 严格连续），补录 `10` 段 / `409` 字（`seq=1..10` 严格连续），`segment_id` 冲突 `0`<br>• `preset-pinned-arch-benchmark-02-0919-15`：`CZ3101`（`2026-09-19`），主会 `72` 段 / `7828` 字（`seq=1..72` 严格连续），补录 `9` 段 / `403` 字（`seq=1..9` 严格连续），`segment_id` 冲突 `0`<br>• `preset-pinned-arch-benchmark-03-0919-33`：`CZ3537`（`2026-09-19`），主会 `67` 段 / `4437` 字（`seq=1..67` 严格连续），补录 `13` 段 / `615` 字（`seq=1..13` 严格连续），`segment_id` 冲突 `0` |
+| **存量知识库与历史记录无损** | `GET /api/qa/library/documents` `200`（`doc-e2e-mysql-v110-pdf` `v1`/`completed`/`enabled=true`/`27` 片完好）；`GET /api/qa/library/faqs` `200`（`3/3 enabled`）；`GET /api/history/counts` `200`（`sop=4, qa=5, risk=6, archived={sop:3,qa:3,risk:4}, db={sop:1,qa:2,risk:2}, db_connected=true`） |
+
+> 备注：旧版 `/data/caoke/.nanhang-sop-v07/deploy.sh` 已备份为 `deploy.sh.bak-24addb8`，`releases/24addb8` 与原 PG 卷均完整保留，支持秒级回退。
 
 ## 未验证项与后续行动
 
