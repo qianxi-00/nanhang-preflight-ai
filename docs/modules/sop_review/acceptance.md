@@ -44,7 +44,7 @@
 | 回调与 outbox 原子性 | 任务终态、阶段游标、符合条件的 minutes task、next_minutes_task_id 和 callback outbox event 同事务提交；模拟事务回滚均不可见，提交后 signal 立即触发 dispatcher，signal 丢失由扫描恢复。minutes 执行不等待 callback 204，任何回调错误不得重跑模型或回滚结果。 |
 | 事件有序投递 | 每 meeting `event_seq` 严格递增且持久唯一，不同会议可并行；同会议较新事件不得越过未确认前序。模拟 204 前崩溃、连接失败、超时、408/429/5xx、重复 event_id、同 ID 异文、乱序/跳号、鉴权/永久 schema 失败和进程重启；重试保持 event_id/seq/type/task body，成功 204 前后端须已持久去重/顺序检查/业务更新。验证四种 event_type 分别匹配 main final、supplement live/final、minutes final；尤其失败 task 没有 result 时仍按 envelope event_type 路由，不能从 kind 或 result 猜 phase。旧事件不能回写新视图。 |
 | 全历史与窗口计划 | 使用规则发言顺序交错、跨窗问答、远距补答、代词、否定/条件/更正，验证动态 `itemCategory`（回退 `sopStage`、单组上限 `15` 要点）并行分组、累计优先与超限尾窗回退（主会重叠 `10` 段、补录重叠 `2` 段），以及默认输入预算 `96000`、输出上限 `16384`、切窗重叠 `2` 个切片；核对片段原址与偏移、重复窗口去重。移除单任务 token 上限并保留每任务 `160` 次调用上限。无法全读时任务失败，不得截断、摘要冒充原文或发部分 reducer 结果。 |
-| 故障恢复与限流 | 验证 LangGraph Send/reducer 工作键恰好一次、恢复已验 artifact、checkpoint 仅引用/游标/预算；过期 lease worker 不能发布，心跳异常触发取消信号中止在途执行。模型调用并发初值每 meeting 6、全局 12，检查多 worker 共享限制。日志无全文、完整 prompt、凭证或人员身份。 |
+| 故障恢复与限流 | 验证 `ordered_parallel` + `TaskRuntime.memo` 工作键恰好一次、恢复已验 artifact、checkpoint 仅引用/游标/预算；过期 lease worker 不能发布，心跳异常触发取消信号中止在途执行。模型调用并发支持按会议与全局双层信号量限流，检查多 worker 共享限制。日志无全文、完整 prompt、凭证或人员身份。 |
 | 纪要两阶段路由起草 | 验证 `minutes_route -> parallel minutes_draft -> assemble` 两阶段 Map-Reduce 流水线，以及注入无效结构、错误段号、跨阶段证据、伪引文、缺要点时的定向校验重试（`minutes_route` / `minutes_draft` 各最多 1 次重试，草稿重试携带 `previous_output` 且超窗先裁剪它；超限多窗切分起草、不使用 128 字符截断）。关键覆盖/证据/最终结构修不好即失败并保留旧有效结果；真实证据不足为成功 uncovered。QA、原文未答问题、纠正、案例及其他事项必须能回到具体来源。 |
 
 ### 集成源码中的证据质量回归

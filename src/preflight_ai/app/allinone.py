@@ -176,9 +176,10 @@ def run_healthcheck(env: dict[str, str] | None = None, *, timeout: float = 3.0) 
     urls = [f'http://127.0.0.1:{api_port}/healthz']
     if console_enabled:
         urls.append(f'http://127.0.0.1:{console_port}/healthz')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for url in urls:
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as resp:
+            with opener.open(url, timeout=timeout) as resp:
                 if resp.status != 200:
                     return False
         except (urllib.error.URLError, TimeoutError, OSError):
@@ -294,10 +295,9 @@ def main(argv: list[str] | None = None) -> None:
     qa_enabled = parse_bool_env('QA_ENABLED', settings.qa_enabled)
     console_enabled = parse_bool_env('CONSOLE_ENABLED', True)
     sender_configured = bool(os.environ.get('SOP_RESULT_URL', '').strip())
-    wakeup_ports = allocate_wakeup_env()
     log.info(
         'allinone_boot backend=%s protocol=%s qa_enabled=%s risk_enabled=%s console_enabled=%s '
-        'sender_enabled=%s auth_disabled=%s wakeup_ports=%s',
+        'sender_enabled=%s auth_disabled=%s',
         settings.model_backend,
         settings.sop_protocol,
         qa_enabled,
@@ -305,7 +305,6 @@ def main(argv: list[str] | None = None) -> None:
         console_enabled,
         sender_configured,
         settings.auth_disabled,
-        wakeup_ports,
     )
     if not sender_configured:
         log.info('sender_skipped reason=SOP_RESULT_URL_not_configured')
@@ -314,6 +313,8 @@ def main(argv: list[str] | None = None) -> None:
     wait_for_database(settings.database_url, timeout_seconds=wait_seconds)
     run_migrations(qa_enabled=qa_enabled)
 
+    wakeup_ports = allocate_wakeup_env()
+    log.info('allinone_wakeup_allocated ports=%s', wakeup_ports)
     specs = build_process_specs(wakeup_env=wakeup_ports)
     grace_seconds = float(os.environ.get('STOP_GRACE_SECONDS', '25') or '25')
     raise SystemExit(supervise(specs, grace_seconds=grace_seconds))

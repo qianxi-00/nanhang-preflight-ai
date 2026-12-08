@@ -391,8 +391,8 @@ def test_hiagent_504_single_fallback_orphan_think_and_ca_cache(monkeypatch, tmp_
     http = httpx.Client(transport=httpx.MockTransport(handler))
     model = HiAgentStructuredModel(settings, http_client=http)
     try:
-        r1 = model('k1', 'sys', {'n': 1}, ProbeResult, timeout=5, output_tokens=256, capability='sop_review')
-        r2 = model('k2', 'sys', {'n': 2}, ProbeResult, timeout=5, output_tokens=256, capability='sop_review')
+        r1 = model('k1', 'sys', {'n': 1}, ProbeResult, timeout=10, output_tokens=256, capability='risk_interpretation')
+        r2 = model('k2', 'sys', {'n': 2}, ProbeResult, timeout=10, output_tokens=256, capability='risk_interpretation')
         assert r1.items == [] and r2.items == []
     finally:
         model.close()

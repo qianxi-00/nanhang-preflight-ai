@@ -16,6 +16,7 @@ _EXCERPT_MIN_CHARS = 20
 _EXCERPT_MAX_CHARS = 95
 _FUZZY_MIN_ANCHOR_CHARS = 8
 _FUZZY_MIN_CONTAINMENT = 0.82
+_AUTOCORRECT_MIN_ANCHOR_CHARS = 6
 
 _COMPACT_PUNCT = str.maketrans({
     '，': ',',
@@ -274,32 +275,42 @@ def _clean_anchor_edges(anchor: str) -> str:
     return cleaned
 
 
+def _anchor_content_len(norm_text: str) -> int:
+    return sum(1 for ch in norm_text if ch.isalnum())
+
+
 def _find_exact_span(anchor: str, text: str) -> tuple[int, int] | None:
     """Locate anchor in text via direct verbatim or compact-normalized matching. Returns [start, end) in text."""
     if not isinstance(anchor, str) or not anchor.strip() or not isinstance(text, str) or not text:
         return None
-    direct = text.find(anchor)
-    if direct >= 0:
-        return direct, direct + len(anchor)
-
     stripped = _clean_anchor_edges(anchor)
     if not stripped:
         return None
-    if stripped != anchor:
-        direct = text.find(stripped)
-        if direct >= 0:
-            return direct, direct + len(stripped)
-
     norm_text, orig_indices = _compact_normalize(text)
     if not norm_text:
         return None
     norm_anchor, _ = _compact_normalize(stripped)
     if not norm_anchor:
         return None
-    if len(norm_anchor) >= 2 or (len(norm_anchor) == 1 and norm_anchor == norm_text):
-        pos = norm_text.find(norm_anchor)
-        if pos >= 0:
-            return orig_indices[pos], orig_indices[pos + len(norm_anchor) - 1] + 1
+    content_chars = _anchor_content_len(norm_anchor)
+    if norm_anchor != norm_text:
+        if len(norm_anchor) < 2 or content_chars < 2:
+            return None
+    elif content_chars < 1:
+        return None
+
+    direct = text.find(anchor)
+    if direct >= 0:
+        return direct, direct + len(anchor)
+
+    if stripped != anchor:
+        direct = text.find(stripped)
+        if direct >= 0:
+            return direct, direct + len(stripped)
+
+    pos = norm_text.find(norm_anchor)
+    if pos >= 0:
+        return orig_indices[pos], orig_indices[pos + len(norm_anchor) - 1] + 1
 
     # Support explicit ellipsis anchor (e.g. "前半段核心词...后半段核心词") within a bounded span.
     parts = [p.strip() for p in _ELLIPSIS_SPLIT_RE.split(stripped) if p.strip()]
@@ -497,6 +508,7 @@ class Presented:
                     seen_entries.add(entry)
                     self.citable_entries.append(entry)
         self.sources = sources
+        self._source_by_pos = {(phase, seq): seg for (phase, _ident, seq), seg in sources.items()}
 
     def _valid_parts(self, key: tuple[str, str, int]) -> list[str]:
         source = self.sources.get(key)
@@ -554,17 +566,26 @@ class Presented:
                         )
                     resolved = (citation.phase, declared_ident, citation.seq, matched_part, matched_span)
 
-            # Stage 2: Deterministic cross-segment auto-correction if anchor uniquely matches another citable segment.
+            # Stage 2: Deterministic cross-segment auto-correction only for specific anchors (>= 6 content chars)
+            # and never when the model explicitly quoted a non-citable (±1 context) segment verbatim.
             if resolved is None:
+                norm_anchor, _ = _compact_normalize(_clean_anchor_edges(anchor))
+                allow_autocorrect = _anchor_content_len(norm_anchor) >= _AUTOCORRECT_MIN_ANCHOR_CHARS
+                if allow_autocorrect and not declared_ident:
+                    forbidden_seg = self._source_by_pos.get((citation.phase, citation.seq))
+                    if forbidden_seg is not None and _find_exact_span(anchor, forbidden_seg.get('text', '')) is not None:
+                        allow_autocorrect = False
+
                 exact_hits: list[tuple[str, str, int, str, tuple[int, int]]] = []
-                seen_pos: set[tuple[str, int]] = set()
-                for cand_phase, cand_ident, cand_seq, cand_part in self.citable_entries:
-                    if (cand_phase, cand_seq) in seen_pos:
-                        continue
-                    span = _find_exact_span(anchor, cand_part)
-                    if span is not None:
-                        seen_pos.add((cand_phase, cand_seq))
-                        exact_hits.append((cand_phase, cand_ident, cand_seq, cand_part, span))
+                if allow_autocorrect:
+                    seen_pos: set[tuple[str, int]] = set()
+                    for cand_phase, cand_ident, cand_seq, cand_part in self.citable_entries:
+                        if (cand_phase, cand_seq) in seen_pos:
+                            continue
+                        span = _find_exact_span(anchor, cand_part)
+                        if span is not None:
+                            seen_pos.add((cand_phase, cand_seq))
+                            exact_hits.append((cand_phase, cand_ident, cand_seq, cand_part, span))
 
                 if len(exact_hits) == 1:
                     cand_phase, cand_ident, cand_seq, cand_part, span = exact_hits[0]
@@ -718,6 +739,12 @@ def public_block(block: Block, presented: Presented) -> dict:
         result['text'] = block.text.strip()
         result['evidence'] = top_spans
         return result
+
+    if turns[0]['role'] != 'question':
+        raise invalid('case 轮次必须以 question 开头')
+    for prev, curr in zip(turns, turns[1:]):
+        if prev['role'] == 'question' and curr['role'] == 'question':
+            raise invalid('case 多轮中不得出现无 answer 间隔的连续 question')
 
     result['turns'] = turns
     merged = {quote_key(cite): cite for line in turns for cite in line['evidence']}

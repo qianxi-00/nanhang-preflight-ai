@@ -24,7 +24,7 @@ def isolate_http_environment(monkeypatch):
 def test_input_budget_is_independent_from_the_output_cap():
     settings = Settings(_env_file=None)
     assert settings.v07_model_context_tokens == 112_000
-    assert settings.v07_model_output_tokens == 32_768
+    assert settings.v07_model_output_tokens == 16_384
     limits = {'context': settings.v07_model_context_tokens, 'output': settings.v07_model_output_tokens}
     runtime = TaskRuntime(None, {'clock_monotonic': 0, 'claimed_at': 0, 'started_at': 0,
                                 'plan': {'limits': limits, 'deadline_seconds': 100}}, None, None)
@@ -59,7 +59,8 @@ def test_deepseek_json_probe_can_disable_thinking_without_changing_gateway_defau
             model.close()
     assert sent[0]['thinking'] == {'type': 'disabled'}
     assert 'thinking' not in sent[2]
-    assert sent[1]['max_completion_tokens'] == 32_768
+    assert sent[1]['max_tokens'] == 16_384
+    assert 'max_completion_tokens' not in sent[1]
     assert all(request['response_format'] == {'type': 'json_object'} for request in sent)
 
 

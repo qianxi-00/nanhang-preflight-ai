@@ -367,15 +367,18 @@ def test_uncovered_rule_excluded_at_route_draft_and_assemble_even_if_model_route
         draft_rule_ids_seen.append(ident)
         if ident == 'covered_main':
             return {'blocks': [paragraph(s1, '本班执飞北京大兴，客座率约九成。')]}
+        if ident is None:
+            return {'blocks': [paragraph(s2, '会上提及党员相关事项尚未完成确认。')]}
         return {'blocks': [paragraph(s3, '补录明确目标关门时间为起飞前十分钟。')]}
 
     result = generate(runtime=Replay(respond), align_final_evidence=True, **work)
     assert schema_accepts(result, SCHEMAS['MinutesDocument'])
     assert route_rules_seen == [['covered_main', 'covered_supp']]
-    assert draft_rule_ids_seen == ['covered_main', 'covered_supp']
+    assert set(draft_rule_ids_seen) == {'covered_main', 'covered_supp', None}
+    assert len(draft_rule_ids_seen) == 3
     blue_ids = [t['rule_id'] for sec in result['sections'] for t in sec['topics']]
     green_ids = [t['rule_id'] for sec in result['supplement_sections'] for t in sec['topics']]
-    assert blue_ids == ['covered_main']
+    assert blue_ids == ['covered_main', None]
     assert green_ids == ['covered_supp']
     assert 'uncovered_rule' not in blue_ids and 'uncovered_rule' not in green_ids
 

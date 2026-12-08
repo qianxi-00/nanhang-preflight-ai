@@ -16,7 +16,6 @@ from preflight_ai.modules.meeting_minutes._v07_content import (
     build_draft_prompt,
     build_draft_retry_prompt,
 )
-from preflight_ai.modules.meeting_minutes._v07_coverage import supplement_rule_ids
 from preflight_ai.modules.meeting_minutes.v07 import (
     MinutesError,
     _PREFIX as _MINUTES_PREFIX,
@@ -110,6 +109,63 @@ def reconciliation(prior, final):
     return changes
 
 
+class _ScopedCancelEvent:
+    """Child cancel event that fires when either its local flag or parent cancel_event is set."""
+
+    def __init__(self, parent: Event | None = None):
+        self._parent = parent
+        self._local = Event()
+
+    def set(self) -> None:
+        self._local.set()
+
+    def is_set(self) -> bool:
+        return self._local.is_set() or (self._parent is not None and self._parent.is_set())
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if self._parent is None:
+            return self._local.wait(timeout)
+        if timeout is None:
+            while not self.is_set():
+                self._local.wait(0.1)
+            return True
+        deadline = monotonic() + max(0.0, float(timeout))
+        while True:
+            if self.is_set():
+                return True
+            rem = deadline - monotonic()
+            if rem <= 0:
+                return False
+            if self._local.wait(min(0.1, rem)):
+                return True
+
+
+def _derive_runtime(runtime, cancel_event):
+    if not isinstance(runtime, TaskRuntime):
+        return runtime
+    derived = TaskRuntime.__new__(TaskRuntime)
+    derived.store = runtime.store
+    derived.claim = runtime.claim
+    derived.slots = runtime.slots
+    derived.model = runtime.model
+    derived.cancel_event = cancel_event
+    derived._model_kwargs = runtime._model_kwargs
+    derived.limits = runtime.limits
+    derived.deadline = runtime.deadline
+    return derived
+
+
+def _route_endpoint(settings, route) -> str:
+    explicit = getattr(route, 'base_url', None)
+    if explicit:
+        return str(explicit).strip().rstrip('/')
+    if route.backend == 'hiagent_workflow':
+        return str(getattr(settings, 'hiagent_base_url', '') or '').strip().rstrip('/')
+    return str(getattr(settings, 'model_base_url', '') or '').strip().rstrip('/')
+
+
 def _same_non_thinking_final_route(settings) -> bool:
     """Return True when sop_final_review and sop_review resolve to the exact same non-thinking model route."""
     if settings is None or not hasattr(settings, 'capability_route'):
@@ -122,6 +178,8 @@ def _same_non_thinking_final_route(settings) -> bool:
         and scan_route.backend == final_route.backend
         and scan_route.model_name == final_route.model_name
         and scan_route.api_key == final_route.api_key
+        and scan_route.transport_mode == final_route.transport_mode
+        and _route_endpoint(settings, scan_route) == _route_endpoint(settings, final_route)
     )
 
 
@@ -241,6 +299,8 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
     prelaunched_uncovered: dict = {}
     stream_lock = Lock()
     limit = max(2, _parallel_limit(runtime))
+    recheck_cancel = _ScopedCancelEvent(getattr(runtime, 'cancel_event', None))
+    recheck_runtime = _derive_runtime(runtime, recheck_cancel)
 
     with _use_pool(recheck_pool, max_workers=limit, prefix='sop-recheck') as pool:
         def on_group_complete(group, group_scans, group_points):
@@ -250,6 +310,7 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
             points_by_name = {(row['rule_id'], row['point_name']): row for row in group_points}
 
             uncovered_rules = []
+            confirmed_in_group: list[tuple[dict, dict]] = []
             for rule in group:
                 rule_id = rule['id']
                 rule_has_escalation = False
@@ -292,8 +353,8 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
                             point_key = f'final-conflict-stream:{stream_seed}:point:{_digest(name)}'
 
                             def _run_recheck(pk=point_key, cf=conflict):
-                                return runtime.memo(pk, lambda: _recheck_point(
-                                    runtime, pk, **cf, segments=segments, index=index,
+                                return recheck_runtime.memo(pk, lambda: _recheck_point(
+                                    recheck_runtime, pk, **cf, segments=segments, index=index,
                                     asr_glossary=asr_glossary,
                                 ))
 
@@ -304,8 +365,8 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
                             cf_list = [cf for _, cf in pending_conflicts]
 
                             def _run_rule_batch(bk=batch_key, rl=rule, cfs=cf_list):
-                                return runtime.memo(bk, lambda: _recheck_rule_batch(
-                                    runtime, bk, rule=rl, point_conflicts=cfs,
+                                return recheck_runtime.memo(bk, lambda: _recheck_rule_batch(
+                                    recheck_runtime, bk, rule=rl, point_conflicts=cfs,
                                     segments=segments, index=index, asr_glossary=asr_glossary,
                                 ))
 
@@ -334,6 +395,10 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
                         uncovered_rules.append({**rule, 'recognitionPoints': both_uncovered_pts})
 
                 if not rule_has_escalation and on_rule_confirmed is not None and full_rule_present and rule_already_covered:
+                    confirmed_in_group.append((rule, rule_point_findings))
+
+            if confirmed_in_group and on_rule_confirmed is not None:
+                for rule, rule_point_findings in confirmed_in_group:
                     on_rule_confirmed(rule, rule_point_findings)
 
             if uncovered_rules:
@@ -353,7 +418,7 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
 
                         def _run_uncovered(uk=uncovered_key, ur=pending_rules):
                             try:
-                                return _deep_verify_uncovered(runtime, uk, ur, segments, index, asr_glossary)
+                                return _deep_verify_uncovered(recheck_runtime, uk, ur, segments, index, asr_glossary)
                             except (ReviewError, WindowBudgetError, ExecutionError) as exc:
                                 code = getattr(exc, 'code', None)
                                 if code in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT', 'INVALID_EVIDENCE',
@@ -386,13 +451,13 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
                 prelaunched_rechecks=prelaunched_rechecks,
                 prelaunched_uncovered=prelaunched_uncovered,
             )
-        except BaseException:
+        finally:
+            recheck_cancel.set()
             with stream_lock:
                 for fut in prelaunched_rechecks.values():
                     fut.cancel()
                 for fut in prelaunched_uncovered.values():
                     fut.cancel()
-            raise
     runtime.memo('final_conflict_recheck_summary', lambda: summary)
     return reconciled
 
@@ -554,11 +619,12 @@ class Worker:
         compact_by_id = {r['id']: _compact_rule(r) for r in rules}
         all_rule_names = {r['id']: r['name'] for r in rules}
         main_omitted = set(main.get('omitted_rule_ids', ())) if isinstance(main, dict) else set()
-        prior_supp_allowed = (
-            supplement_rule_ids(main, prior) if isinstance(main, dict) and isinstance(prior, dict) else set()
-        )
+        confirmed_order: list[str] = []
+        confirmed_set: set[str] = set()
         prelaunched_drafts: dict = {}
         draft_lock = Lock()
+        route_cancel = _ScopedCancelEvent(cancel_event)
+        route_runtime = _derive_runtime(runtime, route_cancel)
 
         document_cached = (
             self.store.artifact(claim, sha256(f'{base_prefix}/document'.encode('utf-8')).hexdigest()) is not None
@@ -566,7 +632,7 @@ class Worker:
         route_future = (
             pipe_pool.submit(
                 pre_route_meeting,
-                runtime=runtime, rules=rules, segments=sources, supplement_used=supplement_used,
+                runtime=route_runtime, rules=rules, segments=sources, supplement_used=supplement_used,
                 align_final_evidence=True, retry_generation=retry_generation,
                 asr_glossary=effective_glossary,
             )
@@ -574,13 +640,18 @@ class Worker:
         )
 
         def on_rule_confirmed(rule, point_findings):
+            ident = rule['id']
+            with draft_lock:
+                if ident not in confirmed_set:
+                    confirmed_set.add(ident)
+                    confirmed_order.append(ident)
+                confirmed_snapshot = list(confirmed_order)
             if route_future is None or not route_future.done():
                 return
             try:
                 routed_data = route_future.result()
             except Exception:
                 return
-            ident = rule['id']
             compact_rule = compact_by_id.get(ident)
             if compact_rule is None or _is_macro_overview_rule(compact_rule):
                 # Macro overview rules undergo cross-rule anchor arbitration in generate(); skip speculative draft.
@@ -601,7 +672,7 @@ class Worker:
                 raw_refs.extend(pt_refs)
             aggregate = all if rule['coverageMode'] == 'all' else any
             covered_by = 'main' if aggregate(main_only) else 'supplement'
-            supp_req = (ident in main_omitted and covered_by == 'supplement') or (ident in prior_supp_allowed)
+            supp_req = ident in main_omitted and covered_by == 'supplement'
 
             refs = []
             seen_refs = set()
@@ -641,13 +712,16 @@ class Worker:
             safe_id = sha256(ident.encode('utf-8')).hexdigest()[:12]
             draft_key = f'{prefix}/draft/{safe_id}'
             retry_key = f'{prefix}/draft-retry/{safe_id}'
-            siblings = [name for rid, name in all_rule_names.items() if rid != ident]
+            # Only expose rules already confirmed covered — never unconfirmed/uncovered rules.
+            siblings = [all_rule_names[rid] for rid in confirmed_snapshot if rid != ident and rid in all_rule_names]
+            spec_cancel = _ScopedCancelEvent(cancel_event)
+            spec_runtime = _derive_runtime(runtime, spec_cancel)
 
             def _spec_draft():
                 def execute_topic():
                     try:
                         return _draft_topic(
-                            runtime, draft_key, retry_key, compact_rule, route_entry, refs,
+                            spec_runtime, draft_key, retry_key, compact_rule, route_entry, refs,
                             supplement_required=supp_req, final_review=final_review,
                             sources=routed_data['sources'], by_position=routed_data['by_position'],
                             sibling_covered_topics=siblings,
@@ -656,11 +730,11 @@ class Worker:
                     except MinutesError as exc:
                         return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
 
-                return runtime.memo(vkey, execute_topic, cache_if=lambda res: 'error' not in res)
+                return spec_runtime.memo(vkey, execute_topic, cache_if=lambda res: 'error' not in res)
 
             with draft_lock:
                 if ident not in prelaunched_drafts:
-                    prelaunched_drafts[ident] = (vkey, pipe_pool.submit(_spec_draft))
+                    prelaunched_drafts[ident] = (vkey, pipe_pool.submit(_spec_draft), spec_cancel)
 
         try:
             coverage = review_coverage(
@@ -672,40 +746,41 @@ class Worker:
                 on_rule_confirmed=on_rule_confirmed if route_future is not None else None,
                 settings=self.settings, recheck_pool=recheck_pool,
             )
-        except BaseException:
+
+            precomputed_routes = None
+            if route_future is not None:
+                try:
+                    precomputed_routes = route_future.result()
+                except MinutesError:
+                    precomputed_routes = None
+
+            with draft_lock:
+                draft_snapshot = dict(prelaunched_drafts)
+
+            minutes_sig = inspect.signature(generate).parameters
+            minutes_extra = {}
+            if 'asr_glossary' in minutes_sig:
+                minutes_extra['asr_glossary'] = effective_glossary
+            if 'precomputed_routes' in minutes_sig and precomputed_routes is not None:
+                minutes_extra['precomputed_routes'] = precomputed_routes
+            if 'prelaunched_drafts' in minutes_sig and draft_snapshot:
+                minutes_extra['prelaunched_drafts'] = draft_snapshot
+
+            minutes = generate(
+                runtime=runtime, rules=rules, segments=sources, meeting_info=meeting_info,
+                main_baseline=main, final_coverage=coverage,
+                align_final_evidence=True,
+                retry_generation=retry_generation,
+                **minutes_extra,
+            )
+        finally:
+            route_cancel.set()
             if route_future is not None:
                 route_future.cancel()
             with draft_lock:
-                for _, spec_fut in prelaunched_drafts.values():
+                for _, spec_fut, spec_cancel in prelaunched_drafts.values():
+                    spec_cancel.set()
                     spec_fut.cancel()
-            raise
-
-        precomputed_routes = None
-        if route_future is not None:
-            try:
-                precomputed_routes = route_future.result()
-            except MinutesError:
-                precomputed_routes = None
-
-        with draft_lock:
-            draft_snapshot = dict(prelaunched_drafts)
-
-        minutes_sig = inspect.signature(generate).parameters
-        minutes_extra = {}
-        if 'asr_glossary' in minutes_sig:
-            minutes_extra['asr_glossary'] = effective_glossary
-        if 'precomputed_routes' in minutes_sig and precomputed_routes is not None:
-            minutes_extra['precomputed_routes'] = precomputed_routes
-        if 'prelaunched_drafts' in minutes_sig and draft_snapshot:
-            minutes_extra['prelaunched_drafts'] = draft_snapshot
-
-        minutes = generate(
-            runtime=runtime, rules=rules, segments=sources, meeting_info=meeting_info,
-            main_baseline=main, final_coverage=coverage,
-            align_final_evidence=True,
-            retry_generation=retry_generation,
-            **minutes_extra,
-        )
         runtime.memo('coverage_reconciliation', lambda: {
             'main_task_id': plan['main_baseline'], 'main_changes': reconciliation(main, coverage),
             'supplement_task_id': plan['supplement_baseline'], 'supplement_changes': reconciliation(supplement, coverage),
@@ -828,13 +903,22 @@ class Worker:
                     break
         return dispatched
 
-    def _wait(self, seconds: float) -> None:
+    def _wait(self, seconds: float, *, exact: bool = False, backoff: bool = False) -> None:
         if self.stop_event.is_set():
             return
         if sleep is not _REAL_SLEEP:
             sleep(seconds)
             return
-        self._poll.wait(seconds, stop_event=self.stop_event)
+        if backoff:
+            self.stop_event.wait(max(0.0, float(seconds)))
+            return
+        self._poll.wait(seconds, stop_event=self.stop_event, exact=exact)
+
+    def _invoke_wait(self, seconds: float, *, exact: bool = False, backoff: bool = False) -> None:
+        if '_wait' in self.__dict__:
+            self._wait(seconds)
+            return
+        self._wait(seconds, exact=exact, backoff=backoff)
 
     def run(self):
         count = self.settings.worker_concurrency
@@ -850,19 +934,25 @@ class Worker:
                         if dispatched:
                             self._poll.mark_busy()
                             continue
-                        if active:
-                            wait_for = 0.2
-                        else:
-                            remaining_backoff = self.storage_retry_at - monotonic()
-                            if remaining_backoff > 0:
-                                wait_for = min(NON_PG_IDLE_POLL_SECONDS, max(0.05, remaining_backoff))
+                        if any(f.done() for f in active):
+                            continue
+                        remaining_backoff = self.storage_retry_at - monotonic()
+                        if remaining_backoff > 0:
+                            if active:
+                                self._invoke_wait(max(0.05, remaining_backoff), exact=True)
                             else:
-                                try:
-                                    db_delay = self.queue.next_wakeup_delay(idle_cap)
-                                except _DB_ERRORS:
-                                    db_delay = NON_PG_IDLE_POLL_SECONDS
-                                wait_for = db_delay if listener.active else min(db_delay, self._poll.interval)
-                        self._wait(wait_for)
+                                self._invoke_wait(max(0.05, remaining_backoff), backoff=True)
+                            continue
+                        if active and len(active) >= count:
+                            # All slots busy: rely on future done_callback instead of 5 QPS DB polling.
+                            self._invoke_wait(idle_cap, exact=True)
+                            continue
+                        try:
+                            db_delay = self.queue.next_wakeup_delay(idle_cap)
+                        except _DB_ERRORS:
+                            db_delay = NON_PG_IDLE_POLL_SECONDS
+                        wait_for = db_delay if listener.active else min(db_delay, self._poll.interval)
+                        self._invoke_wait(wait_for, exact=listener.active)
                 return
 
             import psycopg
@@ -875,20 +965,23 @@ class Worker:
                             dispatched = self._dispatch(executor, active, count)
                             if dispatched:
                                 continue
-                            if active:
-                                wait_for = 0.25
+                            if any(f.done() for f in active):
+                                continue
+                            if active and len(active) >= count:
+                                wait_for = PG_LISTEN_FALLBACK_SECONDS
                             else:
                                 try:
                                     wait_for = self.queue.next_wakeup_delay(PG_LISTEN_FALLBACK_SECONDS)
                                 except _DB_ERRORS:
                                     wait_for = 1.0
                             deadline = monotonic() + wait_for
+                            slice_cap = 0.2 if active else 1.0
                             while not self.stop_event.is_set():
                                 remaining = deadline - monotonic()
                                 if remaining <= 0:
                                     break
                                 notified = False
-                                for _ in db.notifies(timeout=min(1.0, remaining), stop_after=1):
+                                for _ in db.notifies(timeout=min(slice_cap, remaining), stop_after=1):
                                     notified = True
                                     break
                                 if notified or any(f.done() for f in active):
@@ -896,7 +989,7 @@ class Worker:
                 except _DB_ERRORS as exc:
                     log.warning('worker_listen_error error=%s', type(exc).__name__)
                     if not self.stop_event.is_set():
-                        sleep(1.0)
+                        self._invoke_wait(1.0, backoff=True)
 
 
 def init_db(store):

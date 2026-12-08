@@ -859,7 +859,8 @@ def _scan_plan(runtime, phase: str, segments: list[dict], candidates: list[dict]
             return
         parts = group[0]['recognitionPoints']
         can_split = len(group) > 1 or len(parts) > 1
-        if can_split and not all(fits(active_originals[i:i + 3]) for i in range(max(1, len(active_originals) - 2))):
+
+        def _bisect_group():
             if len(group) > 1:
                 middle = len(group) // 2
                 yield from split_group(group[:middle], active_segments, active_originals, allow_fallback=False)
@@ -869,8 +870,29 @@ def _scan_plan(runtime, phase: str, segments: list[dict], candidates: list[dict]
                 for batch in (parts[:middle], parts[middle:]):
                     yield from split_group([{**group[0], 'recognitionPoints': batch}],
                                            active_segments, active_originals, allow_fallback=False)
-            return
-        yield group, transcript_windows(active_segments, fits)
+
+        if can_split:
+            need_group_split = not fits([])
+            if not need_group_split and active_originals:
+                lightest = sorted(active_originals, key=lambda seg: len(seg['text']))[:min(3, len(active_originals))]
+                if not fits(lightest):
+                    min_group = [{**group[0], 'recognitionPoints': parts[:1]}]
+                    min_prompt, min_payload = _scan_request(
+                        phase, min_group, lightest, main_context,
+                        asr_glossary=asr_glossary, reviewed_through_seq=reviewed_through,
+                    )
+                    need_group_split = runtime.fits(
+                        min_prompt, min_payload, _schema_for(min_group, allow_needs_context=True),
+                    )
+            if need_group_split:
+                yield from _bisect_group()
+                return
+        try:
+            yield group, transcript_windows(active_segments, fits)
+        except WindowBudgetError:
+            if not can_split:
+                raise
+            yield from _bisect_group()
 
     for group in _pack_groups(candidates, max_points=group_max_points):
         yield from split_group(group, segments, originals, allow_fallback=True)

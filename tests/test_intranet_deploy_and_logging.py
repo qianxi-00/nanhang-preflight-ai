@@ -662,7 +662,7 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
     assert settings.qa_rerank_timeout_seconds == 10
     assert settings.qa_rerank_retries == 3
     assert settings.v07_model_context_tokens == 112000
-    assert settings.v07_model_output_tokens == 32768
+    assert settings.v07_model_output_tokens == 16384
     assert settings.v07_model_retries == 3
     assert settings.qa_model_retries == 3
     assert settings.risk_interpretation_model_retries == 3

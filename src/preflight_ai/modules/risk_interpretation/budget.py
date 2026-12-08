@@ -165,7 +165,7 @@ def truncate_knowledge(
     terms = _extract_query_terms(keywords) if keywords else []
     blocks = _split_knowledge_blocks(cleaned, max_bytes) if terms else []
     if len(blocks) >= 2 and terms:
-        scored: list[tuple[float, int, int]] = []
+        scored: list[tuple[float, float, int, int, float]] = []
         for idx, block in enumerate(blocks):
             lowered = block.lower()
             unique_score = 0.0
@@ -179,13 +179,24 @@ def truncate_knowledge(
             # Give a modest provenance bonus to a short opening manual-title block (《...》).
             title_bonus = 0.5 if idx == 0 and '《' in block and '》' in block and len(block) <= 120 else 0.0
             total_score = unique_score + tf_bonus + title_bonus
-            scored.append((total_score, idx, _utf8_len(block)))
+            scored.append((total_score, unique_score, idx, _utf8_len(block), title_bonus))
 
-        if any(score > 0.0 for score, _, _ in scored):
-            ranked = sorted(scored, key=lambda item: (-item[0], item[1]))
+        # Only enable relevance pruning when at least one block has real keyword hits (excluding title_bonus).
+        if any(u_score > 0.0 for _, u_score, _, _, _ in scored):
+            ranked = sorted(scored, key=lambda item: (-item[0], item[2]))
+            best_score, _, best_idx, best_len, _ = ranked[0]
+            if best_len > max_bytes:
+                # Top-scoring clause alone exceeds budget: keep short title (if budget permits) + truncated top clause.
+                title_len = scored[0][3]
+                if best_idx != 0 and scored[0][4] > 0.0:
+                    rem = max_bytes - title_len - 1
+                    if rem >= max(64, max_bytes // 2):
+                        return f'{blocks[0]}\n{_truncate_prefix(blocks[best_idx], rem)}', True
+                return _truncate_prefix(blocks[best_idx], max_bytes), True
+
             selected_indices: list[int] = []
             used_bytes = 0
-            for score, idx, b_len in ranked:
+            for score, _u_score, idx, b_len, _t_bonus in ranked:
                 if score <= 0.0 and selected_indices:
                     break
                 sep = 1 if selected_indices else 0
@@ -193,8 +204,7 @@ def truncate_knowledge(
                     selected_indices.append(idx)
                     used_bytes += sep + b_len
             if not selected_indices:
-                # Top-scoring single clause exceeds max_bytes: truncate that highest-relevance block cleanly.
-                best_block = blocks[ranked[0][1]]
+                best_block = blocks[best_idx]
                 return _truncate_prefix(best_block, max_bytes), True
             selected_indices.sort()
             assembled = '\n'.join(blocks[i] for i in selected_indices)

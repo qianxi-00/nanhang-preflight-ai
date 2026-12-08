@@ -62,17 +62,29 @@ def allocate_wakeup_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Allocate distinct ephemeral loopback UDP ports for all wakeup channels."""
     source = os.environ if env is None else env
     allocated: dict[str, str] = {}
+    used_ports: set[int] = set()
+    pending_env_names: list[str] = []
+    for env_name in TOPIC_ENV_VARS.values():
+        existing = _parse_port(source.get(env_name))
+        if existing is not None:
+            allocated[env_name] = str(existing)
+            used_ports.add(existing)
+        else:
+            pending_env_names.append(env_name)
     sockets: list[socket.socket] = []
     try:
-        for env_name in TOPIC_ENV_VARS.values():
-            existing = _parse_port(source.get(env_name))
-            if existing is not None:
-                allocated[env_name] = str(existing)
-                continue
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.bind((_LOOPBACK, 0))
-            sockets.append(sock)
-            allocated[env_name] = str(sock.getsockname()[1])
+        for env_name in pending_env_names:
+            for _ in range(32):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.bind((_LOOPBACK, 0))
+                sockets.append(sock)
+                port = sock.getsockname()[1]
+                if port not in used_ports:
+                    used_ports.add(port)
+                    allocated[env_name] = str(port)
+                    break
+            else:
+                raise OSError(f'failed to allocate distinct UDP wakeup port for {env_name}')
     finally:
         for sock in sockets:
             try:
@@ -335,15 +347,24 @@ class AdaptivePoll:
         with self._lock:
             self._interval = self.initial
 
-    def wait(self, max_wait: float | None = None, *, stop_event: Event | None = None) -> bool:
-        """Wait for up to the current backoff interval; return True if woken, False if idle/stopped."""
+    def wait(
+        self,
+        max_wait: float | None = None,
+        *,
+        stop_event: Event | None = None,
+        exact: bool = False,
+    ) -> bool:
+        """Wait for up to the current backoff interval (or exact max_wait); return True if woken."""
         stopper = stop_event if stop_event is not None else self._stop_event
         if stopper is not None and stopper.is_set():
             return False
-        with self._lock:
-            delay = self._interval
-        if max_wait is not None:
-            delay = min(delay, max(0.0, float(max_wait)))
+        if exact and max_wait is not None:
+            delay = max(0.0, float(max_wait))
+        else:
+            with self._lock:
+                delay = self._interval
+            if max_wait is not None:
+                delay = min(delay, max(0.0, float(max_wait)))
 
         if delay <= 0.0:
             if self._event.is_set():
@@ -373,8 +394,9 @@ class AdaptivePoll:
                 self._interval = self.active_interval
             return True
 
-        with self._lock:
-            self._interval = min(self.max_interval, max(self.initial, self._interval * self.factor))
+        if not exact:
+            with self._lock:
+                self._interval = min(self.max_interval, max(self.initial, self._interval * self.factor))
         return False
 
 

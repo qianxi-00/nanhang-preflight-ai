@@ -376,7 +376,7 @@ class Settings(BaseSettings):
     model_base_url: str = ''
     model_name: str = ''
     model_api_key: SecretStr = SecretStr('')
-    model_timeout_seconds: int = Field(45, ge=1, le=600)
+    model_timeout_seconds: int = Field(180, ge=1, le=600)
     worker_concurrency: int = Field(4, ge=1, le=32)
 
     sop_protocol: Literal['0.7.0', '0.8.0'] = '0.8.0'
@@ -404,7 +404,7 @@ class Settings(BaseSettings):
     v08_final_reruns: int = Field(1, ge=0, le=3)
     v08_final_rerun_delay_seconds: float = Field(30, ge=0)
     v07_model_context_tokens: int = Field(112_000, ge=2048, description='UTF-8 输入字节与协议开销的保守预算，不是实际 token 数。')
-    v07_model_output_tokens: int = Field(32_768, ge=256)
+    v07_model_output_tokens: int = Field(16_384, ge=256)
     v07_model_max_calls: int = Field(160, ge=1)
     v07_model_retries: int = Field(4, ge=0, le=5)
     v07_model_per_meeting: int = Field(10, ge=1, le=32)
@@ -423,8 +423,6 @@ class Settings(BaseSettings):
         'risk_interpretation',
         'minutes_route',
         'qa',
-        'sop_live_review',
-        'sop_review',
     )
     hiagent_poll_interval_seconds: float = Field(0.5, gt=0, le=30)
     hiagent_poll_initial_interval_seconds: float = Field(0.4, ge=0, le=30)

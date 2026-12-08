@@ -13,7 +13,7 @@ model:
   backend: hiagent_workflow
   timeout_seconds: 180
   context_tokens: 112000
-  output_tokens: 32768
+  output_tokens: 16384
   max_calls: 160
   retries: 3
   per_meeting_concurrency: 10
@@ -29,8 +29,6 @@ model:
       - risk_interpretation
       - minutes_route
       - qa
-      - sop_live_review
-      - sop_review
     poll_interval_seconds: 0.5
     poll_initial_interval_seconds: 0.4
     poll_max_interval_seconds: 1.5

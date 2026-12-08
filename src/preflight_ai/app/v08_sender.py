@@ -126,6 +126,20 @@ class Sender:
             with self.client.stream('POST', self.url, headers={'Authorization': 'Bearer ' + self.token},
                                     json=event, follow_redirects=False, timeout=10) as reply:
                 code = reply.status_code
+                # Drain small success response bodies (excluding 204 & error responses) so httpx reuses keep-alive.
+                if (
+                    code in self.success_codes
+                    and code != 204
+                    and not getattr(reply, 'is_stream_consumed', True)
+                ):
+                    raw_len = reply.headers.get('content-length') if hasattr(reply, 'headers') else None
+                    too_large = bool(raw_len and raw_len.strip().isdigit() and int(raw_len.strip()) > 4096)
+                    if not too_large and hasattr(reply, 'iter_raw'):
+                        drained = 0
+                        for chunk in reply.iter_raw(chunk_size=1024):
+                            drained += len(chunk)
+                            if drained >= 4096:
+                                break
         except httpx.TransportError:
             code = 0
         except Exception as exc:
@@ -173,13 +187,22 @@ class Sender:
             return max_wait
         return max(0.5, min(max_wait, float(soonest) - now))
 
-    def _sleep(self, seconds: float) -> None:
+    def _sleep(self, seconds: float, *, exact: bool = False, backoff: bool = False) -> None:
         if self.stop_event.is_set():
             return
         if sleep is not _REAL_SLEEP:
             sleep(seconds)
             return
-        self._poll.wait(seconds, stop_event=self.stop_event)
+        if backoff:
+            self.stop_event.wait(max(0.0, float(seconds)))
+            return
+        self._poll.wait(seconds, stop_event=self.stop_event, exact=exact)
+
+    def _invoke_sleep(self, seconds: float, *, exact: bool = False, backoff: bool = False) -> None:
+        if '_sleep' in self.__dict__:
+            self._sleep(seconds)
+            return
+        self._sleep(seconds, exact=exact, backoff=backoff)
 
     def _pump(self, executor: ThreadPoolExecutor | None, active: set) -> bool:
         if executor is None or 'once' in self.__dict__:
@@ -253,23 +276,26 @@ class Sender:
                             if self._pump(executor, active):
                                 self._poll.mark_busy()
                             else:
-                                if active:
-                                    wait_for = 0.2
+                                if any(f.done() for f in active):
+                                    continue
+                                if active and len(active) >= self.max_concurrency:
+                                    # All slots busy: wake via future done_callback instead of polling DB at 5 QPS.
+                                    self._invoke_sleep(idle_cap, exact=True)
                                 else:
                                     db_delay = self._next_ready_delay(idle_cap)
                                     wait_for = db_delay if listener.active else min(db_delay, self._poll.interval)
-                                self._sleep(wait_for)
+                                    self._invoke_sleep(wait_for, exact=listener.active)
                             failures = 0
                         except _DB_ERRORS as exc:
                             failures = min(failures + 1, 6)
                             delay = min(30, 2 ** (failures - 1))
                             log.error('sender_storage_error error=%s delay=%s', type(exc).__name__, delay)
-                            self._sleep(delay)
+                            self._invoke_sleep(delay, backoff=True)
                         except Exception as exc:
                             failures = min(failures + 1, 6)
                             delay = min(30, 2 ** (failures - 1))
                             log.error('sender_unexpected_error error=%s delay=%s', type(exc).__name__, delay)
-                            self._sleep(delay)
+                            self._invoke_sleep(delay, backoff=True)
                 return
 
             import psycopg
@@ -280,15 +306,22 @@ class Sender:
                         while not self.stop_event.is_set():
                             self.report_backlog()
                             if not self._pump(executor, active):
-                                wait_for = 0.2 if active else self._next_ready_delay(DEFAULT_PG_LISTEN_FALLBACK_SECONDS)
-                                # Wait in short slices when long idle so SIGTERM exits promptly.
+                                if any(f.done() for f in active):
+                                    continue
+                                wait_for = (
+                                    DEFAULT_PG_LISTEN_FALLBACK_SECONDS
+                                    if active and len(active) >= self.max_concurrency
+                                    else self._next_ready_delay(DEFAULT_PG_LISTEN_FALLBACK_SECONDS)
+                                )
+                                # Wait in short slices when active/idle so done futures & SIGTERM exit promptly.
                                 deadline = monotonic() + wait_for
+                                slice_cap = 0.2 if active else 1.0
                                 while not self.stop_event.is_set():
                                     remaining = deadline - monotonic()
                                     if remaining <= 0:
                                         break
                                     notified = False
-                                    for _ in db.notifies(timeout=min(1.0, remaining), stop_after=1):
+                                    for _ in db.notifies(timeout=min(slice_cap, remaining), stop_after=1):
                                         notified = True
                                         break
                                     if notified or any(f.done() for f in active):
@@ -298,12 +331,12 @@ class Sender:
                     failures = min(failures + 1, 6)
                     delay = min(30, 2 ** (failures - 1))
                     log.error('sender_storage_error error=%s delay=%s', type(exc).__name__, delay)
-                    self._sleep(delay)
+                    self._invoke_sleep(delay, backoff=True)
                 except Exception as exc:
                     failures = min(failures + 1, 6)
                     delay = min(30, 2 ** (failures - 1))
                     log.error('sender_unexpected_error error=%s delay=%s', type(exc).__name__, delay)
-                    self._sleep(delay)
+                    self._invoke_sleep(delay, backoff=True)
         finally:
             if executor is not None:
                 executor.shutdown(wait=True, cancel_futures=False)

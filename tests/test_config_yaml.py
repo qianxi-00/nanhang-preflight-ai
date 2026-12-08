@@ -54,7 +54,7 @@ def test_config_example_yaml_loads_cleanly():
     assert settings.model_backend == 'hiagent_workflow'
     assert settings.model_timeout_seconds == 180
     assert settings.v07_model_context_tokens == 112_000
-    assert settings.v07_model_output_tokens == 32_768
+    assert settings.v07_model_output_tokens == 16_384
     assert settings.sop_group_max_points == 16
     assert settings.sop_final_group_max_points == 16
     assert settings.asr_glossary == {}
@@ -71,7 +71,7 @@ def test_config_example_yaml_loads_cleanly():
     assert settings.capability_route('qa').thinking == 'disabled'
     assert settings.capability_route('risk_interpretation').thinking == 'disabled'
     assert settings.hiagent_prefer_sync_capabilities == (
-        'risk_interpretation', 'minutes_route', 'qa', 'sop_live_review', 'sop_review',
+        'risk_interpretation', 'minutes_route', 'qa',
     )
     assert settings.hiagent_poll_initial_interval_seconds == 0.4
     assert settings.hiagent_poll_max_interval_seconds == 1.5
@@ -399,8 +399,9 @@ def test_new_deadline_and_file_timeout_bounds():
     from preflight_ai.platform.asr_glossary import DEFAULT_ASR_GLOSSARY
 
     defaults = Settings(_env_file=None)
+    assert defaults.model_timeout_seconds == 180
     assert defaults.v07_model_context_tokens == 112_000
-    assert defaults.v07_model_output_tokens == 32_768
+    assert defaults.v07_model_output_tokens == 16_384
     assert defaults.sop_group_max_points == 16
     assert defaults.sop_final_group_max_points == 16
     assert defaults.v07_model_per_meeting == 10

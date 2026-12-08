@@ -44,6 +44,7 @@ log = logging.getLogger(__name__)
 _PREFIX = 'minutes/v10'
 _OTHER = '其他会议事项'
 _BATCH_MAX_SEGMENTS = 18
+_BATCH_MAX_TOPICS = 4
 _SHORT_ANCHOR_QUOTE_CHARS = 30
 _MACRO_OVERVIEW_STAGE = '航班信息'
 _MACRO_OVERVIEW_KEYWORDS = ('航班信息', '重点风险识别', '航班概况', '总体概况')
@@ -77,6 +78,17 @@ def _minutes_retry_backoff(runtime, attempt: int) -> bool:
             remaining_fn()
         return False
     return True
+
+
+def _has_remaining_budget(runtime, min_seconds: float = 15.0) -> bool:
+    """Return True when runtime has at least min_seconds left (or is a bare test double without remaining())."""
+    remaining_fn = getattr(runtime, 'remaining', None)
+    if not callable(remaining_fn):
+        return True
+    try:
+        return float(remaining_fn()) >= min_seconds
+    except ExecutionError:
+        return False
 
 
 def _context_limit() -> MinutesError:
@@ -164,12 +176,9 @@ def _arbitrate_required_anchors(
     specialized_ids = {rule['id'] for rule in covered_rules if not _is_macro_overview_rule(rule)}
     specialized_positions: set[tuple[str, int]] = set()
     for sid in specialized_ids:
+        # Only trust authoritative final_coverage anchors of specialized rules (never unvalidated Stage 1 routes).
         for ref in required.get(sid, ()):
             specialized_positions.add((ref['phase'], ref['seq']))
-        for seq in routed_main.get(sid, ()):
-            specialized_positions.add(('main', seq))
-        for seq in routed_supp.get(sid, ()):
-            specialized_positions.add(('supplement', seq))
 
     effective_required: dict[str, list[dict]] = {}
     optional_anchors: dict[str, list[dict]] = {}
@@ -182,26 +191,27 @@ def _arbitrate_required_anchors(
             continue
         kept = [ref for ref in refs if (ref['phase'], ref['seq']) not in specialized_positions]
         demoted = [ref for ref in refs if (ref['phase'], ref['seq']) in specialized_positions]
-        remaining_routed_main = {seq for seq in routed_main.get(ident, ()) if ('main', seq) not in specialized_positions}
-        remaining_routed_supp = {seq for seq in routed_supp.get(ident, ()) if ('supplement', seq) not in specialized_positions}
-        if not kept and not remaining_routed_main and not remaining_routed_supp:
-            # Never strip a covered macro rule down to zero segments.
-            effective_required[ident] = refs
-            optional_anchors[ident] = []
-        else:
-            effective_required[ident] = kept
-            optional_anchors[ident] = demoted
-            if demoted:
-                demoted_main = {ref['seq'] for ref in demoted if ref['phase'] == 'main'}
-                demoted_supp = {ref['seq'] for ref in demoted if ref['phase'] == 'supplement'}
-                if routed_main.get(ident) - demoted_main or kept:
+        if not kept and refs:
+            # Always keep at least one authoritative anchor so a covered macro rule never collapses to blocks=[].
+            kept = [refs[0]]
+            demoted = refs[1:]
+        effective_required[ident] = kept
+        optional_anchors[ident] = demoted
+        if demoted:
+            kept_main = any(ref['phase'] == 'main' for ref in kept)
+            kept_supp = any(ref['phase'] == 'supplement' for ref in kept)
+            demoted_main = {ref['seq'] for ref in demoted if ref['phase'] == 'main'}
+            demoted_supp = {ref['seq'] for ref in demoted if ref['phase'] == 'supplement'}
+            if demoted_main and ident in routed_main:
+                if (routed_main[ident] - demoted_main) or kept_main:
                     routed_main[ident].difference_update(demoted_main)
-                if routed_supp.get(ident) - demoted_supp or kept:
+            if demoted_supp and ident in routed_supp:
+                if (routed_supp[ident] - demoted_supp) or kept_supp:
                     routed_supp[ident].difference_update(demoted_supp)
-                log.info(
-                    'minutes_macro_anchor_arbitrated rule_id=%s kept=%d demoted=%d',
-                    ident, len(kept), len(demoted),
-                )
+            log.info(
+                'minutes_macro_anchor_arbitrated rule_id=%s kept=%d demoted=%d',
+                ident, len(kept), len(demoted),
+            )
     return effective_required, optional_anchors
 
 
@@ -306,6 +316,15 @@ def _validate_route_output(output: RouteOutput, allowed: set[str | None], includ
         if entry.rule_id is None and not include_other:
             continue
         if entry.rule_id in ignored_rule_ids:
+            # Pass through valid main seqs so generate() reclaims uncovered-rule segments to __other__ like pre_route.
+            good_main = sorted({seq for seq in entry.main_seqs if seq in valid_main})
+            if good_main:
+                cleaned.append({
+                    'rule_id': entry.rule_id,
+                    'main_seqs': good_main,
+                    'supplement_seqs': [],
+                    'notes': '',
+                })
             continue
         if entry.rule_id not in allowed:
             errors.append(('MODEL_INVALID_OUTPUT', '存在未知或越界 rule_id（仅允许输入 rules[*].id）'))
@@ -628,8 +647,15 @@ def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
         'routed_seqs': {'main': main_seqs, 'supplement': supp_seqs},
         'route_notes': route_entry['notes'],
     }
-    if optional_anchors:
-        base_payload['optional_anchors'] = _light_coverage_evidence(optional_anchors)
+    citable_positions = {('main', seq) for seq in main_seqs} | {('supplement', seq) for seq in supp_seqs}
+    for ref in required:
+        citable_positions.add((ref['phase'], ref['seq']))
+    visible_optional = [
+        ref for ref in (optional_anchors or ())
+        if (ref['phase'], ref['seq']) in citable_positions
+    ]
+    if visible_optional:
+        base_payload['optional_anchors'] = _light_coverage_evidence(visible_optional)
 
     windows, context = _topic_segments(
         runtime, draft_prompt, base_payload, main_seqs, supp_seqs, required, by_position,
@@ -717,8 +743,13 @@ def _build_batch_payload(
             },
             'route_notes': entry['route_entry']['notes'],
         }
-        if entry['optional_anchors']:
-            item['optional_anchors'] = _light_coverage_evidence(entry['optional_anchors'])
+        entry_citable_pos = {(seg['phase'], seg['seq']) for seg in entry['citable']}
+        visible_optional = [
+            ref for ref in entry['optional_anchors']
+            if (ref['phase'], ref['seq']) in entry_citable_pos
+        ]
+        if visible_optional:
+            item['optional_anchors'] = _light_coverage_evidence(visible_optional)
         topics_payload.append(item)
 
     payload: dict = {
@@ -1075,6 +1106,12 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         # Partition topics: empty/speculative-hit topics vs stage-batchable short topics vs single topics.
         stage_buckets: dict[str, list[dict]] = {}
         work_units: list[tuple[str, object]] = []
+        used_spec_ids: set[str] = set()
+
+        def _cancel_spec(spec_entry) -> None:
+            if len(spec_entry) >= 3 and spec_entry[2] is not None:
+                spec_entry[2].set()
+            spec_entry[1].cancel()
 
         for index, (rule, route_entry, refs) in enumerate(items):
             ident = rule['id'] if rule is not None else None
@@ -1088,10 +1125,13 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
 
             vkey = verified_topic_key_for(base_prefix, rule, route_entry, refs, review_for(rule), supp_req)
             if ident in speculative:
-                spec_vkey, spec_future = speculative[ident]
+                spec_entry = speculative[ident]
+                spec_vkey, spec_future = spec_entry[0], spec_entry[1]
                 if spec_vkey == vkey:
+                    used_spec_ids.add(ident)
                     work_units.append(('spec', (index, spec_future)))
                     continue
+                _cancel_spec(spec_entry)
             cached = _cached_memo(runtime, vkey)
             if isinstance(cached, dict) and 'error' not in cached:
                 topic_results[index] = cached
@@ -1116,16 +1156,19 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
             else:
                 work_units.append(('single', (index, rule, route_entry, refs)))
 
-        # Pack eligible short topics per sopStage into batches (>= 2 topics, <= 18 unique citable segments).
+        for spec_id, spec_entry in speculative.items():
+            if spec_id not in used_spec_ids:
+                _cancel_spec(spec_entry)
+
+        # Pack eligible short topics per sopStage into batches (2.._BATCH_MAX_TOPICS topics, <= 18 unique segments).
         for stage, entries in stage_buckets.items():
-            other_stage_siblings = [r['name'] for r in covered_compact_rules if r['sopStage'] != stage]
             batches: list[list[dict]] = []
             cur_batch: list[dict] = []
             cur_seg_keys: set[tuple[str, str, int]] = set()
             for entry in entries:
                 entry_keys = {address(seg) for seg in entry['citable']}
                 combined_keys = cur_seg_keys | entry_keys
-                if cur_batch and len(combined_keys) > _BATCH_MAX_SEGMENTS:
+                if cur_batch and (len(cur_batch) >= _BATCH_MAX_TOPICS or len(combined_keys) > _BATCH_MAX_SEGMENTS):
                     batches.append(cur_batch)
                     cur_batch = [entry]
                     cur_seg_keys = set(entry_keys)
@@ -1140,14 +1183,16 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                     only = batch_entries[0]
                     work_units.append(('single', (only['index'], only['rule'], only['route_entry'], only['refs'])))
                     continue
+                batch_id_set = {entry['rule']['id'] for entry in batch_entries}
+                batch_siblings = [r['name'] for r in covered_compact_rules if r['id'] not in batch_id_set]
                 payload, _ = _build_batch_payload(
                     stage, batch_entries, by_position=by_position,
-                    other_stage_siblings=other_stage_siblings, include_context=True,
+                    other_stage_siblings=batch_siblings, include_context=True,
                 )
                 if not runtime.fits(batch_draft_prompt, payload, BatchDraftOutput):
                     payload, _ = _build_batch_payload(
                         stage, batch_entries, by_position=by_position,
-                        other_stage_siblings=other_stage_siblings, include_context=False,
+                        other_stage_siblings=batch_siblings, include_context=False,
                     )
                 if runtime.fits(batch_draft_prompt, payload, BatchDraftOutput):
                     work_units.append(('batch', (stage, batch_idx, batch_entries, payload)))
@@ -1185,7 +1230,12 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                 )
             except Exception as exc:
                 err_code = getattr(exc, 'code', None)
-                if not isinstance(exc, ValidationError) and err_code not in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT'):
+                can_timeout_fallback = err_code == 'MODEL_TIMEOUT' and _has_remaining_budget(runtime, min_seconds=15.0)
+                if (
+                    not isinstance(exc, ValidationError)
+                    and err_code not in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT')
+                    and not can_timeout_fallback
+                ):
                     raise
                 batch_err_reason = f'{type(exc).__name__}:{err_code or "schema"}'
                 failed_entries = list(batch_entries)

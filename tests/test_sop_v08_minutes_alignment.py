@@ -108,9 +108,13 @@ def test_uncovered_rule_is_strictly_excluded_from_blue_and_green_sections():
 
     document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
     assert schema_accepts(document, SCHEMAS['MinutesDocument'])
-    assert document['sections'] == []
+    # Uncovered rule itself is strictly excluded; its main segment reclaims into __other__ (rule_id=None)
+    # consistently with pre_route, while supplement_sections stays empty.
+    blue_rule_ids = [t['rule_id'] for sec in document['sections'] for t in sec['topics']]
+    assert 'people' not in blue_rule_ids
+    assert blue_rule_ids == [None]
     assert document['supplement_sections'] == []
-    assert drafted == []
+    assert drafted == [None]
 
 
 @pytest.mark.parametrize('recovers_on_retry', [True, False])

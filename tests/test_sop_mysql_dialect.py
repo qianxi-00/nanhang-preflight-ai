@@ -437,7 +437,7 @@ def test_worker_and_sender_non_pg_loops_use_adaptive_poll_and_stop_promptly(tmp_
         assert not t_worker.is_alive()
         assert monotonic() - stop_started < 0.5
 
-        # 2) Worker uses 0.2s wait when an active task is still running.
+        # 2) Worker uses adaptive wait (or idle_cap when full) instead of 5 QPS fixed 0.2s polling while active.
         active_worker = Worker(SopService(store, settings), lambda *a, **kw: None)
         gate = Event()
         active_waits = []
@@ -460,7 +460,7 @@ def test_worker_and_sender_non_pg_loops_use_adaptive_poll_and_stop_promptly(tmp_
         monkeypatch.setattr(active_worker, 'execute', block_execute)
         monkeypatch.setattr(active_worker, '_wait', record_wait)
         active_worker.run()
-        assert active_waits == [0.2]
+        assert len(active_waits) == 1 and 0.05 <= active_waits[0] <= NON_PG_IDLE_POLL_SECONDS
 
         # 3) Sender non-PG loop uses AdaptivePoll capped by SENDER_IDLE_POLL_SECONDS and stops promptly on request_stop().
         with httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(204))) as http:
@@ -561,12 +561,12 @@ def test_worker_non_pg_storage_backoff_skips_next_wakeup_delay(tmp_path, monkeyp
         worker.run()
 
         assert wakeup_calls == []
-        # 1st failure sets storage_retry_at=101.0 (remaining=1.0 -> min(1.0, NON_PG_IDLE_POLL_SECONDS)=1.0s);
+        # 1st failure sets storage_retry_at=101.0 (remaining=1.0s);
         # 2nd tick at 100.99 has remaining=0.01 -> floored to 0.05s;
-        # 3rd tick at 101.49 fails again -> delay=2s -> capped at NON_PG_IDLE_POLL_SECONDS (1.5s).
+        # 3rd tick at 101.49 fails again -> full exponential backoff delay=2.0s (not clamped to 1.5s idle poll).
         assert len(waits) == 3
-        assert abs(waits[0] - min(1.0, NON_PG_IDLE_POLL_SECONDS)) < 1e-6
+        assert abs(waits[0] - 1.0) < 1e-6
         assert abs(waits[1] - 0.05) < 1e-6
-        assert abs(waits[2] - NON_PG_IDLE_POLL_SECONDS) < 1e-6
+        assert abs(waits[2] - 2.0) < 1e-6
     finally:
         store.close()

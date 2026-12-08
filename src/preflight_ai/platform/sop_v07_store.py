@@ -101,6 +101,15 @@ outbox = Table(
 Index('ix_sop_v08_outbox_ready', outbox.c.status, outbox.c.ready_at)
 
 
+def _is_mysql_cant_drop_index_error(exc: Exception) -> bool:
+    orig = getattr(exc, 'orig', exc)
+    args = getattr(orig, 'args', ())
+    if args and args[0] == 1091:
+        return True
+    msg = str(orig).lower()
+    return '1091' in msg and ("can't drop" in msg or 'check that column/key exists' in msg)
+
+
 def _drop_stale_mysql_index(conn, table_name: str, index_name: str, desired_cols: tuple[str, ...]) -> None:
     """Drop an existing MySQL index only if its inspected column order differs from desired_cols."""
     if getattr(getattr(conn, 'dialect', None), 'name', '') != 'mysql':
@@ -115,7 +124,12 @@ def _drop_stale_mysql_index(conn, table_name: str, index_name: str, desired_cols
         if str(idx.get('name') or '').lower() == target_lower:
             cols = idx.get('column_names')
             if cols and tuple(str(c).lower() for c in cols) != desired_lower:
-                conn.execute(text(f'DROP INDEX {index_name} ON {table_name}'))
+                try:
+                    conn.execute(text(f'DROP INDEX {index_name} ON {table_name}'))
+                except Exception as exc:
+                    if _is_mysql_cant_drop_index_error(exc):
+                        return
+                    raise
             break
 
 
@@ -136,6 +150,8 @@ class Store:
         self._artifact_cache: OrderedDict[tuple[str, str], object] = OrderedDict()
         self._artifact_lock = Lock()
         self._artifact_cache_max = max(0, int(artifact_cache_size))
+        self._close_lock = Lock()
+        self._closed = False
 
     def _cache_get(self, task_id: str, key: str):
         if self._artifact_cache_max <= 0:
@@ -212,6 +228,10 @@ class Store:
             conn.execute(text('SELECT 1'))
 
     def close(self):
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
         if self._health_engine is not None:
             release_shared_engine(self._health_engine)
         release_shared_engine(self.engine)

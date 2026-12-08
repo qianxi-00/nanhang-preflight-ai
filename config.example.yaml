@@ -15,7 +15,7 @@ model:
   model_name: ""                # openai 模型名（HiAgent 后端仅作运行标识）
   timeout_seconds: 180          # 覆盖 thinking=enabled 长推理（上限可配至 600s 适配自建 ~30 tps）
   context_tokens: 112000        # 适配 128k 生产模型窗口（UTF-8 输入字节与协议开销保守预算）
-  output_tokens: 32768
+  output_tokens: 16384
   max_calls: 160
   retries: 4
   per_meeting_concurrency: 10
@@ -27,12 +27,10 @@ model:
     base_url: ""                # HiAgent 网关地址（亦可在 .env 中用 HIAGENT_BASE_URL 设置）
     user_id: nanhang-preflight-ai
     transport_mode: async       # "async" | "sync"
-    prefer_sync_capabilities:   # 优先走 /sync_run_app_workflow（网关不支持或 504 时自动降级回 async）
+    prefer_sync_capabilities:   # 优先走 /sync_run_app_workflow（网关不支持或 504 时自动降级回 async；可被封口抢占的 SOP 审查保持 async 以支持秒级取消）
       - risk_interpretation
       - minutes_route
       - qa
-      - sop_live_review
-      - sop_review
     poll_interval_seconds: 0.5
     poll_initial_interval_seconds: 0.4   # 异步建单后首次轮询等待（避免过早空查）
     poll_max_interval_seconds: 1.5       # 异步轮询退避上限（秒）

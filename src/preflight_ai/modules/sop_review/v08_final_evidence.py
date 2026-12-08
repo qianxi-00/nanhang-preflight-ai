@@ -328,8 +328,21 @@ def _recheck_rule_batch(
             }
     except (WindowBudgetError, ReviewError, ExecutionError) as exc:
         err_code = getattr(exc, 'code', None)
-        if err_code not in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT', 'INVALID_EVIDENCE',
-                            'INPUT_BUDGET_EXCEEDED', 'MODEL_CONTEXT_LIMIT'):
+        can_timeout_fallback = False
+        if err_code == 'MODEL_TIMEOUT':
+            remaining_fn = getattr(runtime, 'remaining', None)
+            if not callable(remaining_fn):
+                can_timeout_fallback = True
+            else:
+                try:
+                    can_timeout_fallback = float(remaining_fn()) >= 15.0
+                except ExecutionError:
+                    can_timeout_fallback = False
+        if (
+            err_code not in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT', 'INVALID_EVIDENCE',
+                             'INPUT_BUDGET_EXCEEDED', 'MODEL_CONTEXT_LIMIT')
+            and not can_timeout_fallback
+        ):
             raise
         log.warning('final_conflict_batch_fallback rule_id=%s count=%d code=%s',
                     rule['id'], len(point_conflicts), err_code)

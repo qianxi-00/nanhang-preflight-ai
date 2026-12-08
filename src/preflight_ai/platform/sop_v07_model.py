@@ -1,5 +1,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from functools import lru_cache
 import json
@@ -133,8 +134,10 @@ class StructuredModel:
         self._loop: _ModelLoop | None = None
         self._loop_thread: Thread | None = None
         self._bg_async_http: httpx.AsyncClient | None = None
+        self._bg_in_flight = 0
         self._async_http: httpx.AsyncClient | None = None
         self._async_http_loop: asyncio.AbstractEventLoop | None = None
+        self._async_in_flight = 0
         self._aprobe_lock_loop: asyncio.AbstractEventLoop | None = None
         self._aprobe_lock: asyncio.Lock | None = None
 
@@ -183,24 +186,79 @@ class StructuredModel:
             self._loop_thread = thread
             return self._loop
 
-    def _get_persistent_async_http(self, *, background: bool) -> httpx.AsyncClient:
+    @asynccontextmanager
+    async def _acquire_persistent_async_http(self, *, background: bool):
         loop = asyncio.get_running_loop()
+        stale_to_close: httpx.AsyncClient | None = None
+        stale_loop: asyncio.AbstractEventLoop | None = None
         with self._state_lock:
             if self.closed:
                 raise TransportError('MODEL_UNAVAILABLE')
             if background:
                 if self._bg_async_http is None or self._bg_async_http.is_closed:
                     self._bg_async_http = self._new_async_client()
-                return self._bg_async_http
-            if (
-                self._async_http is not None
-                and not self._async_http.is_closed
-                and self._async_http_loop is loop
-            ):
-                return self._async_http
-            self._async_http = self._new_async_client()
-            self._async_http_loop = loop
-            return self._async_http
+                client = self._bg_async_http
+                self._bg_in_flight += 1
+            else:
+                if self._async_http is not None and (
+                    self._async_http.is_closed or self._async_http_loop is not loop
+                ):
+                    if self._async_in_flight == 0 and not self._async_http.is_closed:
+                        stale_to_close = self._async_http
+                        stale_loop = self._async_http_loop
+                    self._async_http = None
+                    self._async_http_loop = None
+                if self._async_http is None:
+                    self._async_http = self._new_async_client()
+                    self._async_http_loop = loop
+                client = self._async_http
+                self._async_in_flight += 1
+
+        if stale_to_close is not None and not stale_to_close.is_closed:
+            try:
+                if stale_loop is not None and not stale_loop.is_closed() and stale_loop is not loop:
+                    if stale_loop.is_running():
+                        asyncio.run_coroutine_threadsafe(stale_to_close.aclose(), stale_loop)
+                else:
+                    await stale_to_close.aclose()
+            except Exception:
+                pass
+
+        try:
+            yield client
+        finally:
+            to_close: httpx.AsyncClient | None = None
+            stop_bg_loop: _ModelLoop | None = None
+            with self._state_lock:
+                if background:
+                    self._bg_in_flight -= 1
+                    if self.closed and self._bg_in_flight == 0:
+                        if self._bg_async_http is not None:
+                            to_close = self._bg_async_http
+                            self._bg_async_http = None
+                        if self._loop is not None and not self._loop.is_closed():
+                            stop_bg_loop = self._loop
+                            self._loop = None
+                            self._loop_thread = None
+                else:
+                    self._async_in_flight -= 1
+                    if self._async_http is client:
+                        if self.closed and self._async_in_flight == 0:
+                            to_close = self._async_http
+                            self._async_http = None
+                            self._async_http_loop = None
+                    elif self._async_in_flight == 0:
+                        to_close = client
+            if to_close is not None and not to_close.is_closed:
+                try:
+                    await to_close.aclose()
+                except Exception:
+                    pass
+            if stop_bg_loop is not None and not stop_bg_loop.is_closed():
+                try:
+                    stop_bg_loop.call_soon_threadsafe(stop_bg_loop.stop)
+                except RuntimeError:
+                    pass
 
     def _get_aprobe_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -210,14 +268,36 @@ class StructuredModel:
         return self._aprobe_lock
 
     def close(self):
+        loop = None
+        thread = None
+        bg_http = None
+        async_http = None
+        async_loop = None
         with self._state_lock:
             self.closed = True
-            loop = self._loop
-            thread = self._loop_thread
-            bg_http = self._bg_async_http
-            self._loop = None
-            self._loop_thread = None
-            self._bg_async_http = None
+            if self._bg_in_flight == 0:
+                loop = self._loop
+                thread = self._loop_thread
+                bg_http = self._bg_async_http
+                self._loop = None
+                self._loop_thread = None
+                self._bg_async_http = None
+            if self._async_in_flight == 0 and self._async_http is not None:
+                async_http = self._async_http
+                async_loop = self._async_http_loop
+                self._async_http = None
+                self._async_http_loop = None
+        if async_http is not None and not async_http.is_closed:
+            try:
+                if async_loop is not None and not async_loop.is_closed() and async_loop.is_running():
+                    asyncio.run_coroutine_threadsafe(async_http.aclose(), async_loop).result(timeout=2.0)
+                else:
+                    try:
+                        asyncio.get_running_loop()
+                    except RuntimeError:
+                        asyncio.run(async_http.aclose())
+            except Exception:
+                pass
         if loop is not None and not loop.is_closed():
             if bg_http is not None and not bg_http.is_closed:
                 try:
@@ -232,16 +312,21 @@ class StructuredModel:
                 thread.join(timeout=2.0)
 
     async def aclose(self):
+        async_http = None
+        async_loop = None
         with self._state_lock:
             self.closed = True
-            async_http = self._async_http
-            async_loop = self._async_http_loop
-            self._async_http = None
-            self._async_http_loop = None
+            if self._async_in_flight == 0 and self._async_http is not None:
+                async_http = self._async_http
+                async_loop = self._async_http_loop
+                self._async_http = None
+                self._async_http_loop = None
         if async_http is not None and not async_http.is_closed:
             try:
                 if async_loop is None or (not async_loop.is_closed() and async_loop is asyncio.get_running_loop()):
                     await async_http.aclose()
+                elif not async_loop.is_closed() and async_loop.is_running():
+                    asyncio.run_coroutine_threadsafe(async_http.aclose(), async_loop)
             except Exception:
                 pass
         self.close()
@@ -261,7 +346,7 @@ class StructuredModel:
                 {'role': 'user', 'content': user_text},
             ],
             'temperature': 0,
-            'max_completion_tokens': output_tokens,
+            'max_tokens': output_tokens,
         }
         if thinking:
             body['thinking'] = {'type': thinking}
@@ -364,8 +449,8 @@ class StructuredModel:
             if self._custom_http_factory is not None:
                 async with self._custom_http_factory() as client:
                     return await _call_with_client(client)
-            client = self._get_persistent_async_http(background=background)
-            return await _call_with_client(client)
+            async with self._acquire_persistent_async_http(background=background) as client:
+                return await _call_with_client(client)
 
         async def bounded() -> httpx.Response:
             if cancel_event is None:

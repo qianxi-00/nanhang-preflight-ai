@@ -200,7 +200,7 @@ sequenceDiagram
 - 主会普通 live 内部任务不创建任何业务可见 callback 事件；主会只有封口末检终态可推。补录普通已完成增量可回调不带 `coverage_rate` / percentage 的累计全规则/逐点快照，业务只更新主会原遗漏范围勾选状态；`CoverageResult.coverage_rate` 仅在 `phase_final=true` 时出现，所有阶段封口及全场纪要结果均为 `phase_final=true`。每个成功主会全覆盖封口（无遗漏）或成功补录封口事件携带 `next_minutes_task_id`；未自动创建下游纪要任务时省略。minutes 自身成功/失败也是终态事件。
 - callback 不可达不影响 worker 完成后续任务、纪要生成或成功结果；HTTP 回调 `204` 表示后端持久接收。Sender 使用独立 Bearer 凭证、关闭环境代理和重定向；除配置的 HTTPS 地址外，源码仅特许测试端 `http://192.168.16.102:8088/api/v1/sop-provider/task-results`。GET 只对已知 task id 做补偿查询/核对，不能作为持续轮询流量。
 
-## 4. 轮次调度、阶段性识别和 LangGraph 执行
+## 4. 轮次调度、阶段性识别和并行工作流执行
 
 ### 4.1 普通增量调度默认值
 
@@ -213,11 +213,11 @@ sequenceDiagram
 
 同阶段最多 1 个运行槽和 1 个 coalesced pending 槽。运行时固定 `target_seq`、最后成功 baseline、快照版本、任务预算；后续新段只合并到一个待执行 ID，其时钟从最早段首次持久接收时起算。主会封口直接吸收并中止主会隐藏轮（`absorbed`），补录则保留并提前执行已公开 ID 的排队轮后再执行末检。前轮失败/重试耗尽不推进 `reviewed_seq`；新段或封口后按冻结输入重试/末检，不能反复对相同失败范围无界自动新建任务。实时阶段覆盖保持单调累计：仅审尚未覆盖的候选要点，已覆盖点在会中不重复判定或撤销；若存在误判，统一交由纪要阶段的独立全场终审纠偏。
 
-### 4.2 LangChain/LangGraph 识别工作流
+### 4.2 原生并行识别工作流
 
-`StructuredModel` 用 LangChain 的 `ChatOpenAI.with_structured_output` 请求结构化结果。自动模式先用合成输入探测 `json_schema`、`function_calling`、`json_mode`，选定可用方式后复用。LangGraph 的 `StateGraph` 编排固定步骤，程序负责验证候选点、结构和引文。
+`StructuredModel` 基于原生 `httpx` 直接请求 OpenAI 兼容 `/chat/completions` 接口（生产主推 `HiAgentStructuredModel` 走 HiAgent 2.6 Workflow）。自动模式先用合成输入探测 `json_schema`、`function_calling`、`json_mode`，选定可用方式后复用。执行编排采用 `ordered_parallel` + `TaskRuntime.memo` 确定性并行流水线，程序负责验证候选点、结构和引文。
 
-`Worker.build_result` 取得冻结计划和相应原文后调用 `review_coverage`。`review` 在进入 LangGraph 前选择候选、规划窗口，图中实际注册的节点只有 `review_group` 和 `reduce_review`。结果交给 `Queue.complete` 结算。[阶段审查][src-review] · [Worker][src-worker] · [任务结算][src-queue]
+`Worker.build_result` 取得冻结计划和相应原文后调用 `review_coverage`。`review` 先选择候选、规划规则组与滑窗，再按分组并行执行扫描并在汇总阶段校验工作键、摘要、窗数与点集合。结果交给 `Queue.complete` 结算。[阶段审查][src-review] · [Worker][src-worker] · [任务结算][src-queue]
 
 ```mermaid
 flowchart TD

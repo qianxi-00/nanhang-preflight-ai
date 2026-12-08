@@ -47,7 +47,7 @@ _REF_PREFIX_RE = re.compile(r'^(?:依据|参考|详见|见|摘录|条款|章节|
 _REF_PART_SPLIT_RE = re.compile(r'[：:\-—]+')
 
 _SEAT_LETTERS = 'ABCDEFGHJK'
-_SEAT_RE = re.compile(r'(?<![A-Za-z0-9])([1-9]\d?[A-HJ-K])(?![A-Za-z0-9])')
+_SEAT_RE = re.compile(r'(?<![A-Za-z0-9])([1-9]\d?[A-HJ-K])(?![A-Za-z0-9])', re.I)
 _SEAT_RANGE_FULL_RE = re.compile(
     r'(?<![A-Za-z0-9])([1-9]\d?)([A-HJ-K])\s*[-~—–至到]\s*\1([A-HJ-K])(?![A-Za-z0-9])'
 )
@@ -69,16 +69,17 @@ _SEAT_HOUR_PREFIX_RE = re.compile(r'(?:提前|每|约|大约|前|后|达|满|近
 _SEAT_HOUR_SUFFIX_RE = re.compile(r'^\s*(?:内|前|后|左右|以上|以下)')
 _SEAT_EXPLICIT_PREFIX_RE = re.compile(r'(?:座位号?|座|排)\s*$')
 
-_DOOR_RE = re.compile(r'(?<![A-Za-z0-9])([LR][1-6]|[1-6][LR])(?![A-Za-z0-9])')
+_DOOR_RE = re.compile(r'(?<![A-Za-z0-9])([LR][1-6]|[1-6][LR])(?![A-Za-z0-9])', re.I)
 _DOOR_LITER_SUFFIX_RE = re.compile(r'^\s*(?:装|瓶|水|液|液体|饮料|饮用水|矿泉水|氧气)')
 _CN_DOOR_RE = re.compile(r'(左|右)\s*([1-6一二三四五六])\s*号?(?:舱门|门)|([1-6一二三四五六])\s*号(左|右)(?:舱门|门)')
 _CN_DIGIT_MAP = {'一': '1', '二': '2', '三': '3', '四': '4', '五': '5', '六': '6',
                  '七': '7', '八': '8', '九': '9', '十': '10', '十一': '11', '十二': '12'}
 
-_POSITION_RE = re.compile(r'(?<![A-Za-z0-9])((?:AT|HA|PS)\d{1,2}|C\d{2})(?![A-Za-z0-9])')
+_POSITION_RE = re.compile(r'(?<![A-Za-z0-9])((?:AT|HA|PS)\d{1,2}|C\d{2})(?![A-Za-z0-9])', re.I)
 _CN_POSITION_RE = re.compile(r'(?<![0-9A-Za-z])(1[0-2]|[1-9]|十二|十一|[一二三四五六七八九十])号位')
 _UNIT_NUMBER_RE = re.compile(
-    r'(?<![0-9.])(-?\d+(?:\.\d+)?)\s*(℃|°C|摄氏度|mm|毫米|kt|节|m/s|米/秒|%|％|天|小时|分钟|km|公里|千米|米|(?<![A-Za-z])m(?![A-Za-z]))'
+    r'(?<![0-9.])(-?\d+(?:\.\d+)?)\s*(℃|°C|摄氏度|mm|毫米|kt|节|m/s|米/秒|%|％|天|小时|分钟|km|公里|千米|米|(?<![A-Za-z])m(?![A-Za-z]))',
+    re.I,
 )
 _ANY_NUMBER_RE = re.compile(r'(?<![A-Za-z0-9.])(-?\d+(?:\.\d+)?)(?![0-9.])')
 _PROMPT_CLAUSE_SPLIT_RE = re.compile(r'[。；！？\n]+')
@@ -114,7 +115,7 @@ _DIMENSION_INPUT_PATTERNS: dict[str, re.Pattern[str]] = {
 
 _UNIT_CANONICAL = {
     '℃': '℃',
-    '°C': '℃',
+    '°c': '℃',
     '摄氏度': '℃',
     'mm': 'mm',
     '毫米': 'mm',
@@ -224,7 +225,7 @@ def _extract_canonical_doors(text: str) -> set[str]:
     doors: set[str] = set()
     for match in _DOOR_RE.finditer(text):
         tok = match.group(1)
-        if tok[0].isdigit() and tok.endswith('L'):
+        if tok[0].isdigit() and tok.upper().endswith('L'):
             suffix = text[match.end() : min(len(text), match.end() + 8)]
             if _DOOR_LITER_SUFFIX_RE.match(suffix):
                 continue
@@ -239,14 +240,19 @@ def _extract_canonical_doors(text: str) -> set[str]:
     return doors
 
 
+def _position_slot(code: str) -> int:
+    digits = ''.join(ch for ch in code if ch.isdigit())
+    return int(digits) if digits else -1
+
+
 def _extract_position_slots(text: str) -> tuple[set[str], set[int]]:
     """Extract ASCII crew position codes (AT2/PS1/HA3/C02) and numeric slot numbers (1..12) from both ASCII & Chinese."""
-    codes = set(_POSITION_RE.findall(text.upper()))
+    codes = {c.upper() for c in _POSITION_RE.findall(text.upper())}
     slots: set[int] = set()
     for code in codes:
-        digits = ''.join(ch for ch in code if ch.isdigit())
-        if digits:
-            slots.add(int(digits))
+        slot = _position_slot(code)
+        if slot >= 0:
+            slots.add(slot)
     for raw_cn in _CN_POSITION_RE.findall(text):
         digit = _CN_DIGIT_MAP.get(raw_cn, raw_cn)
         if digit.isdigit():
@@ -346,7 +352,7 @@ def _extract_scoped_fact_numbers(
         cleaned = _ISO_TIMESTAMP_OR_DATE_RE.sub(' ', text)
         found_explicit = False
         for num, raw_unit in _UNIT_NUMBER_RE.findall(cleaned):
-            canon = _UNIT_CANONICAL[raw_unit]
+            canon = _UNIT_CANONICAL[raw_unit.lower()]
             _add_unit(canon, num)
             found_explicit = True
         # Also extract fractional ratio pairs like "28/30" or "119/122" in string values.
@@ -595,7 +601,9 @@ def validate_risk_output(
                 violations.append(f'知识越界：未提供关联知识时禁止引用未提供的手册「{title}」。')
     else:
         knowledge_clauses = _extract_knowledge_clauses(knowledge)
+        norm_fact = _normalize_text(fact_text)
         for ref in references:
+            strong_ref_clauses = sorted(_extract_clause_numbers(ref, include_two_level_bare=False))
             ref_clauses = sorted(_extract_clause_numbers(ref, include_two_level_bare=True))
             ref_titles = _BOOK_TITLE_RE.findall(ref)
             if ref_clauses:
@@ -606,6 +614,9 @@ def validate_risk_output(
                     core_title = _normalize_text(title).strip('《》')
                     if core_title and core_title not in norm_knowledge:
                         violations.append(f'知识越界：references 中出处「{title}」未在关联知识中出现。')
+                # Bare two-level decimals without book titles (e.g. "编造规定 2.5") must still be traceable in text.
+                if not strong_ref_clauses and not ref_titles and not _is_traceable_plain_reference(ref, norm_knowledge):
+                    violations.append(f'知识越界：references 条目「{ref}」无法在关联知识原文中溯源。')
             else:
                 if not _is_traceable_plain_reference(ref, norm_knowledge):
                     violations.append(f'知识越界：references 条目「{ref}」无法在关联知识原文中溯源。')
@@ -613,6 +624,10 @@ def validate_risk_output(
         for clause in sorted(_extract_clause_numbers(body_text)):
             if clause not in knowledge_clauses and clause not in fact_clauses:
                 violations.append(f'知识越界：正文引用的条款号「{clause}」未在关联知识中出现。')
+        for title in sorted(set(_MANUAL_TITLE_RE.findall(body_text))):
+            core_title = _normalize_text(title).strip('《》')
+            if core_title and core_title not in norm_knowledge and core_title not in norm_fact:
+                violations.append(f'知识越界：正文引用的手册「{title}」未在关联知识或源数据中出现。')
 
     # Level 4: fact anchor grounding (seats, doors, crew positions, unit numbers)
     fact_by_unit, untagged_fact_numbers, ratio_groups = _extract_scoped_fact_numbers(request)
@@ -647,13 +662,13 @@ def validate_risk_output(
     seen_bad_doors: set[str] = set()
     for match in _DOOR_RE.finditer(body_text):
         door = match.group(1)
-        if door[0].isdigit() and door.endswith('L'):
+        if door[0].isdigit() and door.upper().endswith('L'):
             suffix = body_text[match.end() : min(len(body_text), match.end() + 8)]
             if _DOOR_LITER_SUFFIX_RE.match(suffix):
                 continue
         canon = _canonical_door(door)
-        if canon not in input_doors and door not in seen_bad_doors:
-            seen_bad_doors.add(door)
+        if canon not in input_doors and canon not in seen_bad_doors:
+            seen_bad_doors.add(canon)
             violations.append(f'事实锚点越界：舱门编号「{door}」未出现在航班或因子源数据中。')
     for match in _CN_DOOR_RE.finditer(body_text):
         side1, num1, num2, side2 = match.groups()
@@ -668,16 +683,18 @@ def validate_risk_output(
 
     # Crew positions: bidirectional equivalence between AT2/PS1/HA3/C02 and 2号位/二号位.
     input_pos_codes, input_pos_slots = _extract_position_slots(input_corpus)
+    seen_bad_pos: set[str] = set()
     for pos in sorted(set(_POSITION_RE.findall(body_text))):
-        digits = ''.join(ch for ch in pos if ch.isdigit())
-        slot = int(digits) if digits else -1
-        if pos.upper() in input_pos_codes:
+        upper_pos = pos.upper()
+        slot = _position_slot(upper_pos)
+        if upper_pos in input_pos_codes or upper_pos in seen_bad_pos:
             continue
-        # Allow AT<n> when input explicitly mentions <n>号位 without a conflicting explicit prefix for that slot.
-        if pos.upper().startswith('AT') and slot in input_pos_slots and not any(
-            c.endswith(str(slot)) and not c.startswith('AT') for c in input_pos_codes
+        # Allow AT<n> when input explicitly mentions <n>号位 without a conflicting explicit prefix for that exact slot.
+        if upper_pos.startswith('AT') and slot in input_pos_slots and not any(
+            _position_slot(c) == slot and not c.startswith('AT') for c in input_pos_codes
         ):
             continue
+        seen_bad_pos.add(upper_pos)
         violations.append(f'事实锚点越界：号位代号「{pos}」未出现在航班或因子源数据中。')
 
     seen_bad_cn_pos: set[str] = set()
@@ -692,7 +709,7 @@ def validate_risk_output(
             violations.append(f'事实锚点越界：号位「{label}」未出现在航班或因子源数据中。')
 
     knowledge_unit_numbers = {
-        (_normalize_number(num), _UNIT_CANONICAL[unit])
+        (_normalize_number(num), _UNIT_CANONICAL[unit.lower()])
         for num, unit in _UNIT_NUMBER_RE.findall(knowledge)
     }
     fact_and_knowledge = f'{fact_text}\n{knowledge}'
@@ -707,7 +724,7 @@ def validate_risk_output(
         for match in _UNIT_NUMBER_RE.finditer(segment):
             raw_num, raw_unit = match.group(1), match.group(2)
             norm_num = _normalize_number(raw_num)
-            canon_unit = _UNIT_CANONICAL[raw_unit]
+            canon_unit = _UNIT_CANONICAL[raw_unit.lower()]
             prefix = segment[max(0, match.start() - 16) : match.start()]
             suffix = segment[match.end() : min(len(segment), match.end() + 12)]
 

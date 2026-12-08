@@ -229,13 +229,15 @@ def _raise_for_hiagent_error(error_code: str, *, http_status: int | None = None,
 
 
 def _strip_fence(text: str) -> str:
-    cleaned = _THINK_BLOCK.sub('', text)
-    if '</think>' in cleaned:
-        cleaned = _ORPHAN_THINK_END.sub('', cleaned)
-    cleaned = cleaned.strip()
+    cleaned = _THINK_BLOCK.sub('', text).strip()
     match = _FENCE.fullmatch(cleaned)
     if match:
         return match.group(1).strip()
+    if '</think>' in cleaned and not cleaned.startswith('{'):
+        cleaned = _ORPHAN_THINK_END.sub('', cleaned).strip()
+        match = _FENCE.fullmatch(cleaned)
+        if match:
+            return match.group(1).strip()
     matches = list(_FENCE.finditer(cleaned))
     if len(matches) == 1:
         lead = cleaned[:matches[0].start()].strip()
@@ -359,13 +361,19 @@ def _parse_json_dict_with_reason(value, *, _depth: int = 0) -> tuple[dict | None
                     return _parse_json_dict_with_reason(parsed, _depth=1)
                 return None, 'not_json_object'
 
-    # Fallback: C-backed raw_decode scan in prose, with trailing-comma recovery when needed.
+    # Fallback: C-backed raw_decode scan in prose, preferring trailing-comma-repaired text when changed.
+    stripped_tc = _strip_trailing_commas(cleaned)
+    if stripped_tc != cleaned:
+        found, reason = _scan_json_objects(stripped_tc)
+        if found is not None or reason == 'multiple_objects':
+            return found, reason
     found, reason = _scan_json_objects(cleaned)
     if found is not None or reason == 'multiple_objects':
         return found, reason
-    stripped_tc = _strip_trailing_commas(cleaned)
-    if stripped_tc != cleaned:
-        return _scan_json_objects(stripped_tc)
+    if '</think>' in cleaned:
+        after_think = _ORPHAN_THINK_END.sub('', cleaned).strip()
+        if after_think and after_think != cleaned:
+            return _parse_json_dict_with_reason(after_think, _depth=_depth + 1)
     return None, 'json_decode_error'
 
 
@@ -1072,9 +1080,14 @@ class HiAgentWorkflowClient:
         route,
         prefer_sync: bool,
         meta: dict,
+        budget: _Budget | None = None,
     ) -> dict | None:
         """Process /sync_run_app_workflow response; return parsed body or None to fall back to async."""
         if prefer_sync and response.status_code == 504:
+            if budget is not None:
+                rem = budget.deadline - monotonic()
+                if rem < 5.0:
+                    raise TransportError('MODEL_TIMEOUT')
             log.warning('hiagent_sync_504_fallback capability=%s', route.capability or '-')
             return None
         if prefer_sync and self._is_sync_unsupported_response(response):
@@ -1165,7 +1178,9 @@ class HiAgentWorkflowClient:
             completion: HiAgentWorkflowCompletion | None = None
             if route.transport_mode == 'sync' or prefer_sync:
                 response = self._send('/sync_run_app_workflow', budget, payload, route=route)
-                body = self._consume_sync_response(response, route=route, prefer_sync=prefer_sync, meta=meta)
+                body = self._consume_sync_response(
+                    response, route=route, prefer_sync=prefer_sync, meta=meta, budget=budget,
+                )
                 if body is not None:
                     if _is_cancelled(cancel_event):
                         stop_once()
@@ -1293,7 +1308,9 @@ class HiAgentWorkflowClient:
             completion: HiAgentWorkflowCompletion | None = None
             if route.transport_mode == 'sync' or prefer_sync:
                 response = await self._asend('/sync_run_app_workflow', budget, payload, route=route)
-                body = self._consume_sync_response(response, route=route, prefer_sync=prefer_sync, meta=meta)
+                body = self._consume_sync_response(
+                    response, route=route, prefer_sync=prefer_sync, meta=meta, budget=budget,
+                )
                 if body is not None:
                     if _is_cancelled(cancel_event):
                         await astop_once()

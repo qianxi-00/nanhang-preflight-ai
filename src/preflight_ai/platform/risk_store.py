@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from threading import Lock
 from time import time
 from typing import Any
 from uuid import uuid4
@@ -101,6 +102,7 @@ class RiskRunStore:
     """Append-only run ledger for risk interpretation calls using process-shared server engines and retention pruning."""
 
     def __init__(self, engine: Engine, *, dedicated_pool: bool = True, role: str | None = None):
+        self._close_lock = Lock()
         if role is not None and engine.dialect.name in ('postgresql', 'mysql'):
             self.engine = shared_server_engine(engine.url, role=role)
             self._owns_engine = True
@@ -125,8 +127,11 @@ class RiskRunStore:
                 ensure_index(conn, risk_runs.name, 'ix_risk_runs_rule_created', 'rule_id, created_at')
 
     def close(self) -> None:
-        if self._owns_engine:
-            release_shared_engine(self.engine)
+        with self._close_lock:
+            if not self._owns_engine:
+                return
+            self._owns_engine = False
+        release_shared_engine(self.engine)
 
     def record_run(
         self,
