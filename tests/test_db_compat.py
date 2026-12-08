@@ -59,6 +59,7 @@ def test_column_type_variants_compile_across_dialects():
     table = _sample_table()
 
     assert EPOCH_FLOAT.compile(dialect=mysql_dialect.dialect()) == 'DOUBLE'
+    assert EPOCH_FLOAT.dialect_impl(mysql_dialect.dialect()).asdecimal is False
     assert EPOCH_FLOAT.compile(dialect=pg_dialect.dialect()) == 'FLOAT'
     assert EPOCH_FLOAT.compile(dialect=sqlite_dialect.dialect()) == 'FLOAT'
 

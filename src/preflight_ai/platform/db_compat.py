@@ -33,8 +33,8 @@ __all__ = [
 
 log = logging.getLogger('preflight.db_compat')
 
-# 64-bit DOUBLE on MySQL/OceanBase to prevent 32-bit FLOAT truncation of Unix epoch timestamps.
-EPOCH_FLOAT = Float().with_variant(DOUBLE(), 'mysql')
+# 64-bit DOUBLE on MySQL/OceanBase (asdecimal=False so rows return Python float, matching Float() on PG/SQLite).
+EPOCH_FLOAT = Float().with_variant(DOUBLE(asdecimal=False), 'mysql')
 # 16 MiB MEDIUMTEXT on MySQL/OceanBase to avoid the 64 KiB TEXT limit on chunks/terms.
 LONG_TEXT = Text().with_variant(MEDIUMTEXT(), 'mysql')
 
