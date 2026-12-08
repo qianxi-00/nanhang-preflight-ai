@@ -699,11 +699,11 @@ def test_intranet_env_example_pack_offline_doc_and_hiagent_dsl_v120():
     ):
         assert marker in doc_text, f'deployment doc missing {marker!r}'
 
-    # Check HiAgent production workflow DSL LLM node has Retries: 1 and 32K JSON output
+    # Check HiAgent production workflow DSL LLM node has Retries: 0 and 16K JSON output
     dsl = yaml.safe_load(dsl_yaml.read_text(encoding='utf-8'))
     llm_nodes = [node for node in dsl.get('Nodes', []) if node.get('Type') == 'LLM']
     assert len(llm_nodes) == 1
     llm_cfg = llm_nodes[0]['Configs']['LLM']
-    assert llm_cfg['Retries'] == 1
-    assert llm_cfg['MaxTokens'] == 32768
+    assert llm_cfg['Retries'] == 0
+    assert llm_cfg['MaxTokens'] == 16384
     assert llm_cfg['OutputFormat'] == 'json'

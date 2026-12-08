@@ -1,33 +1,32 @@
 [project]
 name = "nanhang-preflight-ai"
-version = "0.1.0"
+version = "2.0.0"
 requires-python = ">=3.11,<3.15"
 dependencies = [
     "fastapi>=0.115,<1",
+    "pydantic>=2.9,<3",
     "pydantic-settings>=2.5,<3",
     "uvicorn>=0.30,<1",
     "sqlalchemy>=2.0,<3",
-    "psycopg[binary]>=3.2,<4",
     "pymysql>=1.1,<2",
     "cryptography>=43,<47",
     "httpx>=0.27,<1",
-    "langgraph>=1,<2",
-    "langgraph-checkpoint-postgres>=3,<4",
-    "langchain-openai>=1,<2",
-    "grpcio>=1.70,<2",
-    "protobuf>=5,<8",
-    "jsonschema>=4.23,<5",
-    "rfc3339-validator>=0.1.4,<0.2",
-    "pymupdf>=2.2",
+    "pymupdf>=1.25,<2",
     "jieba>=0.42.1",
     "pyyaml>=6.0.4",
-    "numpy>=2.0,<3",
+    "numpy>=2.2,<3",
+]
+
+[project.optional-dependencies]
+postgres = [
+    "psycopg[binary]>=3.2,<4",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8,<10",
-    "openpyxl>=3.1,<4",
+    "jsonschema>=4.23,<5",
+    "rfc3339-validator>=0.1.4,<0.2",
 ]
 
 [build-system]

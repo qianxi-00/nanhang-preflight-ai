@@ -90,24 +90,20 @@ def test_sync_calls_reuse_persistent_loop_and_clients():
             r1 = model('k1', 'Return JSON', {'n': 1}, ProbeResult, timeout=5, output_tokens=256)
             first_loop = model._loop
             first_bg_http = model._bg_async_http
-            first_sync_http = model._sync_http
             assert r1.items[0].status == 'ok'
             assert first_loop is not None
             assert first_bg_http is not None and not first_bg_http.is_closed
-            assert first_sync_http is not None and not first_sync_http.is_closed
 
             r2 = model('k2', 'Return JSON', {'n': 2}, ProbeResult, timeout=5, output_tokens=256)
             assert r2.items[0].status == 'ok'
-            # Same persistent background event loop, AsyncClient, and SyncClient reused
+            # Same persistent background event loop and AsyncClient reused
             assert model._loop is first_loop
             assert model._bg_async_http is first_bg_http
-            assert model._sync_http is first_sync_http
             # No dummy Authorization header leaked when model_api_key is empty
             assert all(req['auth'] is None for req in srv.requests)
         finally:
             model.close()
         assert first_bg_http.is_closed
-        assert first_sync_http.is_closed
         with pytest.raises(TransportError) as caught:
             model('k3', 'Return JSON', {'n': 3}, ProbeResult, timeout=1, output_tokens=256)
         assert caught.value.code == 'MODEL_UNAVAILABLE'

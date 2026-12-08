@@ -7,7 +7,7 @@ from time import monotonic
 
 from sqlalchemy import JSON, Column, Integer, MetaData, String, Table, func, select
 
-from preflight_ai.platform.db_compat import insert_ignore
+from preflight_ai.platform.db_compat import compact_json_serializer, insert_ignore
 
 
 log = logging.getLogger(__name__)
@@ -29,10 +29,7 @@ receipts = Table(
 )
 
 
-def json_text(value):
-    """JSON serializer for the engines of the QA stores. FAQ snapshots and turn frames are mostly Chinese,
-    which \\u escapes would store at about twice the UTF-8 size."""
-    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+json_text = compact_json_serializer
 
 
 class InvalidChange(ValueError):

@@ -4,13 +4,13 @@
 # 注意：密钥、Token、数据库连接串等敏感信息仅放 .env 或容器环境变量，勿写入本文件。
 
 project:
-  worker_concurrency: 2
-  sop_protocol: "0.7.0"         # "0.7.0" | "0.8.0"
+  worker_concurrency: 4
+  sop_protocol: "0.8.0"         # 默认且主推 V0.8 协议
   v07_lease_seconds: 75
   v07_max_recoveries: 2
 
 model:
-  backend: hiagent_workflow     # "openai" | "dify_workflow" | "hiagent_workflow"
+  backend: hiagent_workflow     # "hiagent_workflow" | "openai"
   base_url: ""                  # openai 后端地址（亦可在 .env 中用 MODEL_BASE_URL 覆盖）
   model_name: ""                # openai 模型名（HiAgent 后端仅作运行标识）
   timeout_seconds: 180          # 覆盖 thinking=enabled 长推理（上限可配至 600s 适配自建 ~30 tps）
@@ -27,65 +27,45 @@ model:
     base_url: ""                # HiAgent 网关地址（亦可在 .env 中用 HIAGENT_BASE_URL 设置）
     user_id: nanhang-preflight-ai
     transport_mode: async       # "async" | "sync"
-    prefer_sync_capabilities:   # 短耗时能力优先走 /sync_run_app_workflow（网关不支持时自动降级回 async）
+    prefer_sync_capabilities:   # 优先走 /sync_run_app_workflow（网关不支持或 504 时自动降级回 async）
       - risk_interpretation
-      - qa
       - minutes_route
+      - qa
+      - sop_live_review
+      - sop_review
     poll_interval_seconds: 0.5
-    poll_initial_interval_seconds: 0.15  # 异步建单后首次轮询等待（避免 t=0ms 必败查询）
-    poll_max_interval_seconds: 0.5       # 异步轮询退避上限（秒）
+    poll_initial_interval_seconds: 0.4   # 异步建单后首次轮询等待（避免过早空查）
+    poll_max_interval_seconds: 1.5       # 异步轮询退避上限（秒）
     no_debug: true
     ca_file: ""
 
-  dify:
-    base_url: ""
-    workflow_id: ""
-    profile_id: ""
-    user: preflight-ai-test
-    transport_mode: blocking    # "blocking" | "streaming"
-    ca_file: ""
-
-  # 按能力路由（统一 HiAgent 工作流通过 thinking 字段在 IF 选择器分流）
+  # 按能力路由（统一非思考 HiAgent 工作流，所有能力默认 thinking: disabled）
   capabilities:
     sop_live_review:
       thinking: disabled
       model_name: ""
-      workflow_id: ""
-      profile_id: ""
     sop_review:
       thinking: disabled
       model_name: ""
-      workflow_id: ""
-      profile_id: ""
     sop_final_review:
-      thinking: enabled
+      thinking: disabled
       model_name: ""
-      workflow_id: ""
-      profile_id: ""
     minutes_route:
       thinking: disabled
       model_name: ""
-      workflow_id: ""
-      profile_id: ""
     minutes_compose:
-      thinking: enabled
+      thinking: disabled
       model_name: ""
-      workflow_id: ""
-      profile_id: ""
     qa:
       thinking: disabled
       model_name: ""
-      workflow_id: ""
-      profile_id: ""
     risk_interpretation:
       thinking: disabled
       model_name: ""
-      workflow_id: ""
-      profile_id: ""
 
 sop:
-  group_max_points: 6
-  final_group_max_points: 6
+  group_max_points: 16
+  final_group_max_points: 16
   asr_glossary: {}              # 附加 ASR 同音误识别词表（错词: 标准词），与内置词表合并
   main_min_segments: 50
   main_max_wait_seconds: 300
@@ -106,8 +86,8 @@ minutes:
 
 qa:
   enabled: false
-  chunk_max_chars: 1000         # 硬上限 200..4000，兼容后续 Embedding/Rerank 模型
-  chunk_overlap_chars: 100      # 句边界滑窗重叠 0..500
+  chunk_max_chars: 600          # 硬上限 200..4000，兼容后续 Embedding/Rerank 模型
+  chunk_overlap_chars: 80       # 句边界滑窗重叠 0..500
   retrieval_top_k: 10           # 检索召回条数 1..50
   file_max_bytes: 100000000
   file_timeout_seconds: 300
@@ -129,6 +109,7 @@ qa:
     timeout_seconds: 15
     retries: 3
     ca_file: ""
+    query_instruction: ""
 
   rerank:
     base_url: ""
@@ -136,6 +117,7 @@ qa:
     timeout_seconds: 10
     retries: 3
     ca_file: ""
+    instruction: ""
 
 risk_interpretation:
   enabled: false                # 默认关闭；须显式开启（可在 .env 单独配 RISK_SERVICE_TOKEN 或留空共用 SERVICE_TOKEN）

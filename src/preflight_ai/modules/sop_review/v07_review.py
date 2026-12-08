@@ -6,8 +6,7 @@ import logging
 from threading import Lock
 from typing import Annotated, Literal, TypedDict
 
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import Send
+from preflight_ai.platform.sop_v07_runtime import END, START, Send, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from preflight_ai.platform.asr_glossary import format_asr_glossary_prompt, merged_asr_glossary

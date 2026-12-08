@@ -59,6 +59,7 @@ class _FixedRng:
 def test_retry_module_exports_and_policy_defaults():
     assert set(retry.__all__) == {
         'RetryPolicy',
+        'parse_retry_after',
         'compute_backoff',
         'is_retryable_model_error',
         'is_retryable_http_status',
@@ -675,12 +676,14 @@ def test_v120_config_defaults_bounds_and_yaml_loading(tmp_path, monkeypatch):
 # --- HiAgent YAML node retries ---
 
 
-def test_hiagent_dsl_yaml_retries_set_to_one():
+def test_hiagent_dsl_yaml_retries_set_to_zero():
     dsl_path = REPO_ROOT / 'docs' / '生产HiAgentDSL' / '南航航前协作.yaml'
     doc = yaml.safe_load(dsl_path.read_text(encoding='utf-8'))
     llm_nodes = [node['Configs']['LLM'] for node in doc['Nodes'] if node['Type'] == 'LLM']
     assert len(llm_nodes) == 1
     llm_cfg = llm_nodes[0]
-    assert llm_cfg['Retries'] == 1
+    assert llm_cfg['Retries'] == 0
     assert llm_cfg['OutputFormat'] == 'json'
-    assert llm_cfg['MaxTokens'] == 32768
+    assert llm_cfg['MaxTokens'] == 16384
+    assert 'TopP' not in llm_cfg
+    assert 'ModelFeatureList' not in llm_cfg

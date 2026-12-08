@@ -1,24 +1,22 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
+from functools import lru_cache
 import json
 import logging
-from math import isfinite
 import socket
 from threading import Event, Lock, Thread
 from time import monotonic
 from typing import Literal
 
 import httpx
-from langchain_openai import ChatOpenAI
-from langsmith import tracing_context
-from openai import APIConnectionError, APIStatusError, APITimeoutError, LengthFinishReasonError
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from preflight_ai.platform.retry import (
     RetryPolicy,
     arun_with_retry,
     is_retryable_model_error,
+    parse_retry_after,
     run_with_retry,
 )
 
@@ -31,10 +29,6 @@ _DEFAULT_HTTP_LIMITS = httpx.Limits(
     max_keepalive_connections=64,
     keepalive_expiry=30.0,
 )
-
-
-async def _remove_dummy_key(req):
-    req.headers.pop('authorization', None)
 
 
 def _is_cancelled(cancel_event) -> bool:
@@ -64,30 +58,39 @@ class TransportError(ExecutionError):
         self.retry_after = retry_after
 
 
-def _retry_after(response):
-    # Only the delta-seconds form is honoured; one gateway hint must not stall a task for long.
-    try:
-        seconds = float(response.headers.get('retry-after', ''))
-    except ValueError:
-        return None
-    return min(seconds, 30.0) if isfinite(seconds) and seconds >= 0 else None
+def _remaining(deadline: float) -> float:
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise TransportError('MODEL_TIMEOUT')
+    return seconds
 
 
-def _extract_raw_output(raw_message, method: str):
-    if raw_message is None:
+def encoded(value) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+@lru_cache(maxsize=128)
+def _cached_schema_dict(schema: type[BaseModel]) -> dict:
+    return schema.model_json_schema()
+
+
+@lru_cache(maxsize=128)
+def schema_json(schema: type[BaseModel]) -> str:
+    return encoded(_cached_schema_dict(schema))
+
+
+def _extract_choice_raw_output(message: dict, method: str):
+    if not isinstance(message, dict):
         return None
     if method == 'function_calling':
-        tool_calls = getattr(raw_message, 'tool_calls', None)
+        tool_calls = message.get('tool_calls')
         if isinstance(tool_calls, list) and tool_calls and isinstance(tool_calls[0], dict):
-            args = tool_calls[0].get('args')
-            if isinstance(args, (dict, str)):
-                return args
-        invalid_calls = getattr(raw_message, 'invalid_tool_calls', None)
-        if isinstance(invalid_calls, list) and invalid_calls and isinstance(invalid_calls[0], dict):
-            args = invalid_calls[0].get('args')
-            if isinstance(args, str):
-                return args
-    content = getattr(raw_message, 'content', None)
+            fn = tool_calls[0].get('function')
+            if isinstance(fn, dict):
+                args = fn.get('arguments')
+                if isinstance(args, (dict, str)):
+                    return args
+    content = message.get('content')
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -101,17 +104,6 @@ def _extract_raw_output(raw_message, method: str):
     return None
 
 
-def _remaining(deadline):
-    seconds = deadline - monotonic()
-    if seconds <= 0:
-        raise TransportError('MODEL_TIMEOUT')
-    return seconds
-
-
-def encoded(value):
-    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
-
-
 class ProbeItem(BaseModel):
     status: Literal['ok']
     quote: str = '合成'
@@ -122,6 +114,8 @@ class ProbeResult(BaseModel):
 
 
 class StructuredModel:
+    """Native httpx OpenAI-compatible /chat/completions structured output adapter."""
+
     def __init__(self, settings, *, http_client_factory=None):
         self.settings = settings
         self.method = None
@@ -133,10 +127,9 @@ class StructuredModel:
         self.http_client_factory = http_client_factory or self._new_async_client
         self.closed = False
         self.has_key = bool(key)
-        self.key = key or 'no-key-configured'
+        self.key = key
 
         # Reusable clients & persistent background event loop for sync callers.
-        self._sync_http: httpx.Client | None = None
         self._loop: _ModelLoop | None = None
         self._loop_thread: Thread | None = None
         self._bg_async_http: httpx.AsyncClient | None = None
@@ -146,22 +139,11 @@ class StructuredModel:
         self._aprobe_lock: asyncio.Lock | None = None
 
     def _new_async_client(self) -> httpx.AsyncClient:
-        hooks = {'request': [_remove_dummy_key]} if not self.has_key else None
         return httpx.AsyncClient(
             trust_env=False,
             limits=_DEFAULT_HTTP_LIMITS,
-            event_hooks=hooks,
+            follow_redirects=False,
         )
-
-    def _get_sync_http(self) -> httpx.Client:
-        if self._sync_http is not None:
-            return self._sync_http
-        with self._state_lock:
-            if self.closed:
-                raise TransportError('MODEL_UNAVAILABLE')
-            if self._sync_http is None:
-                self._sync_http = httpx.Client(trust_env=False, limits=_DEFAULT_HTTP_LIMITS)
-            return self._sync_http
 
     def _ensure_bg_loop(self) -> _ModelLoop:
         if self._loop is not None and not self._loop.is_closed():
@@ -233,11 +215,9 @@ class StructuredModel:
             loop = self._loop
             thread = self._loop_thread
             bg_http = self._bg_async_http
-            sync_http = self._sync_http
             self._loop = None
             self._loop_thread = None
             self._bg_async_http = None
-            self._sync_http = None
         if loop is not None and not loop.is_closed():
             if bg_http is not None and not bg_http.is_closed:
                 try:
@@ -250,11 +230,6 @@ class StructuredModel:
                 pass
             if thread is not None and thread.is_alive():
                 thread.join(timeout=2.0)
-        if sync_http is not None:
-            try:
-                sync_http.close()
-            except Exception:
-                pass
 
     async def aclose(self):
         with self._state_lock:
@@ -274,8 +249,45 @@ class StructuredModel:
     @staticmethod
     def messages(prompt, payload, schema, method):
         if method == 'json_mode':
-            prompt += '\n请只返回 JSON 对象，符合以下结构：\n' + encoded(schema.model_json_schema())
+            prompt += '\n请只返回 JSON 对象，符合以下结构：\n' + schema_json(schema)
         return [('system', prompt), ('human', encoded(payload))]
+
+    def _build_request_body(self, method: str, model_name: str, thinking, prompt, payload, schema, output_tokens: int) -> dict:
+        (_, sys_text), (_, user_text) = self.messages(prompt, payload, schema, method)
+        body: dict = {
+            'model': model_name,
+            'messages': [
+                {'role': 'system', 'content': sys_text},
+                {'role': 'user', 'content': user_text},
+            ],
+            'temperature': 0,
+            'max_completion_tokens': output_tokens,
+        }
+        if thinking:
+            body['thinking'] = {'type': thinking}
+        if method == 'json_schema':
+            body['response_format'] = {
+                'type': 'json_schema',
+                'json_schema': {
+                    'name': schema.__name__,
+                    'schema': _cached_schema_dict(schema),
+                    'strict': False,
+                },
+            }
+        elif method == 'function_calling':
+            tool_name = schema.__name__
+            body['tools'] = [{
+                'type': 'function',
+                'function': {
+                    'name': tool_name,
+                    'description': (schema.__doc__ or '').strip() or f'Return structured {tool_name} output.',
+                    'parameters': _cached_schema_dict(schema),
+                },
+            }]
+            body['tool_choice'] = {'type': 'function', 'function': {'name': tool_name}}
+        elif method == 'json_mode':
+            body['response_format'] = {'type': 'json_object'}
+        return body
 
     def _invoke(self, method, prompt, payload, schema, timeout, output_tokens, *, capability=None, cancel_event=None):
         started = monotonic()
@@ -337,30 +349,25 @@ class StructuredModel:
         if _is_cancelled(cancel_event):
             raise CallCancelled
         deadline = monotonic() + timeout
-        sync_http = self._get_sync_http()
-        extra_body = {'thinking': {'type': thinking}} if thinking else None
-        options = {'strict': False} if method != 'json_mode' else {}
-        msgs = self.messages(prompt, payload, schema, method)
+        url = self.settings.model_base_url.rstrip('/') + '/chat/completions'
+        headers = {'Content-Type': 'application/json'}
+        if self.has_key:
+            headers['Authorization'] = f'Bearer {self.key}'
+        body = self._build_request_body(method, model_name, thinking, prompt, payload, schema, output_tokens)
 
-        async def _call_with_client(client: httpx.AsyncClient):
-            model = ChatOpenAI(
-                model=model_name, base_url=self.settings.model_base_url.rstrip('/'), api_key=self.key,
-                temperature=0, max_tokens=output_tokens, timeout=_remaining(deadline), max_retries=0,
-                http_client=sync_http, http_async_client=client, use_responses_api=False, extra_body=extra_body,
-            )
-            with tracing_context(enabled=False):
-                return await model.with_structured_output(schema, method=method, include_raw=True, **options).ainvoke(msgs)
+        async def _call_with_client(client: httpx.AsyncClient) -> httpx.Response:
+            rem = _remaining(deadline)
+            timeout_cfg = httpx.Timeout(rem, connect=min(10.0, rem), pool=min(10.0, rem))
+            return await client.post(url, json=body, headers=headers, timeout=timeout_cfg, follow_redirects=False)
 
-        async def request():
+        async def request() -> httpx.Response:
             if self._custom_http_factory is not None:
                 async with self._custom_http_factory() as client:
-                    if not self.has_key:
-                        client.event_hooks['request'].append(_remove_dummy_key)
                     return await _call_with_client(client)
             client = self._get_persistent_async_http(background=background)
             return await _call_with_client(client)
 
-        async def bounded():
+        async def bounded() -> httpx.Response:
             if cancel_event is None:
                 return await asyncio.wait_for(request(), timeout=_remaining(deadline))
             task = asyncio.create_task(request())
@@ -387,91 +394,89 @@ class StructuredModel:
                 raise
 
         try:
-            result = await bounded()
-            metrics['status'] = 200
-            usage = result['raw'].usage_metadata or {}
-            out_details = usage.get('output_token_details') or {}
-            metrics.update(
-                input_tokens=usage.get('input_tokens'),
-                output_tokens=usage.get('output_tokens'),
-                reasoning_tokens=out_details.get('reasoning'),
-            )
-            _remaining(deadline)
-            raw_msg = result['raw']
-            if (getattr(raw_msg, 'response_metadata', None) or {}).get('finish_reason') == 'length':
-                raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True)
-            if result['parsing_error'] or not isinstance(result['parsed'], schema):
-                from preflight_ai.platform.hiagent_model import (
-                    _format_validation_detail,
-                    _raw_output_len,
-                    _validate_structured_output,
-                )
-
-                raw_output = _extract_raw_output(raw_msg, method)
-                recovered, stage, detail = _validate_structured_output(raw_output, schema)
-                if recovered is not None:
-                    return recovered
-                if detail == 'not_str_or_dict' and result['parsing_error'] is not None:
-                    detail = _format_validation_detail(result['parsing_error'])
-                log.warning(
-                    'model_invalid_output task_id=%s capability=%s method=%s schema=%s stage=%s detail=%s raw_len=%d',
-                    model_task.get(),
-                    capability or '-',
-                    method,
-                    getattr(schema, '__name__', type(schema).__name__),
-                    stage,
-                    detail,
-                    _raw_output_len(raw_output),
-                )
-                raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
-            return result['parsed']
-        except LengthFinishReasonError as exc:
-            metrics['status'] = 200
-            usage = exc.completion.usage
-            if usage is not None:
-                details = getattr(usage, 'completion_tokens_details', None)
-                metrics.update(
-                    input_tokens=usage.prompt_tokens,
-                    output_tokens=usage.completion_tokens,
-                    reasoning_tokens=getattr(details, 'reasoning_tokens', None) if details else None,
-                )
-            raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True) from None
-        except (TimeoutError, APITimeoutError, httpx.TimeoutException):
+            response = await bounded()
+        except (TimeoutError, httpx.TimeoutException):
             raise TransportError('MODEL_TIMEOUT') from None
-        except (APIConnectionError, httpx.TransportError):
+        except httpx.TransportError:
             raise TransportError('MODEL_UNAVAILABLE') from None
-        except APIStatusError as exc:
-            metrics['status'] = exc.status_code
-            if exc.status_code in (408, 429) or exc.status_code >= 500:
-                raise TransportError('MODEL_UNAVAILABLE', status=exc.status_code,
-                                     retry_after=_retry_after(exc.response)) from None
-            if exc.status_code in (400, 415, 422):
-                if exc.status_code == 400:
-                    body = exc.body if isinstance(exc.body, dict) else {}
-                    body = body.get('error', body)
-                    fields = {name: body.get(name) if isinstance(body, dict) else None
-                              for name in ('type', 'code', 'param')}
-                    fields = {name: str(value)[:128] if isinstance(value, (str, int)) else None
-                              for name, value in fields.items()}
-                    log.warning('model_request_diagnostic task_id=%s type=%r code=%r param=%r',
-                                model_task.get(), fields['type'], fields['code'], fields['param'])
-                raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED') from None
-            raise ExecutionError('MODEL_REQUEST_REJECTED') from None
-        except (ValidationError, json.JSONDecodeError) as exc:
-            from preflight_ai.platform.hiagent_model import _format_validation_detail
 
-            stage = 'json_parse' if isinstance(exc, json.JSONDecodeError) else 'schema_validate'
-            detail = 'json_decode_error' if isinstance(exc, json.JSONDecodeError) else _format_validation_detail(exc)
+        status = response.status_code
+        metrics['status'] = status
+        if status in (408, 429) or status >= 500:
+            raise TransportError(
+                'MODEL_UNAVAILABLE',
+                status=status,
+                retry_after=parse_retry_after(response, max_seconds=30.0),
+            )
+        if not 200 <= status < 300:
+            if status in (400, 415, 422):
+                if status == 400:
+                    try:
+                        err_body = response.json()
+                    except ValueError:
+                        err_body = {}
+                    err_obj = err_body.get('error', err_body) if isinstance(err_body, dict) else {}
+                    fields = {
+                        name: str(err_obj.get(name))[:128] if isinstance(err_obj.get(name), (str, int)) else None
+                        for name in ('type', 'code', 'param')
+                    } if isinstance(err_obj, dict) else {'type': None, 'code': None, 'param': None}
+                    log.warning(
+                        'model_request_diagnostic task_id=%s type=%r code=%r param=%r',
+                        model_task.get(), fields['type'], fields['code'], fields['param'],
+                    )
+                raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
+            raise ExecutionError('MODEL_REQUEST_REJECTED')
+
+        try:
+            data = response.json()
+        except ValueError:
             log.warning(
-                'model_invalid_output task_id=%s capability=%s method=%s schema=%s stage=%s detail=%s raw_len=-1',
-                model_task.get(),
-                capability or '-',
-                method,
-                getattr(schema, '__name__', type(schema).__name__),
-                stage,
-                detail,
+                'model_invalid_output task_id=%s capability=%s method=%s schema=%s stage=json_parse detail=response_not_json raw_len=%d',
+                model_task.get(), capability or '-', method,
+                getattr(schema, '__name__', type(schema).__name__), len(response.content),
             )
             raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True) from None
+
+        if not isinstance(data, dict):
+            raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
+
+        usage = data.get('usage')
+        if isinstance(usage, dict):
+            details = usage.get('completion_tokens_details')
+            metrics.update(
+                input_tokens=usage.get('prompt_tokens'),
+                output_tokens=usage.get('completion_tokens'),
+                reasoning_tokens=details.get('reasoning_tokens') if isinstance(details, dict) else None,
+            )
+
+        _remaining(deadline)
+        choices = data.get('choices')
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
+        choice = choices[0]
+        if choice.get('finish_reason') == 'length':
+            raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True)
+
+        from preflight_ai.platform.hiagent_model import (
+            _raw_output_len,
+            _validate_structured_output,
+        )
+
+        raw_output = _extract_choice_raw_output(choice.get('message') or {}, method)
+        parsed, stage, detail = _validate_structured_output(raw_output, schema)
+        if parsed is not None:
+            return parsed
+        log.warning(
+            'model_invalid_output task_id=%s capability=%s method=%s schema=%s stage=%s detail=%s raw_len=%d',
+            model_task.get(),
+            capability or '-',
+            method,
+            getattr(schema, '__name__', type(schema).__name__),
+            stage,
+            detail,
+            _raw_output_len(raw_output),
+        )
+        raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
 
     def _request(self, method, prompt, payload, schema, timeout, output_tokens, metrics,
                  *, capability=None, cancel_event=None):
@@ -647,17 +652,16 @@ class StructuredModel:
 
 def fit_input(prompt, payload, schema):
     # Conservative estimate for gateways whose tokenizer is unspecified. Include schema and protocol overhead.
-    packet = [prompt, payload, schema.model_json_schema()]
-    return len(encoded(packet).encode('utf-8')) + 512
+    return (
+        len(encoded(prompt).encode('utf-8'))
+        + len(encoded(payload).encode('utf-8'))
+        + len(schema_json(schema).encode('utf-8'))
+        + 516
+    )
 
 
 def create_structured_model(settings, *, http_client=None, async_http_client=None, http_client_factory=None, observer=None):
-    # Lazy imports: dify_model and hiagent_model import this module's errors, ProbeResult and StructuredModel.
-    if settings.model_backend == 'dify_workflow':
-        if http_client_factory is not None:
-            raise ValueError('http_client_factory is only supported by the OpenAI backend; use http_client for Dify.')
-        from preflight_ai.platform.dify_model import DifyStructuredModel
-        return DifyStructuredModel(settings, http_client=http_client)
+    # Lazy import: hiagent_model imports this module's errors, ProbeResult and StructuredModel.
     if settings.model_backend == 'hiagent_workflow':
         if http_client_factory is not None:
             raise ValueError('http_client_factory is only supported by the OpenAI backend; use http_client for HiAgent.')
@@ -669,14 +673,11 @@ def create_structured_model(settings, *, http_client=None, async_http_client=Non
             observer=observer,
         )
     if http_client is not None:
-        raise ValueError('http_client is only supported by the Dify/HiAgent backends; use http_client_factory for OpenAI.')
+        raise ValueError('http_client is only supported by the HiAgent backend; use http_client_factory for OpenAI.')
     return StructuredModel(settings, http_client_factory=http_client_factory)
 
 
 def model_binding(settings):
-    if settings.model_backend == 'dify_workflow':
-        from preflight_ai.platform.dify_model import binding
-        return binding(settings)
     if settings.model_backend == 'hiagent_workflow':
         from preflight_ai.platform.hiagent_model import binding
         return binding(settings)
@@ -684,8 +685,6 @@ def model_binding(settings):
 
 
 def model_identity(settings):
-    if settings.model_backend == 'dify_workflow':
-        return f'dify:{settings.dify_profile_id or settings.dify_workflow_id or settings.model_name or "workflow"}'
     if settings.model_backend == 'hiagent_workflow':
         return f'hiagent:{settings.model_name or settings.hiagent_transport_mode or "workflow"}'
     return settings.model_name

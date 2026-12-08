@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 import inspect
 import math
@@ -14,6 +14,7 @@ from typing import Any, NoReturn, TypeVar
 
 __all__ = [
     'RetryPolicy',
+    'parse_retry_after',
     'compute_backoff',
     'is_retryable_model_error',
     'is_retryable_http_status',
@@ -69,6 +70,37 @@ class RetryPolicy:
     max_delay: float = 8.0
     jitter_ratio: float = 0.25
     min_remaining_seconds: float = 0.0
+
+
+def parse_retry_after(value: Any, *, max_seconds: float | None = None) -> float | None:
+    """Parse delta-seconds Retry-After from a response, headers mapping, or scalar value."""
+    raw = value
+    if raw is None or isinstance(raw, bool):
+        return None
+    headers = getattr(raw, 'headers', None)
+    if headers is not None and hasattr(headers, 'get'):
+        raw = headers.get('retry-after')
+        if raw is None:
+            raw = headers.get('Retry-After')
+    elif isinstance(raw, Mapping):
+        raw = raw.get('retry-after') if 'retry-after' in raw else raw.get('Retry-After')
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        seconds = float(raw)
+    else:
+        text = str(raw).strip()
+        if not text:
+            return None
+        try:
+            seconds = float(text)
+        except ValueError:
+            return None
+    if not math.isfinite(seconds) or seconds < 0.0:
+        return None
+    if max_seconds is not None:
+        return min(seconds, float(max_seconds))
+    return seconds
 
 
 def compute_backoff(

@@ -4,16 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
+import json
 import logging
 import re
+from threading import Lock
 from time import time
 from typing import Any
 
-from sqlalchemy import Float, LargeBinary, Text, extract, func, inspect, select, text
+from sqlalchemy import Float, LargeBinary, Text, create_engine, extract, func, inspect, select, text
 from sqlalchemy.dialects.mysql import DOUBLE, MEDIUMBLOB, MEDIUMTEXT, insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.engine import URL, make_url
+from sqlalchemy.engine import Engine, URL, make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 
@@ -21,10 +24,15 @@ __all__ = [
     'EPOCH_FLOAT',
     'LONG_TEXT',
     'LONG_BLOB',
+    'ROLE_POOL_QUOTAS',
+    'compact_json_serializer',
+    'db_error_types',
     'normalize_database_url',
     'dialect_flags',
     'is_server_dialect',
     'server_engine_kwargs',
+    'shared_server_engine',
+    'release_shared_engine',
     'insert_ignore',
     'db_now',
     'char_length_expr',
@@ -42,7 +50,42 @@ LONG_TEXT = Text().with_variant(MEDIUMTEXT(), 'mysql')
 # 16 MiB MEDIUMBLOB on MySQL/OceanBase to store compact float32 vectors without 64 KiB BLOB truncation.
 LONG_BLOB = LargeBinary().with_variant(MEDIUMBLOB(), 'mysql')
 
+ROLE_POOL_QUOTAS: dict[str, tuple[int, int]] = {
+    'default': (6, 6),
+    'api': (12, 12),
+    'worker': (6, 6),
+    'qa_worker': (8, 8),
+    'sender': (4, 4),
+    'console': (3, 3),
+    'health': (1, 0),
+}
+
 _IDENT_RE = re.compile(r'^[A-Za-z0-9_]+$')
+
+
+def compact_json_serializer(value: Any) -> str:
+    """Compact UTF-8 JSON serializer shared across server engines (avoids 2x \\uXXXX bloat)."""
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def db_error_types() -> tuple[type[BaseException], ...]:
+    """Return tuple of catchable DB error classes, including optional psycopg.Error when installed."""
+    try:
+        import psycopg
+    except ImportError:
+        return (SQLAlchemyError,)
+    return (SQLAlchemyError, psycopg.Error)
+
+
+@dataclass
+class _SharedEngineEntry:
+    engine: Engine
+    refcount: int = 1
+
+
+_SHARED_LOCK = Lock()
+_SHARED_ENGINES: dict[tuple[Any, ...], _SharedEngineEntry] = {}
+_ENGINE_TO_KEY: dict[int, tuple[Any, ...]] = {}
 
 
 def _dialect_name(target: Any) -> str:
@@ -92,7 +135,10 @@ def server_engine_kwargs(
     *,
     pool_size: int = 10,
     max_overflow: int = 20,
+    pool_timeout: int = 15,
     connect_timeout: int = 10,
+    read_timeout: int = 30,
+    write_timeout: int = 30,
     json_serializer: Any = None,
 ) -> dict[str, Any]:
     """Build dialect-appropriate SQLAlchemy create_engine keyword arguments."""
@@ -102,16 +148,118 @@ def server_engine_kwargs(
     normalized = normalize_database_url(url)
     backend = make_url(normalized).get_backend_name() if normalized else ''
     if backend == 'postgresql':
-        kwargs.update(pool_size=pool_size, max_overflow=max_overflow)
+        kwargs.update(pool_size=pool_size, max_overflow=max_overflow, pool_timeout=pool_timeout)
     elif backend == 'mysql':
         kwargs.update(
             pool_size=pool_size,
             max_overflow=max_overflow,
+            pool_timeout=pool_timeout,
             pool_recycle=1800,
             isolation_level='READ COMMITTED',
-            connect_args={'connect_timeout': connect_timeout, 'charset': 'utf8mb4'},
+            connect_args={
+                'connect_timeout': connect_timeout,
+                'read_timeout': read_timeout,
+                'write_timeout': write_timeout,
+                'charset': 'utf8mb4',
+            },
         )
     return kwargs
+
+
+def shared_server_engine(
+    url: str | URL,
+    *,
+    role: str = 'default',
+    **overrides: Any,
+) -> Engine:
+    """Return a refcounted process-shared Engine for (DSN, role) on server dialects.
+
+    SQLite and non-server dialects always return a dedicated Engine so tests and local files
+    remain isolated. Use ``release_shared_engine(engine)`` on close.
+    """
+    if role not in ROLE_POOL_QUOTAS:
+        raise ValueError(f'unknown engine role: {role!r}')
+    normalized = normalize_database_url(url)
+    default_pool_size, default_max_overflow = ROLE_POOL_QUOTAS[role]
+    pool_size = overrides.pop('pool_size', default_pool_size)
+    max_overflow = overrides.pop('max_overflow', default_max_overflow)
+    pool_timeout = overrides.pop('pool_timeout', 15)
+    connect_timeout = overrides.pop('connect_timeout', 10)
+    read_timeout = overrides.pop('read_timeout', 30)
+    write_timeout = overrides.pop('write_timeout', 30)
+    json_serializer = overrides.pop('json_serializer', None)
+    effective_serializer = compact_json_serializer if json_serializer is None else json_serializer
+
+    kwargs = server_engine_kwargs(
+        normalized,
+        pool_size=pool_size,
+        max_overflow=max_overflow,
+        pool_timeout=pool_timeout,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        write_timeout=write_timeout,
+        json_serializer=effective_serializer,
+    )
+    if overrides:
+        kwargs.update(overrides)
+
+    backend = make_url(normalized).get_backend_name() if normalized else ''
+    if backend not in ('postgresql', 'mysql'):
+        return create_engine(normalized, **kwargs)
+
+    serializer_key = 'compact' if effective_serializer is compact_json_serializer else id(effective_serializer)
+    extra_key = tuple(sorted((k, repr(v)) for k, v in overrides.items()))
+    cache_key = (
+        normalized,
+        role,
+        pool_size,
+        max_overflow,
+        pool_timeout,
+        connect_timeout,
+        read_timeout,
+        write_timeout,
+        serializer_key,
+        extra_key,
+    )
+    with _SHARED_LOCK:
+        entry = _SHARED_ENGINES.get(cache_key)
+        if entry is not None:
+            entry.refcount += 1
+            return entry.engine
+        engine = create_engine(normalized, **kwargs)
+        _SHARED_ENGINES[cache_key] = _SharedEngineEntry(engine=engine, refcount=1)
+        _ENGINE_TO_KEY[id(engine)] = cache_key
+        return engine
+
+
+def release_shared_engine(engine: Engine | None) -> bool:
+    """Decrement refcount for a shared engine and dispose it when the last holder releases it.
+
+    Non-shared engines (e.g. SQLite or directly created engines) are disposed immediately.
+    Returns True if the engine was disposed, False if other holders remain.
+    """
+    if engine is None:
+        return False
+    to_dispose: Engine | None = None
+    with _SHARED_LOCK:
+        key = _ENGINE_TO_KEY.get(id(engine))
+        if key is None:
+            to_dispose = engine
+        else:
+            entry = _SHARED_ENGINES.get(key)
+            if entry is None or entry.engine is not engine:
+                _ENGINE_TO_KEY.pop(id(engine), None)
+                to_dispose = engine
+            else:
+                entry.refcount -= 1
+                if entry.refcount <= 0:
+                    _SHARED_ENGINES.pop(key, None)
+                    _ENGINE_TO_KEY.pop(id(engine), None)
+                    to_dispose = engine
+    if to_dispose is not None:
+        to_dispose.dispose()
+        return True
+    return False
 
 
 def insert_ignore(

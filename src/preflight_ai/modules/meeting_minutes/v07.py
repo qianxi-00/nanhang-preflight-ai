@@ -5,7 +5,7 @@ import json
 import logging
 from typing import TypedDict
 
-from langgraph.graph import END, START, StateGraph
+from preflight_ai.platform.sop_v07_runtime import END, START, StateGraph
 from pydantic import ValidationError
 
 from preflight_ai.contracts.sop_v07 import MeetingInfo

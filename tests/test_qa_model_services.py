@@ -5,12 +5,12 @@ from threading import Thread
 
 import httpx
 import pytest
-from openai import APIStatusError
 from sqlalchemy import select
 
 from preflight_ai.app.qa_worker import _embeddings, _reranker, main
 from preflight_ai.modules.qa.knowledge import Knowledge
 from preflight_ai.platform.config import Settings
+from preflight_ai.platform.qa_embedding import EmbeddingError
 from preflight_ai.platform.qa_index_store import IndexStore, versions
 from preflight_ai.platform.qa_rerank import Reranker, RerankError
 from test_qa_knowledge import Provider, parse
@@ -81,6 +81,7 @@ def test_http_services_skip_proxies_and_bind_the_vector_size(service):
     (embed_path, embed_auth, embed_body), (rerank_path, rerank_auth, rerank_body) = requests
     assert (embed_path, embed_auth, embed_body['model'], embed_body['dimensions'], embed_body['input']) == (
         '/v1/embeddings', 'Bearer e-key', 'embed-model', 4, ['甲', '乙'])
+    assert embed_body['encoding_format'] == 'float'
     assert (rerank_path, rerank_auth) == ('/v1/rerank', 'Bearer r-key')
     assert rerank_body == {'model': 'rerank-model', 'query': '问题', 'documents': ['甲', '乙', '丙'],
                            'top_n': 3, 'return_documents': False}
@@ -98,7 +99,7 @@ def test_model_services_do_not_follow_redirects(service):
     base, requests = service
     embed, _ = _embeddings(settings(qa_embedding_base_url=base, qa_embedding_name='redirect',
                                     qa_embedding_api_key='e-key'))
-    with pytest.raises(APIStatusError):
+    with pytest.raises(EmbeddingError):
         embed(['甲'])
     reranker = Reranker(base, 'redirect', 'r-key', timeout=5)
     try:

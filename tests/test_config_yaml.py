@@ -55,24 +55,26 @@ def test_config_example_yaml_loads_cleanly():
     assert settings.model_timeout_seconds == 180
     assert settings.v07_model_context_tokens == 112_000
     assert settings.v07_model_output_tokens == 32_768
-    assert settings.sop_group_max_points == 6
-    assert settings.sop_final_group_max_points == 6
+    assert settings.sop_group_max_points == 16
+    assert settings.sop_final_group_max_points == 16
     assert settings.asr_glossary == {}
     assert (settings.main_review_min_segments, settings.main_review_max_wait_seconds, settings.main_review_overlap_segments) == (50, 300, 10)
     assert (settings.supplement_review_min_segments, settings.supplement_review_max_wait_seconds, settings.supplement_review_overlap_segments) == (5, 30, 2)
-    assert (settings.qa_chunk_max_chars, settings.qa_chunk_overlap_chars, settings.qa_retrieval_top_k) == (1000, 100, 10)
+    assert (settings.qa_chunk_max_chars, settings.qa_chunk_overlap_chars, settings.qa_retrieval_top_k) == (600, 80, 10)
     assert settings.v08_main_final_deadline_seconds == 120
     assert settings.qa_file_timeout_seconds == 300
     assert settings.capability_route('sop_live_review').thinking == 'disabled'
     assert settings.capability_route('sop_review').thinking == 'disabled'
-    assert settings.capability_route('sop_final_review').thinking == 'enabled'
+    assert settings.capability_route('sop_final_review').thinking == 'disabled'
     assert settings.capability_route('minutes_route').thinking == 'disabled'
-    assert settings.capability_route('minutes_compose').thinking == 'enabled'
+    assert settings.capability_route('minutes_compose').thinking == 'disabled'
     assert settings.capability_route('qa').thinking == 'disabled'
     assert settings.capability_route('risk_interpretation').thinking == 'disabled'
-    assert settings.hiagent_prefer_sync_capabilities == ('risk_interpretation', 'qa', 'minutes_route')
-    assert settings.hiagent_poll_initial_interval_seconds == 0.15
-    assert settings.hiagent_poll_max_interval_seconds == 0.5
+    assert settings.hiagent_prefer_sync_capabilities == (
+        'risk_interpretation', 'minutes_route', 'qa', 'sop_live_review', 'sop_review',
+    )
+    assert settings.hiagent_poll_initial_interval_seconds == 0.4
+    assert settings.hiagent_poll_max_interval_seconds == 1.5
     assert settings.risk_interpretation_enabled is False
     assert settings.risk_interpretation_timeout_seconds == 30
     assert settings.risk_interpretation_context_budget_bytes == 48_000
@@ -123,20 +125,12 @@ def test_yaml_sections_map_all_structured_settings(tmp_path):
                         'no_debug': False,
                         'ca_file': '',
                     },
-                    'dify': {
-                        'base_url': 'https://dify.example.test/v1',
-                        'workflow_id': '49c78d56-1b10-4b6b-994a-bfe3629499a7',
-                        'profile_id': 'yaml-profile',
-                        'user': 'yaml-dify-user',
-                        'transport_mode': 'streaming',
-                        'ca_file': '',
-                    },
                     'capabilities': {
                         'sop_live_review': {'thinking': 'disabled', 'model_name': 'live-model'},
                         'sop_review': {'thinking': 'disabled', 'model_name': 'fast-model'},
                         'sop_final_review': {'thinking': 'enabled', 'model_name': 'reason-model'},
-                        'minutes_compose': {'thinking': 'enabled', 'workflow_id': 'wf-min'},
-                        'qa': {'thinking': 'disabled', 'profile_id': 'prof-qa'},
+                        'minutes_compose': {'thinking': 'enabled', 'model_name': 'min-model'},
+                        'qa': {'thinking': 'disabled', 'model_name': 'qa-model'},
                     },
                 },
                 'sop': {
@@ -170,8 +164,8 @@ def test_yaml_sections_map_all_structured_settings(tmp_path):
                     'lease_seconds': 120,
                     'poll_seconds': 0.5,
                     'docreader': {'address': '127.0.0.1:50051', 'engine': 'local', 'timeout_seconds': 30},
-                    'embedding': {'base_url': 'https://embed.test/v1', 'name': 'bge-m3', 'dimensions': 1024, 'timeout_seconds': 20},
-                    'rerank': {'base_url': 'https://rerank.test/v1', 'name': 'bge-rerank', 'timeout_seconds': 12},
+                    'embedding': {'base_url': 'https://embed.test/v1', 'name': 'bge-m3', 'dimensions': 1024, 'timeout_seconds': 20, 'query_instruction': 'Retrieve relevant aviation manuals'},
+                    'rerank': {'base_url': 'https://rerank.test/v1', 'name': 'bge-rerank', 'timeout_seconds': 12, 'instruction': 'Rank by relevance'},
                 },
             },
             sort_keys=False,
@@ -193,15 +187,12 @@ def test_yaml_sections_map_all_structured_settings(tmp_path):
     assert (s.hiagent_base_url, s.hiagent_user_id, s.hiagent_transport_mode, s.hiagent_poll_interval_seconds, s.hiagent_no_debug) == (
         'https://hiagent.example.test', 'yaml-user', 'sync', 0.75, False,
     )
-    assert (s.dify_base_url, s.dify_profile_id, s.dify_user, s.dify_transport_mode) == (
-        'https://dify.example.test/v1', 'yaml-profile', 'yaml-dify-user', 'streaming',
-    )
     assert s.capability_route('sop_live_review').model_name == 'live-model'
     assert s.capability_route('sop_live_review').thinking == 'disabled'
     assert s.capability_route('sop_review').model_name == 'fast-model'
     assert s.capability_route('sop_final_review').model_name == 'reason-model'
-    assert s.minutes_thinking == 'enabled' and s.minutes_workflow_id == 'wf-min'
-    assert s.qa_profile_id == 'prof-qa'
+    assert s.minutes_thinking == 'enabled' and s.minutes_model_name == 'min-model'
+    assert s.qa_model_name == 'qa-model'
     assert (s.sop_group_max_points, s.sop_final_group_max_points, s.main_review_min_segments, s.main_review_max_wait_seconds, s.main_review_overlap_segments) == (
         12, 6, 40, 240, 8,
     )
@@ -216,10 +207,12 @@ def test_yaml_sections_map_all_structured_settings(tmp_path):
         50_000_000, 240, 60, 2, 120, 0.5,
     )
     assert (s.qa_docreader_address, s.qa_docreader_engine, s.qa_docreader_timeout_seconds) == ('127.0.0.1:50051', 'local', 30)
-    assert (s.qa_embedding_base_url, s.qa_embedding_name, s.qa_embedding_dimensions, s.qa_embedding_timeout_seconds) == (
-        'https://embed.test/v1', 'bge-m3', 1024, 20,
+    assert (s.qa_embedding_base_url, s.qa_embedding_name, s.qa_embedding_dimensions, s.qa_embedding_timeout_seconds, s.qa_embedding_query_instruction) == (
+        'https://embed.test/v1', 'bge-m3', 1024, 20, 'Retrieve relevant aviation manuals',
     )
-    assert (s.qa_rerank_base_url, s.qa_rerank_name, s.qa_rerank_timeout_seconds) == ('https://rerank.test/v1', 'bge-rerank', 12)
+    assert (s.qa_rerank_base_url, s.qa_rerank_name, s.qa_rerank_timeout_seconds, s.qa_rerank_instruction) == (
+        'https://rerank.test/v1', 'bge-rerank', 12, 'Rank by relevance',
+    )
 
 
 def test_precedence_init_gt_env_gt_dotenv_gt_yaml_gt_default(tmp_path, monkeypatch):
@@ -252,8 +245,8 @@ def test_precedence_init_gt_env_gt_dotenv_gt_yaml_gt_default(tmp_path, monkeypat
     assert s.sop_group_max_points == 30          # init wins over OS env (22), .env (18), yaml (11)
     assert s.qa_chunk_max_chars == 600           # OS env wins over .env (700), yaml (900)
     assert s.qa_retrieval_top_k == 14            # .env wins over yaml (12)
-    assert s.worker_concurrency == 3             # yaml wins over default (2)
-    assert s.qa_chunk_overlap_chars == 100       # field default
+    assert s.worker_concurrency == 3             # yaml wins over default (4)
+    assert s.qa_chunk_overlap_chars == 80        # field default
 
 
 def test_cwd_config_yaml_and_env_file_none_isolation(tmp_path, monkeypatch):
@@ -266,7 +259,7 @@ def test_cwd_config_yaml_and_env_file_none_isolation(tmp_path, monkeypatch):
 
     # Isolated tests with _env_file=None skip CWD config.yaml unless config_file or CONFIG_FILE is set
     isolated = Settings(_env_file=None)
-    assert (isolated.qa_chunk_max_chars, isolated.qa_retrieval_top_k) == (1000, 10)
+    assert (isolated.qa_chunk_max_chars, isolated.qa_retrieval_top_k) == (600, 10)
 
     # Explicit CONFIG_FILE env var works even with _env_file=None
     monkeypatch.setenv('CONFIG_FILE', str(tmp_path / 'config.yaml'))
@@ -279,7 +272,7 @@ def test_cwd_config_yaml_and_env_file_none_isolation(tmp_path, monkeypatch):
     monkeypatch.delenv('CONFIG_FILE')
     monkeypatch.chdir(empty_dir)
     absent = Settings()
-    assert (absent.qa_chunk_max_chars, absent.qa_retrieval_top_k) == (1000, 10)
+    assert (absent.qa_chunk_max_chars, absent.qa_retrieval_top_k) == (600, 10)
 
 
 def test_removed_obsolete_fields_absent_and_rejected_in_yaml(tmp_path):
@@ -382,7 +375,7 @@ def test_none_yaml_sections_treated_as_empty(tmp_path):
         encoding='utf-8',
     )
     s = Settings(_env_file=None, config_file=cfg)
-    assert s.worker_concurrency == 2
+    assert s.worker_concurrency == 4
 
 
 def test_missing_explicit_config_file_fails_fast(tmp_path, monkeypatch):
@@ -408,14 +401,14 @@ def test_new_deadline_and_file_timeout_bounds():
     defaults = Settings(_env_file=None)
     assert defaults.v07_model_context_tokens == 112_000
     assert defaults.v07_model_output_tokens == 32_768
-    assert defaults.sop_group_max_points == 6
-    assert defaults.sop_final_group_max_points == 6
+    assert defaults.sop_group_max_points == 16
+    assert defaults.sop_final_group_max_points == 16
     assert defaults.v07_model_per_meeting == 10
     assert defaults.v07_model_global == 20
     assert defaults.sop_live_review_thinking == 'disabled'
     assert defaults.sop_review_thinking == 'disabled'
-    assert defaults.sop_final_review_thinking == 'enabled'
-    assert defaults.minutes_thinking == 'enabled'
+    assert defaults.sop_final_review_thinking == 'disabled'
+    assert defaults.minutes_thinking == 'disabled'
     assert defaults.v08_main_final_deadline_seconds == 120
     assert defaults.asr_glossary == {}
     assert {'帕斯', '五格', '新H O P', '淡美值仓'}.issubset(DEFAULT_ASR_GLOSSARY)
@@ -496,13 +489,10 @@ def test_qa_chunk_and_retrieval_bounds_enforced(overrides):
 
 
 def test_hiagent_dsl_and_unified_workflow_blueprints_valid():
-    prod_dsl = REPO_ROOT / 'docs' / '生产HiAgentDSL' / '航前一页纸2-20261203-171045.yaml'
+    obsolete_dsl = REPO_ROOT / 'docs' / '生产HiAgentDSL' / '航前一页纸2-20261203-171045.yaml'
     unified_dsl = REPO_ROOT / 'docs' / 'ai-work' / 'plans' / 'workflows' / 'hiagent-unified-workflow.yaml'
-    assert prod_dsl.is_file()
+    assert not obsolete_dsl.exists()
     assert unified_dsl.is_file()
-
-    prod_doc = yaml.safe_load(prod_dsl.read_text(encoding='utf-8'))
-    assert prod_doc['DLVersion'] == 'v2'
 
     doc = yaml.safe_load(unified_dsl.read_text(encoding='utf-8'))
     assert doc['DLVersion'] == 'v2'
@@ -562,9 +552,11 @@ def test_latest_unified_non_thinking_hiagent_dsl_valid():
     assert llm_cfg['OutputFormat'] == 'json'
     assert llm_cfg['OutputSchema'] == [{'Name': 'raw_output', 'Type': 0}]
     assert llm_cfg['ReasoningMode'] is None
-    assert llm_cfg['MaxTokens'] == 32768
+    assert llm_cfg['MaxTokens'] == 16384
+    assert llm_cfg['Retries'] == 0
     assert llm_cfg['Temperature'] == 0
-    assert llm_cfg['TopP'] == 0.8
+    assert 'TopP' not in llm_cfg
+    assert 'ModelFeatureList' not in llm_cfg
     assert llm_cfg['TimeoutSeconds'] == 180
     assert llm_cfg['SystemPrompt'] == '{{system_prompt}}'
     assert llm_cfg['Prompt'] == '{{user_content}}'
@@ -608,8 +600,6 @@ def test_risk_interpretation_yaml_config_and_hiagent_routing(tmp_path):
                         'risk_interpretation': {
                             'thinking': None,
                             'model_name': 'risk-fast-model',
-                            'workflow_id': 'wf-risk',
-                            'profile_id': 'prof-risk',
                         }
                     },
                 },
@@ -687,7 +677,7 @@ def test_model_backend_empty_fallback_and_yaml_capability_override(tmp_path, mon
     monkeypatch.setenv('RISK_INTERPRETATION_MODEL_BACKEND', '')
     monkeypatch.setenv('QA_EMBEDDING_DIMENSIONS', '')
     s_env = Settings(_env_file=None)
-    assert s_env.model_backend == 'openai'
+    assert s_env.model_backend == 'hiagent_workflow'
     assert s_env.risk_interpretation_model_backend is None
     assert s_env.qa_embedding_dimensions is None
 
@@ -781,8 +771,6 @@ def test_sop_live_review_thinking_fallback_and_minutes_route_inheritance(tmp_pat
                         'minutes_route': {
                             'thinking': 'disabled',
                             'model_name': 'route-fast',
-                            'workflow_id': 'wf-route',
-                            'profile_id': 'prof-route',
                         }
                     },
                 },

@@ -140,14 +140,6 @@ _YAML_NESTED_MAP: dict[tuple[str, str], dict[str, str]] = {
         'no_debug': 'hiagent_no_debug',
         'ca_file': 'hiagent_ca_file',
     },
-    ('model', 'dify'): {
-        'base_url': 'dify_base_url',
-        'workflow_id': 'dify_workflow_id',
-        'profile_id': 'dify_profile_id',
-        'user': 'dify_user',
-        'transport_mode': 'dify_transport_mode',
-        'ca_file': 'dify_ca_file',
-    },
     ('qa', 'docreader'): {
         'address': 'qa_docreader_address',
         'engine': 'qa_docreader_engine',
@@ -160,6 +152,7 @@ _YAML_NESTED_MAP: dict[tuple[str, str], dict[str, str]] = {
         'timeout_seconds': 'qa_embedding_timeout_seconds',
         'retries': 'qa_embedding_retries',
         'ca_file': 'qa_embedding_ca_file',
+        'query_instruction': 'qa_embedding_query_instruction',
     },
     ('qa', 'rerank'): {
         'base_url': 'qa_rerank_base_url',
@@ -167,6 +160,7 @@ _YAML_NESTED_MAP: dict[tuple[str, str], dict[str, str]] = {
         'timeout_seconds': 'qa_rerank_timeout_seconds',
         'retries': 'qa_rerank_retries',
         'ca_file': 'qa_rerank_ca_file',
+        'instruction': 'qa_rerank_instruction',
     },
 }
 
@@ -180,7 +174,7 @@ _YAML_CAPABILITY_PREFIX: dict[str, str] = {
     'risk_interpretation': 'risk_interpretation',
 }
 
-_YAML_CAPABILITY_FIELDS = ('thinking', 'model_name', 'workflow_id', 'profile_id', 'model_backend')
+_YAML_CAPABILITY_FIELDS = ('thinking', 'model_name', 'model_backend')
 _YAML_MODEL_BACKEND_CAPABILITIES = frozenset({'risk_interpretation'})
 
 
@@ -364,13 +358,11 @@ class CapabilityRoute:
     """Resolved model and workflow routing parameters for a single capability."""
 
     capability: str | None
-    backend: Literal['openai', 'dify_workflow', 'hiagent_workflow']
+    backend: Literal['hiagent_workflow', 'openai']
     model_name: str
     thinking: Literal['enabled', 'disabled'] | None
-    workflow_id: str
     api_key: str
-    profile_id: str
-    transport_mode: Literal['blocking', 'streaming', 'async', 'sync']
+    transport_mode: Literal['async', 'sync']
     timeout_seconds: float | None = None
 
 
@@ -385,14 +377,14 @@ class Settings(BaseSettings):
     model_name: str = ''
     model_api_key: SecretStr = SecretStr('')
     model_timeout_seconds: int = Field(45, ge=1, le=600)
-    worker_concurrency: int = Field(2, ge=1, le=32)
+    worker_concurrency: int = Field(4, ge=1, le=32)
 
-    sop_protocol: Literal['0.7.0', '0.8.0'] = '0.7.0'
+    sop_protocol: Literal['0.7.0', '0.8.0'] = '0.8.0'
     sop_result_url: str = ''
     sop_result_token: SecretStr = SecretStr('')
     sop_result_ca_file: str = ''
-    sop_group_max_points: int = Field(6, ge=1)
-    sop_final_group_max_points: int = Field(6, ge=1)
+    sop_group_max_points: int = Field(16, ge=1)
+    sop_final_group_max_points: int = Field(16, ge=1)
     asr_glossary: dict[str, str] = Field(default_factory=dict)
     main_review_min_segments: int = Field(50, ge=1)
     main_review_max_wait_seconds: float = Field(300, gt=0)
@@ -420,24 +412,23 @@ class Settings(BaseSettings):
     v07_model_structure: Literal['auto', 'json_schema', 'function_calling', 'json_mode'] = 'auto'
     v07_model_thinking: Literal['enabled', 'disabled'] | None = None
 
-    model_backend: Literal['openai', 'dify_workflow', 'hiagent_workflow'] = 'openai'
-    dify_base_url: str = ''
-    dify_api_key: SecretStr = SecretStr('')
-    dify_workflow_id: str = ''
-    dify_profile_id: str = ''
-    dify_ca_file: str = ''
-    dify_user: str = 'preflight-ai-test'
-    dify_transport_mode: Literal['blocking', 'streaming'] = 'blocking'
+    model_backend: Literal['hiagent_workflow', 'openai'] = 'hiagent_workflow'
 
     # HiAgent workflow backend configuration.
     hiagent_base_url: str = ''
     hiagent_api_key: SecretStr = SecretStr('')
     hiagent_user_id: str = 'nanhang-preflight-ai'
     hiagent_transport_mode: Literal['async', 'sync'] = 'async'
-    hiagent_prefer_sync_capabilities: tuple[str, ...] = ('risk_interpretation', 'minutes_route')
+    hiagent_prefer_sync_capabilities: tuple[str, ...] = (
+        'risk_interpretation',
+        'minutes_route',
+        'qa',
+        'sop_live_review',
+        'sop_review',
+    )
     hiagent_poll_interval_seconds: float = Field(0.5, gt=0, le=30)
-    hiagent_poll_initial_interval_seconds: float = Field(0.15, ge=0, le=30)
-    hiagent_poll_max_interval_seconds: float = Field(0.5, gt=0, le=30)
+    hiagent_poll_initial_interval_seconds: float = Field(0.4, ge=0, le=30)
+    hiagent_poll_max_interval_seconds: float = Field(1.5, gt=0, le=30)
     hiagent_no_debug: bool = True
     hiagent_ca_file: str = ''
     hiagent_sop_review_api_key: SecretStr = SecretStr('')
@@ -447,47 +438,26 @@ class Settings(BaseSettings):
     hiagent_qa_api_key: SecretStr = SecretStr('')
     hiagent_risk_interpretation_api_key: SecretStr = SecretStr('')
 
-    # Per-capability routing overrides (fall back to default dify_* / model_name when unset).
-    sop_live_review_workflow_id: str = ''
-    sop_live_review_api_key: SecretStr = SecretStr('')
-    sop_live_review_profile_id: str = ''
+    # Per-capability routing overrides (all default to non-thinking to match the unified HiAgent workflow).
     sop_live_review_model_name: str = ''
     sop_live_review_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
 
-    sop_review_workflow_id: str = ''
-    sop_review_api_key: SecretStr = SecretStr('')
-    sop_review_profile_id: str = ''
     sop_review_model_name: str = ''
     sop_review_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
 
-    sop_final_review_workflow_id: str = ''
-    sop_final_review_api_key: SecretStr = SecretStr('')
-    sop_final_review_profile_id: str = ''
     sop_final_review_model_name: str = ''
-    sop_final_review_thinking: Literal['enabled', 'disabled'] | None = 'enabled'
+    sop_final_review_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
 
-    minutes_route_workflow_id: str = ''
-    minutes_route_api_key: SecretStr = SecretStr('')
-    minutes_route_profile_id: str = ''
     minutes_route_model_name: str = ''
     minutes_route_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
 
-    minutes_workflow_id: str = ''
-    minutes_api_key: SecretStr = SecretStr('')
-    minutes_profile_id: str = ''
     minutes_model_name: str = ''
-    minutes_thinking: Literal['enabled', 'disabled'] | None = 'enabled'
+    minutes_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
 
-    qa_workflow_id: str = ''
-    qa_api_key: SecretStr = SecretStr('')
-    qa_profile_id: str = ''
     qa_model_name: str = ''
     qa_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
 
-    risk_interpretation_model_backend: Literal['openai', 'dify_workflow', 'hiagent_workflow'] | None = None
-    risk_interpretation_workflow_id: str = ''
-    risk_interpretation_api_key: SecretStr = SecretStr('')
-    risk_interpretation_profile_id: str = ''
+    risk_interpretation_model_backend: Literal['hiagent_workflow', 'openai'] | None = None
     risk_interpretation_model_name: str = ''
     risk_interpretation_thinking: Literal['enabled', 'disabled'] | None = 'disabled'
 
@@ -511,8 +481,8 @@ class Settings(BaseSettings):
     risk_interpretation_audit_max_rows: int = Field(50_000, ge=100, le=5_000_000)
 
     qa_enabled: bool = False
-    qa_chunk_max_chars: int = Field(1000, ge=200, le=4000)
-    qa_chunk_overlap_chars: int = Field(100, ge=0, le=500)
+    qa_chunk_max_chars: int = Field(600, ge=200, le=4000)
+    qa_chunk_overlap_chars: int = Field(80, ge=0, le=500)
     qa_retrieval_top_k: int = Field(10, ge=1, le=50)
     qa_database_url: str = ''
     qa_service_token: SecretStr = SecretStr('')
@@ -542,12 +512,14 @@ class Settings(BaseSettings):
     qa_embedding_timeout_seconds: float = Field(15, gt=0, le=120)
     qa_embedding_retries: int = Field(3, ge=0, le=5)
     qa_embedding_ca_file: str = ''
+    qa_embedding_query_instruction: str = ''
     qa_rerank_base_url: str = ''
     qa_rerank_name: str = ''
     qa_rerank_api_key: SecretStr = SecretStr('')
     qa_rerank_timeout_seconds: float = Field(10, gt=0, le=60)
     qa_rerank_retries: int = Field(3, ge=0, le=5)
     qa_rerank_ca_file: str = ''
+    qa_rerank_instruction: str = ''
 
     @field_validator('config_file', mode='before')
     @classmethod
@@ -560,7 +532,7 @@ class Settings(BaseSettings):
     @classmethod
     def _coerce_model_backend(cls, value: Any) -> Any:
         if value is None or (isinstance(value, str) and not value.strip()):
-            return 'openai'
+            return 'hiagent_workflow'
         return value.strip() if isinstance(value, str) else value
 
     @field_validator('risk_interpretation_model_backend', mode='before')
@@ -667,44 +639,17 @@ class Settings(BaseSettings):
                 backend=backend,
                 model_name=model_name,
                 thinking=thinking,
-                workflow_id='',
                 api_key=api_key,
-                profile_id='',
                 transport_mode=self.hiagent_transport_mode,
                 timeout_seconds=timeout_seconds,
             )
 
-        workflow_id = self._first_str(prefixes, 'workflow_id', self.dify_workflow_id)
-        api_key = self._first_secret(prefixes, 'api_key', self.dify_api_key)
-        profile_id = self._first_str(prefixes, 'profile_id', self.dify_profile_id)
         return CapabilityRoute(
             capability=capability,
             backend=backend,
             model_name=model_name,
             thinking=thinking,
-            workflow_id=workflow_id,
-            api_key=api_key,
-            profile_id=profile_id,
-            transport_mode=self.dify_transport_mode,
+            api_key=self.model_api_key.get_secret_value(),
+            transport_mode='sync',
             timeout_seconds=timeout_seconds,
         )
-
-    def configured_workflow_routes(self) -> dict[str, dict[str, str]]:
-        """Return non-sensitive per-capability workflow bindings that explicitly override defaults."""
-        routes = {}
-        for capability, prefixes in (
-            ('sop_review', ('sop_review',)),
-            ('sop_final_review', ('sop_final_review',)),
-            ('minutes_route', ('minutes_route',)),
-            ('minutes_compose', ('minutes',)),
-            ('qa', ('qa',)),
-            ('risk_interpretation', ('risk_interpretation',)),
-        ):
-            workflow_id = self._first_str(prefixes, 'workflow_id', '')
-            profile_id = self._first_str(prefixes, 'profile_id', '')
-            if workflow_id or profile_id:
-                routes[capability] = {
-                    'workflow_id': workflow_id or self.dify_workflow_id,
-                    'profile_id': profile_id or self.dify_profile_id,
-                }
-        return routes

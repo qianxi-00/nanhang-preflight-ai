@@ -103,10 +103,7 @@ Nodes:
         NodeCode: nhst261206nt00000001
         Path: user_content
         RefType: node_field
-      MaxTokens: 32768
-      ModelFeatureList:
-      - tool-call
-      - vision
+      MaxTokens: 16384
       ModelID: dbcpb1u47fn8ljdcthtg
       ModelInteractiveMode: direct
       ModelName: DeepSeek-V4-1-Flash-1017-Non-Thinking
@@ -120,12 +117,11 @@ Nodes:
       ReasoningMode: null
       ReasoningSwitch: null
       ReasoningSwitchType: null
-      Retries: 1
+      Retries: 0
       SystemPrompt: '{{system_prompt}}'
       SystemPromptConfig: null
       Temperature: 0
       TimeoutSeconds: 180
-      TopP: 0.8
   Depends:
   - NodeCode: nhst261206nt00000001
   ErrorConfig:

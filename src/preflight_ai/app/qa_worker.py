@@ -2,19 +2,12 @@ import argparse
 import inspect
 import json
 import logging
-from math import isfinite
 import os
 import signal
-import ssl
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from threading import Event
 from time import monotonic
-
-import httpx
-from langchain_openai import OpenAIEmbeddings
-from langsmith import tracing_context
-from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 from preflight_ai.modules.qa.knowledge import Knowledge
 from preflight_ai.modules.qa.turns import PROMPTS, Turns, remaining_seconds
@@ -22,6 +15,7 @@ from preflight_ai.platform.config import Settings
 from preflight_ai.platform.db_compat import is_server_dialect
 from preflight_ai.platform.logging_setup import configure_logging
 from preflight_ai.platform.qa_docreader import DocReader
+from preflight_ai.platform.qa_embedding import EmbeddingClient
 from preflight_ai.platform.qa_index_store import IndexStore
 from preflight_ai.platform.qa_migration import check_runtime_schema
 from preflight_ai.platform.qa_provider import QaProvider, http_origin, http_origins, http_url
@@ -30,7 +24,6 @@ from preflight_ai.platform.qa_sync_ledger import PgListenHub, WORKER_WAKE_CHANNE
 from preflight_ai.platform.qa_turn_store import TurnStore
 from preflight_ai.platform.retry import (
     RetryPolicy,
-    is_retryable_http_status,
     is_retryable_model_error,
     run_with_retry,
 )
@@ -132,30 +125,6 @@ def _model_adapter(model, settings):
     return invoke
 
 
-def _embedding_retry_after(exc: Exception) -> float | None:
-    response = getattr(exc, 'response', None)
-    headers = getattr(response, 'headers', None)
-    if headers is None:
-        return None
-    raw = headers.get('retry-after')
-    if not raw:
-        return None
-    try:
-        seconds = float(str(raw).strip())
-    except ValueError:
-        return None
-    return seconds if isfinite(seconds) and seconds >= 0 else None
-
-
-def _is_retryable_embedding_error(exc: Exception) -> bool:
-    if isinstance(exc, (APITimeoutError, APIConnectionError, httpx.TimeoutException, httpx.TransportError)):
-        return True
-    if isinstance(exc, APIStatusError):
-        status = getattr(exc, 'status_code', None)
-        return isinstance(status, int) and is_retryable_http_status(status)
-    return False
-
-
 def _service_key(label, url, name, key):
     """None when an optional model service is off, otherwise its API key. The three settings go together."""
     key = key.get_secret_value()
@@ -173,56 +142,20 @@ def _embeddings(settings):
                        settings.qa_embedding_api_key)
     if key is None:
         return None, 'lexical'
-    url = http_url(settings.qa_embedding_base_url)
-    dimensions = settings.qa_embedding_dimensions
     ca_file = (getattr(settings, 'qa_embedding_ca_file', '') or getattr(settings, 'qa_provider_ca_file', '') or '').strip()
-    verify = ssl.create_default_context(cafile=ca_file) if ca_file else True
-    # Connect directly: proxy variables in the environment are ignored and redirects are not followed.
-    http_client = httpx.Client(trust_env=False, verify=verify)
-    client = OpenAIEmbeddings(model=settings.qa_embedding_name, base_url=str(url), api_key=key,
-                              dimensions=dimensions, http_client=http_client,
-                              max_retries=0, request_timeout=settings.qa_embedding_timeout_seconds,
-                              check_embedding_ctx_length=False)
-    policy = RetryPolicy(
-        max_retries=max(0, int(getattr(settings, 'qa_embedding_retries', 3))),
-        base_delay=0.5,
-        max_delay=4.0,
-        min_remaining_seconds=0.5,
+    client = EmbeddingClient(
+        settings.qa_embedding_base_url,
+        settings.qa_embedding_name,
+        key,
+        dimensions=settings.qa_embedding_dimensions,
+        timeout=settings.qa_embedding_timeout_seconds,
+        max_retries=getattr(settings, 'qa_embedding_retries', 3),
+        ca_file=ca_file,
+        query_instruction=getattr(settings, 'qa_embedding_query_instruction', ''),
+        remaining_fn=lambda: remaining_seconds(),
     )
-
-    def _on_retry(attempt: int, delay: float, exc: Exception) -> None:
-        status = getattr(exc, 'status_code', None)
-        log.warning(
-            'qa_embedding_retry attempt=%d delay=%.2f error=%s status=%s',
-            attempt, delay, type(exc).__name__, status if status is not None else '-',
-        )
-
-    base_timeout = float(settings.qa_embedding_timeout_seconds)
-
-    def embed(texts):
-        def _once():
-            left = remaining_seconds()
-            if left is not None and left <= 0:
-                raise TimeoutError('qa turn deadline exceeded')
-            req_timeout = min(base_timeout, left) if left is not None else base_timeout
-            with tracing_context(enabled=False):
-                return client.embed_documents(texts, timeout=req_timeout)
-
-        vectors = run_with_retry(
-            _once,
-            policy=policy,
-            is_retryable=_is_retryable_embedding_error,
-            get_retry_after=_embedding_retry_after,
-            remaining_fn=remaining_seconds,
-            on_retry=_on_retry,
-        )
-        if dimensions is not None and any(len(vector) != dimensions for vector in vectors):
-            raise ValueError('embedding size differs from QA_EMBEDDING_DIMENSIONS')
-        return vectors
-
-    embed.close = http_client.close
     # Stored vectors are compatible only with the same endpoint, model and requested size.
-    return embed, _embedding_id(settings)
+    return client, _embedding_id(settings)
 
 
 def _embedding_id(settings):
@@ -400,9 +333,6 @@ def main():
                     or (settings.model_backend != 'hiagent_workflow' and not route.model_name)
                     or (settings.model_backend == 'openai' and not settings.model_base_url)):
                 parser.error('The model and the QA provider credential must be configured.')
-            if settings.model_backend == 'dify_workflow' and not all((
-                    settings.dify_base_url, route.api_key, route.workflow_id, route.profile_id)):
-                parser.error('DIFY_BASE_URL, DIFY_API_KEY, DIFY_WORKFLOW_ID and DIFY_PROFILE_ID must be configured.')
             if settings.model_backend == 'hiagent_workflow' and not all((
                     settings.hiagent_base_url, route.api_key)):
                 parser.error('HIAGENT_BASE_URL and HIAGENT_API_KEY (or HIAGENT_QA_API_KEY) must be configured.')

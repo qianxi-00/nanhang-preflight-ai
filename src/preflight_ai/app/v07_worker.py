@@ -9,9 +9,7 @@ from contextlib import contextmanager
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
 
-import psycopg
-from langgraph.checkpoint.postgres import PostgresSaver
-from sqlalchemy.exc import SQLAlchemyError
+from preflight_ai.platform.db_compat import db_error_types
 
 from preflight_ai.modules.meeting_minutes._v07_content import (
     DRAFT_PROMPT,
@@ -61,6 +59,7 @@ from preflight_ai.platform.sop_v07_runtime import ModelSlots, TaskRuntime
 from preflight_ai.platform.sop_v07_store import LeaseLost, Store
 
 
+_DB_ERRORS = db_error_types()
 log = logging.getLogger('sop.v07.worker')
 CLAIM_COOLDOWN_SECONDS = 60
 STORAGE_BACKOFF_MAX_SECONDS = 5
@@ -379,7 +378,7 @@ class Worker:
                     if cancel_event is not None:
                         cancel_event.set()
                     return
-                except (SQLAlchemyError, psycopg.Error):
+                except _DB_ERRORS:
                     consecutive_failures += 1
                     wait_seconds = min(base_period, max(0.2, 0.5 * (2 ** min(consecutive_failures - 1, 3))))
                     log.warning('lease_renew_failed task_id=%s retry_in=%.2f', claim['id'], wait_seconds)
@@ -603,7 +602,7 @@ class Worker:
                 return fn(*args)
             except LeaseLost:
                 raise
-            except (SQLAlchemyError, psycopg.Error) as exc:
+            except _DB_ERRORS as exc:
                 if delay is None or (cancel_event is not None and cancel_event.is_set()):
                     raise
                 log.warning('task_settle_retry attempt=%d delay=%.2f error=%s', idx + 1, delay, type(exc).__name__)
@@ -635,7 +634,7 @@ class Worker:
                                 task_id, meeting_id, kind, exc.code, exc.retryable, (monotonic() - started) * 1000,
                                 _safe_failure_detail(exc))
                     self._settle_with_retry(self.queue.fail, claim, exc.code, exc.retryable, cancel_event=cancel_event)
-                except (SQLAlchemyError, psycopg.Error, LeaseLost):
+                except (*_DB_ERRORS, LeaseLost):
                     raise
                 except Exception as exc:
                     log.error('task_failure task_id=%s meeting_id=%r kind=%s code=INTERNAL_ERROR duration_ms=%.1f error=%s',
@@ -648,7 +647,7 @@ class Worker:
         except LeaseLost:
             log.info('task_lease_lost task_id=%s meeting_id=%r kind=%s duration_ms=%.1f',
                      task_id, meeting_id, kind, (monotonic() - started) * 1000)
-        except (SQLAlchemyError, psycopg.Error) as exc:
+        except _DB_ERRORS as exc:
             log.warning('task_storage_error task_id=%s meeting_id=%r kind=%s error=%s duration_ms=%.1f',
                         task_id, meeting_id, kind, type(exc).__name__, (monotonic() - started) * 1000)
         except Exception as exc:
@@ -669,7 +668,7 @@ class Worker:
                     continue
                 try:
                     claim = self.queue.claim(meeting_id)
-                except (SQLAlchemyError, psycopg.Error):
+                except _DB_ERRORS:
                     raise
                 except Exception as exc:
                     self.cooldowns[meeting_id] = monotonic() + CLAIM_COOLDOWN_SECONDS
@@ -678,7 +677,7 @@ class Worker:
                 if claim:
                     self.storage_failures = 0
                     yield claim
-        except (SQLAlchemyError, psycopg.Error) as exc:
+        except _DB_ERRORS as exc:
             self.storage_failures = min(self.storage_failures + 1, 4)
             delay = min(STORAGE_BACKOFF_MAX_SECONDS, 2 ** (self.storage_failures - 1))
             self.storage_retry_at = monotonic() + delay
@@ -738,11 +737,12 @@ class Worker:
                         else:
                             try:
                                 wait_for = self.queue.next_wakeup_delay(NON_PG_IDLE_POLL_SECONDS)
-                            except (SQLAlchemyError, psycopg.Error):
+                            except _DB_ERRORS:
                                 wait_for = 1.0
                     self._wait(wait_for)
                 return
 
+            import psycopg
             while not self.stop_event.is_set():
                 try:
                     with psycopg.connect(self.store.postgres_dsn, autocommit=True, connect_timeout=5) as db:
@@ -757,7 +757,7 @@ class Worker:
                             else:
                                 try:
                                     wait_for = self.queue.next_wakeup_delay(PG_LISTEN_FALLBACK_SECONDS)
-                                except (SQLAlchemyError, psycopg.Error):
+                                except _DB_ERRORS:
                                     wait_for = 1.0
                             deadline = monotonic() + wait_for
                             while not self.stop_event.is_set():
@@ -770,7 +770,7 @@ class Worker:
                                     break
                                 if notified or any(f.done() for f in active):
                                     break
-                except (SQLAlchemyError, psycopg.Error) as exc:
+                except _DB_ERRORS as exc:
                     log.warning('worker_listen_error error=%s', type(exc).__name__)
                     if not self.stop_event.is_set():
                         sleep(1.0)
@@ -778,9 +778,6 @@ class Worker:
 
 def init_db(store):
     store.setup()
-    if store.postgres:
-        with PostgresSaver.from_conn_string(store.postgres_dsn) as saver:
-            saver.setup()
 
 
 def main():
@@ -835,7 +832,7 @@ def main():
     except ExecutionError as exc:
         log.error('worker_start_failed code=%s', exc.code)
         raise SystemExit(1) from None
-    except (SQLAlchemyError, psycopg.Error):
+    except _DB_ERRORS:
         log.error('worker_storage_unavailable')
         raise SystemExit(1) from None
 

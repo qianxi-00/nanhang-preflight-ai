@@ -109,6 +109,7 @@ def _settings(base_url: str, **overrides) -> Settings:
         'hiagent_api_key': 'hi-default-key',
         'hiagent_user_id': 'nanhang-preflight-ai',
         'hiagent_transport_mode': 'async',
+        'hiagent_prefer_sync_capabilities': ('risk_interpretation', 'minutes_route'),
         'hiagent_poll_interval_seconds': 0.02,
         'hiagent_no_debug': True,
     }
@@ -208,13 +209,13 @@ def test_sync_mode_over_mock_http_server_and_node_token_fallback():
         finally:
             model.close()
 
-        assert len(srv.requests) == 2
-        input_data = json.loads(srv.requests[1]['body']['InputData'])
+        assert len(srv.requests) == 1
+        input_data = json.loads(srv.requests[0]['body']['InputData'])
         assert input_data['capability'] == 'sop_final_review'
-        assert input_data['thinking'] == 'enabled'
-        assert recorder.items[1]['cost_token'] == 100
-        assert recorder.items[1]['cost_ms'] == 42
-        assert recorder.items[1]['mode'] == 'sync'
+        assert input_data['thinking'] == 'disabled'
+        assert recorder.items[0]['cost_token'] == 100
+        assert recorder.items[0]['cost_ms'] == 42
+        assert recorder.items[0]['mode'] == 'sync'
 
 
 def test_async_cancel_event_stops_workflow_and_raises_call_cancelled():
@@ -305,15 +306,13 @@ def test_three_capability_key_and_thinking_routing():
         finally:
             model.close()
 
-        # Verify keys, paths, and thinking defaults per capability
+        # Verify keys, paths, and thinking defaults per capability (no lazy probe on __call__)
         submits = [r for r in srv.requests if r['path'] == '/api/proxy/api/v1/run_app_workflow']
-        # Each distinct route key probes once + runs actual call = 6 submits total
-        assert len(submits) == 6
-        actual_calls = [r for r in submits if '结构化能力探测' not in json.loads(r['body']['InputData'])['system_prompt']]
-        assert [(r['apikey'], json.loads(r['body']['InputData'])['thinking']) for r in actual_calls] == [
+        assert len(submits) == 3
+        assert [(r['apikey'], json.loads(r['body']['InputData'])['thinking']) for r in submits] == [
             ('hi-key-review', 'disabled'),
-            ('hi-key-final', 'enabled'),
-            ('hi-key-minutes', 'enabled'),
+            ('hi-key-final', 'disabled'),
+            ('hi-key-minutes', 'disabled'),
         ]
         for req in submits:
             parsed = json.loads(req['body']['InputData'])
@@ -338,7 +337,7 @@ def test_hiagent_sop_final_review_route_and_identity():
     )
     route = settings.capability_route('sop_final_review')
     assert route.api_key == 'hi-final-key'
-    assert route.thinking == 'enabled'
+    assert route.thinking == 'disabled'
     assert route.transport_mode == 'async'
     assert route.timeout_seconds is None
     assert model_identity(settings) == 'hiagent:deepseek-v3'
@@ -452,8 +451,8 @@ def test_polling_transient_errors_retry_same_run_id_with_backoff(monkeypatch):
     assert sum(1 for p in paths if p.endswith('/run_app_workflow')) == 1
     assert sum(1 for p in paths if p.endswith('/query_run_app_process')) == 5
     assert sum(1 for p in paths if p.endswith('/stop_run_app_workflow')) == 0
-    # Initial pre-poll wait (0.15) + 3 transient backoffs (0.5, 1.0, 2.0) + 1 normal poll backoff (0.225)
-    assert sleeps == pytest.approx([0.15, 0.5, 1.0, 2.0, 0.225], abs=1e-6)
+    # Initial pre-poll wait (0.2 capped by base poll 0.2) + 3 transient backoffs (0.5, 1.0, 2.0) + 1 normal poll backoff (0.3)
+    assert sleeps == pytest.approx([0.2, 0.5, 1.0, 2.0, 0.3], abs=1e-6)
 
 
 def test_normal_polling_interval_uses_exponential_backoff_capped_at_configured_max(monkeypatch):
@@ -472,7 +471,7 @@ def test_normal_polling_interval_uses_exponential_backoff_capped_at_configured_m
             return httpx.Response(200, json={'runId': 'run-backoff', 'status': 'success', 'output': '{"decision":"retain"}'})
         return httpx.Response(404, json={})
 
-    # Default initial=0.15s, max=0.5s (eliminates t=0ms poll and 3.0s idle tail)
+    # Default initial=0.4s, max=1.5s (eliminates t=0ms poll and cuts idle polling QPS)
     http = httpx.Client(transport=httpx.MockTransport(handler))
     client = HiAgentWorkflowClient(_settings('https://hiagent.example.test', hiagent_poll_interval_seconds=0.5), http_client=http)
     try:
@@ -481,7 +480,7 @@ def test_normal_polling_interval_uses_exponential_backoff_capped_at_configured_m
         client.close()
 
     assert completion.status == 'success'
-    expected_default = [0.15, 0.225, 0.3375, 0.5, 0.5, 0.5, 0.5, 0.5]
+    expected_default = [0.4, 0.6, 0.9, 1.35, 1.5, 1.5, 1.5, 1.5]
     assert sleeps == pytest.approx(expected_default, abs=1e-6)
 
     # Custom initial/max interval overrides work as configured
@@ -592,11 +591,8 @@ def test_budget_expiry_and_stop_failure_swallowed(caplog):
     ],
 )
 def test_json_output_parsing_variants(raw_output, schema, expected):
-    outputs = [PROBE_JSON, raw_output]
-
     def respond(request):
-        out = outputs.pop(0) if len(outputs) > 1 else outputs[0]
-        return httpx.Response(200, json={'runId': 'r', 'status': 'success', 'output': out, 'costToken': 10, 'costMs': 5})
+        return httpx.Response(200, json={'runId': 'r', 'status': 'success', 'output': raw_output, 'costToken': 10, 'costMs': 5})
 
     http = httpx.Client(transport=httpx.MockTransport(respond))
     model = HiAgentStructuredModel(_settings('https://hiagent.example.test', hiagent_transport_mode='sync'), http_client=http)
@@ -634,11 +630,8 @@ def test_json_output_parsing_variants(raw_output, schema, expected):
     ],
 )
 def test_invalid_output_raises_retryable_model_invalid_output(bad_output):
-    outputs = [PROBE_JSON, bad_output]
-
     def respond(request):
-        out = outputs.pop(0) if len(outputs) > 1 else outputs[0]
-        return httpx.Response(200, json={'runId': 'r', 'status': 'success', 'output': out})
+        return httpx.Response(200, json={'runId': 'r', 'status': 'success', 'output': bad_output})
 
     http = httpx.Client(transport=httpx.MockTransport(respond))
     model = HiAgentStructuredModel(_settings('https://hiagent.example.test', hiagent_transport_mode='sync'), http_client=http)
@@ -711,10 +704,10 @@ def test_hiagent_env_vars_and_factory_guards(monkeypatch):
     assert settings.capability_route('sop_review').transport_mode == 'sync'
     final_route = settings.capability_route('sop_final_review')
     assert (final_route.api_key, final_route.transport_mode, final_route.timeout_seconds, final_route.thinking) == (
-        'hi-env-final', 'sync', None, 'enabled',
+        'hi-env-final', 'sync', None, 'disabled',
     )
     minutes_route = settings.capability_route('minutes_compose')
-    assert (minutes_route.api_key, minutes_route.thinking) == ('hi-env-minutes', 'enabled')
+    assert (minutes_route.api_key, minutes_route.thinking) == ('hi-env-minutes', 'disabled')
 
     with pytest.raises(ValueError, match='http_client'):
         create_structured_model(settings, http_client_factory=lambda: None)
@@ -729,11 +722,8 @@ def test_hiagent_env_vars_and_factory_guards(monkeypatch):
     ids=['short-lead-in-fence', 'short-tail-fence'],
 )
 def test_relaxed_fence_allows_short_lead_in_around_fenced_json(raw_output):
-    outputs = [PROBE_JSON, raw_output]
-
     def respond(request):
-        out = outputs.pop(0) if len(outputs) > 1 else outputs[0]
-        return httpx.Response(200, json={'runId': 'r', 'status': 'success', 'output': out})
+        return httpx.Response(200, json={'runId': 'r', 'status': 'success', 'output': raw_output})
 
     http = httpx.Client(transport=httpx.MockTransport(respond))
     model = HiAgentStructuredModel(_settings('https://hiagent.example.test', hiagent_transport_mode='sync'), http_client=http)
@@ -925,9 +915,6 @@ def test_hiagent_native_async_ainvoke_cancel_and_sync_fallback():
             if req.url.path.endswith('/query_run_app_process'):
                 body = json.loads(req.content.decode('utf-8'))
                 if body['RunID'] == 'async-run-1':
-                    # Probe or call depending on count
-                    if sum(1 for p in paths if p.endswith('/run_app_workflow')) == 1:
-                        return httpx.Response(200, json={'runId': 'async-run-1', 'status': 'success', 'output': PROBE_JSON})
                     return httpx.Response(200, json={'runId': 'async-run-1', 'status': 'success', 'output': '{"decision":"retain"}'})
             if req.url.path.endswith('/stop_run_app_workflow'):
                 stop_called.append(req.url.path)
@@ -1027,11 +1014,8 @@ def test_balanced_brace_extraction_and_trailing_comma_recovery():
     ]
 
     for raw_output, schema, expected in cases:
-        outputs = [PROBE_JSON, raw_output]
-
-        def respond(_request, _outputs=outputs):
-            out = _outputs.pop(0) if len(_outputs) > 1 else _outputs[0]
-            return httpx.Response(200, json={'runId': 'r', 'status': 'success', 'output': out})
+        def respond(_request, _out=raw_output):
+            return httpx.Response(200, json={'runId': 'r', 'status': 'success', 'output': _out})
 
         http = httpx.Client(transport=httpx.MockTransport(respond))
         model = HiAgentStructuredModel(_settings('https://hiagent.example.test', hiagent_transport_mode='sync'), http_client=http)
@@ -1171,11 +1155,10 @@ def test_invalid_output_logs_sanitized_diagnostics_without_leaking_content_or_se
     sensitive_text = '机密会议转写原文CZ9999不可入日志'
 
     # Case 1: json_parse failure (truncated output containing sensitive text)
-    outputs = [PROBE_JSON, f'{{"decision": "{sensitive_text}"']
+    bad_json = f'{{"decision": "{sensitive_text}"'
 
     def respond(_request):
-        out = outputs.pop(0) if len(outputs) > 1 else outputs[0]
-        return httpx.Response(200, json={'runId': 'r-diag-1', 'status': 'success', 'output': out})
+        return httpx.Response(200, json={'runId': 'r-diag-1', 'status': 'success', 'output': bad_json})
 
     http = httpx.Client(transport=httpx.MockTransport(respond))
     model = HiAgentStructuredModel(
@@ -1197,11 +1180,10 @@ def test_invalid_output_logs_sanitized_diagnostics_without_leaking_content_or_se
 
     # Case 2: schema_validate failure with sensitive value AND sensitive non-ASCII extra key
     caplog.clear()
-    outputs2 = [PROBE_JSON, json.dumps({'decision': sensitive_text, sensitive_text: 'bad'}, ensure_ascii=False)]
+    bad_schema = json.dumps({'decision': sensitive_text, sensitive_text: 'bad'}, ensure_ascii=False)
 
     def respond2(_request):
-        out = outputs2.pop(0) if len(outputs2) > 1 else outputs2[0]
-        return httpx.Response(200, json={'runId': 'r-diag-2', 'status': 'success', 'output': out})
+        return httpx.Response(200, json={'runId': 'r-diag-2', 'status': 'success', 'output': bad_schema})
 
     http2 = httpx.Client(transport=httpx.MockTransport(respond2))
     model2 = HiAgentStructuredModel(
@@ -1295,5 +1277,6 @@ def test_hiagent_dsl_yaml_uses_json_output_format_and_documents_minutes_route():
     assert llm_cfg['OutputFormat'] == 'json'
     assert llm_cfg['OutputSchema'] == [{'Name': 'raw_output', 'Type': 0}]
     assert llm_cfg['Temperature'] == 0
-    assert llm_cfg['MaxTokens'] == 32768
+    assert llm_cfg['MaxTokens'] == 16384
+    assert llm_cfg['Retries'] == 0
     assert llm_cfg['TimeoutSeconds'] == 180

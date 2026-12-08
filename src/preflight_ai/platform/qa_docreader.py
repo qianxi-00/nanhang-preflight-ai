@@ -1,14 +1,10 @@
 from collections import Counter
 from io import BytesIO
-import json
 import re
 from time import monotonic
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
-import grpc
-from google.protobuf import descriptor_pb2 as pb
-from google.protobuf import descriptor_pool, message_factory
 import pymupdf
 
 from preflight_ai.platform.qa_provider import TemporaryError
@@ -22,40 +18,6 @@ class ReaderUnavailable(ParseError, TemporaryError):
     """The parser service was unreachable, overloaded or too slow. The same request may succeed later."""
 
 
-_TEMPORARY_CODES = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED,
-                              grpc.StatusCode.RESOURCE_EXHAUSTED, grpc.StatusCode.ABORTED})
-
-
-def _wire_types():
-    # Wire subset of WeKnora v0.9.1 docreader/proto/docreader.proto.
-    spec = pb.FileDescriptorProto(name='qa_docreader.proto', package='docreader', syntax='proto3')
-    field = pb.FieldDescriptorProto
-    for name, fields in {
-        'ReadConfig': [('parser_engine', 1, field.TYPE_STRING)],
-        'ReadRequest': [('file_content', 1, field.TYPE_BYTES), ('file_name', 2, field.TYPE_STRING),
-                        ('file_type', 3, field.TYPE_STRING), ('config', 6, 'ReadConfig')],
-        'SourceBlock': [('start', 1, field.TYPE_UINT32), ('end', 2, field.TYPE_UINT32),
-                        ('locator_json', 3, field.TYPE_STRING)],
-        'ReadResponse': [('markdown_content', 1, field.TYPE_STRING), ('error', 5, field.TYPE_STRING),
-                         ('source_blocks', 6, 'SourceBlock')],
-    }.items():
-        message = spec.message_type.add(name=name)
-        for field_name, number, kind in fields:
-            descriptor = message.field.add(name=field_name, number=number)
-            if isinstance(kind, str):
-                descriptor.type = field.TYPE_MESSAGE
-                descriptor.type_name = '.docreader.' + kind
-            else:
-                descriptor.type = kind
-            if field_name == 'source_blocks':
-                descriptor.label = field.LABEL_REPEATED
-    pool = descriptor_pool.DescriptorPool()
-    pool.Add(spec)
-    return tuple(message_factory.GetMessageClass(pool.FindMessageTypeByName('docreader.' + name))
-                 for name in ('ReadRequest', 'ReadResponse'))
-
-
-ReadRequest, ReadResponse = _wire_types()
 _HEADING = re.compile(r'^ {0,3}#{1,6}\s+(\S.*)')
 _FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})([^\r\n]*)')
 _BOUNDARY = re.compile(r'\n|(?:[。！？!?；;][”’"」』》）)\]]*)|\.(?=\s|$)')
@@ -1911,23 +1873,18 @@ class DocReader:
             raise ValueError('chunk_max_chars must be a positive integer')
         if type(chunk_overlap_chars) is not int or chunk_overlap_chars < 0 or chunk_overlap_chars >= chunk_max_chars:
             raise ValueError('chunk_overlap_chars must be a non-negative integer smaller than chunk_max_chars')
+        self.address = (address or '').strip()
         self.engine = engine
         self.timeout = timeout
         self.chunk_max_chars = chunk_max_chars
         self.chunk_overlap_chars = chunk_overlap_chars
-        # The service address is deployment-owned and stays on the private service network.
-        self.channel = grpc.insecure_channel(address, options=[
-            ('grpc.max_send_message_length', 101_000_000), ('grpc.max_receive_message_length', 32_000_000),
-        ]) if address else None
-        self.read = self.channel.unary_unary('/docreader.DocReader/Read',
-                                           request_serializer=ReadRequest.SerializeToString,
-                                           response_deserializer=ReadResponse.FromString) if self.channel else None
 
     def close(self):
-        if self.channel:
-            self.channel.close()
+        return None
 
     def __call__(self, name, data):
+        if self.address:
+            raise ParseError('外部 gRPC 文档解析服务已移除，请留空 QA_DOCREADER_ADDRESS 使用本地解析器。')
         fmt = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
         if fmt in ('txt', 'md'):
             return _text_chunks(data, fmt, max_chars=self.chunk_max_chars, overlap=self.chunk_overlap_chars)
@@ -1935,13 +1892,7 @@ class DocReader:
         if fmt not in signatures:
             raise ParseError('原件格式不正确或文档解析服务不可用。')
 
-        # Prefer optional external WeKnora gRPC service when configured.
-        if self.read is not None:
-            if not data.startswith(signatures[fmt]):
-                raise ParseError('原件格式不正确或文档解析服务不可用。')
-            return self._read_remote(name, data, fmt)
-
-        # Local no-OCR parsing path (default when QA_DOCREADER_ADDRESS is unset).
+        # Local no-OCR parsing path (PDF/DOCX/TXT/MD).
         if fmt == 'doc':
             raise ParseError(_LEGACY_DOC_ERROR)
         if not data.startswith(signatures[fmt]):
@@ -1950,37 +1901,3 @@ class DocReader:
             return _parse_pdf_local(data, max_chars=self.chunk_max_chars, overlap=self.chunk_overlap_chars,
                                     timeout_seconds=self.timeout)
         return _parse_docx_local(data, max_chars=self.chunk_max_chars, overlap=self.chunk_overlap_chars)
-
-    def _read_remote(self, name, data, fmt):
-        request = ReadRequest(file_content=data, file_name=name, file_type=fmt)
-        if self.engine:
-            request.config.parser_engine = self.engine
-        try:
-            response = self.read(request, timeout=self.timeout)
-        except grpc.RpcError as exc:
-            code = exc.code() if isinstance(exc, grpc.Call) else None
-            raise (ReaderUnavailable if code in _TEMPORARY_CODES else ParseError)('文档解析请求失败。') from None
-        text = response.markdown_content
-        if response.error or not text.strip():
-            raise ParseError('未能从文件读取可用正文。')
-        if fmt != 'pdf':
-            return [{'quote': text[start:end], 'locator': {'format': fmt}}
-                    for start, end in _pieces(text, max_chars=self.chunk_max_chars, overlap=self.chunk_overlap_chars)]
-        chunks = []
-        previous_end = 0
-        for source in response.source_blocks:
-            try:
-                locator = json.loads(source.locator_json)
-                page = locator['page']
-                if not (previous_end <= source.start < source.end <= len(text) and locator['type'] == 'pdf'
-                        and type(page) is int and page > 0):
-                    raise ValueError
-            except (TypeError, KeyError, ValueError):
-                raise ParseError('文档解析服务未提供有效的物理页码。') from None
-            previous_end = source.end
-            part = text[source.start:source.end]
-            chunks.extend({'quote': part[start:end], 'locator': {'format': 'pdf', 'page': page}}
-                          for start, end in _pieces(part, max_chars=self.chunk_max_chars, overlap=self.chunk_overlap_chars))
-        if not chunks:
-            raise ParseError('文档解析服务未提供有效的物理页码。')
-        return chunks

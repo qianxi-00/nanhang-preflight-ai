@@ -10,7 +10,12 @@ from urllib.parse import unquote
 
 import httpx
 
-from preflight_ai.platform.retry import RetryPolicy, is_retryable_http_status, run_with_retry
+from preflight_ai.platform.retry import (
+    RetryPolicy,
+    is_retryable_http_status,
+    parse_retry_after,
+    run_with_retry,
+)
 
 
 log = logging.getLogger(__name__)
@@ -117,14 +122,7 @@ def file_url(value: str, allowed_origin: str) -> httpx.URL:
 
 
 def _retry_after_seconds(response: httpx.Response) -> float | None:
-    raw = response.headers.get('retry-after')
-    if not raw:
-        return None
-    try:
-        seconds = float(raw.strip())
-    except ValueError:
-        return None
-    return seconds if isfinite(seconds) and seconds >= 0 else None
+    return parse_retry_after(response)
 
 
 def _body(response, maximum, deadline):

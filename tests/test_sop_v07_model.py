@@ -369,17 +369,19 @@ def test_capability_thinking_defaults_and_sop_final_review_override():
     from preflight_ai.platform.sop_v07_model import model_identity
 
     defaults = Settings(_env_file=None, model_name='deepseek-chat')
-    assert defaults.sop_group_max_points == 6
-    assert defaults.sop_final_group_max_points == 6
+    assert defaults.model_backend == 'hiagent_workflow'
+    assert defaults.sop_group_max_points == 16
+    assert defaults.sop_final_group_max_points == 16
     assert (defaults.v07_model_per_meeting, defaults.v07_model_global) == (10, 20)
     assert (defaults.main_review_min_segments, defaults.main_review_max_wait_seconds, defaults.main_review_overlap_segments) == (50, 300, 10)
     assert (defaults.supplement_review_min_segments, defaults.supplement_review_max_wait_seconds, defaults.supplement_review_overlap_segments) == (5, 30, 2)
     assert defaults.capability_route('sop_live_review').thinking == 'disabled'
     assert defaults.capability_route('sop_review').thinking == 'disabled'
-    assert defaults.capability_route('sop_final_review').thinking == 'enabled'
-    assert defaults.capability_route('minutes_compose').thinking == 'enabled'
+    assert defaults.capability_route('sop_final_review').thinking == 'disabled'
+    assert defaults.capability_route('minutes_compose').thinking == 'disabled'
     assert defaults.capability_route('qa').thinking == 'disabled'
-    assert model_identity(defaults) == 'deepseek-chat'
+    assert model_identity(defaults) == 'hiagent:deepseek-chat'
+    assert model_identity(Settings(_env_file=None, model_backend='openai', model_name='deepseek-chat')) == 'deepseek-chat'
 
     inherited = Settings(
         _env_file=None,
@@ -389,5 +391,5 @@ def test_capability_thinking_defaults_and_sop_final_review_override():
     live_route = inherited.capability_route('sop_live_review')
     assert (live_route.thinking, live_route.api_key) == ('disabled', 'hi-rev-key')
 
-    explicit = Settings(_env_file=None, sop_final_review_thinking='disabled')
-    assert explicit.capability_route('sop_final_review').thinking == 'disabled'
+    explicit = Settings(_env_file=None, sop_final_review_thinking='enabled')
+    assert explicit.capability_route('sop_final_review').thinking == 'enabled'

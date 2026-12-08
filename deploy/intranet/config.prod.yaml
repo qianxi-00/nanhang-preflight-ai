@@ -3,7 +3,7 @@
 # 优先级：环境变量 (.env) > 本文件 > 代码默认值。严禁在此文件写入密钥或 Token。
 
 project:
-  worker_concurrency: 2
+  worker_concurrency: 4
   sop_protocol: "0.8.0"
   v07_lease_seconds: 75
   v07_max_recoveries: 2
@@ -27,11 +27,13 @@ model:
     transport_mode: async
     prefer_sync_capabilities:
       - risk_interpretation
-      - qa
       - minutes_route
+      - qa
+      - sop_live_review
+      - sop_review
     poll_interval_seconds: 0.5
-    poll_initial_interval_seconds: 0.15
-    poll_max_interval_seconds: 0.5
+    poll_initial_interval_seconds: 0.4
+    poll_max_interval_seconds: 1.5
     no_debug: true
     ca_file: ""
 
@@ -41,19 +43,19 @@ model:
     sop_review:
       thinking: disabled
     sop_final_review:
-      thinking: enabled
+      thinking: disabled
     minutes_route:
       thinking: disabled
     minutes_compose:
-      thinking: enabled
+      thinking: disabled
     qa:
       thinking: disabled
     risk_interpretation:
       thinking: disabled
 
 sop:
-  group_max_points: 6
-  final_group_max_points: 6
+  group_max_points: 16
+  final_group_max_points: 16
   asr_glossary: {}
   main_min_segments: 50
   main_max_wait_seconds: 300
@@ -75,8 +77,8 @@ minutes:
 qa:
   enabled: true
   share_sop_ingress_token: true
-  chunk_max_chars: 1000
-  chunk_overlap_chars: 100
+  chunk_max_chars: 600
+  chunk_overlap_chars: 80
   retrieval_top_k: 10
   file_max_bytes: 100000000
   file_timeout_seconds: 300
@@ -99,6 +101,7 @@ qa:
     timeout_seconds: 15
     retries: 3
     ca_file: ""
+    query_instruction: ""
 
   rerank:
     base_url: ""
@@ -106,6 +109,7 @@ qa:
     timeout_seconds: 10
     retries: 3
     ca_file: ""
+    instruction: ""
 
 risk_interpretation:
   enabled: true

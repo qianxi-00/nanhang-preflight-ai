@@ -13,13 +13,15 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
-import psycopg
 from sqlalchemy import exists, func, select, update
-from sqlalchemy.exc import SQLAlchemyError
 
 from preflight_ai.platform.config import Settings
+from preflight_ai.platform.db_compat import db_error_types
 from preflight_ai.platform.logging_setup import configure_logging
 from preflight_ai.platform.sop_v07_store import Store, outbox, tasks
+
+
+_DB_ERRORS = db_error_types()
 
 
 log = logging.getLogger('sop.v08.sender')
@@ -170,7 +172,7 @@ class Sender:
         for fut in finished:
             try:
                 fut.result()
-            except (SQLAlchemyError, psycopg.Error) as exc:
+            except _DB_ERRORS as exc:
                 if db_error is None:
                     db_error = exc
             except Exception as exc:
@@ -218,6 +220,7 @@ class Sender:
             while not self.stop_event.is_set():
                 try:
                     if self.store.postgres:
+                        import psycopg
                         with psycopg.connect(self.store.postgres_dsn, autocommit=True, connect_timeout=5) as db:
                             db.execute('LISTEN sop_v08_result')
                             while not self.stop_event.is_set():
@@ -243,7 +246,7 @@ class Sender:
                             wait_for = 0.2 if active else self._next_ready_delay(NON_PG_IDLE_POLL_SECONDS)
                             self._sleep(wait_for)
                         failures = 0
-                except (SQLAlchemyError, psycopg.Error) as exc:
+                except _DB_ERRORS as exc:
                     failures = min(failures + 1, 6)
                     delay = min(30, 2 ** (failures - 1))
                     log.error('sender_storage_error error=%s delay=%s', type(exc).__name__, delay)

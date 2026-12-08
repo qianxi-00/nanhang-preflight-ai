@@ -119,15 +119,16 @@ def test_normalize_database_url():
 
 def test_dialect_flags_and_is_server_dialect():
     sqlite_eng = create_engine('sqlite:///:memory:')
-    pg_eng = create_engine('postgresql+psycopg://u:p@127.0.0.1:5432/db')
     mysql_eng = create_engine('mysql+pymysql://u:p@127.0.0.1:3306/db?charset=utf8mb4')
+    pg_url = make_url('postgresql+psycopg://u:p@127.0.0.1:5432/db')
     try:
         assert dialect_flags(sqlite_eng) == (False, False, True)
-        assert dialect_flags(pg_eng) == (True, False, False)
+        assert dialect_flags(pg_url) == (True, False, False)
+        assert dialect_flags(pg_dialect.dialect()) == (True, False, False)
         assert dialect_flags(mysql_eng) == (False, True, False)
 
         assert is_server_dialect(sqlite_eng) is False
-        assert is_server_dialect(pg_eng) is True
+        assert is_server_dialect(pg_url) is True
         assert is_server_dialect(mysql_eng) is True
 
         with sqlite_eng.connect() as conn:
@@ -139,7 +140,6 @@ def test_dialect_flags_and_is_server_dialect():
         assert is_server_dialect('mysql') is True
     finally:
         sqlite_eng.dispose()
-        pg_eng.dispose()
         mysql_eng.dispose()
 
 
@@ -155,6 +155,7 @@ def test_server_engine_kwargs():
         'hide_parameters': True,
         'pool_size': 5,
         'max_overflow': 7,
+        'pool_timeout': 15,
     }
 
     my_url = 'mysql://user%40tenant%23cluster:pass@127.0.0.1:2881/preflight'
@@ -165,9 +166,10 @@ def test_server_engine_kwargs():
         'json_serializer': serializer,
         'pool_size': 8,
         'max_overflow': 12,
+        'pool_timeout': 15,
         'pool_recycle': 1800,
         'isolation_level': 'READ COMMITTED',
-        'connect_args': {'connect_timeout': 6, 'charset': 'utf8mb4'},
+        'connect_args': {'connect_timeout': 6, 'read_timeout': 30, 'write_timeout': 30, 'charset': 'utf8mb4'},
     }
     assert my['isolation_level'] == 'READ COMMITTED'
 

@@ -7,7 +7,7 @@ Runs idempotent DB migrations on startup, then launches and supervises:
 - test-console (Unified Test Console BFF/UI, when CONSOLE_ENABLED=true)
 - sender (V0.8 callback delivery worker, when SOP_RESULT_URL is configured)
 
-Uses only Python stdlib so offline/air-gapped images require zero extra packages.
+Uses only Python stdlib on the --healthcheck path so container probes avoid heavy imports.
 """
 
 from __future__ import annotations
@@ -23,12 +23,6 @@ import sys
 from time import monotonic, sleep
 import urllib.error
 import urllib.request
-
-from sqlalchemy import create_engine, text
-
-from preflight_ai.platform.config import Settings
-from preflight_ai.platform.db_compat import normalize_database_url, server_engine_kwargs
-from preflight_ai.platform.logging_setup import configure_logging
 
 
 log = logging.getLogger('preflight.allinone')
@@ -53,6 +47,7 @@ class ManagedProcess:
     name: str
     cmd: list[str]
     critical: bool = False
+    env: dict[str, str] | None = None
     proc: subprocess.Popen | None = None
     started_at: float = 0.0
     restarts: deque[float] = field(default_factory=deque)
@@ -64,6 +59,7 @@ def build_process_specs(
     env: dict[str, str] | None = None,
     *,
     python_bin: str = sys.executable,
+    wakeup_env: dict[str, str] | None = None,
 ) -> list[ManagedProcess]:
     """Build the ordered list of child process specifications from environment settings."""
     source = os.environ if env is None else env
@@ -73,18 +69,25 @@ def build_process_specs(
     console_enabled = (source.get('CONSOLE_ENABLED', 'true').strip().lower() not in _FALSE_VALUES)
     sender_url = source.get('SOP_RESULT_URL', '').strip()
 
+    child_env: dict[str, str] | None = None
+    if wakeup_env:
+        child_env = dict(os.environ if env is None else env)
+        child_env.update(wakeup_env)
+
     specs: list[ManagedProcess] = [
         ManagedProcess(
             name='api',
             cmd=[
-                python_bin, '-m', 'uvicorn', 'preflight_ai.app.sop_primary:create_app',
+                python_bin, '-m', 'uvicorn', 'preflight_ai.app.v07_api:create_app',
                 '--factory', '--host', '0.0.0.0', '--port', api_port, '--no-access-log',
             ],
             critical=True,
+            env=child_env,
         ),
         ManagedProcess(
             name='worker',
             cmd=[python_bin, '-m', 'preflight_ai.app.v07_worker'],
+            env=child_env,
         ),
     ]
     if qa_enabled:
@@ -92,6 +95,7 @@ def build_process_specs(
             ManagedProcess(
                 name='qa-worker',
                 cmd=[python_bin, '-m', 'preflight_ai.app.qa_worker'],
+                env=child_env,
             )
         )
     if console_enabled:
@@ -99,6 +103,7 @@ def build_process_specs(
             ManagedProcess(
                 name='test-console',
                 cmd=[python_bin, '-m', 'tools.test_console', '--host', '0.0.0.0', '--port', console_port],
+                env=child_env,
             )
         )
     if sender_url:
@@ -106,6 +111,7 @@ def build_process_specs(
             ManagedProcess(
                 name='sender',
                 cmd=[python_bin, '-m', 'preflight_ai.app.v08_sender'],
+                env=child_env,
             )
         )
     return specs
@@ -113,6 +119,10 @@ def build_process_specs(
 
 def wait_for_database(database_url: str, *, timeout_seconds: float = 60.0) -> None:
     """Wait until the configured database answers SELECT 1."""
+    from sqlalchemy import create_engine, text
+
+    from preflight_ai.platform.db_compat import normalize_database_url, server_engine_kwargs
+
     normalized_url = normalize_database_url(database_url)
     engine_kwargs = server_engine_kwargs(normalized_url, pool_size=1, max_overflow=0, connect_timeout=5)
     deadline = monotonic() + max(1.0, timeout_seconds)
@@ -223,7 +233,8 @@ def supervise(specs: list[ManagedProcess], *, grace_seconds: float = 25.0) -> in
                 if item.proc is None:
                     if now >= item.next_start_at:
                         try:
-                            item.proc = subprocess.Popen(item.cmd)
+                            popen_kwargs = {'env': item.env} if item.env is not None else {}
+                            item.proc = subprocess.Popen(item.cmd, **popen_kwargs)
                         except OSError as exc:
                             log.error('process_spawn_failed name=%s error=%s', item.name, type(exc).__name__)
                             item.consecutive_failures += 1
@@ -274,13 +285,19 @@ def main(argv: list[str] | None = None) -> None:
     if args.healthcheck:
         raise SystemExit(0 if run_healthcheck() else 1)
 
+    from preflight_ai.platform.config import Settings
+    from preflight_ai.platform.logging_setup import configure_logging
+    from preflight_ai.platform.wakeup import allocate_wakeup_env
+
     configure_logging('supervisor')
     settings = Settings()
     qa_enabled = parse_bool_env('QA_ENABLED', settings.qa_enabled)
     console_enabled = parse_bool_env('CONSOLE_ENABLED', True)
     sender_configured = bool(os.environ.get('SOP_RESULT_URL', '').strip())
+    wakeup_ports = allocate_wakeup_env()
     log.info(
-        'allinone_boot backend=%s protocol=%s qa_enabled=%s risk_enabled=%s console_enabled=%s sender_enabled=%s auth_disabled=%s',
+        'allinone_boot backend=%s protocol=%s qa_enabled=%s risk_enabled=%s console_enabled=%s '
+        'sender_enabled=%s auth_disabled=%s wakeup_ports=%s',
         settings.model_backend,
         settings.sop_protocol,
         qa_enabled,
@@ -288,6 +305,7 @@ def main(argv: list[str] | None = None) -> None:
         console_enabled,
         sender_configured,
         settings.auth_disabled,
+        wakeup_ports,
     )
     if not sender_configured:
         log.info('sender_skipped reason=SOP_RESULT_URL_not_configured')
@@ -296,7 +314,7 @@ def main(argv: list[str] | None = None) -> None:
     wait_for_database(settings.database_url, timeout_seconds=wait_seconds)
     run_migrations(qa_enabled=qa_enabled)
 
-    specs = build_process_specs()
+    specs = build_process_specs(wakeup_env=wakeup_ports)
     grace_seconds = float(os.environ.get('STOP_GRACE_SECONDS', '25') or '25')
     raise SystemExit(supervise(specs, grace_seconds=grace_seconds))
 

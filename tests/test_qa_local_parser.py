@@ -9,7 +9,7 @@ import pytest
 from preflight_ai.app import qa_worker
 from preflight_ai.modules.qa.knowledge import _record
 from preflight_ai.platform.config import Settings
-from preflight_ai.platform.qa_docreader import DocReader, ParseError, ReadResponse
+from preflight_ai.platform.qa_docreader import DocReader, ParseError
 
 
 _W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
@@ -269,30 +269,18 @@ def test_oversized_markdown_table_splits_by_rows_and_repeats_header_on_every_chu
     assert '步骤24核对舱门并广播安抚旅客。' in combined
 
 
-def test_legacy_doc_fails_locally_with_clear_chinese_error_but_delegates_when_remote():
+def test_legacy_doc_fails_locally_with_clear_chinese_error():
     ole_header = b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1' + b'\x00' * 512
     local_reader = DocReader()
     with pytest.raises(ParseError, match=r'老式 \.doc 格式'):
         local_reader('legacy.doc', ole_header)
 
-    remote_reader = DocReader()
-    called = []
 
-    def fake_rpc(request, timeout):
-        called.append((request.file_name, request.file_type, timeout))
-        return ReadResponse(markdown_content='远程解析出的老式文档正文。')
-
-    remote_reader.read = fake_rpc
-    chunks = remote_reader('legacy.doc', ole_header)
-    assert called == [('legacy.doc', 'doc', 45)]
-    assert chunks == [{'quote': '远程解析出的老式文档正文。', 'locator': {'format': 'doc'}}]
-
-
-def test_config_qa_limits_and_capability_routes_across_all_three_backends(isolate_qa_env):
+def test_config_qa_limits_and_capability_routes_across_backends(isolate_qa_env):
     defaults = Settings(_env_file=None)
     assert defaults.qa_file_max_bytes == 100_000_000
-    assert defaults.qa_chunk_max_chars == 1000
-    assert defaults.qa_chunk_overlap_chars == 100
+    assert defaults.qa_chunk_max_chars == 600
+    assert defaults.qa_chunk_overlap_chars == 80
     assert defaults.qa_retrieval_top_k == 10
     assert Settings(_env_file=None, qa_file_max_bytes=200_000_000).qa_file_max_bytes == 200_000_000
     with pytest.raises(ValueError):
@@ -316,26 +304,6 @@ def test_config_qa_limits_and_capability_routes_across_all_three_backends(isolat
         v07_model_thinking='enabled', qa_thinking=None,
     )
     assert openai_fallback.capability_route('qa').thinking == 'enabled'
-
-    # Dify backend: qa_* overrides with fallback to dify_*.
-    dify_fallback = Settings(
-        _env_file=None, model_backend='dify_workflow', model_name='dify-model',
-        dify_workflow_id='wf-default', dify_api_key='key-default', dify_profile_id='prof-default',
-    )
-    r_df = dify_fallback.capability_route('qa')
-    assert (r_df.workflow_id, r_df.api_key, r_df.profile_id, r_df.thinking) == (
-        'wf-default', 'key-default', 'prof-default', 'disabled',
-    )
-
-    dify_override = Settings(
-        _env_file=None, model_backend='dify_workflow', model_name='dify-model',
-        dify_workflow_id='wf-default', dify_api_key='key-default', dify_profile_id='prof-default',
-        qa_workflow_id='wf-qa', qa_api_key='key-qa', qa_profile_id='prof-qa',
-    )
-    r_df2 = dify_override.capability_route('qa')
-    assert (r_df2.workflow_id, r_df2.api_key, r_df2.profile_id, r_df2.thinking) == (
-        'wf-qa', 'key-qa', 'prof-qa', 'disabled',
-    )
 
     # HiAgent backend: hiagent_qa_* overrides with clean fallback to hiagent_*.
     hi_fallback = Settings(
@@ -400,7 +368,7 @@ def test_qa_worker_starts_without_docreader_address_and_supports_hiagent(tmp_pat
     qa_worker.main()
     assert len(seen) == 1
     assert isinstance(seen[0].parser, DocReader)
-    assert seen[0].parser.read is None
+    assert seen[0].parser.address == ''
     assert seen[0].parser.chunk_max_chars == 650
     assert seen[0].parser.chunk_overlap_chars == 80
     assert seen[0].retrieval_top_k == 6
