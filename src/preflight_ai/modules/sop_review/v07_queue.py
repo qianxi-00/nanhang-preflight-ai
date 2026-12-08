@@ -74,7 +74,9 @@ class Queue:
     def claim(self, meeting_id):
         notify_task = False
         with self.store.transaction() as conn:
-            meeting = self.store.meeting(conn, meeting_id, for_update=self.store.postgres, skip_locked=self.store.postgres)
+            meeting = self.store.meeting(
+                conn, meeting_id, for_update=self.store.server_db, skip_locked=self.store.server_db,
+            )
             if not meeting:
                 return None
             ordered = active_tasks(conn, meeting_id)
@@ -227,7 +229,7 @@ class Queue:
             now = self.store.now(conn)
             next_ready = conn.scalar(select(func.min(tasks.c.ready_at)).where(tasks.c.status == 'queued'))
             next_lease = conn.scalar(select(func.min(tasks.c.lease_until)).where(tasks.c.status == 'running'))
-        targets = [t for t in (next_ready, next_lease) if t is not None]
+        targets = [float(t) for t in (next_ready, next_lease) if t is not None]
         if not targets:
             return max_wait
         return max(0.05, min(max_wait, min(targets) - now))

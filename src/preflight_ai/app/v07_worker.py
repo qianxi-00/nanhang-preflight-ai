@@ -66,6 +66,8 @@ CLAIM_COOLDOWN_SECONDS = 60
 STORAGE_BACKOFF_MAX_SECONDS = 5
 SETTLE_RETRY_DELAYS = (0.25, 0.5, 1.0)
 PG_LISTEN_FALLBACK_SECONDS = 30.0
+NON_PG_IDLE_POLL_SECONDS = 1.0
+_REAL_SLEEP = sleep
 
 
 def stack(exc):
@@ -709,6 +711,14 @@ class Worker:
                     break
         return dispatched
 
+    def _wait(self, seconds: float) -> None:
+        if self.stop_event.is_set():
+            return
+        if sleep is not _REAL_SLEEP:
+            sleep(seconds)
+            return
+        self.stop_event.wait(seconds)
+
     def run(self):
         count = self.settings.worker_concurrency
         with ThreadPoolExecutor(max_workers=count, thread_name_prefix='sop') as executor:
@@ -716,9 +726,17 @@ class Worker:
             if not self.store.postgres:
                 while not self.stop_event.is_set():
                     self._reap(active)
-                    self._dispatch(executor, active, count)
-                    if not self.stop_event.is_set():
-                        sleep(0.2)
+                    dispatched = self._dispatch(executor, active, count)
+                    if dispatched:
+                        continue
+                    if active:
+                        wait_for = 0.2
+                    else:
+                        try:
+                            wait_for = self.queue.next_wakeup_delay(NON_PG_IDLE_POLL_SECONDS)
+                        except (SQLAlchemyError, psycopg.Error):
+                            wait_for = 1.0
+                    self._wait(wait_for)
                 return
 
             while not self.stop_event.is_set():

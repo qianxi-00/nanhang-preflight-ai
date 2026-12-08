@@ -4,13 +4,22 @@ from copy import deepcopy
 from datetime import UTC, datetime
 import logging
 from threading import Lock
-from time import time
 
 from sqlalchemy import (
-    JSON, Column, Float, ForeignKey, Index, Integer, MetaData, String, Table, UniqueConstraint,
-    create_engine, extract, func, insert, select, text, update,
+    JSON, Column, ForeignKey, Index, Integer, MetaData, String, Table, UniqueConstraint,
+    create_engine, insert, select, text, update,
 )
 from sqlalchemy.exc import SQLAlchemyError
+
+from preflight_ai.platform.db_compat import (
+    EPOCH_FLOAT,
+    db_now,
+    dialect_flags,
+    ensure_index,
+    normalize_database_url,
+    schema_lock,
+    server_engine_kwargs,
+)
 
 
 log = logging.getLogger('sop.v07.store')
@@ -27,44 +36,38 @@ def utc_time(timestamp):
 metadata = MetaData()
 meetings = Table(
     'sop_v07_meetings', metadata,
-    Column('id', String, primary_key=True), Column('snapshot_id', String(64), nullable=False),
+    Column('id', String(256), primary_key=True), Column('snapshot_id', String(64), nullable=False),
     Column('rules', JSON, nullable=False), Column('state', JSON, nullable=False),
 )
 segments = Table(
     'sop_v07_segments', metadata,
-    Column('meeting_id', ForeignKey(meetings.c.id), primary_key=True),
+    Column('meeting_id', String(256), ForeignKey(meetings.c.id), primary_key=True),
     Column('phase', String(16), primary_key=True), Column('seq', Integer, primary_key=True),
-    Column('segment_id', String, nullable=False), Column('received_at', Float, nullable=False),
+    Column('segment_id', String(256), nullable=False), Column('received_at', EPOCH_FLOAT, nullable=False),
     Column('body', JSON, nullable=False), UniqueConstraint('meeting_id', 'segment_id'),
 )
 batches = Table(
     'sop_v07_batches', metadata,
-    Column('meeting_id', ForeignKey(meetings.c.id), primary_key=True),
-    Column('phase', String(16), primary_key=True), Column('batch_id', String, primary_key=True),
+    Column('meeting_id', String(256), ForeignKey(meetings.c.id), primary_key=True),
+    Column('phase', String(16), primary_key=True), Column('batch_id', String(256), primary_key=True),
     Column('digest', String(64), nullable=False), Column('receipt', JSON, nullable=False),
 )
 tasks = Table(
     'sop_v07_tasks', metadata,
-    Column('id', String(64), primary_key=True), Column('meeting_id', ForeignKey(meetings.c.id), nullable=False),
+    Column('id', String(64), primary_key=True),
+    Column('meeting_id', String(256), ForeignKey(meetings.c.id), nullable=False),
     Column('position', Integer, nullable=False), Column('kind', String(32), nullable=False),
     Column('phase', String(16), nullable=False), Column('phase_final', Integer, nullable=False),
     Column('target', Integer, nullable=False), Column('status', String(16), nullable=False),
-    Column('ready_at', Float, nullable=False), Column('created_at', Float, nullable=False),
-    Column('lease', String(64)), Column('lease_until', Float), Column('started_at', Float),
-    Column('ended_at', Float), Column('recoveries', Integer, nullable=False, default=0),
+    Column('ready_at', EPOCH_FLOAT, nullable=False), Column('created_at', EPOCH_FLOAT, nullable=False),
+    Column('lease', String(64)), Column('lease_until', EPOCH_FLOAT), Column('started_at', EPOCH_FLOAT),
+    Column('ended_at', EPOCH_FLOAT), Column('recoveries', Integer, nullable=False, default=0),
     Column('plan', JSON), Column('result', JSON), Column('error_code', String(64)),
     Column('retryable', Integer), Column('calls', Integer, nullable=False, default=0),
     Column('tokens', Integer, nullable=False, default=0), UniqueConstraint('meeting_id', 'position'),
 )
 Index('ix_sop_v07_task_ready', tasks.c.status, tasks.c.ready_at)
 Index('ix_sop_v07_task_lease', tasks.c.status, tasks.c.lease_until)
-Index(
-    'ix_sop_v07_task_active_head',
-    tasks.c.meeting_id,
-    tasks.c.position,
-    postgresql_where=tasks.c.status.in_(('queued', 'running')),
-    sqlite_where=tasks.c.status.in_(('queued', 'running')),
-)
 artifacts = Table(
     'sop_v07_artifacts', metadata,
     Column('task_id', ForeignKey(tasks.c.id), primary_key=True),
@@ -73,41 +76,33 @@ artifacts = Table(
 attempts = Table(
     'sop_v07_attempts', metadata,
     Column('lease', String(64), primary_key=True), Column('task_id', ForeignKey(tasks.c.id), nullable=False, index=True),
-    Column('started_at', Float, nullable=False), Column('ended_at', Float), Column('outcome', String(64)),
+    Column('started_at', EPOCH_FLOAT, nullable=False), Column('ended_at', EPOCH_FLOAT), Column('outcome', String(64)),
 )
 
 
 outbox = Table(
     'sop_v08_outbox', metadata,
     Column('id', String(64), primary_key=True),
-    Column('meeting_id', ForeignKey(meetings.c.id), nullable=False),
+    Column('meeting_id', String(256), ForeignKey(meetings.c.id), nullable=False),
     Column('task_id', ForeignKey(tasks.c.id), nullable=False, unique=True),
     Column('event_seq', Integer, nullable=False), Column('body', JSON, nullable=False),
-    Column('status', String(16), nullable=False), Column('ready_at', Float, nullable=False),
+    Column('status', String(16), nullable=False), Column('ready_at', EPOCH_FLOAT, nullable=False),
     Column('lease', String(64)), Column('attempt_count', Integer, nullable=False, default=0),
     Column('last_error', String(64)), UniqueConstraint('meeting_id', 'event_seq'),
 )
 Index('ix_sop_v08_outbox_ready', outbox.c.status, outbox.c.ready_at)
-Index(
-    'ix_sop_v08_outbox_unconfirmed',
-    outbox.c.meeting_id,
-    outbox.c.event_seq,
-    postgresql_where=outbox.c.status != 'confirmed',
-    sqlite_where=outbox.c.status != 'confirmed',
-)
 
 
 class Store:
     def __init__(self, url, *, clock=None, artifact_cache_size: int = 2048):
-        is_pg = str(url).startswith(('postgresql://', 'postgresql+'))
-        engine_kwargs = {'pool_pre_ping': True, 'hide_parameters': True}
-        if is_pg:
-            engine_kwargs.update(pool_size=10, max_overflow=20)
-        self.engine = create_engine(url, **engine_kwargs)
-        self.postgres = self.engine.dialect.name == 'postgresql'
+        normalized = normalize_database_url(url)
+        engine_kwargs = server_engine_kwargs(normalized, pool_size=10, max_overflow=20)
+        self.engine = create_engine(normalized, **engine_kwargs)
+        self.postgres, self.mysql, self.sqlite = dialect_flags(self.engine)
+        self.server_db = self.postgres or self.mysql
         self._health_engine = (
-            create_engine(url, pool_size=1, max_overflow=0, pool_pre_ping=True, hide_parameters=True)
-            if self.postgres else None
+            create_engine(normalized, **server_engine_kwargs(normalized, pool_size=1, max_overflow=0))
+            if self.server_db else None
         )
         self.postgres_dsn = (self.engine.url.set(drivername='postgresql').render_as_string(hide_password=False)
                              if self.postgres else None)
@@ -139,22 +134,29 @@ class Store:
                 self._artifact_cache.popitem(last=False)
 
     def setup(self):
-        metadata.create_all(self.engine)
-        # Ensure hot-path partial indexes exist idempotently on pre-existing databases.
         with self.engine.begin() as conn:
-            conn.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS ix_sop_v07_task_active_head "
-                "ON sop_v07_tasks (meeting_id, position) "
-                "WHERE status IN ('queued', 'running')"
-            )
-            conn.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS ix_sop_v08_outbox_unconfirmed "
-                "ON sop_v08_outbox (meeting_id, event_seq) "
-                "WHERE status != 'confirmed'"
-            )
+            with schema_lock(conn, 'preflight_sop_schema', 1176505606):
+                metadata.create_all(conn)
+                # Ensure hot-path indexes exist idempotently across PostgreSQL, MySQL/OceanBase, and SQLite.
+                ensure_index(
+                    conn,
+                    tasks.name,
+                    'ix_sop_v07_task_active_head',
+                    'meeting_id, position',
+                    where_sql="status IN ('queued', 'running')",
+                    mysql_columns_sql='meeting_id, status, position',
+                )
+                ensure_index(
+                    conn,
+                    outbox.name,
+                    'ix_sop_v08_outbox_unconfirmed',
+                    'meeting_id, event_seq',
+                    where_sql="status != 'confirmed'",
+                    mysql_columns_sql='meeting_id, status, event_seq',
+                )
 
     def notify(self, channel: str, payload: str = '') -> None:
-        """Send a lightweight PostgreSQL NOTIFY wakeup; safe no-op on SQLite."""
+        """Send a lightweight PostgreSQL NOTIFY wakeup; safe no-op on MySQL/SQLite."""
         if not self.postgres:
             return
         try:
@@ -166,16 +168,14 @@ class Store:
     def now(self, conn):
         if self.clock is not None:
             return self.clock()
-        if self.postgres:
-            return float(conn.scalar(select(extract('epoch', func.clock_timestamp()))))
-        return time()
+        return db_now(conn)
 
     def ready(self):
         with self.engine.connect() as conn:
             conn.execute(select(tasks.c.id).limit(1))
 
     def health_check(self):
-        """Lightweight DB probe isolated from the main business connection pool on PostgreSQL."""
+        """Lightweight DB probe isolated from the main business connection pool on server databases."""
         engine = self._health_engine if self._health_engine is not None else self.engine
         with engine.connect() as conn:
             conn.execute(text('SELECT 1'))
@@ -188,7 +188,7 @@ class Store:
     @contextmanager
     def transaction(self):
         with self.engine.begin() as conn:
-            if self.engine.dialect.name == 'sqlite':
+            if self.sqlite:
                 conn.exec_driver_sql('BEGIN IMMEDIATE')
             yield conn
 
@@ -229,7 +229,7 @@ class Store:
     def fenced(self, claim, *, allow_deadline: bool = False):
         """Row-level task lease fence without locking sop_v07_meetings."""
         with self.transaction() as conn:
-            row = self.task(conn, claim['id'], for_update=self.postgres)
+            row = self.task(conn, claim['id'], for_update=self.server_db)
             now = self.now(conn)
             self._check_lease(row, claim, now, allow_deadline=allow_deadline)
             yield conn, row, now
@@ -238,8 +238,8 @@ class Store:
     def fenced_meeting(self, claim, *, allow_deadline: bool = False):
         """Meeting + task fence in strict lock order (meetings -> tasks) for state settlement."""
         with self.transaction() as conn:
-            meeting = self.meeting(conn, claim['meeting_id'], for_update=self.postgres)
-            row = self.task(conn, claim['id'], for_update=self.postgres)
+            meeting = self.meeting(conn, claim['meeting_id'], for_update=self.server_db)
+            row = self.task(conn, claim['id'], for_update=self.server_db)
             now = self.now(conn)
             self._check_lease(row, claim, now, allow_deadline=allow_deadline)
             yield conn, meeting, row, now

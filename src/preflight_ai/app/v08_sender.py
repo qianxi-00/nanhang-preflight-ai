@@ -25,7 +25,9 @@ from preflight_ai.platform.sop_v07_store import Store, outbox, tasks
 log = logging.getLogger('sop.v08.sender')
 DEFAULT_SUCCESS_CODES = frozenset(range(200, 300))
 DEFAULT_PG_LISTEN_FALLBACK_SECONDS = 30.0
+NON_PG_IDLE_POLL_SECONDS = 1.0
 DEFAULT_SENDER_CONCURRENCY = 16
+_REAL_SLEEP = sleep
 
 
 def _parse_allow_http_urls(raw: str | None) -> frozenset[str]:
@@ -50,7 +52,7 @@ def backlog(store):
         counts = dict(conn.execute(select(outbox.c.status, func.count()).group_by(outbox.c.status)).all())
         oldest = conn.scalar(select(func.min(tasks.c.ended_at)).join(outbox, outbox.c.task_id == tasks.c.id)
                              .where(outbox.c.status != 'confirmed'))
-        age = max(0, store.now(conn) - oldest) if oldest is not None else 0
+        age = max(0, store.now(conn) - float(oldest)) if oldest is not None else 0
     return {**dict.fromkeys(('pending', 'sending', 'quarantined', 'confirmed'), 0), **counts,
             'oldest_unconfirmed_seconds': round(age, 3)}
 
@@ -88,7 +90,7 @@ class Sender:
                                                    earlier.c.event_seq < outbox.c.event_seq,
                                                    earlier.c.status != 'confirmed')),
             ).order_by(outbox.c.ready_at, outbox.c.id).limit(1)
-            if self.store.postgres:
+            if self.store.server_db:
                 stmt = stmt.with_for_update(skip_locked=True)
             row = conn.execute(stmt).mappings().first()
             if row is None:
@@ -149,12 +151,15 @@ class Sender:
             ))
         if soonest is None:
             return max_wait
-        return max(0.5, min(max_wait, soonest - now))
+        return max(0.5, min(max_wait, float(soonest) - now))
 
     def _sleep(self, seconds: float) -> None:
         if self.stop_event.is_set():
             return
-        sleep(seconds)
+        if sleep is not _REAL_SLEEP:
+            sleep(seconds)
+            return
+        self.stop_event.wait(seconds)
 
     def _pump(self, executor: ThreadPoolExecutor | None, active: set) -> bool:
         if executor is None or 'once' in self.__dict__:
@@ -235,7 +240,8 @@ class Sender:
                     else:
                         self.report_backlog()
                         if not self._pump(executor, active):
-                            self._sleep(0.25)
+                            wait_for = 0.2 if active else self._next_ready_delay(NON_PG_IDLE_POLL_SECONDS)
+                            self._sleep(wait_for)
                         failures = 0
                 except (SQLAlchemyError, psycopg.Error) as exc:
                     failures = min(failures + 1, 6)

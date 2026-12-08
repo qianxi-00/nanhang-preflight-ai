@@ -131,7 +131,7 @@ def create_app(settings=None, *, store=None, qa=None, protocol=None, legacy=None
                            settings.risk_interpretation_enabled, settings.qa_share_sop_ingress_token)
     owns_store = store is None
     store = store or Store(settings.database_url)
-    if not store.postgres:
+    if store.sqlite:
         store.setup()
     service = SopService(store, settings, protocol=protocol)
 
