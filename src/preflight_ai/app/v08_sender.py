@@ -16,7 +16,7 @@ import httpx
 from sqlalchemy import exists, func, select, update
 
 from preflight_ai.platform.config import Settings
-from preflight_ai.platform.db_compat import db_error_types
+from preflight_ai.platform.db_compat import db_error_types, supports_skip_locked
 from preflight_ai.platform.logging_setup import configure_logging
 from preflight_ai.platform.sop_v07_store import Store, outbox, tasks
 from preflight_ai.platform.wakeup import AdaptivePoll, TOPIC_SOP_OUTBOX, WakeupBus
@@ -113,7 +113,7 @@ class Sender:
                                                        earlier.c.status != 'confirmed')),
                 ).order_by(outbox.c.ready_at, outbox.c.id).limit(1)
                 if self.store.server_db:
-                    stmt = stmt.with_for_update(skip_locked=True)
+                    stmt = stmt.with_for_update(skip_locked=supports_skip_locked(conn))
                 row = conn.execute(stmt).mappings().first()
                 if row is None:
                     return None
@@ -127,7 +127,7 @@ class Sender:
                                                        earlier.c.status != 'confirmed')),
                 ).order_by(outbox.c.ready_at, outbox.c.id).limit(1)
                 if self.store.server_db:
-                    stmt = stmt.with_for_update(skip_locked=True)
+                    stmt = stmt.with_for_update(skip_locked=supports_skip_locked(conn))
                 row = conn.execute(stmt).mappings().first()
                 if row is None:
                     return None

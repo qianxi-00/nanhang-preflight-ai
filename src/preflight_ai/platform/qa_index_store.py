@@ -46,6 +46,7 @@ from preflight_ai.platform.db_compat import (
     schema_lock,
     server_engine_kwargs,
     shared_server_engine,
+    supports_skip_locked,
 )
 from preflight_ai.platform.qa_sync_ledger import WORKER_WAKE_CHANNEL, pg_notify
 from preflight_ai.platform.wakeup import TOPIC_QA_WORK, notify_wakeup
@@ -1329,7 +1330,7 @@ class IndexStore:
                 row = conn.execute(select(table, now_expr.label('_db_now')).where(
                     ready(now_expr), or_(table.c.lease_until.is_(None), table.c.lease_until <= now_expr),
                 ).order_by(order, table.c.document_id, table.c.version).limit(1)
-                    .with_for_update(skip_locked=True)).mappings().first()
+                    .with_for_update(skip_locked=supports_skip_locked(conn))).mappings().first()
                 if row is None:
                     return None
                 now = float(row['_db_now'])
@@ -1339,7 +1340,7 @@ class IndexStore:
                 row = conn.execute(select(table).where(
                     ready(now), or_(table.c.lease_until.is_(None), table.c.lease_until <= now),
                 ).order_by(order, table.c.document_id, table.c.version).limit(1)
-                    .with_for_update(skip_locked=True)).mappings().first()
+                    .with_for_update(skip_locked=supports_skip_locked(conn))).mappings().first()
                 if row is None:
                     return None
                 row_data = dict(row)

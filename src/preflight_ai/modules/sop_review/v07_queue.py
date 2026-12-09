@@ -5,6 +5,7 @@ from uuid import uuid4
 from sqlalchemy import and_, func, insert, or_, select, update
 
 from preflight_ai.modules.sop_review.v07_service import ACTIVE, MAIN_FINAL, MAIN_LIVE, MINUTES, active_tasks
+from preflight_ai.platform.db_compat import supports_skip_locked
 from preflight_ai.platform.sop_v07_model import model_binding
 from preflight_ai.platform.sop_v07_store import attempts, outbox, tasks
 
@@ -84,7 +85,10 @@ class Queue:
         notify_task = False
         with self.store.transaction() as conn:
             meeting = self.store.meeting(
-                conn, meeting_id, for_update=self.store.server_db, skip_locked=self.store.server_db,
+                conn,
+                meeting_id,
+                for_update=self.store.server_db,
+                skip_locked=supports_skip_locked(conn if hasattr(conn, 'dialect') else self.store.engine),
             )
             if not meeting:
                 return None

@@ -17,6 +17,7 @@ from preflight_ai.platform.db_compat import (
     db_now,
     dialect_flags,
     ensure_index,
+    mysql_table_indexes,
     normalize_database_url,
     release_shared_engine,
     schema_lock,
@@ -112,26 +113,30 @@ def _is_mysql_cant_drop_index_error(exc: Exception) -> bool:
 
 
 def _drop_stale_mysql_index(conn, table_name: str, index_name: str, desired_cols: tuple[str, ...]) -> None:
-    """Drop an existing MySQL index only if its inspected column order differs from desired_cols."""
+    """Drop an existing MySQL/OceanBase index only if its inspected column order differs from desired_cols."""
     if getattr(getattr(conn, 'dialect', None), 'name', '') != 'mysql':
         return
     try:
-        indexes = inspect(conn).get_indexes(table_name)
+        if getattr(getattr(conn, 'dialect', None), 'server_version_info', None) is not None:
+            idx_map = mysql_table_indexes(conn, table_name)
+        else:
+            idx_map = {
+                str(idx.get('name') or '').lower(): tuple(str(c).lower() for c in (idx.get('column_names') or ()))
+                for idx in inspect(conn).get_indexes(table_name)
+                if idx.get('name')
+            }
     except Exception:
         return
     target_lower = index_name.lower()
     desired_lower = tuple(col.lower() for col in desired_cols)
-    for idx in indexes:
-        if str(idx.get('name') or '').lower() == target_lower:
-            cols = idx.get('column_names')
-            if cols and tuple(str(c).lower() for c in cols) != desired_lower:
-                try:
-                    conn.execute(text(f'DROP INDEX {index_name} ON {table_name}'))
-                except Exception as exc:
-                    if _is_mysql_cant_drop_index_error(exc):
-                        return
-                    raise
-            break
+    cols = idx_map.get(target_lower)
+    if cols and cols != desired_lower:
+        try:
+            conn.execute(text(f'DROP INDEX {index_name} ON {table_name}'))
+        except Exception as exc:
+            if _is_mysql_cant_drop_index_error(exc):
+                return
+            raise
 
 
 class Store:

@@ -26,6 +26,7 @@ from preflight_ai.platform.db_compat import (
     release_shared_engine,
     schema_lock,
     shared_server_engine,
+    supports_skip_locked,
 )
 from preflight_ai.platform.qa_sync_ledger import TURN_EVENTS_CHANNEL, WORKER_WAKE_CHANNEL, pg_notify
 from preflight_ai.platform.wakeup import TOPIC_QA_TURN_EVENT, TOPIC_QA_WORK, notify_wakeup
@@ -516,7 +517,7 @@ class TurnStore:
                 row = conn.execute(select(turns, now_expr.label('_db_now')).where(
                     turns.c.status.is_(None), or_(turns.c.lease_until.is_(None), turns.c.lease_until <= now_expr),
                 ).order_by(turns.c.deadline)
-                    .limit(1).with_for_update(skip_locked=True)).mappings().one_or_none()
+                    .limit(1).with_for_update(skip_locked=supports_skip_locked(conn))).mappings().one_or_none()
                 if row is None:
                     return None
                 now = float(row['_db_now'])
@@ -526,7 +527,7 @@ class TurnStore:
                 row = conn.execute(select(turns).where(
                     turns.c.status.is_(None), or_(turns.c.lease_until.is_(None), turns.c.lease_until <= now),
                 ).order_by(turns.c.deadline)
-                    .limit(1).with_for_update(skip_locked=True)).mappings().one_or_none()
+                    .limit(1).with_for_update(skip_locked=supports_skip_locked(conn))).mappings().one_or_none()
                 if row is None:
                     return None
                 row_data = dict(row)

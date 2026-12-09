@@ -26,10 +26,12 @@ from preflight_ai.platform.db_compat import (
     ensure_index,
     insert_ignore,
     is_server_dialect,
+    mysql_table_indexes,
     normalize_database_url,
     safe_set_mysql_readonly,
     schema_lock,
     server_engine_kwargs,
+    supports_skip_locked,
 )
 
 
@@ -455,3 +457,35 @@ def test_safe_set_mysql_readonly(caplog):
         safe_set_mysql_readonly(err_conn)
     err_cursor.close.assert_called_once()
     assert 'SET SESSION' in caplog.text or 'read-only' in caplog.text
+
+
+def test_supports_skip_locked_and_oceanbase_index_reflection():
+    pg_conn = SimpleNamespace(dialect=SimpleNamespace(name='postgresql', server_version_info=(16, 4)))
+    mysql8_conn = SimpleNamespace(dialect=SimpleNamespace(name='mysql', server_version_info=(8, 0, 39)))
+    ob42_conn = SimpleNamespace(dialect=SimpleNamespace(name='mysql', server_version_info=(5, 7, 25, 2, 1, 11)))
+    mysql_mock = SimpleNamespace(dialect=SimpleNamespace(name='mysql', server_version_info=None))
+    sqlite_conn = SimpleNamespace(dialect=SimpleNamespace(name='sqlite', server_version_info=(3, 45, 0)))
+
+    assert supports_skip_locked(pg_conn) is True
+    assert supports_skip_locked(mysql8_conn) is True
+    assert supports_skip_locked(ob42_conn) is False
+    assert supports_skip_locked(mysql_mock) is True
+    assert supports_skip_locked(sqlite_conn) is False
+
+    # Live OceanBase connection queries information_schema.STATISTICS cleanly (bypassing BLOCK_SIZE SAWarning)
+    fake_rows = [
+        ('PRIMARY', 'id'),
+        ('ix_sop_v07_task_active_head', 'status'),
+        ('ix_sop_v07_task_active_head', 'meeting_id'),
+        ('ix_sop_v07_task_active_head', 'position'),
+    ]
+    fake_result = SimpleNamespace(fetchall=lambda: fake_rows)
+    ob_exec = MagicMock(return_value=fake_result)
+    live_ob_conn = SimpleNamespace(
+        dialect=SimpleNamespace(name='mysql', server_version_info=(5, 7, 25, 2, 1, 11)),
+        execute=ob_exec,
+    )
+    idx_map = mysql_table_indexes(live_ob_conn, 'sop_v07_tasks')
+    assert idx_map == {'ix_sop_v07_task_active_head': ('status', 'meeting_id', 'position')}
+    ensure_index(live_ob_conn, 'sop_v07_tasks', 'ix_sop_v07_task_active_head', 'status, meeting_id, position')
+    assert ob_exec.call_count == 2  # only information_schema queries; zero CREATE INDEX issued

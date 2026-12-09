@@ -37,6 +37,8 @@ __all__ = [
     'db_now',
     'char_length_expr',
     'ensure_index',
+    'mysql_table_indexes',
+    'supports_skip_locked',
     'schema_lock',
     'safe_set_mysql_readonly',
 ]
@@ -318,6 +320,67 @@ def _is_mysql_duplicate_index_error(exc: Exception) -> bool:
     return '1061' in msg and 'duplicate key name' in msg
 
 
+def supports_skip_locked(target: Any) -> bool:
+    """Return True when the backend supports `FOR UPDATE SKIP LOCKED`.
+
+    PostgreSQL and MySQL >= 8.0.1 support `SKIP LOCKED`; MySQL 5.7 and OceanBase CE 4.2.1.x
+    (reporting server_version_info=(5, 7, 25, ...)) reject `SKIP LOCKED` with error 1064 and
+    must fall back to standard `FOR UPDATE`.
+    """
+    dialect = getattr(target, 'dialect', None)
+    name = getattr(dialect, 'name', '')
+    if name == 'postgresql':
+        return True
+    if name == 'mysql':
+        ver = getattr(dialect, 'server_version_info', None)
+        if ver is None:
+            return True
+        try:
+            return tuple(int(part) for part in ver[:3]) >= (8, 0, 1)
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def mysql_table_indexes(conn: Any, table_name: str) -> dict[str, tuple[str, ...]]:
+    """Return `{index_name_lower: (col1_lower, ...)}` for a MySQL/OceanBase table.
+
+    Uses `information_schema.STATISTICS` on live server connections so OceanBase DDL clauses
+    (`BLOCK_SIZE ... LOCAL`) never break SQLAlchemy's `SHOW CREATE TABLE` parser or emit SAWarnings;
+    falls back to `inspect(conn).get_indexes()` for lightweight test doubles without `server_version_info`.
+    """
+    dialect = getattr(conn, 'dialect', None)
+    if getattr(dialect, 'name', '') != 'mysql':
+        return {}
+    if getattr(dialect, 'server_version_info', None) is not None:
+        try:
+            rows = conn.execute(
+                text(
+                    'SELECT INDEX_NAME, COLUMN_NAME '
+                    'FROM information_schema.STATISTICS '
+                    'WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name '
+                    'ORDER BY INDEX_NAME, SEQ_IN_INDEX'
+                ),
+                {'table_name': table_name},
+            ).fetchall()
+            grouped: dict[str, list[str]] = {}
+            for idx_name, col_name in rows:
+                if not idx_name or not col_name:
+                    continue
+                key = str(idx_name).lower()
+                if key == 'primary':
+                    continue
+                grouped.setdefault(key, []).append(str(col_name).lower())
+            return {k: tuple(v) for k, v in grouped.items()}
+        except Exception:
+            pass
+    return {
+        str(idx.get('name') or '').lower(): tuple(str(c).lower() for c in (idx.get('column_names') or ()))
+        for idx in inspect(conn).get_indexes(table_name)
+        if idx.get('name')
+    }
+
+
 def ensure_index(
     conn: Any,
     table_name: str,
@@ -337,10 +400,7 @@ def ensure_index(
         cols = (mysql_columns_sql or '').strip() or columns_sql.strip()
         if not cols:
             raise ValueError('columns_sql must not be empty')
-        existing = {
-            str(idx.get('name') or '').lower()
-            for idx in inspect(conn).get_indexes(table_name)
-        }
+        existing = set(mysql_table_indexes(conn, table_name))
         if index_name.lower() in existing:
             return
         try:
