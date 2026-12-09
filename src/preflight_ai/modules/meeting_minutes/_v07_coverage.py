@@ -1,9 +1,6 @@
-import logging
 from math import isclose, isfinite
 
 from ._v07_content import MinutesError, address, normalize_evidence, quote_key
-
-log = logging.getLogger(__name__)
 
 
 def _require(condition: bool, detail: str) -> None:
@@ -46,7 +43,7 @@ def review_anchors(rules: list[dict], sources: dict, through: dict, *,
                    main_baseline: dict, final_coverage: dict, supplement_used: bool) -> dict[str, list[dict]]:
     """Check the independent review without deriving new rule judgments from the minutes."""
     try:
-        main_support = _check_coverage(rules, sources, through['main'], 'main', {'main'}, main_baseline)
+        _check_coverage(rules, sources, through['main'], 'main', {'main'}, main_baseline)
         final_phases = {'main', 'supplement'} if supplement_used else {'main'}
         final_through = through['supplement' if supplement_used else 'main']
         support = _check_coverage(rules, sources, final_through, 'final', final_phases, final_coverage)
@@ -55,23 +52,11 @@ def review_anchors(rules: list[dict], sources: dict, through: dict, *,
     except (TypeError, KeyError, ValueError, AttributeError):
         raise MinutesError('INVALID_COVERAGE', 'Coverage shape or source does not match the locked input') from None
 
-    supplement_allowed = supplement_rule_ids(main_baseline, final_coverage)
-    required = {}
-    for row in final_coverage['rules']:
-        if row['status'] != 'covered':
-            continue
-        ident = row['rule_id']
-        show_supplement = ident in supplement_allowed or any(ref['phase'] == 'supplement' for ref in support[ident])
-        refs = [ref for ref in support[ident] if ref['phase'] == 'main' or show_supplement]
-        if not refs and not show_supplement:
-            refs = [ref for ref in main_support.get(ident, ()) if ref['phase'] == 'main']
-            if refs:
-                log.info(
-                    'minutes_coverage_anchor_fallback_main_baseline rule_id=%s fallback_seqs=%s',
-                    ident, sorted({ref['seq'] for ref in refs}),
-                )
-        required[ident] = refs
-    return required
+    return {
+        row['rule_id']: list(support[row['rule_id']])
+        for row in final_coverage['rules']
+        if row['status'] == 'covered'
+    }
 
 
 def final_contexts(main_baseline: dict | None, final_coverage: dict) -> dict[str, dict]:

@@ -171,7 +171,7 @@ class Sender:
         except Exception as exc:
             log.warning('delivery_client_error event=%s error=%s', event.get('event_id'), type(exc).__name__)
             code = 0
-        if code in self.success_codes or code == 409:
+        if code in self.success_codes:
             status = 'confirmed'
         elif code in (0, 408, 425, 429) or 500 <= code < 600:
             status = 'pending'

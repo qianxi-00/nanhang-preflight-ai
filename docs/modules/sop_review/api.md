@@ -610,12 +610,12 @@
 | `succeeded` | `processing_duration_ms`、`result`；自动受理纪要的阶段末检另带 `next_minutes_task_id` |
 | `failed` | `processing_duration_ms`、`error_code`、`retryable`，不带虚构结果 |
 
-仅补录末检（`SUPPLEMENT_FINAL`）和纪要（`minutes_generate`）遇到可重试失败时（`TASK_LEASE_EXHAUSTED` 除外），算法先用同一 `task_id` 在内部重跑一次：任务状态 `status` 会从 `running` 回到 `queued`，约 30 秒后重新执行，期间不推送。重跑仍失败才推送 `failed` 终态，已推送的失败不再重算。**主会末检（`MAIN_FINAL`）不进行内部重跑（0 次内部重跑，时限 60 秒）**，失败后立即发布 `failed` 终态供业务前端发起重试；实时任务失败亦不重跑。
+主会末检（`MAIN_FINAL`，时限 `120` 秒）、补录末检（`SUPPLEMENT_FINAL`，时限 `300` 秒）与纪要（`minutes_generate`，时限 `600` 秒）遇到可重试失败时（`TASK_LEASE_EXHAUSTED` 除外），算法默认均用同一 `task_id` 在内部重跑一次：任务状态 `status` 会从 `running` 回到 `queued`，短暂退避后重新执行，期间不推送。重跑仍失败才推送 `failed` 终态，已推送的失败不再自动重算（其中 `MAIN_FINAL` 以 `retryable=true` 失败且尚无主会基线时，后端重放主会最终批可自动新建 `MAIN_FINAL` 任务恢复）；实时任务失败不重跑。
 
 `processing_duration_ms` 仅计量**最后一次执行尝试（final attempt）**从开始运行到终态的处理耗时（毫秒），不含排队时间或此前失败重跑尝试的耗时。`MinutesDocument` 按 `sop_stage → topics → blocks` 组织 `paragraph`、`qa` 与 `case`：
 - **`qa` 轮次（`turns`）**：支持多轮 `Q -> A -> Q -> A...`，其中末尾的 `role="question"` 可表示乘务长总结/要求收口；`source_mode="dialogue"` 下单条 `[Q]` 表示会上真实提问但未作答（不补造回答）。
 - **`case` 轮次（`turns`）**：使用双轮 `turns` 时，`question` 描述事件背景、`answer` 描述防控或处置要求；仅简短提及而未展开讲述的案例，使用单条 `question` 轮次或 `text` 明确写明“未展开讲述”。
-- **`evidence.quote`**：始终返回程序回绑的完整已呈现 VAD 分句原文（authoritative VAD segment text），而非分句内截取片段；`qa` 与纯 `turns` 的 `case` 公开 `evidence` 为各轮 `turn.evidence` 并集。
+- **`evidence.quote`**：由程序按 `(phase, seq)` 从锁定 VAD 原文确定性回绑：长度不超过 260 字且非跨议题共享段时返回完整分句原文，超过 260 字或跨议题共享段时返回包含锚点的精准自然句/句窗摘录（最长 260 字）；`qa` 与纯 `turns` 的 `case` 公开 `evidence` 为各轮 `turn.evidence` 并集。
 
 主会正文、实际补讲和终审遗漏分开展示。下列示例为任务对象，也是相应推送信封的 `task`；均可在 [IDL](openapi.json) 中定位。
 

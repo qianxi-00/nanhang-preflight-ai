@@ -529,14 +529,18 @@ def test_s10_absorbed_supplement_live_emits_terminal_outbox_event_while_main_liv
         supp_final = ingest(client, 's10-abs', [], phase='supplement', final=True, batch='supp-seal').json()
 
         live_status = client.get(f'{BASE}/tasks/{live_tid}').json()
-        assert live_status['status'] == 'absorbed'
+        assert live_status['status'] == 'failed'
+        assert live_status['error_code'] == 'SUPERSEDED_BY_FINAL'
+        assert live_status['retryable'] is False
 
         with service.store.engine.connect() as conn:
             events = list(conn.scalars(select(outbox.c.body).order_by(outbox.c.event_seq)).all())
         assert [ev['event_type'] for ev in events] == ['main.final', 'supplement.live']
         assert events[1]['task'] == live_status
         assert events[1]['task']['task_id'] == live_tid
-        assert events[1]['task']['status'] == 'absorbed'
+        assert events[1]['task']['status'] == 'failed'
+        assert events[1]['task']['error_code'] == 'SUPERSEDED_BY_FINAL'
+        assert events[1]['task']['retryable'] is False
 
         # Subsequent supplement final still completes normally.
         assert worker.run_one()
@@ -544,7 +548,7 @@ def test_s10_absorbed_supplement_live_emits_terminal_outbox_event_while_main_liv
 
 
 # ---------------------------------------------------------------------------
-# S11: Sender HTTP 409 idempotent ack + quarantine does not block subsequent events
+# S11 / SM-01: Sender 409 requires explicit success_codes + quarantine non-blocking
 # ---------------------------------------------------------------------------
 
 
@@ -565,19 +569,36 @@ def test_s11_sender_409_confirmed_and_quarantine_non_blocking(tmp_path, caplog):
         seen_seqs.append(ev['event_seq'])
         if ev['event_seq'] == 1:
             return httpx.Response(400)  # Permanent error -> quarantined
-        return httpx.Response(409)      # Duplicate/already delivered -> confirmed!
+        return httpx.Response(409)      # Seq-gap / conflict -> quarantined by default!
 
+    # 1) Default Sender MUST NOT silently confirm 409 (prevents silent loss on ordered receiver seq-gap)!
     with caplog.at_level(logging.INFO, logger='sop.v08.sender'):
         with httpx.Client(transport=httpx.MockTransport(receive)) as http:
             sender = Sender(store, http, 'https://receiver.test/results', 'outbound-tok')
             assert sender.once()  # event 1 -> quarantined
-            assert sender.once()  # event 2 NOT blocked -> gets 409 -> confirmed!
+            assert sender.once()  # event 2 NOT blocked -> gets 409 -> quarantined (NOT confirmed)!
             assert not sender.once()
 
     assert seen_seqs == [1, 2]
     report = sender.status()
-    assert report['quarantined'] == 1 and report['confirmed'] == 1 and report['pending'] == 0
+    assert report['quarantined'] == 2 and report['confirmed'] == 0 and report['pending'] == 0
     assert any('sender_skipping_quarantined_predecessor' in r.getMessage() for r in caplog.records)
+
+    # 2) Explicit success_codes={200, 204, 409} treats 409 as idempotent ack on replay!
+    assert sender.replay_meeting('s11-m1') == 2
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger='sop.v08.sender'):
+        with httpx.Client(transport=httpx.MockTransport(receive)) as http:
+            sender_409 = Sender(
+                store, http, 'https://receiver.test/results', 'outbound-tok',
+                success_codes={200, 204, 409},
+            )
+            assert sender_409.once()  # event 1 -> quarantined (400)
+            assert sender_409.once()  # event 2 -> confirmed (409 in success_codes)
+            assert not sender_409.once()
+
+    report2 = sender_409.status()
+    assert report2['quarantined'] == 1 and report2['confirmed'] == 1 and report2['pending'] == 0
     assert any('sender_delivered_duplicate' in r.getMessage() for r in caplog.records)
 
 
@@ -697,3 +718,333 @@ def test_p9_runtime_removed_retry_invalid_output_and_wires_minutes_soft_budget()
     assert rt.minutes_soft_budget == 35
     derived = _derive_runtime(rt, Event())
     assert derived.minutes_soft_budget == 35
+
+
+# ===========================================================================
+# Fix Round 1 Regression Tests (SM-01, SM-02, SM-08, SM-09, SM-10, SM-12, SM-13)
+# ===========================================================================
+
+
+def test_sm01_end_to_end_superseded_supplement_live_validates_openapi_and_delivers_to_v08_receiver(tmp_path):
+    """End-to-end SM-01: Draft202012Validator + real evals/sop_review/v08_receiver.py on full 4-event supplement meeting."""
+    from pathlib import Path
+    import sqlite3
+    from jsonschema import Draft202012Validator, FormatChecker
+    from evals.sop_review.v08_receiver import create_isolated_app
+
+    spec_path = Path(__file__).resolve().parents[1] / 'docs' / 'modules' / 'sop_review' / 'openapi.json'
+    spec = json.loads(spec_path.read_text(encoding='utf-8'))
+    event_schema = spec['paths']['/api/v1/sop-provider/task-results']['post']['requestBody'][
+        'content']['application/json']['schema']
+    validator = Draft202012Validator(
+        {**event_schema, 'components': spec['components']},
+        format_checker=FormatChecker(formats=('date', 'date-time')),
+    )
+
+    app = api(tmp_path, main_review_min_segments=1, supplement_review_min_segments=1)
+    service = app.state.service
+    worker = Worker(service, replay_model)
+    rule = {
+        **deepcopy(RULE),
+        'coverageMode': 'all',
+        'recognitionPoints': [
+            {'name': '核对岗位', 'description': '确认核对岗位'},
+            {'name': '清点', 'description': '确认清点'},
+        ],
+    }
+
+    with TestClient(app, headers=TOKEN) as client:
+        assert open_meeting(client, 'sm01-e2e', [rule]).status_code == 201
+        assert ingest(client, 'sm01-e2e', [], final=True, batch='m-seal', segments=[v08_source(1, '主会已核对岗位。')]).status_code == 200
+        assert worker.run_one()  # seq=1: main.final
+
+        supp_live = ingest(
+            client, 'sm01-e2e', [], phase='supplement', batch='s-live',
+            segments=[v08_source(1, '补录已清点。', 'supplement')],
+        ).json()
+        assert supp_live['review_task_id'] is not None
+        assert ingest(client, 'sm01-e2e', [], phase='supplement', final=True, batch='s-seal').status_code == 200
+        assert worker.run_one()  # seq=3: supplement.final (seq=2 was superseded supplement.live)
+        assert worker.run_one()  # seq=4: minutes.final
+
+        with service.store.engine.connect() as conn:
+            events = list(conn.scalars(select(outbox.c.body).order_by(outbox.c.event_seq)).all())
+        assert [ev['event_type'] for ev in events] == ['main.final', 'supplement.live', 'supplement.final', 'minutes.final']
+        assert [ev['event_seq'] for ev in events] == [1, 2, 3, 4]
+        for ev in events:
+            assert validator.is_valid(ev), list(validator.iter_errors(ev))
+        assert events[1]['task']['status'] == 'failed'
+        assert events[1]['task']['error_code'] == 'SUPERSEDED_BY_FINAL'
+        assert events[1]['task']['retryable'] is False
+        assert events[1]['task'] == client.get(f"{BASE}/tasks/{supp_live['review_task_id']}").json()
+
+    # Deliver all 4 events via real Sender to real isolated v08_receiver (Draft202012Validator + strict seq order)!
+    inbox_db = tmp_path / 'receiver_inbox.sqlite3'
+    receiver_app = create_isolated_app(inbox_db, 'receiver-secret')
+    statuses: list[tuple[int, int]] = []
+
+    with TestClient(receiver_app) as rclient:
+        def dispatch(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            resp = rclient.post(
+                request.url.path,
+                content=request.content,
+                headers=dict(request.headers),
+            )
+            statuses.append((body['event_seq'], resp.status_code))
+            return httpx.Response(resp.status_code, content=resp.content, headers=dict(resp.headers))
+
+        with httpx.Client(transport=httpx.MockTransport(dispatch)) as http:
+            sender = Sender(service.store, http, 'https://receiver.test/api/v1/sop-provider/task-results', 'receiver-secret')
+            while sender.once():
+                pass
+            report = sender.status()
+
+    assert statuses == [(1, 204), (2, 204), (3, 204), (4, 204)]
+    assert report['confirmed'] == 4 and report['quarantined'] == 0 and report['pending'] == 0
+    with sqlite3.connect(inbox_db) as db:
+        stored = db.execute('SELECT seq FROM events WHERE meeting=? ORDER BY seq', ('sm01-e2e',)).fetchall()
+        proj = db.execute('SELECT priority, seq FROM projection WHERE meeting=?', ('sm01-e2e',)).fetchone()
+    assert [row[0] for row in stored] == [1, 2, 3, 4]
+    assert proj == (4, 4)
+
+
+@pytest.mark.parametrize(
+    'phrase',
+    [
+        '提醒旅客不要在客舱使用充电宝。',
+        '提醒大家注意轮椅旅客和无陪儿童。',
+        '过站时间紧，注意快速清舱。',
+        '看到锂电池冒烟立刻用水降温。',
+        '开始酒测，大家都吹一下。',
+        '下面说一下目标关门时间，十一点零五。',
+        '现在开始党员亮身份，我是党员。',
+        '然后说一下今天有中度颠簸，暂停热饮。',
+        '接着说一下充电宝不准在机上充电。',
+    ],
+)
+def test_sm02_real_aviation_sentences_are_not_pure_transitions(phrase):
+    assert not _is_pure_transition_quote(phrase), phrase
+
+
+@pytest.mark.parametrize(
+    'phrase',
+    [
+        '接下来转入锂电池部分',
+        '下面看一下颠簸',
+        '接下来看一下安全风险。',
+        '下面转入客舱安全部分。',
+        '好，下面我们说一下锂电池。',
+        '然后进入下一个话题。',
+        '下一个话题',
+        '那么讲一下07综合研判。',
+        '顺便提一下颠簸。',
+        '下面看一下锂电池防控要求。',
+    ],
+)
+def test_sm02_genuine_pure_transitions_are_still_caught(phrase):
+    assert _is_pure_transition_quote(phrase), phrase
+
+
+@pytest.mark.parametrize(
+    'short_confirm',
+    [
+        '酒测都过了',
+        '都签到了',
+        '指针在绿区',
+        '十点半关门',
+        '两声呼唤铃',
+        '我是党员',
+        '都带齐了',
+    ],
+)
+def test_sm02_valid_short_confirmations_do_not_trigger_short_evidence(short_confirm):
+    assert _weak_coverage_issue([
+        {'phase': 'main', 'segment_id': 'm-1', 'seq': 1, 'quote': short_confirm},
+    ]) is None
+
+
+@pytest.mark.parametrize('fail_code', ['MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT', 'INVALID_EVIDENCE'])
+def test_sm08_weak_repair_failure_falls_back_instead_of_crashing_group(fail_code, monkeypatch):
+    monkeypatch.setattr('preflight_ai.modules.sop_review.v07_review.sleep_with_cancel', lambda _d, _c=None: False)
+
+    segs = [
+        sop_segment(1, '好，下面我们说一下客舱颠簸。'),
+        sop_segment(2, '大家注意安全'),
+        sop_segment(3, '一号位已核对确认舱门滑梯预位状态完好。'),
+    ]
+    rules = [
+        sop_rule('r_trans', ['颠簸处置']),
+        sop_rule('r_short', ['安全提醒']),
+        sop_rule('r_door', ['舱门预位']),
+    ]
+
+    def answer(payload):
+        if payload['operation'] == 'scan':
+            def pick(name):
+                if name == '颠簸处置':
+                    return judgment([ref(segs[0])])
+                if name == '安全提醒':
+                    return judgment([ref(segs[1])])
+                return judgment([ref(segs[2])])
+            return answer_each(payload, pick)
+        if fail_code == 'INVALID_EVIDENCE':
+            return answer_each(payload, lambda _: judgment([{'phase': 'main', 'seq': 1, 'quote': '不存在的伪造引文'}]))
+        raise ExecutionError(fail_code, retryable=True)
+
+    res = review(runtime=ModelDouble(answer), rules=rules, segments=segs, phase='main', through_seq=3)
+    by_id = {row['rule_id']: row for row in res['rules']}
+    # Pure transition weak repair failed -> falls back to downgraded uncovered!
+    assert by_id['r_trans']['status'] == 'uncovered'
+    # Short evidence weak repair failed -> falls back to validated_row (covered), never crashes the group!
+    assert by_id['r_short']['status'] == 'covered'
+    # Unrelated valid point in the same group survives untouched!
+    assert by_id['r_door']['status'] == 'covered'
+
+
+def test_sm09_scan_plan_topology_is_invariant_across_retry_generation():
+    from preflight_ai.modules.sop_review.v07_review import _scan_plan, _scan_request
+
+    segs = [
+        sop_segment(1, '甲' * 120),
+        sop_segment(2, '乙' * 120),
+    ]
+    rules = [sop_rule('r1', ['要点一', '要点二'], mode='all')]
+
+    # Pick a tight byte limit sitting right between gen 0 prompt size and gen 1 prompt size!
+    p0, pay0 = _scan_request('main', rules, segs, retry_generation=0)
+    p1, pay1 = _scan_request('main', rules, segs, retry_generation=1)
+    size0 = len(json.dumps({'p': p0, 'pay': pay0}, ensure_ascii=False).encode('utf-8'))
+    size1 = len(json.dumps({'p': p1, 'pay': pay1}, ensure_ascii=False).encode('utf-8'))
+    assert size1 > size0
+    boundary_limit = (size0 + size1) // 2
+
+    class ByteBoundRuntime(ModelDouble):
+        def fits(self, prompt, payload, schema):
+            return len(json.dumps({'p': prompt, 'pay': payload}, ensure_ascii=False).encode('utf-8')) <= boundary_limit
+
+    rt = ByteBoundRuntime(lambda p: answer_each(p, lambda _: judgment([], explanation='未涉及。')))
+    plan_gen0 = list(_scan_plan(rt, 'main', segs, rules, retry_generation=0))
+    plan_gen1 = list(_scan_plan(rt, 'main', segs, rules, retry_generation=1))
+    assert [(len(g), len(w)) for g, w in plan_gen0] == [(len(g), len(w)) for g, w in plan_gen1]
+
+    # End-to-end: gen 0 runs and caches artifacts; gen 1 reuses them without window_count mismatch!
+    res0 = review(runtime=rt, rules=rules, segments=segs, phase='main', through_seq=2, retry_generation=0)
+    res1 = review(runtime=rt, rules=rules, segments=segs, phase='main', through_seq=2, retry_generation=1)
+    assert res0 == res1
+
+
+def test_sm10_model_configuration_changed_rerun_purges_old_artifacts_and_cache(tmp_path):
+    from preflight_ai.platform.sop_v07_store import artifacts
+
+    app = api(tmp_path, v08_main_final_reruns=1, v08_main_final_rerun_delay_seconds=1)
+    store = app.state.service.store
+    clock = [1000.0]
+    store.clock = lambda: clock[0]
+    queue = Queue(app.state.service)
+
+    with TestClient(app, headers=TOKEN) as client:
+        assert open_meeting(client, 'sm10-m1').status_code == 201
+        tid1 = ingest(client, 'sm10-m1', [1], final=True).json()['review_task_id']
+        assert open_meeting(client, 'sm10-m2').status_code == 201
+        tid2 = ingest(client, 'sm10-m2', [1], final=True).json()['review_task_id']
+
+        claim1 = queue.claim('sm10-m1')
+        claim2 = queue.claim('sm10-m2')
+        store.save_artifact(claim1, 'stale-key', {'model': 'old-v1'})
+        store.save_artifact(claim2, 'other-key', {'model': 'keep-me'})
+        assert store.artifact(claim1, 'stale-key') == {'model': 'old-v1'}
+        assert (tid1, 'stale-key') in store._artifact_cache
+
+        app.state.settings.model_name = 'upgraded-model-v2'
+        queue.complete(claim1, {'stale': True})
+
+        # Old model artifacts for tid1 MUST be purged from both DB and in-memory _artifact_cache!
+        with store.engine.connect() as conn:
+            t1_rows = conn.scalars(select(artifacts.c.work_key).where(artifacts.c.task_id == tid1)).all()
+            t2_rows = conn.scalars(select(artifacts.c.work_key).where(artifacts.c.task_id == tid2)).all()
+        assert t1_rows == []
+        assert t2_rows == ['other-key']
+        assert all(k[0] != tid1 for k in store._artifact_cache)
+        assert store.artifact(claim2, 'other-key') == {'model': 'keep-me'}
+
+
+def test_sm12_bounded_pool_handles_concurrent_cancel_during_shutdown():
+    """SM-12: _BoundedPool._dispatch_locked must not raise InvalidStateError or strand _pending on cancel+shutdown."""
+    started = Event()
+    release = Event()
+
+    def blocker():
+        started.set()
+        release.wait(5)
+        return 'ok'
+
+    raw = ThreadPoolExecutor(max_workers=2)
+    bp = _BoundedPool(raw, limit=1)
+    f0 = bp.submit(blocker)
+    assert started.wait(2)
+
+    f1 = bp.submit(lambda: 'v1')
+    f2 = bp.submit(lambda: 'v2')
+
+    # Inject a pool.submit wrapper that cancels f1 right before raising RuntimeError (reproducing exact race)!
+    real_submit = raw.submit
+
+    class RacePool:
+        def submit(self, fn, outer, *rest):
+            if outer is f1:
+                outer.cancel()
+                raise RuntimeError('cannot schedule new futures after shutdown')
+            raise RuntimeError('cannot schedule new futures after shutdown')
+
+    bp._pool = RacePool()
+    release.set()
+    assert f0.result(timeout=2) == 'ok'
+
+    # Both pending futures MUST be drained cleanly: f1 cancelled, f2 receives RuntimeError (NOT stranded)!
+    assert f1.cancelled()
+    with pytest.raises(RuntimeError, match='shutdown'):
+        f2.result(timeout=2)
+    assert len(bp._pending) == 0
+    raw.shutdown(wait=True)
+
+
+def test_sm13_docs_and_openapi_consistency():
+    from pathlib import Path
+    from jsonschema import Draft202012Validator, FormatChecker
+
+    docs_dir = Path(__file__).resolve().parents[1] / 'docs' / 'modules' / 'sop_review'
+    spec = json.loads((docs_dir / 'openapi.json').read_text(encoding='utf-8'))
+
+    # 1) MAIN_FINAL doc wording aligned with 120s / 1 rerun across api.md & openapi.json
+    api_md = (docs_dir / 'api.md').read_text(encoding='utf-8')
+    assert '0 次内部重跑' not in api_md
+    assert '主会末检不内部重跑' not in spec['paths']['/api/v1/sop/tasks/{task_id}']['get']['description']
+    assert '主会末检不进行内部重跑' not in spec['components']['schemas']['TaskInProgress']['properties']['status']['description']
+
+    # 2) MinutesDocument declares optional summary property and validates with & without summary
+    minutes_schema = spec['components']['schemas']['MinutesDocument']
+    assert 'summary' in minutes_schema['properties']
+    assert 'summary' not in minutes_schema['required']
+    val = Draft202012Validator(
+        {**minutes_schema, 'components': spec['components']},
+        format_checker=FormatChecker(formats=('date', 'date-time')),
+    )
+    sample_doc = {
+        'title': 'CZ3003 航前协作会议纪要',
+        'generated_at': '2026-12-09T09:00:00Z',
+        'meeting_info': {'flight_no': 'CZ3003', 'flight_date': '2026-12-09', 'supplement_used': False},
+        'sections': [],
+        'supplement_sections': [],
+    }
+    assert val.is_valid(sample_doc)
+    assert val.is_valid({
+        **sample_doc,
+        'summary': {'degraded': True, 'degraded_topic_count': 1, 'degraded_topic_ids': ['sop-base-07']},
+    })
+
+    # 3) No stale status="absorbed" claims for public supplement.live events in acceptance/receiver/design docs
+    for fname in ('acceptance.md', 'backend-result-receiver.md', 'design.md'):
+        text = (docs_dir / fname).read_text(encoding='utf-8')
+        assert 'SUPERSEDED_BY_FINAL' in text, fname
+        assert 'status="absorbed"' not in text, fname

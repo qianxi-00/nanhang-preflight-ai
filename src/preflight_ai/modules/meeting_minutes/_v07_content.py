@@ -32,24 +32,45 @@ _CN_SINGLE_DIGIT = {
     '九': '9',
 }
 _CN_IDIOM_RE = re.compile(
-    r'一方面|不一样|一样|不一定|一般|一直|一致|一些|一切|统一|唯一|再三|一旦'
+    r'一方面|两方面|三方面|不一样|一样|不一定|一般|一直|一致|一些|一切|统一|唯一|再三|一旦'
     r'|第一时间|进一步|逐一|一律|一并|一经|一再|一贯|一如|一例|一同|一齐|一边|一概|一旁'
-    r'|(?<![十百\d])(?:一下|一定|一起)'
-    r'|(?<![零一二两三四五六七八九十百\d])万一'
-    r'|(?<![零一二两三四五六七八九十百点\d])十分(?!钟)'
+    r'|一一|万无一失|一丝不苟|一视同仁|一清二楚|一目了然|每一'
+    r'|(?:再(?:进行|开展|做|核对|检查|确认|复核|提醒|强调)?|进行|开展|做)一次'
+    r'|(?<![十百千万\d])(?:一下|一定|一起)'
+    r'|(?<![零一二两三四五六七八九十百千\d])(?:万一|千万(?!元|人|米|吨|次))'
+    r'|(?<![零一二两三四五六七八九十百千万点\d])十分(?!钟)'
+)
+_CN_SUB_WAN_BODY = (
+    r'(?:'
+    r'[一二两三四五六七八九]千'
+    r'(?:零[一二两三四五六七八九]十[一二两三四五六七八九]?'
+    r'|零十[一二两三四五六七八九]?'
+    r'|零[一二两三四五六七八九]'
+    r'|[一二两三四五六七八九]百(?:零[一二两三四五六七八九]|[一二两三四五六七八九]十[一二两三四五六七八九]?|十[一二两三四五六七八九]?|[一二两三四五六七八九](?![十百千万]))?'
+    r'|[一二两三四五六七八九](?![十百千万]))?'
+    r'|[一二两三四五六七八九]百'
+    r'(?:零[一二两三四五六七八九]'
+    r'|[一二两三四五六七八九]十[一二两三四五六七八九]?'
+    r'|十[一二两三四五六七八九]?'
+    r'|[一二两三四五六七八九](?![十百千万]))?'
+    r'|[一二两三四五六七八九]?十[一二两三四五六七八九]?'
+    r'|[零一二两三四五六七八九]'
+    r')'
 )
 _CN_NUMERAL_RE = re.compile(
-    r'(?:'
-    r'(?P<hun>[一二两三四五六七八九])百'
-    r'(?:零(?P<hun_z>[一二两三四五六七八九])'
-    r'|(?P<hun_t>[一二两三四五六七八九])十(?P<hun_tu>[一二两三四五六七八九])?'
-    r'|(?P<hun_st>十)(?P<hun_stu>[一二两三四五六七八九])?'
-    r'|(?P<hun_c>[一二两三四五六七八九])(?![十百]))?'
-    r'|(?P<ten_h>[一二两三四五六七八九])?十(?P<ten_u>[一二两三四五六七八九])?'
-    r'|(?P<dig>[零一二两三四五六七八九])'
+    r'(?P<int>'
+    r'(?:[一二两三四五六七八九]千[零一二两三四五六七八九十百]*'
+    r'|[一二两三四五六七八九]百[零一二两三四五六七八九十]*'
+    r'|[一二两三四五六七八九]?十[一二两三四五六七八九]?'
+    r'|[一二两三四五六七八九])万'
+    r'(?:零[一二两三四五六七八九](?:[百十][一二两三四五六七八九]?)?'
+    r'|[一二两三四五六七八九]千(?:零[一二两三四五六七八九十]+|[一二两三四五六七八九]百(?:零[一二两三四五六七八九]|[一二两三四五六七八九]?十[一二两三四五六七八九]?|[一二两三四五六七八九](?![十百千万]))?|[一二两三四五六七八九](?![十百千万]))?'
+    r'|[一二两三四五六七八九](?![十百千万]))?'
+    rf'|{_CN_SUB_WAN_BODY}'
     r')'
-    r'(?:点(?P<dec>[零一二两三四五六七八九]+)(?![零一二两三四五六七八九十百分钟半整刻]))?'
+    r'(?:点(?P<dec>[零一二两三四五六七八九]+)(?![零一二两三四五六七八九十百千万分钟半整刻]))?'
 )
+_DEC_UNIT_FOLLOW_RE = re.compile(r'^(?:米|厘米|毫米|公里|千米|海里|公斤|千克|克|吨|升|毫升|度|瓦|倍|%|元|块|万|千|百|节|帕|psi|PSI|kg|KG|m|M)')
 
 _COMPACT_PUNCT = str.maketrans({
     '，': ',',
@@ -73,6 +94,7 @@ _COMPACT_PUNCT = str.maketrans({
 _DIGIT_TOKEN_RE = re.compile(r'\d+(?:\.\d+)?')
 _ELLIPSIS_SPLIT_RE = re.compile(r'(?:\.{3,}|…{1,2})')
 _STRONG_SENT_RE = re.compile(r'[^。！？；\n]+[。！？；\n]*')
+_FACT_STRIP_SENT_RE = re.compile(r'[^。！？\n]+[。！？\n]*')
 _CLAUSE_SPLIT_RE = re.compile(r'[^，,、：:。！？；\n]+[，,、：:。！？；\n]*')
 
 
@@ -390,42 +412,71 @@ def _clause_spans(text: str, base_start: int, base_end: int) -> list[tuple[int, 
     return spans or [(base_start, base_end)]
 
 
-def _cn_numeral_to_arabic(match: re.Match[str]) -> str:
-    hun = match.group('hun')
-    if hun is not None:
-        val = int(_CN_SINGLE_DIGIT[hun]) * 100
-        if match.group('hun_z') is not None:
-            val += int(_CN_SINGLE_DIGIT[match.group('hun_z')])
-        elif match.group('hun_t') is not None:
-            val += int(_CN_SINGLE_DIGIT[match.group('hun_t')]) * 10
-            if match.group('hun_tu') is not None:
-                val += int(_CN_SINGLE_DIGIT[match.group('hun_tu')])
-        elif match.group('hun_st') is not None:
-            val += 10
-            if match.group('hun_stu') is not None:
-                val += int(_CN_SINGLE_DIGIT[match.group('hun_stu')])
-        elif match.group('hun_c') is not None:
-            val += int(_CN_SINGLE_DIGIT[match.group('hun_c')]) * 10
+def _parse_cn_sub10000(text: str) -> int:
+    if len(text) == 1 and text in _CN_SINGLE_DIGIT:
+        return int(_CN_SINGLE_DIGIT[text])
+    total = 0
+    last_unit = 10000
+    num = 0
+    has_num = False
+    had_zero = False
+    unit_vals = {'千': 1000, '百': 100, '十': 10}
+    for ch in text:
+        if ch == '零':
+            had_zero = True
+            has_num = False
+        elif ch in _CN_SINGLE_DIGIT:
+            num = int(_CN_SINGLE_DIGIT[ch])
+            has_num = True
+        elif ch in unit_vals:
+            u = unit_vals[ch]
+            val = num if has_num else 1
+            total += val * u
+            last_unit = u
+            num = 0
+            has_num = False
+            had_zero = False
+    if has_num:
+        if not had_zero and last_unit in (1000, 100):
+            total += num * (last_unit // 10)
+        else:
+            total += num
+    return total
+
+
+def _cn_numeral_to_arabic(match: re.Match[str], full_text: str = '') -> str:
+    int_raw = match.group('int')
+    if '万' in int_raw:
+        hi_str, lo_str = int_raw.split('万', 1)
+        hi = _parse_cn_sub10000(hi_str) if hi_str else 1
+        if not lo_str:
+            val = hi * 10000
+        elif len(lo_str) == 1 and lo_str in _CN_SINGLE_DIGIT and lo_str != '零':
+            val = hi * 10000 + int(_CN_SINGLE_DIGIT[lo_str]) * 1000
+        else:
+            val = hi * 10000 + _parse_cn_sub10000(lo_str)
         int_part = str(val)
-    elif match.group('dig') is not None:
-        int_part = _CN_SINGLE_DIGIT[match.group('dig')]
     else:
-        ten_h = match.group('ten_h')
-        ten_u = match.group('ten_u')
-        val = (int(_CN_SINGLE_DIGIT[ten_h]) if ten_h is not None else 1) * 10
-        if ten_u is not None:
-            val += int(_CN_SINGLE_DIGIT[ten_u])
-        int_part = str(val)
+        int_part = str(_parse_cn_sub10000(int_raw))
 
     dec = match.group('dec')
     if dec is not None:
         frac = ''.join(_CN_SINGLE_DIGIT[ch] for ch in dec)
+        # Distinguish Chinese clock times like "十一点零五" (11:05) from decimals like "零点零五" / "三点零五米".
+        if (
+            len(dec) == 2
+            and dec[0] == '零'
+            and int_part.isdigit()
+            and 1 <= int(int_part) <= 24
+            and not _DEC_UNIT_FOLLOW_RE.match(full_text[match.end():])
+        ):
+            return f'{int_part}点{frac}'
         return f'{int_part}.{frac}'
     return int_part
 
 
 def _normalize_cn_numerals(norm_text: str, indices: list[int] | None = None) -> tuple[str, list[int]]:
-    """Normalize genuine Chinese numerals (0..999 + decimals) while skipping common non-numeric idioms."""
+    """Normalize genuine Chinese numerals (including 千/万 & decimals) while skipping common non-numeric idioms."""
     out_chars: list[str] = []
     out_indices: list[int] = []
 
@@ -443,7 +494,7 @@ def _normalize_cn_numerals(norm_text: str, indices: list[int] | None = None) -> 
             m_start, m_end = match.start(), match.end()
             if m_start > cursor:
                 _emit_verbatim(cursor, m_start)
-            rep = _cn_numeral_to_arabic(match)
+            rep = _cn_numeral_to_arabic(match, norm_text)
             src_span_len = m_end - m_start
             rep_len = len(rep)
             for k, ch in enumerate(rep):
@@ -887,6 +938,8 @@ class Presented:
                     other_exact_hits: list[tuple[str, str, int, str, tuple[int, int], bool]] = []
                     seen_other_pos: set[tuple[str, int]] = set()
                     for cand_phase, cand_ident, cand_seq, cand_part in self.citable_entries:
+                        if phase is not None and cand_phase != phase:
+                            continue
                         if (cand_phase, cand_seq) == (citation.phase, citation.seq) or (cand_phase, cand_seq) in seen_other_pos:
                             continue
                         span = _find_exact_span(anchor, cand_part)
@@ -1000,6 +1053,8 @@ class Presented:
                 if allow_autocorrect:
                     seen_pos: set[tuple[str, int]] = set()
                     for cand_phase, cand_ident, cand_seq, cand_part in self.citable_entries:
+                        if phase is not None and cand_phase != phase:
+                            continue
                         if (cand_phase, cand_seq) in seen_pos:
                             continue
                         span = _find_exact_span(anchor, cand_part)
@@ -1231,18 +1286,59 @@ def _turn_order(turn: dict) -> tuple[tuple[bool, int], tuple[bool, int]]:
 # ===========================================================================
 
 _QA_MIN_QUESTION_NORM_CHARS = 4
-_QA_MIN_QUESTION_OVERLAP = 0.30
+_QA_MIN_QUESTION_OVERLAP = 0.18
+_QA_MIN_QUESTION_CORE_COVERAGE = 0.35
+_QA_FRAME_PREFIX_RE = re.compile(r'^(?:提问|询问|抽查|核查|考察|了解|请问|请说明|请回答|关于|针对)+')
+_QA_FRAME_SUFFIX_RE = re.compile(r'(?:的)?(?:相关)?(?:内容|情况|问题|事项|要求)$')
+_QA_STOP_CHARS = frozenset('的了呢吗吧呀啊哦哎和与及或是在有对将把被让向给从到以按为于中上里时后前这那其各每怎什几多哪')
+_QA_ASPECT_GUARDS = (
+    (
+        re.compile(r'存放位置|放置位置|位置在哪|在哪里|放哪|哪块放'),
+        re.compile(r'位置|存放|放置|在哪|哪儿|哪块|放在|放着|放哪|前舱|后舱|中舱|客舱|行李架|储物|衣帽间|厨房|洗手间|座位|排|门|壁'),
+    ),
+    (
+        re.compile(r'口令'),
+        re.compile(r'口令|喊|背|指挥|广播|呼喊|复诵'),
+    ),
+    (
+        re.compile(r'使用时间|有效时间|有效期|保质期|使用时长'),
+        re.compile(r'时间|时长|多久|分钟|小时|有效|期限|过期|日期'),
+    ),
+)
 
 _AIRCRAFT_FLIGHT_RE = re.compile(r'(?<![A-Za-z0-9])(?:[A-Z]{1,3}\d{2,4}[A-Z]?|\d{2}[A-Z])(?![A-Za-z0-9])')
 _CABIN_DOOR_RE = re.compile(r'(?<![A-Za-z0-9])(?:[LR][1-4]|[1-4][LR])(?![A-Za-z0-9])')
 _SEAT_ROLE_RE = re.compile(r'(\d+)号')
+_SEAT_LIST_RE = re.compile(r'(?<!\d)(\d+(?:\s*[、,，和及与]\s*\d+)+)号')
+_SEAT_RANGE_RE = re.compile(r'(?<!\d)(\d+)\s*(?:至|到|~|～|-|—|–)\s*(\d+)号')
 _PERSON_QTY_RE = re.compile(r'(\d+(?:\.\d+)?)(人|名)')
 _CHIME_QTY_RE = re.compile(r'(\d+(?:\.\d+)?)声')
+_HALF_PLUS_HOUR_RE = re.compile(r'(\d+)个半小时')
 _TIME_QTY_RE = re.compile(r'(\d+(?:\.\d+)?)(分钟|小时)')
+_QUARTER_HOUR_RE = re.compile(r'(\d+)刻钟?')
+_HOUR_MIN_RE = re.compile(r'(\d+)小时(\d+)分')
 _ITEM_QTY_RE = re.compile(r'(\d+(?:\.\d+)?)(个|瓶|具)')
-_LIST_ORDINAL_AFTER_RE = re.compile(r'^[，,、：:点条项步轮次部分]')
+_LIST_ORDINAL_AFTER_RE = re.compile(r'^[，,、：:点条项步轮次部分是]')
+_DISCOURSE_ENUM_AFTER_RE = re.compile(r'^(?:点|项|条|方面|个方面)(?:要求|措施|提醒|重点|问题|内容|工作|说明|建议|强调|注意|原则|方面)?')
 _HALF_HOUR_RE = re.compile(r'(\d+)点半')
 _CHENG_RE = re.compile(r'(\d+)成')
+_SPOKEN_AIRLINE_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r'(?:南航|南方航空)\s*(\d{3,4})'), 'CZ'),
+    (re.compile(r'(?:国航|中国国航)\s*(\d{3,4})'), 'CA'),
+    (re.compile(r'(?:东航|东方航空)\s*(\d{3,4})'), 'MU'),
+    (re.compile(r'(?:海航|海南航空)\s*(\d{3,4})'), 'HU'),
+    (re.compile(r'(?:深航|深圳航空)\s*(\d{3,4})'), 'ZH'),
+    (re.compile(r'(?:厦航|厦门航空)\s*(\d{3,4})'), 'MF'),
+    (re.compile(r'(?:川航|四川航空)\s*(\d{3,4})'), '3U'),
+    (re.compile(r'(?:山航|山东航空)\s*(\d{3,4})'), 'SC'),
+    (re.compile(r'(?:吉祥航空|吉祥)\s*(\d{3,4})'), 'HO'),
+    (re.compile(r'(?:春秋航空|春秋)\s*(\d{3,4})'), '9C'),
+)
+_SPOKEN_AIRBUS_RE = re.compile(r'(?:空客)?\s*(319|320|321|330|350|380)(?!\d)')
+_SPOKEN_BOEING_RE = re.compile(r'(?:波音)?\s*(737|738|747|757|767|777|787)(?!\d)')
+_SPOKEN_COMAC_RE = re.compile(r'(?:商飞|国产)?\s*(919)(?!\d)')
+_SPOKEN_LEFT_DOOR_RE = re.compile(r'(?:左\s*([1-4])\s*号?门|([1-4])\s*号?左门)')
+_SPOKEN_RIGHT_DOOR_RE = re.compile(r'(?:右\s*([1-4])\s*号?门|([1-4])\s*号?右门)')
 
 
 def _clean_glossary_pairs(asr_glossary: dict[str, str] | None = None) -> list[tuple[str, str]]:
@@ -1327,27 +1423,61 @@ def _turn_speakers(turn: dict, sources: dict) -> set[str]:
 
 
 def _question_turn_grounded(q_turn: dict, sources: dict, glossary_pairs: list[tuple[str, str]]) -> bool:
-    q_norm = _cjk_alnum_norm(q_turn.get('text', ''))
+    raw_q = (q_turn.get('text') or '').strip()
+    if len(_cjk_alnum_norm(raw_q)) < _QA_MIN_QUESTION_NORM_CHARS:
+        return True
+    ev_parts: list[str] = []
+    for cite in q_turn.get('evidence') or ():
+        quote = cite.get('quote', '')
+        if quote:
+            ev_parts.append(quote)
+        src = sources.get(address(cite))
+        if isinstance(src, dict) and src.get('text'):
+            ev_parts.append(src['text'])
+    ev_raw = ' '.join(ev_parts)
+    ev_expanded = _expand_evidence_with_glossary(ev_raw, glossary_pairs)
+
+    for q_pat, src_pat in _QA_ASPECT_GUARDS:
+        if q_pat.search(raw_q) and not src_pat.search(ev_expanded):
+            return False
+
+    q_clean = _QA_FRAME_PREFIX_RE.sub('', raw_q.strip(' 。？！?!；;'))
+    q_clean = _QA_FRAME_SUFFIX_RE.sub('', q_clean)
+    q_norm = _cjk_alnum_norm(q_clean or raw_q)
     if len(q_norm) < _QA_MIN_QUESTION_NORM_CHARS:
         return True
-    ev_raw = ' '.join(cite.get('quote', '') for cite in (q_turn.get('evidence') or ()))
-    ev_expanded = _expand_evidence_with_glossary(ev_raw, glossary_pairs)
     ev_norm = _cjk_alnum_norm(ev_expanded)
     q_bg = _char_bigrams(q_norm)
     ev_bg = _char_bigrams(ev_norm)
     if not q_bg or not ev_bg:
         return False
     denom = min(len(q_bg), len(ev_bg)) if len(ev_bg) >= 5 else len(q_bg)
-    return (len(q_bg & ev_bg) / denom) >= _QA_MIN_QUESTION_OVERLAP
+    if (len(q_bg & ev_bg) / denom) >= _QA_MIN_QUESTION_OVERLAP:
+        return True
+    q_core = {ch for ch in q_norm if ch not in _QA_STOP_CHARS}
+    ev_core = {ch for ch in ev_norm if ch not in _QA_STOP_CHARS}
+    if not q_core or not ev_core:
+        return False
+    shared_core = len(q_core & ev_core)
+    return shared_core >= 2 and (shared_core / len(q_core)) >= _QA_MIN_QUESTION_CORE_COVERAGE
 
 
-def _validate_qa_turns(block: dict, sources: dict, *, asr_glossary: dict[str, str] | None = None) -> dict:
+def _validate_qa_turns(
+    block: dict,
+    sources: dict,
+    *,
+    asr_glossary: dict[str, str] | None = None,
+    required_positions: set[tuple[str, int]] | None = None,
+    shared_positions: set[tuple[str, int]] | None = None,
+) -> dict:
     """M2 deterministic QA validator: enforces real-answer speaker/seq separation and question text grounding.
 
     Degrades deterministically (no extra LLM call):
     - Invalid question -> convert to paragraph.
-    - No valid answer -> keep single question (dialogue) if dialogue mode, else convert to paragraph.
-    - Partial invalid answers -> drop invalid answers if structure stays valid, else convert to paragraph.
+    - No valid answer -> keep single question (dialogue) ONLY if shrinking loses no distinct/required segments,
+      else convert to paragraph preserving all content and evidence.
+    - Partial invalid answers -> drop invalid answers ONLY if no distinct/required segments are lost and
+      structure stays valid, else convert to paragraph.
     """
     if block.get('kind') != 'qa':
         return block
@@ -1366,24 +1496,38 @@ def _validate_qa_turns(block: dict, sources: dict, *, asr_glossary: dict[str, st
     if not answer_turns:
         return block
 
-    q0_speakers = _turn_speakers(q0, sources)
-    q0_positions = {(c['phase'], c['seq']) for c in q0.get('evidence') or ()}
+    req_pos = required_positions or set()
+    all_block_positions = {(c['phase'], c['seq']) for c in block.get('evidence') or ()}
+    current_q_speakers = _turn_speakers(q0, sources)
+    current_q_positions = {(c['phase'], c['seq']) for c in q0.get('evidence') or ()}
+    valid_mask: list[bool] = []
+    dropped_distinct_from_round_q = False
 
-    def _is_valid_answer(a_turn: dict) -> bool:
-        a_speakers = _turn_speakers(a_turn, sources)
-        if q0_speakers and a_speakers:
-            return bool(a_speakers - q0_speakers)
-        a_positions = {(c['phase'], c['seq']) for c in a_turn.get('evidence') or ()}
-        return bool(a_positions - q0_positions)
+    for line in turns:
+        if line.get('role') == 'question':
+            current_q_speakers = _turn_speakers(line, sources)
+            current_q_positions = {(c['phase'], c['seq']) for c in line.get('evidence') or ()}
+            valid_mask.append(True)
+            continue
+        a_speakers = _turn_speakers(line, sources)
+        a_positions = {(c['phase'], c['seq']) for c in line.get('evidence') or ()}
+        if current_q_speakers and a_speakers:
+            is_valid = bool(a_speakers - current_q_speakers)
+        else:
+            is_valid = bool(a_positions - current_q_positions)
+        valid_mask.append(is_valid)
+        if not is_valid and (a_positions - current_q_positions):
+            dropped_distinct_from_round_q = True
 
-    valid_mask = [t.get('role') == 'question' or _is_valid_answer(t) for t in turns]
     if all(valid_mask):
         return block
 
     kept_answers = [t for t, ok in zip(turns, valid_mask) if t.get('role') == 'answer' and ok]
+    q0_positions = {(c['phase'], c['seq']) for c in q0.get('evidence') or ()}
     if not kept_answers:
-        if block.get('source_mode') == 'summarized':
-            log.info('minutes_qa_degraded reason=no_valid_answer_summarized title=%r', block.get('title'))
+        lost_positions = all_block_positions - q0_positions
+        if block.get('source_mode') == 'summarized' or dropped_distinct_from_round_q or lost_positions or (lost_positions & req_pos):
+            log.info('minutes_qa_degraded reason=no_valid_answer_to_paragraph title=%r', block.get('title'))
             return convert_block_to_paragraph(block)
         log.info('minutes_qa_degraded reason=no_valid_answer_dialogue title=%r', block.get('title'))
         return {
@@ -1395,6 +1539,11 @@ def _validate_qa_turns(block: dict, sources: dict, *, asr_glossary: dict[str, st
         }
 
     kept_turns = [t for t, ok in zip(turns, valid_mask) if ok]
+    kept_positions = {(c['phase'], c['seq']) for t in kept_turns for c in t.get('evidence') or ()}
+    lost_positions = all_block_positions - kept_positions
+    if dropped_distinct_from_round_q or lost_positions or (lost_positions & req_pos):
+        log.info('minutes_qa_degraded reason=partial_invalid_answers_distinct_to_paragraph title=%r', block.get('title'))
+        return convert_block_to_paragraph(block)
     # Check structural validity (no consecutive question turns before the final turn).
     for idx in range(len(kept_turns) - 1):
         if kept_turns[idx]['role'] == 'question' and kept_turns[idx + 1]['role'] == 'question':
@@ -1408,7 +1557,7 @@ def _validate_qa_turns(block: dict, sources: dict, *, asr_glossary: dict[str, st
     return {
         **block,
         'turns': kept_turns,
-        'evidence': _merge_turn_evidence(kept_turns, sources),
+        'evidence': _merge_turn_evidence(kept_turns, sources, shared_positions=shared_positions),
     }
 
 
@@ -1425,7 +1574,34 @@ def _span_overlaps(start: int, end: int, covered: list[tuple[int, int]]) -> bool
     return any(s < end and e > start for s, e in covered)
 
 
-def _evidence_corpus(evidence: list[dict], sources: dict, glossary_pairs: list[tuple[str, str]]) -> tuple[str, str, set[str]]:
+def _meeting_info_whitelist(meeting_info: dict | None) -> tuple[set[str], set[str]]:
+    if not isinstance(meeting_info, dict):
+        return set(), set()
+    codes: set[str] = set()
+    nums: set[str] = set()
+    for field in ('flight_no', 'aircraft_type'):
+        raw = meeting_info.get(field)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        upper = raw.strip().upper()
+        codes.add(upper)
+        for m in _AIRCRAFT_FLIGHT_RE.finditer(upper):
+            codes.add(m.group(0))
+        # Also allow base family like B737 from B737-800 or A320 from A320NEO
+        for base in re.findall(r'[A-Z]{1,3}\d{2,4}', upper):
+            codes.add(base)
+        for d in re.findall(r'\d{3,4}', upper):
+            nums.add(_norm_num_token(d))
+    return codes, nums
+
+
+def _evidence_corpus(
+    evidence: list[dict],
+    sources: dict,
+    glossary_pairs: list[tuple[str, str]],
+    *,
+    meeting_info: dict | None = None,
+) -> tuple[str, str, set[str], set[str], set[tuple[str, str]], set[str]]:
     ev_parts: list[str] = []
     for cite in evidence:
         q = cite.get('quote')
@@ -1437,17 +1613,75 @@ def _evidence_corpus(evidence: list[dict], sources: dict, glossary_pairs: list[t
     ev_raw = ' '.join(ev_parts)
     ev_expanded = _expand_evidence_with_glossary(ev_raw, glossary_pairs)
     ev_norm_num, _ = _normalize_cn_numerals(ev_expanded)
-    ev_upper = ev_norm_num.upper()
+
+    extra_codes: list[str] = []
+    for pat, prefix in _SPOKEN_AIRLINE_MAP:
+        for m in pat.finditer(ev_norm_num):
+            extra_codes.append(f'{prefix}{m.group(1)}')
+    for m in _SPOKEN_AIRBUS_RE.finditer(ev_norm_num):
+        extra_codes.append(f'A{m.group(1)}')
+    for m in _SPOKEN_BOEING_RE.finditer(ev_norm_num):
+        extra_codes.append(f'B{m.group(1)}')
+    for m in _SPOKEN_COMAC_RE.finditer(ev_norm_num):
+        extra_codes.append(f'C{m.group(1)}')
+    for m in _SPOKEN_LEFT_DOOR_RE.finditer(ev_norm_num):
+        d = m.group(1) or m.group(2)
+        extra_codes.extend((f'L{d}', f'{d}L'))
+    for m in _SPOKEN_RIGHT_DOOR_RE.finditer(ev_norm_num):
+        d = m.group(1) or m.group(2)
+        extra_codes.extend((f'R{d}', f'{d}R'))
+
+    ev_upper = f'{ev_norm_num.upper()} {" ".join(extra_codes)}' if extra_codes else ev_norm_num.upper()
     ev_nums = {_norm_num_token(tok) for tok in _DIGIT_TOKEN_RE.findall(ev_norm_num)}
+    ev_seats: set[str] = set()
+    for m in _SEAT_ROLE_RE.finditer(ev_norm_num):
+        ev_seats.add(_norm_num_token(m.group(1)))
+    for m in _SEAT_LIST_RE.finditer(ev_norm_num):
+        for d in re.findall(r'\d+', m.group(1)):
+            ev_seats.add(_norm_num_token(d))
+    for m in _SEAT_RANGE_RE.finditer(ev_norm_num):
+        start_n, end_n = int(m.group(1)), int(m.group(2))
+        if 1 <= start_n <= end_n <= 20:
+            for n in range(start_n, end_n + 1):
+                ev_seats.add(str(n))
+                ev_nums.add(str(n))
+
+    ev_time_qtys: set[tuple[str, str]] = set()
     if _HALF_HOUR_RE.search(ev_norm_num) or '半小时' in ev_norm_num:
-        ev_nums.add('30')
-        ev_nums.add('0.5')
+        ev_nums.update(('30', '0.5'))
+        ev_time_qtys.update((('分钟', '30'), ('小时', '0.5')))
+    for m in _HALF_PLUS_HOUR_RE.finditer(ev_norm_num):
+        whole = int(m.group(1))
+        hrs = _norm_num_token(f'{whole}.5')
+        mins = str(whole * 60 + 30)
+        ev_nums.update((hrs, mins))
+        ev_time_qtys.update((('小时', hrs), ('分钟', mins)))
+    for m in _QUARTER_HOUR_RE.finditer(ev_norm_num):
+        mins = str(int(m.group(1)) * 15)
+        ev_nums.add(mins)
+        ev_time_qtys.add(('分钟', mins))
+    for m in _HOUR_MIN_RE.finditer(ev_norm_num):
+        hrs_i, mins_i = int(m.group(1)), int(m.group(2))
+        total_mins = str(hrs_i * 60 + mins_i)
+        ev_nums.add(total_mins)
+        ev_time_qtys.add(('分钟', total_mins))
+        if mins_i == 30:
+            hrs = _norm_num_token(f'{hrs_i}.5')
+            ev_nums.add(hrs)
+            ev_time_qtys.add(('小时', hrs))
     for m in _CHENG_RE.finditer(ev_norm_num):
         try:
             ev_nums.add(str(int(m.group(1)) * 10))
         except ValueError:
             pass
-    return ev_norm_num, ev_upper, ev_nums
+    if any(tok in ev_norm_num for tok in ('双人', '双方', '俩人')):
+        ev_nums.add('2')
+    if '单人' in ev_norm_num:
+        ev_nums.add('1')
+
+    allowed_codes, info_nums = _meeting_info_whitelist(meeting_info)
+    ev_nums.update(info_nums)
+    return ev_norm_num, ev_upper, ev_nums, ev_seats, ev_time_qtys, allowed_codes
 
 
 def _find_ungrounded_facts_in_text(
@@ -1455,10 +1689,14 @@ def _find_ungrounded_facts_in_text(
     evidence: list[dict],
     sources: dict,
     glossary_pairs: list[tuple[str, str]],
+    *,
+    meeting_info: dict | None = None,
 ) -> list[str]:
     if not text or not text.strip():
         return []
-    ev_norm_num, ev_upper, ev_nums = _evidence_corpus(evidence, sources, glossary_pairs)
+    ev_norm_num, ev_upper, ev_nums, ev_seats, ev_time_qtys, allowed_codes = _evidence_corpus(
+        evidence, sources, glossary_pairs, meeting_info=meeting_info,
+    )
     text_norm_num, _ = _normalize_cn_numerals(text)
     ungrounded: list[str] = []
     covered_spans: list[tuple[int, int]] = []
@@ -1472,16 +1710,17 @@ def _find_ungrounded_facts_in_text(
         for m in pattern.finditer(text_norm_num):
             covered_spans.append((m.start(), m.end()))
             tok = m.group(0)
-            if tok.upper() not in ev_upper:
+            tok_upper = tok.upper()
+            if tok_upper not in ev_upper and tok_upper not in allowed_codes:
                 _record(tok)
 
-    # 2) Crew seat/role numbers (\d+号)
+    # 2) Crew seat/role numbers (\d+号, supporting ranges like 三、四号位 / 一至四号位)
     for m in _SEAT_ROLE_RE.finditer(text_norm_num):
         if _span_overlaps(m.start(), m.end(), covered_spans):
             continue
         covered_spans.append((m.start(), m.end()))
         num = _norm_num_token(m.group(1))
-        if not re.search(rf'(?<!\d)0*{re.escape(num)}号', ev_norm_num):
+        if num not in ev_seats:
             _record(m.group(0))
 
     # 3) Quantity patterns (person, chime, time, item)
@@ -1490,7 +1729,10 @@ def _find_ungrounded_facts_in_text(
             continue
         covered_spans.append((m.start(), m.end()))
         num = _norm_num_token(m.group(1))
-        if not re.search(rf'(?<!\d)0*{re.escape(num)}(?:人|名|(?<!号)位)', ev_norm_num):
+        is_pair_equiv = (num == '2' and any(tok in ev_norm_num for tok in ('双人', '双方', '俩人'))) or (
+            num == '1' and '单人' in ev_norm_num
+        )
+        if not is_pair_equiv and not re.search(rf'(?<!\d)0*{re.escape(num)}(?:人|名|(?<!号)位)', ev_norm_num):
             _record(m.group(0))
 
     for m in _CHIME_QTY_RE.finditer(text_norm_num):
@@ -1501,6 +1743,30 @@ def _find_ungrounded_facts_in_text(
         if not re.search(rf'(?<!\d)0*{re.escape(num)}(?:声|响|下)', ev_norm_num):
             _record(m.group(0))
 
+    # Handle "1个半小时" before _ITEM_QTY_RE so "1个" is not misread as an item count.
+    for m in _HALF_PLUS_HOUR_RE.finditer(text_norm_num):
+        if _span_overlaps(m.start(), m.end(), covered_spans):
+            continue
+        covered_spans.append((m.start(), m.end()))
+        whole = int(m.group(1))
+        hrs = _norm_num_token(f'{whole}.5')
+        mins = str(whole * 60 + 30)
+        if (
+            ('小时', hrs) not in ev_time_qtys
+            and ('分钟', mins) not in ev_time_qtys
+            and not re.search(rf'(?<!\d)0*{re.escape(hrs)}(?:小时|时)', ev_norm_num)
+            and not re.search(rf'(?<!\d)0*{re.escape(mins)}(?:分钟|分)', ev_norm_num)
+        ):
+            _record(m.group(0))
+
+    for m in _QUARTER_HOUR_RE.finditer(text_norm_num):
+        if _span_overlaps(m.start(), m.end(), covered_spans):
+            continue
+        covered_spans.append((m.start(), m.end()))
+        mins = str(int(m.group(1)) * 15)
+        if ('分钟', mins) not in ev_time_qtys and not re.search(rf'(?<!\d)0*{re.escape(mins)}(?:分钟|分)', ev_norm_num):
+            _record(m.group(0))
+
     for m in _TIME_QTY_RE.finditer(text_norm_num):
         if _span_overlaps(m.start(), m.end(), covered_spans):
             continue
@@ -1508,10 +1774,7 @@ def _find_ungrounded_facts_in_text(
         num = _norm_num_token(m.group(1))
         unit = m.group(2)
         unit_pat = '分钟|分' if unit == '分钟' else '小时|时'
-        is_half = (unit == '分钟' and num == '30' and '半小时' in ev_norm_num) or (
-            unit == '小时' and num == '0.5' and '半小时' in ev_norm_num
-        )
-        if not is_half and not re.search(rf'(?<!\d)0*{re.escape(num)}(?:{unit_pat})', ev_norm_num):
+        if (unit, num) not in ev_time_qtys and not re.search(rf'(?<!\d)0*{re.escape(num)}(?:{unit_pat})', ev_norm_num):
             _record(m.group(0))
 
     for m in _ITEM_QTY_RE.finditer(text_norm_num):
@@ -1527,23 +1790,55 @@ def _find_ungrounded_facts_in_text(
         if _span_overlaps(m.start(), m.end(), covered_spans):
             continue
         raw_tok = m.group(0)
-        # Skip harmless list ordinals like "第一点" / "第二、" / "1、"
+        norm_tok = _norm_num_token(raw_tok)
         prev_ch = text_norm_num[m.start() - 1] if m.start() > 0 else ''
         after_slice = text_norm_num[m.end():]
-        if prev_ch == '第' and len(raw_tok) == 1 and _LIST_ORDINAL_AFTER_RE.match(after_slice):
+        is_small_ordinal = raw_tok.isdigit() and 1 <= int(raw_tok) <= 20
+        # Skip harmless list ordinals: "第一点"/"第二、" / "1." / "10." / "（1）" / "(2)" / "一是…二是…" / "两项要求"
+        if prev_ch == '第' and is_small_ordinal and _LIST_ORDINAL_AFTER_RE.match(after_slice):
             continue
-        if (m.start() == 0 or prev_ch in '。！？；\n ') and len(raw_tok) == 1 and after_slice.startswith(('、', '.', '．')):
+        if (
+            (m.start() == 0 or prev_ch in '。！？；：:，,\n ')
+            and is_small_ordinal
+            and re.match(r'^(?:、|[.．](?!\d))', after_slice)
+        ):
             continue
-        if _norm_num_token(raw_tok) not in ev_nums:
+        if prev_ch in '（(' and is_small_ordinal and after_slice.startswith(('）', ')')):
+            continue
+        if (
+            (m.start() == 0 or prev_ch in '。！？；：:，,\n ')
+            and raw_tok.isdigit()
+            and 1 <= int(raw_tok) <= 9
+            and after_slice.startswith('是')
+        ):
+            continue
+        if raw_tok.isdigit() and 1 <= int(raw_tok) <= 5 and _DISCOURSE_ENUM_AFTER_RE.match(after_slice):
+            continue
+        if norm_tok not in ev_nums:
             _record(raw_tok)
+
+    # 5) High-risk ungrounded operational stand claim ("远机位") when absent from source evidence
+    if (
+        '远机位' in text_norm_num
+        and not re.search(r'(?:非|无|不是|并非)远机位', text_norm_num)
+        and not any(tok in ev_norm_num for tok in ('远机位', '摆渡车', '客梯车', '外机位'))
+    ):
+        _record('远机位')
 
     return ungrounded
 
 
-def find_ungrounded_facts(block: dict, sources: dict, *, asr_glossary: dict[str, str] | None = None) -> list[str]:
+def find_ungrounded_facts(
+    block: dict,
+    sources: dict,
+    *,
+    asr_glossary: dict[str, str] | None = None,
+    meeting_info: dict | None = None,
+) -> list[str]:
     """M3 factual-anchoring check: return ungrounded numeric/aircraft/seat/quantity tokens in block or turns."""
     glossary_pairs = _clean_glossary_pairs(asr_glossary)
     missing: list[str] = []
+    block_evidence = block.get('evidence') or []
 
     def _add_all(tokens: list[str]) -> None:
         for tok in tokens:
@@ -1551,10 +1846,29 @@ def find_ungrounded_facts(block: dict, sources: dict, *, asr_glossary: dict[str,
                 missing.append(tok)
 
     if block.get('text'):
-        _add_all(_find_ungrounded_facts_in_text(block['text'], block['evidence'], sources, glossary_pairs))
+        _add_all(_find_ungrounded_facts_in_text(
+            block['text'], block_evidence, sources, glossary_pairs, meeting_info=meeting_info,
+        ))
     for line in block.get('turns') or ():
-        _add_all(_find_ungrounded_facts_in_text(line.get('text', ''), line['evidence'], sources, glossary_pairs))
+        # Verify each turn against merged block evidence (includes Q/A cross-turn references like seat numbers).
+        turn_ev = block_evidence or line.get('evidence') or []
+        _add_all(_find_ungrounded_facts_in_text(
+            line.get('text', ''), turn_ev, sources, glossary_pairs, meeting_info=meeting_info,
+        ))
     return missing
+
+
+def _fact_strip_sentence_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for match in _FACT_STRIP_SENT_RE.finditer(text):
+        s, e = match.start(), match.end()
+        while s < e and text[s].isspace():
+            s += 1
+        while e > s and text[e - 1].isspace():
+            e -= 1
+        if s < e:
+            spans.append((s, e))
+    return spans or [(0, len(text))]
 
 
 def _strip_ungrounded_from_text(
@@ -1562,11 +1876,13 @@ def _strip_ungrounded_from_text(
     evidence: list[dict],
     sources: dict,
     glossary_pairs: list[tuple[str, str]],
+    *,
+    meeting_info: dict | None = None,
 ) -> str:
     kept: list[str] = []
-    for s_start, s_end in _sentence_spans(text):
+    for s_start, s_end in _fact_strip_sentence_spans(text):
         sent = text[s_start:s_end]
-        if not _find_ungrounded_facts_in_text(sent, evidence, sources, glossary_pairs):
+        if not _find_ungrounded_facts_in_text(sent, evidence, sources, glossary_pairs, meeting_info=meeting_info):
             kept.append(sent)
     return ''.join(kept).strip()
 
@@ -1576,19 +1892,26 @@ def strip_ungrounded_sentences(
     sources: dict,
     *,
     asr_glossary: dict[str, str] | None = None,
+    meeting_info: dict | None = None,
 ) -> dict | None:
-    """M3 final-attempt cleanup: strip ONLY offending sentences; return None if entire block becomes empty/invalid."""
+    """M3 final-attempt cleanup: strip ONLY offending sentences (splitting on 。！？\\n, never ；); return None if empty."""
     glossary_pairs = _clean_glossary_pairs(asr_glossary)
+    block_evidence = block.get('evidence') or []
     if block.get('turns'):
         new_turns: list[dict] = []
         for line in block['turns']:
-            cleaned = _strip_ungrounded_from_text(line.get('text', ''), line['evidence'], sources, glossary_pairs)
+            turn_ev = block_evidence or line.get('evidence') or []
+            cleaned = _strip_ungrounded_from_text(
+                line.get('text', ''), turn_ev, sources, glossary_pairs, meeting_info=meeting_info,
+            )
             if not cleaned:
                 return None
             new_turns.append({**line, 'text': cleaned})
         return {**block, 'turns': new_turns}
 
-    cleaned_text = _strip_ungrounded_from_text(block.get('text', ''), block['evidence'], sources, glossary_pairs)
+    cleaned_text = _strip_ungrounded_from_text(
+        block.get('text', ''), block_evidence, sources, glossary_pairs, meeting_info=meeting_info,
+    )
     if not cleaned_text:
         return None
     return {**block, 'text': cleaned_text}

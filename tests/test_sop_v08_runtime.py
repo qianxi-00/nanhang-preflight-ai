@@ -74,8 +74,11 @@ def test_callbacks_drive_minutes_and_match_get(tmp_path, route):
             live = ingest(client, meeting, [], phase='supplement', segments=[source(1, '已清点', 'supplement')]).json()
             assert client.post(path, json={'supplement_used': False}).status_code == 409
             final = ingest(client, meeting, [], phase='supplement', final=True).json()
-            # Obsolete queued supplement.live is absorbed on supplement final seal, avoiding wasted LLM calls.
-            assert get(live['review_task_id'])['status'] == 'absorbed'
+            # Obsolete queued supplement.live is superseded on supplement final seal via OpenAPI TaskFailed.
+            live_task = get(live['review_task_id'])
+            assert live_task['status'] == 'failed'
+            assert live_task['error_code'] == 'SUPERSEDED_BY_FINAL'
+            assert live_task['retryable'] is False
             assert get(final['review_task_id'])['status'] == 'queued'
             assert worker.run_one()
             assert len(seen) == 1 and 'MAIN_PRIVATE' not in json.dumps(seen, ensure_ascii=False)
@@ -108,7 +111,9 @@ def test_callbacks_drive_minutes_and_match_get(tmp_path, route):
         assert [event['event_type'] for event in events] == kinds
         if route == 'supplement':
             assert events[1]['task']['task_id'] == live['review_task_id']
-            assert events[1]['task']['status'] == 'absorbed'
+            assert events[1]['task']['status'] == 'failed'
+            assert events[1]['task']['error_code'] == 'SUPERSEDED_BY_FINAL'
+            assert events[1]['task']['retryable'] is False
         for seq, event in enumerate(events, 1):
             assert event['event_seq'] == seq and event['schema_version'] == '1'
             assert event['task'] == get(event['task']['task_id'])

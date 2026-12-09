@@ -4,7 +4,7 @@ import logging
 import signal
 import traceback
 from collections import defaultdict, deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
@@ -282,7 +282,11 @@ class _BoundedPool:
             self._pool.submit(self._run_entry, outer, fn, args, kwargs)
         except BaseException as exc:
             self._inflight -= 1
-            outer.set_exception(exc)
+            if not outer.cancelled():
+                try:
+                    outer.set_exception(exc)
+                except InvalidStateError:
+                    pass
 
     def _release_and_pump(self) -> None:
         with self._lock:

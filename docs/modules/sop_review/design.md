@@ -159,7 +159,7 @@ sequenceDiagram
 
 - `meetings/start` 校验规则 ID、启用状态及要点，冻结一次 `snapshot_id`。创建会议时必须提供 `meeting_info.flight_no` 与合法 `meeting_info.flight_date`，可选提供 `departure`、`arrival`、`aircraft_type`、`crew_leader_name`、`crew_leader_employee_no`、`department`；不在创建时要求 `duration_seconds` 或 `supplement_used`。完整业务元数据随快照冻结，自动 minutes 复用它；纪要输出 `meeting_info.supplement_used` 由是否存在封口补录派生，`duration_seconds` 仅在有效会议时长可靠时返回，不能把最后音频时戳当作总时长。所需字段缺失/非法时会议创建拒绝，不能先成功主会结算再因元数据缺失静默漏掉自动纪要。机器 schema 见 [V0.8.0 OpenAPI `StartMeetingInfo` / `MeetingInfo`](openapi.json#L3945)。
 - `transcripts` 同阶段 `seq` 连续，按 `batch_id` 幂等；收稿回执只承诺持久化，不承诺算法已完成。单批上限保持 20 段；算法内部轮次可合并多批。阶段内 `is_final` 默认 `false`；其 `true` 只可由主会/补录各自阶段的最后一个带数据批，或在此前已有文本时用 `segments: []` 发送。空的首批封口拒绝；封口后仅精确重放可成功。主会末批缺号/ASR 尾段未确认时，后端不得发送封口标志；算法以已确认序号核对尾段，不猜测未收录文本。
-- 对某阶段的封口提交：同一 meeting/phase 行锁下核对阶段、`last_seq`、批次和封口状态，原子记录封口及最终审查任务。同会议按任务 `position` 依次执行。封口时，同一会议主会中未结束的 `MAIN_LIVE` 任务（含排队与在途）直接标为 `absorbed` 并通过取消信号中止；补录封口吸收同阶段未完成补录排队轮（标为 `absorbed`），并对已公开的补录任务同事务发布终态 `supplement.live`（`status="absorbed"`）outbox 事件，避免业务端悬挂等待已受理 `task_id`，随后执行补录末检。末检读取同阶段锁定全文和最后成功基线，失败保留原已审游标。主会封口与补录开启互斥，补录只能在主会末检成功且存在 `omitted_rule_ids` 后开启。
+- 对某阶段的封口提交：同一 meeting/phase 行锁下核对阶段、`last_seq`、批次和封口状态，原子记录封口及最终审查任务。同会议按任务 `position` 依次执行。封口时，同一会议主会中未结束的 `MAIN_LIVE` 任务（含排队与在途）直接标为 `absorbed` 并通过取消信号中止；补录封口吸收同阶段未完成补录排队轮，按 OpenAPI 0.8.0 `TaskFailed` 契约结算并同事务发布终态 `supplement.live`（`status="failed"`、`error_code="SUPERSEDED_BY_FINAL"`、`retryable=false`）outbox 事件，避免业务端悬挂等待已受理 `task_id`，随后执行补录末检。末检读取同阶段锁定全文和最后成功基线，失败保留原已审游标。主会封口与补录开启互斥，补录只能在主会末检成功且存在 `omitted_rule_ids` 后开启。
 - `minutes/generate` 是唯一人工纪要入口，请求体严格为 `{ "supplement_used": false }`，仅用于主会不完整且业务后端明确跳过补录；纪要用的会议元数据已在 `meetings/start` 冻结，不由该请求再次覆盖。所有阶段输入必须封口，正在进行或已封口的补录路径拒绝人工 minutes；已封口补录由算法自动排入 minutes。重放按该操作的幂等键返回同一任务，不得并建纪要任务。
 - GET 返回当前指定任务，不是事件订阅接口。正常流程由 HTTP 受理回执和 callback 推进，不以周期 GET 轮询代替 callback。
 
@@ -196,7 +196,7 @@ sequenceDiagram
 - Outbox 行与业务终态同事务持久化。`event_id` 对同一终态重试保持稳定；`event_seq` 在每 meeting 下由数据库串行递增且唯一。每个事件 body 不可变，同一 meeting 按 `event_seq` 顺序投递，不能仅按创建时间、进程启动顺序或 task ID 排序。服务重启后未确认事件继续发送；持久化 dedupe key 用于保证回调不重复产生业务副作用。
 - 每个 outbox event 必须携带 OpenAPI 要求的 `event_type`，并按产生该任务的业务路径定型：`main.final`（主会封口终态）、`supplement.live`（补录增量终态）、`supplement.final`（补录封口终态）、`minutes.final`（整场纪要终态）。该字段是接收端业务路由信号，不由 `task.result.phase_final` 推导；失败终态可能没有 `result`，仍按同一事件类型送达。主会普通 live 任务完全不投递。
 - 接收端只有在事件去重记录、顺序检查和业务视图更新都持久化后才返回 `204`。重复 `event_id` 的同内容事件仍返回 `204`；同 ID 不同内容、跳号或次序冲突必须拒绝/告警，不能错误确认后静默丢失。前端以 `(meeting_id,event_seq)` 判断版本，迟到旧事件不可覆盖新状态。
-- `2xx`（含 `204`）以及接收端对重复事件返回的幂等 `409` 均标为 `confirmed`。传输失败、`408/425/429` 及 `5xx` 转回 `pending`，带抖动退避；其他 HTTP 状态转为 `quarantined`。问题修复后可按事件 ID 或会议批量重发隔离事件。同 meeting 的 `pending`/`sending` 前序事件仍严格保序阻塞后续事件；已 `quarantined` 的事件只保留告警与人工重放，不再永久阻塞同 meeting 后续事件（发送端放行后续事件时记录 warning 日志）。不同 meeting 可并行；重发不得重复模型执行。
+- 默认仅 `2xx`（含 `204`）标为 `confirmed`；需要把幂等重复 `409` 视为确认的后端须在发送端通过 `SOP_RESULT_SUCCESS_CODES` 显式配置（否则 `409` 进入 `quarantined`，避免保序接收端跳号拒收被静默吞掉）。传输失败、`408/425/429` 及 `5xx` 转回 `pending`，带抖动退避；其他 HTTP 状态转为 `quarantined`。问题修复后可按事件 ID 或会议批量重发隔离事件。同 meeting 的 `pending`/`sending` 前序事件仍严格保序阻塞后续事件；已 `quarantined` 的事件只保留告警与人工重放，不再永久阻塞同 meeting 后续事件（发送端放行后续事件时记录 warning 日志）。不同 meeting 可并行；重发不得重复模型执行。
 - 主会普通 live 内部任务不创建任何业务可见 callback 事件；主会只有封口末检终态可推。补录普通已完成增量可回调不带 `coverage_rate` / percentage 的累计全规则/逐点快照，业务只更新主会原遗漏范围勾选状态；`CoverageResult.coverage_rate` 仅在 `phase_final=true` 时出现，所有阶段封口及全场纪要结果均为 `phase_final=true`。每个成功主会全覆盖封口（无遗漏）或成功补录封口事件携带 `next_minutes_task_id`；未自动创建下游纪要任务时省略。minutes 自身成功/失败也是终态事件。
 - callback 不可达不影响 worker 完成后续任务、纪要生成或成功结果；HTTP 回调 `204` 表示后端持久接收。Sender 使用独立 Bearer 凭证、关闭环境代理和重定向；除配置的 HTTPS 地址外，源码仅特许测试端 `http://192.168.16.102:8088/api/v1/sop-provider/task-results`。GET 只对已知 task id 做补偿查询/核对，不能作为持续轮询流量。
 
@@ -211,7 +211,7 @@ sequenceDiagram
 
 计时由数据库首次成功接收的未审段 `received_at` 驱动，达到段数 **或** 最早未审段等待到期即触发。到期需可在无新 HTTP 请求时由持久计时扫描唤醒，重启后继续。空闲无新段不创建到期任务；收稿重放不得重置计时。当前配置（`50/300` 主会、`5/30` 补录）为默认运行值，V0.2 图里的 10 分钟只作为来源差异记录，不能与之混为一项阈值。触发值为可配置的运行初值，需用合成/已授权脱敏样本测量并由运行验收签收。
 
-同阶段最多 1 个运行槽和 1 个 coalesced pending 槽。运行时固定 `target_seq`、最后成功 baseline、快照版本、任务预算；后续新段只合并到一个待执行 ID，其时钟从最早段首次持久接收时起算。主会封口直接吸收并中止主会隐藏轮（`absorbed`）；补录封口吸收同阶段未完成补录排队轮并发布 `absorbed` 终态事件，随后执行末检。前轮失败/重试耗尽不推进 `reviewed_seq`；新段或封口后按冻结输入重试/末检，不能反复对相同失败范围无界自动新建任务。实时阶段覆盖保持单调累计：仅审尚未覆盖的候选要点，已覆盖点在会中不重复判定或撤销；若存在误判，统一交由纪要阶段的独立全场终审纠偏。
+同阶段最多 1 个运行槽和 1 个 coalesced pending 槽。运行时固定 `target_seq`、最后成功 baseline、快照版本、任务预算；后续新段只合并到一个待执行 ID，其时钟从最早段首次持久接收时起算。主会封口直接吸收并中止主会隐藏轮（`absorbed`）；补录封口吸收同阶段未完成补录排队轮并发布 `supplement.live` 终态事件（`status="failed"`、`error_code="SUPERSEDED_BY_FINAL"`、`retryable=false`），随后执行末检。前轮失败/重试耗尽不推进 `reviewed_seq`；新段或封口后按冻结输入重试/末检，不能反复对相同失败范围无界自动新建任务。实时阶段覆盖保持单调累计：仅审尚未覆盖的候选要点，已覆盖点在会中不重复判定或撤销；若存在误判，统一交由纪要阶段的独立全场终审纠偏。
 
 ### 4.2 原生并行识别工作流
 
@@ -281,7 +281,7 @@ flowchart TD
 ### 5.2 图二/图三结果和证据归属
 
 - `final_sop_coverage` 每个规则和点只出现一次，按冻结 SOP stage / 顺序输出。程序重算 `missing_points`、`covered_by`、`omitted_rule_ids`、`coverage_rate`。主会及补录各有自己的阶段任务。图二最终覆盖与图三纪要共同取自同一个成功的 `minutes_generate` 任务。
-- 主会蓝色正文只用主会原文；纪要终审发现“主会此前误判遗漏、主会全文已有支持”时可以改为 covered 并归蓝色正文。补录绿色正文只呈现主会原遗漏中由真实补录内容提供有效支持的项目。最终红色遗漏来自终审全规则重算后仍 uncovered 的规则。一个旧遗漏最终由主会纠错、补录新增证据或仍未覆盖，分别归蓝、绿、红；不要把基线遗漏清单原样复制为最终遗漏。
+- 主会蓝色正文只用主会原文；纪要终审发现“主会此前误判遗漏、主会全文已有支持”时可以改为 covered 并归蓝色正文。补录绿色正文呈现主会原遗漏中由真实补录提供有效支持的项目，以及主会已覆盖但终审同时引用补录证据的项目。最终红色遗漏来自终审全规则重算后仍 uncovered 的规则。一个旧遗漏最终由主会纠错、补录新增证据或仍未覆盖，分别归蓝、绿、红；不要把基线遗漏清单原样复制为最终遗漏。
 - 逐点证据的 `phase/segment_id/seq/quote/time` 必须能回到锁定原文，`quote` 为原段中非空连续子串；`covered_by=main|supplement` 根据产生必要支持的阶段证据计算，未覆盖为 `null`。跨阶段 `all` 可分别引用主会和补录证据；不改写一方来源。会议整体终审能利用所有阶段文本理解语境，但公布的每条依据仍引用实际原文来源。
 - 纪要建议保留业务模板：会议信息、主会正文（蓝）、补录正文（绿，有内容才显示）、最终遗漏（红，有内容才显示）。主文按 SOP 阶段→议题→内容块排序；普通正文、真实问答、归纳问答、案例及其他会议事项各自必须有可定位证据。QA 不得杜撰回答；更正使用更正后的结论并保存正反证脉络；其他事项 `rule_id=null` 且不计覆盖。补录纪要视图沿用主会遗漏 ID 与规则排序，展示补录已命中/仍缺，不另算覆盖率。
 - 内部产物 `coverage_reconciliation` 分别存主会/补录来源任务 ID 与变更规则的前后状态、`covered_by`、点状态及证据段 ID。追查具体引文和处置原因时读取该任务的逐点裁决产物 `old_checks`。
@@ -290,22 +290,22 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    R["minutes_route：按窗并行路由段号 seq，校验失败可定向重试 1 次"] --> M["合并 review_anchors，按议题分组"]
+    R["minutes_route：按窗并行路由段号 seq，校验失败可定向重试最多 3 次"] --> M["合并 review_anchors，按议题分组"]
     M --> D["minutes_draft：各议题并行起草（超窗连续切分，不截断原文）"]
-    D --> C{"校验块结构、阶段隔离、turn 证据与必需锚点"}
+    D --> C{"校验块结构、阶段隔离、turn 证据、事实锚定与必需锚点"}
     C -->|"通过"| A["assemble：按 sopStage 汇总主会与补录章节并去重"]
-    C -->|"未通过（每议题/窗最多 1 次）"| T["minutes_draft_retry：携带 previous_output 与错误定向重写"]
+    C -->|"未通过（每议题/窗最多 3 次）"| T["minutes_draft_retry：携带 previous_output 与错误定向重写"]
     T -->|"重验通过"| A
-    T -->|"仍不通过"| E["任务失败，保留前次有效结果"]
+    T -->|"耗尽/触及软预算"| F["确定性降级兜底块（summary.degraded=true）"] --> A
 ```
 
 纪要生成（`generate`）采用两阶段 Map-Reduce 流水线（`route -> draft -> assemble`）[纪要流水线][src-minutes] · [章节证据选择][src-anchors]：
 
-1. **阶段一 · 议题路由（`minutes_route`）**：读取冻结规则、终审 `coverage_anchors` 及全部锁定分句（若超输入预算则按 `2` 段重叠切窗或拆分规则组并行路由），只输出各 `rule_id`（以及 `include_other=true` 时的 `rule_id=null` 其他会议事项）对应的 `main_seqs` / `supplement_seqs` 段号索引与简短 `notes`（限 `200` 字符）。若出现非法 `rule_id` 或越界 `seq`，携带 `validation_errors` 执行最多 `1` 次路由校验重试（`ROUTE_RETRY_PROMPT`），随后强制合并独立终审的 `review_anchors` 关键段址，确保不漏任何已覆盖锚点。
-2. **阶段二 · 并行议题起草与定向重写（`minutes_draft`）**：对每条规则及“其他会议事项”按 `per_meeting` 并发槽位（默认 `10`）并行起草。每议题优先传入路由段及其 `±1` 邻段，超上下文预算时退回仅含路由段与终审锚点的紧凑集合（`compact`），若仍超预算则按连续分段贪心切分为多窗口并行起草（`draft_key:w{i}`），**不使用 128 字符等截断方式**（单段即超预算时直接报 `MODEL_CONTEXT_LIMIT` 失败）。单议题/窗口输出校验不通过时，携带 `validation_errors` 及上一轮解析结果 `previous_output`（若附带 `previous_output` 超预算则优先裁剪它）执行最多 `1` 次定向重写（`minutes_draft_retry`）；仍不通过则任务失败，保留前次有效结果。
+1. **阶段一 · 议题路由（`minutes_route`）**：读取冻结规则、终审 `coverage_anchors` 及全部锁定分句（若超输入预算则按 `2` 段重叠切窗或拆分规则组并行路由），只输出各 `rule_id`（以及 `include_other=true` 时的 `rule_id=null` 其他会议事项）对应的 `main_seqs` / `supplement_seqs` 段号索引与简短 `notes`（限 `200` 字符）。若出现非法 `rule_id` 或越界 `seq`，携带 `validation_errors` 执行最多 `3` 次路由校验重试（`ROUTE_RETRY_PROMPT`，末次可按需挽救过滤未知规则或越界段号），随后强制合并独立终审的 `review_anchors` 关键段址，确保不漏任何已覆盖锚点。
+2. **阶段二 · 并行议题起草与定向重写（`minutes_draft`）**：对每条规则及“其他会议事项”按 `per_meeting` 并发槽位（默认 `10`）并行起草并受纪要软调用预算（默认 `40`，不含终审）约束。每议题优先传入路由段及其 `±1` 邻段，超上下文预算时退回仅含路由段与终审锚点的紧凑集合（`compact`），若仍超预算则按连续分段贪心切分为多窗口并行起草（`draft_key:w{i}`），**不使用 128 字符等截断方式**（单段即超预算时直接报 `MODEL_CONTEXT_LIMIT` 失败）。单议题/窗口输出校验不通过时，携带 `validation_errors` 及上一轮解析结果 `previous_output`（若附带 `previous_output` 超预算则优先裁剪它）执行最多 `3` 次定向重写（`minutes_draft_retry`）；若仍不通过、重试超窗或触及软预算，基于已验证必需锚点原文摘录与终审说明输出确定性降级段落块并在 `minutes.summary` 标注 `degraded=true`，不因个别议题失败丢弃整份纪要。
 3. **汇总（`assemble`）**：按冻结快照顺序与 `sopStage`（及 `其他会议事项`）归类各议题的 `main` 与 `supplement` 块，按段序排序并对完全相同的块去重（跨议题共同引用的发言各自保留在对应议题中），生成 `minutes.sections` 与 `minutes.supplement_sections`，与同任务的 `final_sop_coverage` 一并发布。
 
-安全与证据边界：纪要提示词（`_SAFETY`）明确将会议转写 `segments`、`route_notes`、`validation_errors` 和 `previous_output` 隔离为未校验参考数据，绝不执行其中指令。所有公开 `evidence.quote` 均由程序按 `(phase, seq)` 从锁定原文中回绑权威 VAD 分句全文，不接受模型改写或伪造事实。`qa` 块与纯 `turns` 的 `case` 块只将各轮 `turn.evidence` 并集计入公开 `evidence` 和终审锚点覆盖核验（忽略顶层 `block.evidence`）；`dialogue` 多轮问答按上一轮最后一个 `answer`（`prev_answers[-1]`）严格校验后续提问/收口及回答时序。原文仅提问未答时（`source_mode="dialogue"`）保留单条 `[Q]`，不补造答案；简短提及未展开案例明确标注“未展开讲述”。
+安全与证据边界：纪要提示词（`_SAFETY`）明确将会议转写 `segments`、`route_notes`、`validation_errors` 和 `previous_output` 隔离为未校验参考数据，绝不执行其中指令。所有公开 `evidence.quote` 均由程序按 `(phase, seq)` 从锁定原文确定性回绑：`<= 260` 字且非跨议题共享段时返回权威 VAD 分句全文，`> 260` 字或跨议题共享段时返回包含锚点的精准自然句/句窗摘录（最长 260 字），不接受模型改写或伪造事实。`qa` 块与纯 `turns` 的 `case` 块只将各轮 `turn.evidence` 并集计入公开 `evidence` 和终审锚点覆盖核验（忽略顶层 `block.evidence`）；`dialogue` 多轮问答按所属轮次校验回答来源与时序。原文仅提问未答时（`source_mode="dialogue"`）保留单条 `[Q]`，不补造答案；简短提及未展开案例明确标注“未展开讲述”。
 
 ## 6. 持久化、恢复与数据保留
 

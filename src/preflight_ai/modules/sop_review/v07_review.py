@@ -57,22 +57,31 @@ _OUTER_PUNCT_WS_RE = re.compile(
 _ALL_PUNCT_WS_RE = re.compile(r'[\s，,。.！!？?：:、；;“”"\'（）()\[\]【】]+')
 _TRANSITION_ONLY_RE = re.compile(
     r'^(?:(?:好(?:的|了|吧)?|那(?:么)?|然后|咱们|我们|大家|现在|首先|接着|继续|再|顺便|顺带|下面(?:我们)?|接下来(?:我们)?)[，,、\s]*)*'
-    r'(?:转入|进入|切换(?:到)?|看(?:一下|一看|看)?|说(?:一下|一说|说)?|讲(?:一下|一讲|讲)?|聊(?:一下|一聊|聊)?'
-    r'|过(?:一下|一遍)?|提(?:一下)?|来到|到了|轮到|开始|下一个(?:话题|议题|部分|环节|内容|项)?|下一项)'
+    r'(?:(?:转入|进入|切换(?:到)?|来到|轮到)\s*(?:下一个(?:话题|议题|部分|环节|内容|项)?|下一项)?'
+    r'|看(?:一下|一看|看)|说(?:一下|一说|说)|讲(?:一下|一讲|讲)|聊(?:一下|一聊|聊)'
+    r'|过(?:一下|一遍)|提一下|开始|到了|下一个(?:话题|议题|部分|环节|内容|项)?|下一项)'
     r'(.*)$'
 )
+_CN_NUM_UNIT_RE = (
+    r'(?:[0-9]+|(?<![下这那每])[一二两三四五六七八九十百千万零半]+)'
+    r'\s*(?:人|名|个|声|次|分|分钟|小时|号|门|排|座|件|瓶|具|块|瓦|Wh|wh|kg|米|节|%|度)'
+    r'|(?:[0-9]+|(?<![下这那每])(?:十[一二]?|[二两三四五六七八九]|一(?=\s*点[半整分零一二三四五六七八九十0-9])))\s*点'
+)
 _TRANSITION_SUBSTANTIVE_RE = re.compile(
-    r'(?:\d+\s*(?:人|名|个|声|次|分|分钟|小时|号|门|排|座|件|瓶|具|块|瓦|Wh|wh|kg|米|节|点|%|度)'
+    rf'(?:{_CN_NUM_UNIT_RE}'
     r'|[A-Z]{1,3}\d{2,4}'
     r'|已确认|已核对|已核查|已检查|已清点|已完成|已落实|已签字|没问题|正常|完好|齐全|无异常|无党员|没有党员'
-    r'|禁止|严禁|停止|必须|负责|交接|系好|关闭|开启|放行|报告|联络|监控|佩戴|携带|打开)'
+    r'|禁止|严禁|停止|不准|不要|暂停|必须|负责|交接|系好|关闭|开启|放行|报告|联络|监控|佩戴|携带|打开'
+    r'|提醒|降温|轮椅|无陪|远机位|酒测|签到|清舱|绿区|党员|带齐|通过|有效|关门|呼唤铃|收到|清楚)'
 )
 _SUBSTANTIVE_FACT_OR_CONFIRM_RE = re.compile(
-    r'(?:\d+\s*(?:人|名|个|声|次|分|分钟|小时|号|门|排|座|件|瓶|具|块|瓦|Wh|wh|kg|米|节|点|%|度)'
+    rf'(?:{_CN_NUM_UNIT_RE}'
     r'|[A-Z]{1,3}\d{2,4}'
     r'|确认|核对|核查|检查|清点|完毕|完成|落实|签字|没问题|正常|完好|齐全|无异常|无党员|没有党员'
-    r'|复核|覆盖|要求|措施|决策|识别|禁止|停止|严禁|负责|交接|预案|处置|口令|演练|保障|防范|佩戴|携带|打开|关闭|开启|放行|报告|联络|系好|监控)'
+    r'|复核|覆盖|要求|措施|决策|识别|禁止|停止|严禁|不准|不要|暂停|负责|交接|预案|处置|口令|演练|保障|防范|佩戴|携带|打开|关闭|开启|放行|报告|联络|系好|监控'
+    r'|提醒|降温|轮椅|无陪|远机位|酒测|签到|清舱|绿区|党员|带齐|通过|有效|关门|呼唤铃|收到|清楚)'
 )
+_PLAN_RETRY_RESERVE_GENERATION = 99
 
 
 class ReviewError(ValueError):
@@ -430,11 +439,11 @@ def _is_pure_transition_quote(quote: str) -> bool:
     ).strip()
     if not remainder:
         return True
-    if re.search(r'[。；！？]', remainder):
+    if re.search(r'[，,。；;！？!?]', remainder):
         return False
     if _TRANSITION_SUBSTANTIVE_RE.search(remainder):
         return False
-    return len(_strip_punct_ws(remainder)) <= 16
+    return len(_strip_punct_ws(remainder)) <= 10
 
 
 def _weak_coverage_issue(refs: list[dict], index: dict | None = None) -> str | None:
@@ -942,16 +951,28 @@ def _findings(runtime, key: str, prompt: str, payload: dict, index: dict, *, v08
                         code = item['exc'].code if item['kind'] == 'hard' else item['weak_issue']
                         log.warning('sop_review_validate_retry operation=%s code=%s attempt=%d',
                                     operation, code, item['next_attempt'])
-                        repaired = _findings(
-                            runtime, item['repair_key'], item['repair_prompt'], item['request'], index,
-                            retry=True, quota=quota, quota_prefix=quota_prefix,
-                            contexts={(item['rule_id'], item['point_name']): item['segments']},
-                            capability=capability, asr_glossary=asr_glossary,
-                            repair_attempt=item['next_attempt'], base_key=item['validate_root'],
-                            split_depth=split_depth, max_split_depth=effective_max_split_depth,
-                            weak_reverified=weak_reverified or (item['kind'] == 'weak'),
-                            retry_generation=retry_generation,
-                        )['points']
+                        try:
+                            repaired = _findings(
+                                runtime, item['repair_key'], item['repair_prompt'], item['request'], index,
+                                retry=True, quota=quota, quota_prefix=quota_prefix,
+                                contexts={(item['rule_id'], item['point_name']): item['segments']},
+                                capability=capability, asr_glossary=asr_glossary,
+                                repair_attempt=item['next_attempt'], base_key=item['validate_root'],
+                                split_depth=split_depth, max_split_depth=effective_max_split_depth,
+                                weak_reverified=weak_reverified or (item['kind'] == 'weak'),
+                                retry_generation=retry_generation,
+                            )['points']
+                        except (ReviewError, ExecutionError) as exc:
+                            if (
+                                item['kind'] == 'weak'
+                                and getattr(exc, 'code', None) in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT', 'INVALID_EVIDENCE')
+                            ):
+                                log.warning(
+                                    'sop_review_weak_repair_fallback operation=%s weak_issue=%s error_code=%s',
+                                    operation, item['weak_issue'], exc.code,
+                                )
+                                return item['idx'], item['fallback']
+                            raise
                         return item['idx'], repaired[0]
 
                     repaired_items = _ordered_parallel(
@@ -1075,9 +1096,10 @@ def _scan_plan(runtime, phase: str, segments: list[dict], candidates: list[dict]
         reviewed_through = reviewed_seq if phase != 'final' else None
 
         def fits(window):
+            # Reserve a fixed rerun-reminder upper bound so window/group topology stays invariant across retry_generation.
             prompt, payload = _scan_request(phase, group, window, main_context,
                                             asr_glossary=asr_glossary, reviewed_through_seq=reviewed_through,
-                                            retry_generation=retry_generation)
+                                            retry_generation=_PLAN_RETRY_RESERVE_GENERATION)
             return runtime.fits(prompt, payload, _schema_for(group, allow_needs_context=True))
 
         if fits(active_originals):
@@ -1107,7 +1129,7 @@ def _scan_plan(runtime, phase: str, segments: list[dict], candidates: list[dict]
                     min_prompt, min_payload = _scan_request(
                         phase, min_group, lightest, main_context,
                         asr_glossary=asr_glossary, reviewed_through_seq=reviewed_through,
-                        retry_generation=retry_generation,
+                        retry_generation=_PLAN_RETRY_RESERVE_GENERATION,
                     )
                     need_group_split = runtime.fits(
                         min_prompt, min_payload, _schema_for(min_group, allow_needs_context=True),

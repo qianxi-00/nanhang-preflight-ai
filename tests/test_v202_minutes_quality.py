@@ -155,7 +155,22 @@ def test_m2_qa_prompt_and_deterministic_degradation_rules():
     sources = {('main', s['segment_id'], s['seq']): s for s in all_segs}
     shown = Presented(all_segs, sources)
 
-    # 1) Same-speaker monologue fake QA (dialogue) -> degrades to single valid question (dialogue)
+    # 1a) Same-speaker same-seq fake QA (dialogue) -> shrinks to single valid question (dialogue)
+    fake_same_seq = public_block(Block.model_validate(qa(
+        '颠簸呼唤铃同段',
+        [
+            turn('question', q_purser, '询问中度以上颠簸按几声呼唤铃？'),
+            turn('answer', q_purser, '组员回应两声铃。'),
+        ],
+        mode='dialogue', include_top_evidence=False,
+    )), shown)
+    degraded_same = _validate_qa_turns(fake_same_seq, sources)
+    assert degraded_same['kind'] == 'qa'
+    assert degraded_same['source_mode'] == 'dialogue'
+    assert len(degraded_same['turns']) == 1 and degraded_same['turns'][0]['role'] == 'question'
+    assert degraded_same['evidence'] == [ref(q_purser)]
+
+    # 1b) SM-03: Same-speaker distinct-seq monologue (dialogue) -> converts to paragraph preserving [1, 2]
     fake_mono = public_block(Block.model_validate(qa(
         '颠簸呼唤铃',
         [
@@ -165,10 +180,8 @@ def test_m2_qa_prompt_and_deterministic_degradation_rules():
         mode='dialogue', include_top_evidence=False,
     )), shown)
     degraded_mono = _validate_qa_turns(fake_mono, sources)
-    assert degraded_mono['kind'] == 'qa'
-    assert degraded_mono['source_mode'] == 'dialogue'
-    assert len(degraded_mono['turns']) == 1 and degraded_mono['turns'][0]['role'] == 'question'
-    assert degraded_mono['evidence'] == [ref(q_purser)]
+    assert degraded_mono['kind'] == 'paragraph'
+    assert [c['seq'] for c in degraded_mono['evidence']] == [1, 2]
 
     # 2) Same-speaker monologue summarized QA -> degrades to paragraph preserving merged evidence
     fake_sum = public_block(Block.model_validate(qa(
@@ -786,3 +799,337 @@ def test_m11_cleanup_stage15_ellipsis_route_salvage_topic_key_cn_numerals_and_pr
     assert _normalize_cn_numerals('三点一四')[0] == '3.14'
     assert _normalize_cn_numerals('零点五米')[0] == '0.5米'
     assert _normalize_cn_numerals('十分重要，十分钟后出发')[0] == '十分重要，10分钟后出发'
+
+
+# ===========================================================================
+# Fix Round 1 Regression Tests (SM-03, SM-04, SM-05, SM-06, SM-07, SM-11, SM-13)
+# ===========================================================================
+
+
+def test_sm03_qa_validation_preserves_distinct_seq_and_validates_per_round_q():
+    s1 = source('main', 1, '请问灭火瓶压力表如何检查？', speaker='purser')
+    s2 = source('main', 2, '指针处于绿区且铅封完好即正常。', speaker='purser')
+    s3 = source('main', 3, '那如果灭火瓶压力偏低需要怎么报修？', speaker='crew-1')
+    s4 = source('main', 4, '发现压力偏低立即通知机务并记录在客舱记录本。', speaker='purser')
+    s5 = source('main', 5, '后舱海伦灭火瓶存放位置在哪？', speaker=None)
+    s6 = source('main', 6, '在后舱最后排右侧储物柜内。', speaker=None)
+    s7 = source('main', 7, '氧气瓶压力放行标准是多少？', speaker=None)
+    all_segs = [s1, s2, s3, s4, s5, s6, s7]
+    sources = {('main', s['segment_id'], s['seq']): s for s in all_segs}
+    shown = Presented(all_segs, sources, shared_positions={('main', 5)})
+
+    # 1) Shared iPad mic (same speaker, distinct required seq=2) converts to paragraph -> ZERO retry / NO M7 degradation!
+    work = data(
+        [rule('r_ext', '灭火瓶检查', stage='安全必讲')],
+        [s1, s2],
+        claims={('r_ext', '确认'): [s1, s2]},
+        origins={'r_ext': 'main'},
+    )
+    draft_calls = [0]
+
+    def respond_shared_mic(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('r_ext', main_seqs=[1, 2])]}
+        draft_calls[0] += 1
+        return {'blocks': [qa(
+            '灭火瓶检查问答',
+            [
+                turn('question', s1, '提问灭火瓶压力表如何检查？'),
+                turn('answer', s2, '答复指针处于绿区且铅封完好即正常。'),
+            ],
+            mode='dialogue', include_top_evidence=False,
+        )]}
+
+    doc = generate(runtime=Replay(respond_shared_mic), align_final_evidence=True, **work)
+    assert draft_calls[0] == 1
+    assert 'summary' not in doc
+    blk, = topic(doc['sections'], 'r_ext')['blocks']
+    assert blk['kind'] == 'paragraph'
+    assert [c['seq'] for c in blk['evidence']] == [1, 2]
+
+    # 2) Multi-round: crew asks Q2, purser answers A2 -> validated against round_q (crew-1), MUST be preserved as QA!
+    crew_followup = public_block(Block.model_validate(qa(
+        '灭火瓶与报修多轮问答',
+        [
+            turn('question', s1, '提问灭火瓶压力表如何检查？'),
+            turn('answer', s3, '组员回应并追问压力偏低如何报修。'),
+            turn('question', s3, '询问灭火瓶压力偏低需要怎么报修？'),
+            turn('answer', s4, '乘务长答复发现压力偏低立即通知机务并记录。'),
+        ],
+        mode='dialogue', include_top_evidence=False,
+    )), shown)
+    assert _validate_qa_turns(crew_followup, sources)['kind'] == 'qa'
+    assert len(_validate_qa_turns(crew_followup, sources)['turns']) == 4
+
+    # 3) Multi-round with speaker_id=None: Round 2 fake same-seq answer [Q2(7), A2(7)] caught against Q2, not Q1!
+    nospeaker_r2_fake = public_block(Block.model_validate(qa(
+        '设备抽查',
+        [
+            turn('question', s5, '提问后舱海伦灭火瓶存放位置？'),
+            turn('answer', s6, '答复在后舱最后排右侧储物柜内。'),
+            turn('question', s7, '提问氧气瓶压力放行标准是多少？'),
+            turn('answer', s7, '指针在绿区。'),
+        ],
+        mode='dialogue', include_top_evidence=False,
+    )), shown)
+    fixed = _validate_qa_turns(nospeaker_r2_fake, sources, shared_positions={('main', 5)})
+    assert fixed['kind'] == 'qa'
+    assert [t['role'] for t in fixed['turns']] == ['question', 'answer', 'question']
+    assert [c['seq'] for c in fixed['evidence']] == [5, 6, 7]
+
+
+@pytest.mark.parametrize(
+    ('spoken_src', 'short_quote', 'formal_q'),
+    [
+        (
+            '哎，二号，那个水密瓶在你们后边哪块放着呢？怎么用？',
+            '那个水密瓶在你们后边',
+            '提问二号位后舱水灭火瓶的存放位置及使用方法。',
+        ),
+        (
+            '四号你背一下布设水撤怎么喊。',
+            '四号你背一下布设水撤怎么喊',
+            '提问无准备水上撤离的撤离口令内容。',
+        ),
+        (
+            '中度以上电波几声呼万灵？',
+            '中度以上电波几声呼万灵',
+            '提问中度以上颠簸时的呼唤铃信号要求。',
+        ),
+        (
+            '三号你说说氧气瓶指针绿区是多少帕斯？',
+            '氧气瓶指针绿区是多少帕斯',
+            '提问三号位氧气瓶压力指针正常范围标准。',
+        ),
+        (
+            '一号门滑梯怎么解除预位，操作步骤说一下。',
+            '一号门滑梯怎么解除预位',
+            '提问一号门滑梯解除预位的操作流程。',
+        ),
+        (
+            '如果客舱出现充电宝冒烟起火，先干嘛？',
+            '充电宝冒烟起火，先干嘛',
+            '提问客舱充电宝冒烟起火的首要处置措施。',
+        ),
+    ],
+)
+def test_sm04_colloquial_to_formal_questions_stay_grounded(spoken_src, short_quote, formal_q):
+    seg = source('main', 1, spoken_src, speaker='purser')
+    sources = {('main', seg['segment_id'], 1): seg}
+    q_turn = {
+        'role': 'question',
+        'text': formal_q,
+        'evidence': [{'phase': 'main', 'segment_id': seg['segment_id'], 'seq': 1, 'quote': short_quote}],
+    }
+    glossary_pairs = content_mod._clean_glossary_pairs(None)
+    assert content_mod._question_turn_grounded(q_turn, sources, glossary_pairs) is True
+
+
+@pytest.mark.parametrize(
+    ('spoken_src', 'fabricated_q'),
+    [
+        ('手提式氧气瓶的数量、放行标准和使用时间分别是多少？', '氧气瓶存放位置在哪里？'),
+        ('海伦灭火瓶有效期和压力指针标准是什么？', '海伦灭火瓶存放位置在哪里？'),
+        ('今天客座率九成，注意迎客服务。', '提问锂电池冒烟的应急处置流程。'),
+        ('大家证件和手电筒都检查了吗？', '提问撤离口令及水上撤离程序。'),
+    ],
+)
+def test_sm04_fabricated_topic_or_aspect_swap_questions_are_still_rejected(spoken_src, fabricated_q):
+    seg = source('main', 1, spoken_src, speaker='purser')
+    sources = {('main', seg['segment_id'], 1): seg}
+    q_turn = {'role': 'question', 'text': fabricated_q, 'evidence': [ref(seg)]}
+    glossary_pairs = content_mod._clean_glossary_pairs(None)
+    assert content_mod._question_turn_grounded(q_turn, sources, glossary_pairs) is False
+
+
+def test_sm05_factual_anchoring_eliminates_all_4_false_positive_classes_and_keeps_hallucination_guards():
+    # Class 1: QA cross-turn seat reference + meeting_info flight/aircraft whitelist
+    s_q = source('main', 1, '三号位，请确认应急手电筒和氧气瓶状态。', speaker='purser')
+    s_a = source('main', 2, '已检查，全部在绿区无异常。', speaker='crew-3')
+    s_gen = source('main', 3, '加强客舱巡视，落实双人核对，确保客舱安全。', speaker='purser')
+    s_num = source(
+        'main', 4,
+        '目标关门时间十一点零五，氧气瓶一千八百帕斯，巡航高度一万米，航程一个半小时，准备一刻钟，三、四号位和一至四号位联动配合。',
+        speaker='purser',
+    )
+    s_spoken = source('main', 5, '今天执飞南航三零零三，机型三二零，备机波音七三七，重点检查左一门滑梯。', speaker='purser')
+    s_fire = source('main', 6, '发生火情时三号位立即启动灾灭火小组，其他组员维持客舱秩序。', speaker='purser')
+    all_segs = [s_q, s_a, s_gen, s_num, s_spoken, s_fire]
+    sources = {('main', s['segment_id'], s['seq']): s for s in all_segs}
+
+    qa_blk = {
+        'kind': 'qa',
+        'title': '三号位设备核查',
+        'source_mode': 'dialogue',
+        'turns': [
+            {'role': 'question', 'text': '提问三号位应急手电筒和氧气瓶状态。', 'evidence': [ref(s_q)]},
+            {'role': 'answer', 'text': '三号位答复均已检查并在绿区。', 'evidence': [ref(s_a)]},
+        ],
+        'evidence': [ref(s_q), ref(s_a)],
+    }
+    assert find_ungrounded_facts(qa_blk, sources) == []
+
+    # meeting_info flight_no / aircraft_type whitelist
+    info_blk = {'kind': 'paragraph', 'text': '本班CZ3003（A320机型）加强客舱巡视并落实双人核对。', 'evidence': [ref(s_gen)]}
+    assert find_ungrounded_facts(info_blk, sources, meeting_info={'flight_no': 'CZ3003', 'aircraft_type': 'A320'}) == []
+
+    # Class 2: List ordinals, idioms, and 双人 -> 两人 / 2人
+    for text in (
+        '提出两项要求：1. 加强巡视；2. 落实核对。',
+        '（1）加强巡视；（2）落实核对。',
+        '一是加强巡视，二是落实核对。',
+        '10. 落实核对工作。',
+        '从两方面落实，确保每一个人万无一失，一一核对并再进行一次复核，强调两点要求。',
+        '要求两人交叉核对，确保2人复核到位。',
+    ):
+        assert find_ungrounded_facts({'kind': 'paragraph', 'text': text, 'evidence': [ref(s_gen)]}, sources) == [], text
+
+    # Class 3: Chinese time 点零X, 千/万, 一个半小时, 一刻钟, compound seat ranges
+    num_blk = {
+        'kind': 'paragraph',
+        'text': '目标关门11:05，压力1800 PSI，高度10000米，航程1.5小时，准备15分钟，1号位、2号位、3号位、4号位联动配合。',
+        'evidence': [ref(s_num)],
+    }
+    assert find_ungrounded_facts(num_blk, sources) == []
+
+    # Class 4: Spoken airline / aircraft / cabin door normalization
+    spoken_blk = {
+        'kind': 'paragraph',
+        'text': '本班执飞CZ3003，机型A320，备机B737，重点核查L1门滑梯。',
+        'evidence': [ref(s_spoken)],
+    }
+    assert find_ungrounded_facts(spoken_blk, sources) == []
+
+    # strip_ungrounded_sentences splits ONLY on 。！？\n, NEVER on ；!
+    semi_blk = {
+        'kind': 'paragraph',
+        'text': '强调两点要求：1. 加强客舱巡视；2. 成立三人灭火小组。其他组员维持客舱秩序。',
+        'evidence': [ref(s_fire)],
+    }
+    cleaned = content_mod.strip_ungrounded_sentences(semi_blk, sources)
+    assert cleaned is not None
+    assert cleaned['text'] == '其他组员维持客舱秩序。'
+    assert '2.' not in cleaned['text']
+
+    # Real hallucinations MUST STILL be caught!
+    halluc_blk = {
+        'kind': 'paragraph',
+        'text': '立即成立三人灭火小组，本班停靠远机位，执飞B737机型。',
+        'evidence': [ref(s_fire)],
+    }
+    missing = find_ungrounded_facts(halluc_blk, sources)
+    assert '3人' in missing and '远机位' in missing and 'B737' in missing
+
+
+def test_sm06_sop_dyn_04_is_never_misclassified_as_macro_overview():
+    r_macro = {
+        **rule('sop-base-07', '航班信息与重点风险识别', stage='航班信息', points=('航班概况',)),
+        'ruleType': 'base',
+    }
+    r_dyn04 = {
+        **rule('sop-dyn-04', '设备故障专项服务动态覆盖', stage='航班信息', points=('故障与限制说明',)),
+        'ruleType': 'dynamic',
+    }
+    assert minutes_mod._compact_rule(r_dyn04)['ruleType'] == 'dynamic'
+    assert minutes_mod._is_macro_overview_rule(minutes_mod._compact_rule(r_macro)) is True
+    assert minutes_mod._is_macro_overview_rule(minutes_mod._compact_rule(r_dyn04)) is False
+
+    # End-to-end in generate(): sop-dyn-04 keeps QA blocks intact instead of being flattened by M10a!
+    s1 = source('main', 1, '今天执飞成都，客座率九成。', speaker='purser')
+    s2 = source('main', 2, '阅读灯保留故障怎么处理？', speaker='purser')
+    s3 = source('main', 3, '受影响座位调换并向旅客做好解释安抚。', speaker='crew-1')
+    work = data(
+        [r_macro, r_dyn04], [s1, s2, s3],
+        claims={('sop-base-07', '航班概况'): [s1], ('sop-dyn-04', '故障与限制说明'): [s2, s3]},
+        origins={'sop-base-07': 'main', 'sop-dyn-04': 'main'},
+    )
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [
+                route_item('sop-base-07', main_seqs=[1]),
+                route_item('sop-dyn-04', main_seqs=[2, 3]),
+            ]}
+        if payload['rule']['id'] == 'sop-base-07':
+            return {'blocks': [paragraph(s1, '本班执飞成都，客座率九成。')]}
+        return {'blocks': [qa(
+            '阅读灯故障处置',
+            [
+                turn('question', s2, '提问阅读灯保留故障怎么处理？'),
+                turn('answer', s3, '答复调换受影响座位并做好解释安抚。'),
+            ],
+            mode='dialogue', include_top_evidence=False,
+        )]}
+
+    doc = generate(runtime=Replay(respond), align_final_evidence=True, **work)
+    dyn_blk, = topic(doc['sections'], 'sop-dyn-04')['blocks']
+    assert dyn_blk['kind'] == 'qa'
+
+
+def test_sm07_budget_atomic_required_initial_prevents_concurrent_retry_starvation():
+    """SM-07: _pending_required decrements atomically inside try_consume(is_required_initial=True)."""
+    budget = _MinutesBudget(10)
+    budget.set_pending_required(10)
+
+    # Before any required topic consumes its initial call, NO retry call may steal from the 10 reserved slots!
+    assert budget.can_retry() is False
+    assert budget.try_consume(reserve_for_required=True) is False
+
+    # Required topic 1 consumes its initial call atomically: used 0->1, pending_required 10->9; rem(9) == pending(9).
+    assert budget.try_consume(is_required_initial=True) is True
+    assert budget.used == 1 and budget.remaining() == 9
+    assert budget.can_retry() is False  # Still cannot steal retries from the remaining 9 required topics!
+    assert budget.try_consume(reserve_for_required=True) is False
+
+    # All 10 required topics get their initial call guaranteed!
+    for _ in range(9):
+        assert budget.try_consume(is_required_initial=True) is True
+    assert budget.used == 10 and budget.remaining() == 0
+
+
+def test_sm11_cross_phase_exact_match_does_not_hijack_same_phase_fuzzy_match():
+    """SM-11: M1 mixed-phase Presented scopes cross-segment exact matching to cand_phase == phase."""
+    m5 = source('main', 5, '请大家确认客舱海伦灭火瓶压力指针处于绿区且铅封完好。')
+    s1 = source('supplement', 1, '请大家确认客舱海伦灭火瓶压力指针处于绿区且铅封正常。')
+    m6 = source('main', 6, '本班停靠近机位请提前做好登机准备。')
+    s2 = source('supplement', 2, '本班停靠近机位请提前做好登机准备。')
+    all_segs = [m5, m6, s1, s2]
+    sources = {(s['phase'], s['segment_id'], s['seq']): s for s in all_segs}
+    shown = Presented(all_segs, sources)
+
+    # Stage 1: main block cites (main, 5) with 1-char deviation ("正常" vs "完好") that happens to match (supplement, 1) verbatim!
+    # MUST resolve to (main, 5) fuzzy match instead of raising cross-phase INVALID_EVIDENCE!
+    ev = shown.evidence([SourceRef(phase='main', seq=5, quote='客舱海伦灭火瓶压力指针处于绿区且铅封正常')], 'main')
+    assert len(ev) == 1 and ev[0]['phase'] == 'main' and ev[0]['seq'] == 5
+
+    # Stage 2: main block cites wrong seq=99, exact text exists in both (main, 6) and (supplement, 2) -> auto-corrects to unique (main, 6)!
+    ev2 = shown.evidence([SourceRef(phase='main', seq=99, quote='本班停靠近机位请提前做好登机准备')], 'main')
+    assert len(ev2) == 1 and ev2[0]['phase'] == 'main' and ev2[0]['seq'] == 6
+
+
+def test_sm13_dedup_macro_blocks_does_not_mutate_cached_result_dict():
+    macro = rule('sop-base-07', '航班信息与重点风险识别', stage='航班信息', points=('航班信息', '重点风险'))
+    lithium = rule('sop-base-11', '锂电池风险管控', stage='安全必讲', points=('锂电池防控',))
+    s1 = source('main', 1, '今天执飞深圳，客座率九成。')
+    s2 = source('main', 2, '客舱内严禁使用充电宝给手机充电，冒烟立即控制报告。')
+
+    cached_macro_res = {
+        'blocks': [
+            {'kind': 'paragraph', 'text': '本班执飞深圳，客座率九成。', 'evidence': [ref(s1)]},
+            {'kind': 'paragraph', 'text': '客舱内严禁使用充电宝给手机充电，冒烟立即控制报告。', 'evidence': [ref(s2)]},
+        ],
+    }
+    lithium_res = {
+        'blocks': [
+            {'kind': 'paragraph', 'text': '客舱内严禁使用充电宝给手机充电，发现冒烟立即控制报告。', 'evidence': [ref(s2)]},
+        ],
+    }
+    sop_results = [cached_macro_res, lithium_res]
+    minutes_mod._dedup_macro_blocks(
+        [macro, lithium],
+        {'sop-base-07': [ref(s1)], 'sop-base-11': [ref(s2)]},
+        sop_results,
+    )
+    # List element updated to shallow copy with 1 block, original cached dict untouched (still 2 blocks)!
+    assert len(sop_results[0]['blocks']) == 1
+    assert len(cached_macro_res['blocks']) == 2

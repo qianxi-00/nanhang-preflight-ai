@@ -53,7 +53,6 @@ _SHORT_ANCHOR_QUOTE_CHARS = 200
 _BACKFILL_MIN_CHARS = 25
 _MACRO_DEDUP_MIN_OVERLAP = 0.40
 _DEFAULT_SOFT_BUDGET = 40
-_MACRO_OVERVIEW_STAGE = '航班信息'
 _MACRO_OVERVIEW_KEYWORDS = ('航班信息', '重点风险识别', '航班概况', '总体概况')
 _MINUTES_RETRY_POLICY = RetryPolicy(
     max_retries=3,
@@ -103,7 +102,7 @@ class _MinutesBudget:
         with self._lock:
             return (self.limit - self._used) >= 2
 
-    def try_consume(self, *, reserve_for_required: bool = False) -> bool:
+    def try_consume(self, *, reserve_for_required: bool = False, is_required_initial: bool = False) -> bool:
         with self._lock:
             rem = self.limit - self._used
             if rem <= 0:
@@ -111,6 +110,8 @@ class _MinutesBudget:
             if reserve_for_required and rem <= self._pending_required:
                 return False
             self._used += 1
+            if is_required_initial and self._pending_required > 0:
+                self._pending_required -= 1
             return True
 
 
@@ -169,8 +170,12 @@ def _parallel_limit(runtime) -> int:
 def _call_minutes(runtime, key: str, prompt: str, payload: dict, schema, *,
                   capability: str = 'minutes_compose',
                   budget: _MinutesBudget | None = None,
-                  reserve_for_required: bool = False):
-    if budget is not None and not budget.try_consume(reserve_for_required=reserve_for_required):
+                  reserve_for_required: bool = False,
+                  is_required_initial: bool = False):
+    if budget is not None and not budget.try_consume(
+        reserve_for_required=reserve_for_required,
+        is_required_initial=is_required_initial,
+    ):
         raise _MinutesBudgetExhausted()
     try:
         params = inspect.signature(runtime.call).parameters
@@ -187,7 +192,7 @@ def _llm_segments(window: list[dict]) -> list[dict]:
 
 
 def _compact_rule(rule: dict) -> dict:
-    keys = ('id', 'name', 'sopStage', 'itemCategory', 'riskLevel', 'coverageMode', 'recognitionPoints')
+    keys = ('id', 'name', 'sopStage', 'itemCategory', 'ruleType', 'riskLevel', 'coverageMode', 'recognitionPoints')
     compacted = {k: rule[k] for k in keys if k in rule}
     prompt = rule.get('recognitionPrompt')
     if isinstance(prompt, str) and prompt.strip():
@@ -219,8 +224,10 @@ def _light_coverage_evidence(refs: list[dict]) -> list[dict]:
 def _is_macro_overview_rule(rule: dict | None) -> bool:
     if rule is None:
         return False
-    if rule.get('sopStage') == _MACRO_OVERVIEW_STAGE or rule.get('id') == 'sop-base-07':
+    if rule.get('id') == 'sop-base-07':
         return True
+    if rule.get('ruleType') == 'dynamic':
+        return False
     name = rule.get('name') or ''
     return any(kw in name for kw in _MACRO_OVERVIEW_KEYWORDS)
 
@@ -642,9 +649,11 @@ def _validate_draft_output(output: DraftOutput, presented: Presented, *,
                            is_macro: bool = False,
                            has_citable: bool = False,
                            allow_empty: bool = False,
-                           asr_glossary: dict[str, str] | None = None) -> tuple[list[dict], list[tuple[str, str]]]:
+                           asr_glossary: dict[str, str] | None = None,
+                           meeting_info: dict | None = None) -> tuple[list[dict], list[tuple[str, str]]]:
     valid: list[dict] = []
     errors: list[tuple[str, str]] = []
+    required_positions = {(ref['phase'], ref['seq']) for ref in required}
     for idx, block in enumerate(output.blocks):
         if block.phase == 'supplement' and not supplement_required:
             errors.append(('INVALID_EVIDENCE', f'第 {idx + 1} 个块非法：supplement_required 为 false 时禁止输出 supplement 块'))
@@ -665,13 +674,22 @@ def _validate_draft_output(output: DraftOutput, presented: Presented, *,
 
         # M2: Real-answer QA deterministic validation & degradation (no extra LLM call).
         if public['kind'] == 'qa':
-            public = _validate_qa_turns(public, presented.sources, asr_glossary=asr_glossary)
+            public = _validate_qa_turns(
+                public, presented.sources,
+                asr_glossary=asr_glossary,
+                required_positions=required_positions,
+                shared_positions=presented.shared_positions,
+            )
 
         # M3: Deterministic factual-anchoring check against cited evidence & full source segment.
-        ungrounded = find_ungrounded_facts(public, presented.sources, asr_glossary=asr_glossary)
+        ungrounded = find_ungrounded_facts(
+            public, presented.sources, asr_glossary=asr_glossary, meeting_info=meeting_info,
+        )
         if ungrounded:
             if salvage:
-                cleaned = strip_ungrounded_sentences(public, presented.sources, asr_glossary=asr_glossary)
+                cleaned = strip_ungrounded_sentences(
+                    public, presented.sources, asr_glossary=asr_glossary, meeting_info=meeting_info,
+                )
                 if cleaned is not None:
                     log.warning(
                         'minutes_factual_hallucination_stripped topic=%s tokens=%s',
@@ -807,7 +825,9 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
                   budget: _MinutesBudget | None = None,
                   explanation: str = '',
                   allow_empty: bool = False,
-                  shared_positions: set[tuple[str, int]] | None = None) -> dict:
+                  shared_positions: set[tuple[str, int]] | None = None,
+                  meeting_info: dict | None = None,
+                  required_slot_pending: list[bool] | None = None) -> dict:
     win_base = {**base_payload, 'coverage_evidence': _light_coverage_evidence(win_required)}
     payload = {**win_base, 'segments': _llm_segments(win_citable)}
     if context_segments:
@@ -824,12 +844,19 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
                 reserve_for_required: bool = False,
                 call_presented: Presented = presented) -> tuple[list[dict], list[tuple[str, str]], DraftOutput | None]:
         nonlocal budget_hit
+        claim_required_initial = False
+        if not reserve_for_required and required_slot_pending and required_slot_pending[0]:
+            required_slot_pending[0] = False
+            claim_required_initial = True
         try:
             output = _call_minutes(
                 runtime, call_key, call_prompt, call_payload, DraftOutput,
                 budget=budget, reserve_for_required=reserve_for_required,
+                is_required_initial=claim_required_initial,
             )
         except _MinutesBudgetExhausted:
+            if claim_required_initial and budget is not None:
+                budget.mark_required_started()
             budget_hit = True
             log.warning('minutes_draft_soft_budget_exhausted work_key=%s topic=%s', call_key, topic_label)
             return [], [('SOFT_BUDGET_EXHAUSTED', '纪要阶段软调用预算耗尽')], None
@@ -846,6 +873,7 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
             output, call_presented, required=win_required, supplement_required=supplement_required,
             salvage=salvage, topic_label=topic_label, is_macro=is_macro,
             has_citable=has_citable, allow_empty=allow_empty, asr_glossary=asr_glossary,
+            meeting_info=meeting_info,
         )
         return valid, errors, output
 
@@ -958,7 +986,9 @@ def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
                  budget: _MinutesBudget | None = None,
                  explanation: str = '',
                  allow_empty: bool = False,
-                 shared_positions: set[tuple[str, int]] | None = None) -> dict:
+                 shared_positions: set[tuple[str, int]] | None = None,
+                 meeting_info: dict | None = None,
+                 required_slot_pending: list[bool] | None = None) -> dict:
     main_seqs = route_entry['main_seqs']
     supp_seqs = route_entry['supplement_seqs'] if supplement_required else []
     if not main_seqs and not supp_seqs and not required:
@@ -997,6 +1027,7 @@ def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
             context_segments=context or None, draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
             asr_glossary=asr_glossary, budget=budget, explanation=explanation,
             allow_empty=allow_empty, shared_positions=shared_positions,
+            meeting_info=meeting_info, required_slot_pending=required_slot_pending,
         )
 
     combined: list[dict] = []
@@ -1017,6 +1048,7 @@ def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
                 context_segments=None, draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
                 asr_glossary=asr_glossary, budget=budget, explanation=explanation,
                 allow_empty=allow_empty, shared_positions=shared_positions,
+                meeting_info=meeting_info, required_slot_pending=required_slot_pending,
             ),
             cache_if=lambda r: not r.get('degraded'),
         )
@@ -1051,7 +1083,7 @@ def _dedup_macro_blocks(
     if not specialized_required_pos:
         return
 
-    for rule, res in zip(covered_rules, sop_results):
+    for idx, (rule, res) in enumerate(zip(covered_rules, sop_results)):
         if not _is_macro_overview_rule(rule):
             continue
         ident = rule['id']
@@ -1075,7 +1107,7 @@ def _dedup_macro_blocks(
             kept.append(blk)
         if dropped and kept:
             log.info('minutes_macro_cross_topic_deduped rule_id=%s dropped=%d kept=%d', ident, dropped, len(kept))
-            res['blocks'] = kept
+            sop_results[idx] = {**res, 'blocks': kept}
 
 
 def _block_order(block: dict) -> tuple[bool, float, int]:
@@ -1396,8 +1428,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
             )
 
             def execute_topic():
-                if count_required_start:
-                    budget.mark_required_started()
+                required_slot_pending = [count_required_start]
                 try:
                     return _draft_topic(
                         runtime, draft_key, retry_key, rule, route_entry, refs,
@@ -1410,9 +1441,16 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                         explanation=explanation_for(rule),
                         allow_empty=allow_empty,
                         shared_positions=shared_positions,
+                        meeting_info=meeting_info,
+                        required_slot_pending=required_slot_pending,
                     )
                 except MinutesError as exc:
                     return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
+                finally:
+                    # Release reservation only if topic exited without ever consuming its initial call slot.
+                    if required_slot_pending[0]:
+                        required_slot_pending[0] = False
+                        budget.mark_required_started()
 
             return runtime.memo(vkey, execute_topic, cache_if=lambda res: 'error' not in res and not res.get('degraded'))
 

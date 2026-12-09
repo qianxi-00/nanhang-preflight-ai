@@ -902,7 +902,7 @@
       "get": {
         "operationId": "getTask",
         "summary": "按任务 ID 补查进度与结果",
-        "description": "正常业务接收算法主动推送。本接口用于补查/排障，终态结构与推送中的 task 完全相同。主会会中任务不对外；补录末检与纪要任务在内部重跑期间 status 可能从 running 回到 queued，主会末检不内部重跑；阶段末检成功且已自动建立纪要时同时提供 next_minutes_task_id。",
+        "description": "正常业务接收算法主动推送。本接口用于补查/排障，终态结构与推送中的 task 完全相同。主会会中任务不对外；主会末检（默认 1 次）、补录末检与纪要任务在内部重跑期间 status 可能从 running 回到 queued；阶段末检成功且已自动建立纪要时同时提供 next_minutes_task_id。",
         "parameters": [
           {
             "name": "task_id",
@@ -4765,7 +4765,7 @@
           },
           "supplement_sections": {
             "type": "array",
-            "description": "补录纪要。按 SOP 阶段归组，只收录主会原遗漏中经终审需补录证据才覆盖的规则及其实际补讲。无相应补讲时返回空数组。",
+            "description": "补录纪要。按 SOP 阶段归组，收录主会原遗漏中经补录覆盖的规则，以及主会已覆盖但终审同时引用补录证据的规则及其实际补讲。无相应补讲时返回空数组。",
             "items": {
               "$ref": "#/components/schemas/MinutesSection"
             },
@@ -4794,6 +4794,35 @@
                 ]
               }
             ]
+          },
+          "summary": {
+            "type": "object",
+            "description": "可选的纪要生成摘要标记；仅当个别议题因重试耗尽或预算保护触发确定性降级兜底时出现。",
+            "properties": {
+              "degraded": {
+                "type": "boolean",
+                "description": "是否存在降级兜底议题。"
+              },
+              "degraded_topic_count": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "触发降级兜底的议题数量。"
+              },
+              "degraded_topic_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "触发降级兜底的议题 rule_id（或其他事项标识）列表。"
+              }
+            },
+            "example": {
+              "degraded": true,
+              "degraded_topic_count": 1,
+              "degraded_topic_ids": [
+                "demo-duty"
+              ]
+            }
           }
         }
       },
@@ -5122,7 +5151,7 @@
               "queued",
               "running"
             ],
-            "description": "任务处理状态；模型故障属于任务失败，不等同于 SOP 未覆盖。补录末检与纪要任务内部重跑时可能从 running 回到 queued（期间不推送）；主会末检不进行内部重跑。",
+            "description": "任务处理状态；模型故障属于任务失败，不等同于 SOP 未覆盖。主会末检（默认 1 次）、补录末检与纪要任务内部重跑时可能从 running 回到 queued（期间不推送）。",
             "example": "running"
           }
         },

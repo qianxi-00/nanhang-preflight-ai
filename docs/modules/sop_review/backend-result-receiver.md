@@ -11,7 +11,7 @@
 | 方法 / 路径 | `POST /api/v1/sop-provider/task-results`（推荐名，若需纳入后端既有统一接收前缀，在双方评审后约定一个确定路径） |
 | 请求格式 | `application/json; charset=utf-8`，契约见 [OpenAPI `TaskResultEvent`](openapi.json) |
 | 鉴权 | 为「算法 → 后端」单独签发专用 Bearer。它与「后端 → 算法」的 service bearer 不同，不能在 Apifox/前端/业务日志暴露 |
-| 成功响应 | `204 No Content`（或 `2xx`）；只有事件去重记录和业务更新已可靠持久化后才能回 204。重复或已判定更旧的事件推荐回 204；若接收端返回 `409`（幂等重复），算法发送端同样视为已送达确认 |
+| 成功响应 | `204 No Content`（或 `2xx`）；只有事件去重记录和业务更新已可靠持久化后才能回 204。重复或已判定更旧的事件推荐回 204；发送端默认仅将 `2xx` 视为确认（避免保序接收端跳号 `409` 被静默确认），若后端显式约定以 `409` 表示幂等重复，需在发送端配置 `SOP_RESULT_SUCCESS_CODES=200,204,409` |
 | 重试 | 同一 `event_id`、同一 `event_seq`、同一 `task`，不可将旧事件改写后重发。接收侧先持久化事件和投影更新，再回 204；超时/断连可能造成至少一次投递。遇到不可恢复 4xx 被隔离（`quarantined`）时仅隔离该事件并记告警，不再永久阻塞同会议后续事件 |
 
 算法在终态任务的持久化事务里同时建立 outbox 事件，事务提交后立即唤醒发送器；发送不阻塞 API 收稿或已提交识别结果。网络推送是近实时但不可能承诺物理零延迟。失败的回调重投不重新运行模型。**主会末检（`main.final`，时限 `120` 秒）、补录末检（`supplement.final`，时限 `300` 秒）与纪要（`minutes.final`，时限 `600` 秒）**遇到可重试失败时，算法均先用同一任务在内部重跑一次（期间 `status` 会由 `running` 回到 `queued` 且不推送事件），仍失败才发布 `failed` 终态；若 `main.final` 最终仍以 `failed` 且 `retryable=true` 失败且尚无主会基线，后端重放主会最终批即可触发新 `MAIN_FINAL` 任务自动恢复（无需新增接口）。`processing_duration_ms` 仅计量**最后一次执行尝试（final attempt）**的耗时（毫秒）。最终任务仍可经 `GET /api/v1/sop/tasks/{task_id}` 补查；正常页面不依赖定时轮询。
@@ -26,7 +26,7 @@
 
 ### 2. 补录会中实时刷新：`event_type=supplement.live`
 
-- **触发：** 算法完成一轮补录增量识别后，或补录封口吸收了尚未执行完成的已公开补录排队轮时。不是每收一条分句都推；达到配置批量/时间触发并完成真实任务，或被补录封口吸收（`status="absorbed"`）时推送终态事件。
+- **触发：** 算法完成一轮补录增量识别后，或补录封口吸收了尚未执行完成的已公开补录排队轮时。不是每收一条分句都推；达到配置批量/时间触发并完成真实任务，或被补录封口吸收（按 OpenAPI 0.8.0 `TaskFailed` 契约推送 `status="failed"`、`error_code="SUPERSEDED_BY_FINAL"`、`retryable=false`）时推送终态事件。
 - **携带：** `task.kind=supplement_review`，结果是当前补录阶段的累计快照，保留主会证据归属并新增补录已命中的证据；覆盖率字段**省略**，不表示 0。错误终态保留事件类型但没有 `result`。
 - **后端动作：** 只刷新补录页面中主会原未达标规则的勾选、要点和证据。已在主会达标的 `any` 规则中残留未覆盖要点不成为补录候选；主会与补录采用分阶段传入的 ASR，算法不向补录判定调用发送主会全文。
 
@@ -44,7 +44,7 @@
 
 ### 纪要块（`MinutesBlock`）与证据（`evidence.quote`）说明
 
-- **`evidence.quote`**：始终承载回绑后的**完整已呈现 VAD 分句原文**（authoritative VAD segment text），而非分句内部的截取切片。对于 `qa` 块和纯 `turns` 的 `case` 块，块级 `evidence` 等于各轮 `turn.evidence` 的有序并集。
+- **`evidence.quote`**：由程序按 `(phase, seq)` 从锁定原文确定性回绑：长度不超过 260 字且非跨议题共享段时返回**完整已呈现 VAD 分句原文**，超过 260 字或跨议题共享段时返回包含锚点的精准自然句/句窗摘录（最长 260 字）。对于 `qa` 块和纯 `turns` 的 `case` 块，块级 `evidence` 等于各轮 `turn.evidence` 的有序并集。
 - **`qa` 轮次（`turns`）**：支持多轮 `Q -> A -> Q -> A...`，末尾的 `role="question"` 可表示乘务长总结或要求收口；`source_mode="dialogue"` 下单条 `[Q]` 表示会上提问但未作答的真实问题（不编造回答）。
 - **`case` 轮次（`turns`）**：使用双轮 `turns` 时，`question` 描述事件背景、`answer` 描述防控或处置要求；仅简短提及而未展开讲述的案例，使用单条 `question` 轮次或 `text` 明确写明“未展开讲述”。
 

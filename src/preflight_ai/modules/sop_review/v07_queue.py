@@ -2,12 +2,12 @@ import logging
 from time import monotonic
 from uuid import uuid4
 
-from sqlalchemy import and_, func, insert, or_, select, update
+from sqlalchemy import and_, delete, func, insert, or_, select, update
 
 from preflight_ai.modules.sop_review.v07_service import ACTIVE, MAIN_FINAL, MAIN_LIVE, MINUTES, active_tasks
 from preflight_ai.platform.db_compat import supports_skip_locked
 from preflight_ai.platform.sop_v07_model import model_binding
-from preflight_ai.platform.sop_v07_store import attempts, outbox, tasks
+from preflight_ai.platform.sop_v07_store import artifacts, attempts, outbox, tasks
 
 
 log = logging.getLogger('sop.v08.queue')
@@ -153,6 +153,19 @@ class Queue:
                 or code == 'TASK_LEASE_EXHAUSTED' or len(done) >= max_reruns):
             return False
         self._end_attempt(conn, task, now, code)
+        if code == 'MODEL_CONFIGURATION_CHANGED':
+            # Purge stale artifacts computed under the previous model/binding so rerun recomputes cleanly.
+            conn.execute(delete(artifacts).where(artifacts.c.task_id == task['id']))
+            cache = getattr(self.store, '_artifact_cache', None)
+            lock = getattr(self.store, '_artifact_lock', None)
+            if cache is not None:
+                if lock is not None:
+                    with lock:
+                        for cache_key in [k for k in cache if k[0] == task['id']]:
+                            cache.pop(cache_key, None)
+                else:
+                    for cache_key in [k for k in cache if k[0] == task['id']]:
+                        cache.pop(cache_key, None)
         record = {'error_code': code, 'started_at': task['started_at'], 'ended_at': now,
                   'calls': task['calls'], 'tokens': task['tokens']}
         # Refresh model & binding so MODEL_CONFIGURATION_CHANGED reruns converge instead of looping.

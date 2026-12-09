@@ -267,16 +267,21 @@ class SopService:
                         cursor['sealed'] = through
                         for task in active_tasks(conn, meeting_id):
                             if task['phase'] == phase:
-                                self.store.save_task(conn, task['id'], status='absorbed', ended_at=now, lease=None, lease_until=None)
                                 conn.execute(update(attempts).where(
                                     attempts.c.task_id == task['id'], attempts.c.ended_at.is_(None),
                                 ).values(ended_at=now, outcome='ABSORBED'))
-                                if task['kind'] != MAIN_LIVE:
-                                    absorbed_task = {
-                                        **task, 'status': 'absorbed', 'ended_at': now,
-                                        'error_code': None, 'retryable': 0,
+                                if task['kind'] == MAIN_LIVE:
+                                    self.store.save_task(conn, task['id'], status='absorbed', ended_at=now, lease=None, lease_until=None)
+                                else:
+                                    self.store.save_task(
+                                        conn, task['id'], status='failed', ended_at=now, lease=None, lease_until=None,
+                                        error_code='SUPERSEDED_BY_FINAL', retryable=0,
+                                    )
+                                    superseded_task = {
+                                        **task, 'status': 'failed', 'ended_at': now,
+                                        'error_code': 'SUPERSEDED_BY_FINAL', 'retryable': 0,
                                     }
-                                    body = self.serialize_task(absorbed_task)
+                                    body = self.serialize_task(superseded_task)
                                     event_type = f"{phase}.{'final' if task['phase_final'] else 'live'}"
                                     seq = state.get('event_seq', 0) + 1
                                     state['event_seq'] = seq
