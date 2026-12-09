@@ -171,6 +171,80 @@ def test_v202_new_config_keys_defaults_yaml_env_and_validation(tmp_path, monkeyp
             assert loaded.capability_route(cap).thinking == 'disabled'
 
 
+def test_v202_cross_module_config_wiring_end_to_end(tmp_path):
+    """Verify v2.0.2 YAML Settings wire end-to-end into SOP queue, Minutes budget, QA TurnStore, and QA Knowledge."""
+    from preflight_ai.app.qa_services import create_api_services
+    from preflight_ai.app.qa_worker import _stores as qa_worker_stores
+    from preflight_ai.app.v07_worker import _derive_runtime
+    from preflight_ai.modules.meeting_minutes.v07 import _resolve_soft_budget
+    from preflight_ai.modules.qa.knowledge import Knowledge
+    from preflight_ai.modules.sop_review.v07_queue import Queue
+    from preflight_ai.platform.sop_v07_runtime import TaskRuntime
+
+    db_url = f'sqlite:///{(tmp_path / "wiring.db").as_posix()}'
+    cfg = tmp_path / 'wiring.yaml'
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                'sop': {'max_task_calls_cap': 250},
+                'minutes': {'max_calls': 28},
+                'qa': {
+                    'legacy_cutover': True,
+                    'synonyms': {'客舱氧瓶': ['便携式氧气瓶']},
+                },
+            },
+            allow_unicode=True,
+        ),
+        encoding='utf-8',
+    )
+    settings = Settings(_env_file=None, config_file=cfg, database_url=db_url, qa_database_url=db_url)
+
+    # 1) SOP dynamic call cap wired into Queue._plan()
+    queue = Queue(SimpleNamespace(store=None, settings=settings))
+    big_rules = [{'id': f'r{i}', 'recognitionPoints': [{'name': f'p{j}'} for j in range(10)]} for i in range(10)]
+    meeting = {
+        'snapshot_id': 'snap-1',
+        'rules': big_rules,
+        'state': {
+            'main': {'latest': None, 'reviewed': 0, 'sealed': 10},
+            'supplement': {'latest': None, 'reviewed': 0, 'sealed': 0},
+            'main_baseline': None,
+            'operations': {'minutes': {'params': {}}},
+        },
+    }
+    plan = queue._plan(meeting, {'kind': 'review', 'phase': 'main', 'phase_final': True, 'target': 10})
+    assert plan['limits']['calls'] == 250
+
+    # 2) minutes.max_calls wired into TaskRuntime -> _derive_runtime -> meeting_minutes._resolve_soft_budget
+    claim = {
+        'clock_monotonic': 100.0,
+        'started_at': 100.0,
+        'claimed_at': 100.0,
+        'plan': {'deadline_seconds': 600, 'limits': {'calls': 250, 'retries': 1, 'timeout': 30, 'context': 8000, 'output': 1000}},
+    }
+    rt = TaskRuntime(None, claim, None, None, minutes_soft_budget=settings.minutes_max_calls)
+    derived = _derive_runtime(rt, None)
+    assert derived.minutes_soft_budget == 28
+    assert _resolve_soft_budget(derived).limit == 28
+
+    # 3) qa.legacy_cutover wired into both qa_services and qa_worker TurnStore
+    turns_api, _sync_api, close_api = create_api_services(settings, schema_checker=lambda *a, **kw: None)
+    try:
+        assert turns_api.store.legacy_cutover is True
+    finally:
+        close_api()
+    w_turn, w_index = qa_worker_stores(settings)
+    try:
+        assert w_turn.legacy_cutover is True
+        # 4) qa.synonyms wired into Knowledge synonym expansion
+        knowledge = Knowledge(w_index, provider=None, parser=None, synonyms=settings.qa_synonyms)
+        assert '便携式氧气瓶' in knowledge.synonyms.get('客舱氧瓶', ())
+        assert '客舱氧瓶' in knowledge.synonyms.get('便携式氧气瓶', ())
+    finally:
+        w_index.close()
+        w_turn.close()
+
+
 # ── P1: HiAgent 504 single fallback, sync timeout non-duplication, risk cap ──
 
 

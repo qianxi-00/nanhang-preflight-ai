@@ -668,16 +668,16 @@ def test_r1_p1_2_cross_group_deep_verify_repacking_compresses_18_rule_remnants()
 
 
 def test_r1_p1_3_and_p1_4_prefix_v11_optional_anchors_key_and_prompt_consistency():
-    assert _PREFIX == 'minutes/v11'
+    assert _PREFIX == 'minutes/v12'
 
     r_macro = rule('sop-base-07', '航班信息与重点风险识别', stage='航班信息')
     s1 = source('main', 1, '航班宏观信息。')
     s2 = source('main', 2, '补充信息。')
     route_entry = {'main_seqs': [1, 2], 'supplement_seqs': []}
-    k_none = verified_topic_key_for('minutes/v11/aligned', r_macro, route_entry, [ref(s2)])
-    k_empty = verified_topic_key_for('minutes/v11/aligned', r_macro, route_entry, [ref(s2)], optional_anchors=[])
-    k_opt1 = verified_topic_key_for('minutes/v11/aligned', r_macro, route_entry, [ref(s2)], optional_anchors=[ref(s1)])
-    k_opt2 = verified_topic_key_for('minutes/v11/aligned', r_macro, route_entry, [ref(s2)], optional_anchors=[ref(s2)])
+    k_none = verified_topic_key_for(f'{_PREFIX}/aligned', r_macro, route_entry, [ref(s2)])
+    k_empty = verified_topic_key_for(f'{_PREFIX}/aligned', r_macro, route_entry, [ref(s2)], optional_anchors=[])
+    k_opt1 = verified_topic_key_for(f'{_PREFIX}/aligned', r_macro, route_entry, [ref(s2)], optional_anchors=[ref(s1)])
+    k_opt2 = verified_topic_key_for(f'{_PREFIX}/aligned', r_macro, route_entry, [ref(s2)], optional_anchors=[ref(s2)])
     assert k_none == k_empty
     assert k_opt1 != k_none
     assert k_opt1 != k_opt2
@@ -834,10 +834,12 @@ def test_r1_p2_7_and_p2_8_tail_smuggling_blocked_and_retry_drops_neighbor_promot
 
 
 def test_r2_gap1_main_covered_rule_with_supplement_only_final_anchors_falls_back_to_main_baseline(caplog):
-    """Reproduces 02 sop-base-13: covered in main_baseline, supplement-only anchors in final_coverage.
+    """Updated for v2.0.2 M1: covered in main_baseline, supplement-only anchors in final_coverage.
 
-    MUST fall back to main_baseline's verified main-phase anchors, strip disallowed supplement anchors,
-    produce non-empty main blocks in sections, and NEVER leak into supplement_sections.
+    Under v2.0.2 M1, final_coverage supplement citations release supplement anchors and set
+    supplement_required=True even for main-covered rules, while scoping pure_supplement_ids to
+    originally-omitted rules so main-covered rules keep main routes and pure supplement rules
+    still strip stray main routes.
     """
     r_gate = rule('sop-base-13', '目标关门时间与特情报告', stage='运行必讲', points=('目标关门时间', '特情报告'))
     r_macro = rule('sop-base-07', '航班信息与重点风险识别', stage='航班信息', points=('人的因素', '重点风险判断'))
@@ -868,7 +870,7 @@ def test_r2_gap1_main_covered_rule_with_supplement_only_final_anchors_falls_back
         origins={'sop-base-01': 'supplement', 'sop-base-07': 'supplement', 'sop-base-13': 'supplement'},
     )
 
-    # 1) Direct review_anchors check: fallback to verified main_baseline anchors + strip disallowed supplement refs.
+    # 1) Direct review_anchors check: v2.0.2 M1 releases supplement refs cited by final_coverage.
     sources, through = locked_sources(segments, supplement_used=True)
     caplog.clear()
     with caplog.at_level('INFO'):
@@ -876,15 +878,16 @@ def test_r2_gap1_main_covered_rule_with_supplement_only_final_anchors_falls_back
             rules, sources, through,
             main_baseline=main_baseline, final_coverage=final_coverage, supplement_used=True,
         )
-    assert [(r['phase'], r['seq']) for r in anchors['sop-base-13']] == [('main', 2)]
-    assert [(r['phase'], r['seq']) for r in anchors['sop-base-07']] == [('main', 1)]
+    assert [(r['phase'], r['seq']) for r in anchors['sop-base-13']] == [('supplement', 3)]
+    assert [(r['phase'], r['seq']) for r in anchors['sop-base-07']] == [('supplement', 2)]
     assert [(r['phase'], r['seq']) for r in anchors['sop-base-01']] == [('supplement', 1)]
-    assert any(
-        'minutes_coverage_anchor_fallback_main_baseline' in rec.getMessage() and 'sop-base-13' in rec.getMessage()
+    assert not any(
+        'minutes_coverage_anchor_fallback_main_baseline' in rec.getMessage()
         for rec in caplog.records
     )
 
-    # 2) Full generate() check: even if Stage 1 routes ONLY supplement seqs for sop-base-13 and sop-base-07!
+    # 2) Full generate() check: main-covered rules retain main blocks + release supplement blocks,
+    #    while originally-omitted sop-base-01 strips stray main routes.
     work = {
         'rules': rules,
         'segments': segments,
@@ -900,11 +903,10 @@ def test_r2_gap1_main_covered_rule_with_supplement_only_final_anchors_falls_back
     def respond(key, payload):
         if payload['operation'] == 'minutes_route':
             seen_route_anchors.extend(payload['coverage_anchors'])
-            # Worst case: route returns ONLY supplement seqs for sop-base-13 and sop-base-07!
             return {'routes': [
-                route_item('sop-base-01', supplement_seqs=[1]),
-                route_item('sop-base-07', supplement_seqs=[2]),
-                route_item('sop-base-13', supplement_seqs=[3]),
+                route_item('sop-base-01', main_seqs=[1], supplement_seqs=[1]),
+                route_item('sop-base-07', main_seqs=[1], supplement_seqs=[2]),
+                route_item('sop-base-13', main_seqs=[2], supplement_seqs=[3]),
             ]}
         ident = payload['rule']['id']
         seen_drafts[ident] = payload
@@ -913,32 +915,40 @@ def test_r2_gap1_main_covered_rule_with_supplement_only_final_anchors_falls_back
             assert [(s['phase'], s['seq']) for s in payload['segments']] == [('supplement', 1)]
             return {'blocks': [paragraph(s1, '补录完成职业形象与飞行装具确认。')]}
         if ident == 'sop-base-07':
-            assert payload['supplement_required'] is False
-            assert [(s['phase'], s['seq']) for s in payload['segments']] == [('main', 1)]
-            assert [(c['phase'], c['seq']) for c in payload['coverage_evidence']] == [('main', 1)]
-            return {'blocks': [paragraph(m1, '本班客座率九成，重点关注雷雨天气与老年旅客风险。')]}
+            assert payload['supplement_required'] is True
+            assert [(s['phase'], s['seq']) for s in payload['segments']] == [('main', 1), ('supplement', 2)]
+            assert [(c['phase'], c['seq']) for c in payload['coverage_evidence']] == [('supplement', 2)]
+            return {'blocks': [
+                paragraph(m1, '本班客座率九成，重点关注雷雨天气与老年旅客风险。'),
+                paragraph(s2, '补录再次重申天气变化和重点风险提示。'),
+            ]}
         if ident == 'sop-base-13':
-            assert payload['supplement_required'] is False
-            assert [(s['phase'], s['seq']) for s in payload['segments']] == [('main', 2)]
-            assert [(c['phase'], c['seq']) for c in payload['coverage_evidence']] == [('main', 2)]
-            return {'blocks': [paragraph(m2, '明确目标关门时间为起飞前十五分钟，特情第一时间汇报。')]}
+            assert payload['supplement_required'] is True
+            assert [(s['phase'], s['seq']) for s in payload['segments']] == [('main', 2), ('supplement', 3)]
+            assert [(c['phase'], c['seq']) for c in payload['coverage_evidence']] == [('supplement', 3)]
+            return {'blocks': [
+                paragraph(m2, '明确目标关门时间为起飞前十五分钟，特情第一时间汇报。'),
+                paragraph(s3, '补录再次确认目标关门时间及特情联动要求。'),
+            ]}
         raise AssertionError(f'unexpected topic {ident}')
 
     doc = generate(runtime=Replay(respond), align_final_evidence=True, **work)
-    # coverage_anchors sent to Stage 1 had main anchors and ZERO disallowed supplement anchors for 07 & 13!
+    # coverage_anchors sent to Stage 1 released supplement anchors for all three rules under M1.
     anchor_by_id = {row['rule_id']: row for row in seen_route_anchors}
-    assert anchor_by_id['sop-base-13'] == {'rule_id': 'sop-base-13', 'main_seqs': [2], 'supplement_seqs': []}
-    assert anchor_by_id['sop-base-07'] == {'rule_id': 'sop-base-07', 'main_seqs': [1], 'supplement_seqs': []}
+    assert anchor_by_id['sop-base-13'] == {'rule_id': 'sop-base-13', 'main_seqs': [], 'supplement_seqs': [3]}
+    assert anchor_by_id['sop-base-07'] == {'rule_id': 'sop-base-07', 'main_seqs': [], 'supplement_seqs': [2]}
     assert anchor_by_id['sop-base-01'] == {'rule_id': 'sop-base-01', 'main_seqs': [], 'supplement_seqs': [1]}
 
-    # sop-base-13 and sop-base-07 MUST produce non-empty main blocks in sections and NEVER leak into supplement_sections!
+    # sop-base-13 and sop-base-07 keep main blocks AND emit released supplement blocks; sop-base-01 stays supplement-only.
     main_ids = [t['rule_id'] for sec in doc['sections'] for t in sec['topics']]
     supp_ids = [t['rule_id'] for sec in doc['supplement_sections'] for t in sec['topics']]
     assert main_ids == ['sop-base-07', 'sop-base-13']
-    assert supp_ids == ['sop-base-01']
+    assert supp_ids == ['sop-base-01', 'sop-base-07', 'sop-base-13']
     assert topic(doc['sections'], 'sop-base-13')['blocks'][0]['evidence'] == [ref(m2)]
     assert topic(doc['sections'], 'sop-base-07')['blocks'][0]['evidence'] == [ref(m1)]
     assert topic(doc['supplement_sections'], 'sop-base-01')['blocks'][0]['evidence'] == [ref(s1)]
+    assert topic(doc['supplement_sections'], 'sop-base-07')['blocks'][0]['evidence'] == [ref(s2)]
+    assert topic(doc['supplement_sections'], 'sop-base-13')['blocks'][0]['evidence'] == [ref(s3)]
 
 
 def test_r2_gap2_and_gap3_prompts_and_substantive_deep_verify_filter():
@@ -948,8 +958,9 @@ def test_r2_gap2_and_gap3_prompts_and_substantive_deep_verify_filter():
     assert '宏观总览议题护栏' in DRAFT_PROMPT
     assert '严禁在宏观总览议题中展开专职安全规则的完整 kind="case" 案例块或 kind="qa" 抽查块' in DRAFT_PROMPT
 
-    # Gap 3: Concise 1-2 segment supplement/confirmation Q&A + sop-base-11 2-subtopic Q&A split
-    assert '仅 1–2 段的简短主持-组员核查确认问答' in DRAFT_PROMPT
+    # Gap 3 (updated in v2.0.2 M2): real-answer QA guard replaces forced 1-2 segment confirmation Q&A; sop-base-11 2-subtopic split retained
+    assert '仅 1–2 段的简短主持-组员核查确认问答' not in DRAFT_PROMPT
+    assert '只有存在组员/他人的真实应答' in DRAFT_PROMPT
     assert '通信员报告要素' in DRAFT_PROMPT and '火情可控性判断' in DRAFT_PROMPT and '拆分为 2 个独立的 qa 块' in DRAFT_PROMPT
 
     # Gap 3: High-risk >4-pt covered rule skips lone non-key point ("补充与确认"),
