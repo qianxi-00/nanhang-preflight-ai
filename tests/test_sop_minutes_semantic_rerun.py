@@ -51,12 +51,13 @@ def test_cached_minutes_failure_gets_a_bounded_fresh_attempt(
     def model(key, prompt, payload, schema, **limits):
         calls.append(deepcopy(payload))
         if payload.get('operation') == 'minutes_route':
+            if failure_timing == 'semantic' and not corrected[0]:
+                return schema.model_validate({'routes': [route_item('r1', main_seqs=[999])]})
             return schema.model_validate({'routes': [route_item('r1', main_seqs=[1])]})
         if payload.get('operation') in ('minutes_draft', 'minutes_draft_retry'):
+            if failure_timing == 'deadline' and not corrected[0]:
+                raise MinutesError('INVALID_EVIDENCE', 'simulated unrecovered post-deadline error', retryable=True)
             block = paragraph(question)
-            if not corrected[0]:
-                block['evidence'][0]['seq'] = 999
-                block['evidence'][0]['quote'] = '完全不存在的伪造锚点'
             return schema.model_validate({'blocks': [block]})
         return replay_model(key, prompt, payload, schema, **limits)
 
@@ -73,7 +74,7 @@ def test_cached_minutes_failure_gets_a_bounded_fresh_attempt(
         expired = []
         if failure_timing == 'deadline':
             save = store.save_artifact
-            target = sha256(b'minutes/v11/aligned/routed').hexdigest()
+            target = sha256(b'minutes/v12/aligned/routed').hexdigest()
 
             def save_then_expire(claim, key, value):
                 saved = save(claim, key, value)
@@ -168,10 +169,7 @@ def test_semantic_rerun_reuses_independently_valid_minutes_topics(minutes_app, r
             ident = payload['rule']['id'] if payload['rule'] else None
             drafts.append(ident)
             if ident == 'r1' and not corrected[0]:
-                bad = paragraph(question)
-                bad['evidence'][0]['seq'] = 999
-                bad['evidence'][0]['quote'] = '完全不存在的伪造锚点'
-                return schema.model_validate({'blocks': [bad]})
+                raise MinutesError('INVALID_EVIDENCE', 'simulated unrecovered topic failure', retryable=True)
             if ident == 'r2' and retry_independent and payload['operation'] == 'minutes_draft':
                 bad = paragraph(statement)
                 bad['evidence'][0]['seq'] = 999
@@ -267,7 +265,7 @@ def test_completed_minutes_survive_deadline_rerun_unchanged(minutes_app, monkeyp
         assert worker.run_one()
         task_id = client.get(f"{BASE}/tasks/{receipt['review_task_id']}").json()['next_minutes_task_id']
         save = store.save_artifact
-        target = sha256(b'minutes/v11/aligned/document').hexdigest()
+        target = sha256(b'minutes/v12/aligned/document').hexdigest()
         completed = []
 
         def save_then_expire(claim, key, value):

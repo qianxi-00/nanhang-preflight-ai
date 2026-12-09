@@ -3,6 +3,7 @@ from hashlib import sha256
 import inspect
 import json
 import logging
+from threading import Lock
 
 from pydantic import ValidationError
 
@@ -21,32 +22,39 @@ from ._v07_content import (
     MinutesError,
     Presented,
     RouteOutput,
+    _extract_sentence_excerpt,
+    _validate_qa_turns,
     address,
     build_draft_prompt,
     build_draft_retry_prompt,
     build_route_prompt,
     build_route_retry_prompt,
+    convert_block_to_paragraph,
+    find_ungrounded_facts,
+    normalize_evidence,
     order,
     public_block,
+    strip_ungrounded_sentences,
+    text_bigram_overlap,
 )
 from ._v07_coverage import (
     covered_rule_ids,
     final_contexts,
+    final_explanations,
     locked_sources,
     review_anchors,
     supplement_rule_ids,
 )
 
 log = logging.getLogger(__name__)
-_PREFIX = 'minutes/v11'
+_PREFIX = 'minutes/v12'
 _OTHER = '其他会议事项'
-_BATCH_MAX_SEGMENTS = 18
-_BATCH_MAX_TOPICS = 4
 _SHORT_ANCHOR_QUOTE_CHARS = 200
+_BACKFILL_MIN_CHARS = 25
+_MACRO_DEDUP_MIN_OVERLAP = 0.40
+_DEFAULT_SOFT_BUDGET = 40
 _MACRO_OVERVIEW_STAGE = '航班信息'
 _MACRO_OVERVIEW_KEYWORDS = ('航班信息', '重点风险识别', '航班概况', '总体概况')
-_COMPLEX_QA_STAGE = '号位职责'
-_COMPLEX_QA_KEYWORDS = ('抽查', '多轮', '问答')
 _MINUTES_RETRY_POLICY = RetryPolicy(
     max_retries=3,
     base_delay=0.5,
@@ -55,8 +63,68 @@ _MINUTES_RETRY_POLICY = RetryPolicy(
 )
 
 
-def _minutes_retry_backoff(runtime, attempt: int) -> bool:
-    """Bounded backoff before route/draft validation retries; skips cleanly on bare test doubles."""
+class _MinutesBudgetExhausted(Exception):
+    """Internal signal when the minutes-stage soft call budget is reached."""
+
+
+class _MinutesBudget:
+    """Thread-safe soft call budget for a single minutes generate() invocation (excludes final_review)."""
+
+    def __init__(self, limit: int = _DEFAULT_SOFT_BUDGET):
+        self.limit = max(1, int(limit))
+        self._lock = Lock()
+        self._used = 0
+        self._pending_required = 0
+
+    def set_pending_required(self, count: int) -> None:
+        with self._lock:
+            self._pending_required = max(0, int(count))
+
+    def mark_required_started(self) -> None:
+        with self._lock:
+            if self._pending_required > 0:
+                self._pending_required -= 1
+
+    @property
+    def used(self) -> int:
+        with self._lock:
+            return self._used
+
+    def remaining(self) -> int:
+        with self._lock:
+            return max(0, self.limit - self._used)
+
+    def can_retry(self) -> bool:
+        with self._lock:
+            rem = self.limit - self._used
+            return rem > 0 and rem > self._pending_required
+
+    def can_backfill(self) -> bool:
+        with self._lock:
+            return (self.limit - self._used) >= 2
+
+    def try_consume(self, *, reserve_for_required: bool = False) -> bool:
+        with self._lock:
+            rem = self.limit - self._used
+            if rem <= 0:
+                return False
+            if reserve_for_required and rem <= self._pending_required:
+                return False
+            self._used += 1
+            return True
+
+
+def _resolve_soft_budget(runtime) -> _MinutesBudget:
+    raw = getattr(runtime, 'minutes_soft_budget', _DEFAULT_SOFT_BUDGET)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw <= 0:
+        return _MinutesBudget(_DEFAULT_SOFT_BUDGET)
+    return _MinutesBudget(int(raw))
+
+
+def _minutes_retry_backoff(runtime, attempt: int, *, budget: _MinutesBudget | None = None) -> bool:
+    """Bounded backoff before route/draft validation retries; skips cleanly on bare test doubles or low soft budget."""
+    if budget is not None and not budget.can_retry():
+        return False
     remaining_fn = getattr(runtime, 'remaining', None)
     cancel_event = getattr(runtime, 'cancel_event', None)
     if not callable(remaining_fn) and cancel_event is None:
@@ -82,7 +150,7 @@ def _context_limit() -> MinutesError:
 
 
 def _cached_memo(runtime, key: str):
-    """Best-effort read-only memo check so already-verified topics are not re-batched on rerun."""
+    """Best-effort read-only memo check so already-verified topics are not re-drafted on rerun."""
     store = getattr(runtime, 'store', None)
     claim = getattr(runtime, 'claim', None)
     if store is not None and claim is not None and hasattr(store, 'artifact'):
@@ -98,7 +166,12 @@ def _parallel_limit(runtime) -> int:
     return getattr(slots, 'per_meeting', 6) or 6
 
 
-def _call_minutes(runtime, key: str, prompt: str, payload: dict, schema, *, capability: str = 'minutes_compose'):
+def _call_minutes(runtime, key: str, prompt: str, payload: dict, schema, *,
+                  capability: str = 'minutes_compose',
+                  budget: _MinutesBudget | None = None,
+                  reserve_for_required: bool = False):
+    if budget is not None and not budget.try_consume(reserve_for_required=reserve_for_required):
+        raise _MinutesBudgetExhausted()
     try:
         params = inspect.signature(runtime.call).parameters
         supports = 'capability' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -290,11 +363,12 @@ def _validate_route_output(output: RouteOutput, allowed: set[str | None], includ
                            salvage_invalid_seqs: bool = False) -> tuple[list[dict], list[tuple[str, str]]]:
     cleaned = []
     errors: list[tuple[str, str]] = []
+    unknown_rule_ids: list[str] = []
     for entry in output.routes:
         if entry.rule_id is None and not include_other:
             continue
         if entry.rule_id in ignored_rule_ids:
-            # Pass through valid main seqs so generate() reclaims uncovered-rule segments to __other__ like pre_route.
+            # Pass through valid main seqs so generate() reclaims uncovered-rule segments to __other__.
             good_main = sorted({seq for seq in entry.main_seqs if seq in valid_main})
             if good_main:
                 cleaned.append({
@@ -305,7 +379,7 @@ def _validate_route_output(output: RouteOutput, allowed: set[str | None], includ
                 })
             continue
         if entry.rule_id not in allowed:
-            errors.append(('MODEL_INVALID_OUTPUT', '存在未知或越界 rule_id（仅允许输入 rules[*].id）'))
+            unknown_rule_ids.append(str(entry.rule_id))
             continue
         good_main = [seq for seq in entry.main_seqs if seq in valid_main]
         bad_main = [seq for seq in entry.main_seqs if seq not in valid_main]
@@ -333,6 +407,15 @@ def _validate_route_output(output: RouteOutput, allowed: set[str | None], includ
                 'supplement_seqs': supp_unique,
                 'notes': (entry.notes or '').strip()[:200],
             })
+    if unknown_rule_ids:
+        if salvage_invalid_seqs and cleaned:
+            hashes = [sha256(u.encode('utf-8')).hexdigest()[:8] for u in unknown_rule_ids[:5]]
+            log.warning(
+                'minutes_route_salvaged_unknown_rule_ids dropped=%d hashes=%s',
+                len(unknown_rule_ids), hashes,
+            )
+        else:
+            errors.append(('MODEL_INVALID_OUTPUT', '存在未知或越界 rule_id（仅允许输入 rules[*].id）'))
     return cleaned, errors
 
 
@@ -340,7 +423,8 @@ def _route_window(runtime, work_key: str, rules: list[dict], include_other: bool
                   window: list[dict], required: dict[str, list[dict]], *,
                   ignored_rule_ids: set[str] | frozenset[str] = frozenset(),
                   route_prompt: str = ROUTE_PROMPT,
-                  route_retry_prompt: str = ROUTE_RETRY_PROMPT) -> dict:
+                  route_retry_prompt: str = ROUTE_RETRY_PROMPT,
+                  budget: _MinutesBudget | None = None) -> dict:
     payload = _route_payload(rules, include_other, required, window)
     prompt = route_prompt if include_other else (
         route_prompt + '\n本次 include_other=false：严禁返回 rule_id=null，仅路由所给 rules[*].id。'
@@ -354,9 +438,16 @@ def _route_window(runtime, work_key: str, rules: list[dict], include_other: bool
     valid_supp = {part['seq'] for part in window if part['phase'] == 'supplement'}
 
     def attempt(call_key: str, call_prompt: str, call_payload: dict, *,
-                salvage_invalid_seqs: bool = False) -> tuple[list[dict], list[tuple[str, str]]]:
+                salvage_invalid_seqs: bool = False,
+                reserve_for_required: bool = False) -> tuple[list[dict], list[tuple[str, str]]]:
         try:
-            output = _call_minutes(runtime, call_key, call_prompt, call_payload, RouteOutput, capability='minutes_route')
+            output = _call_minutes(
+                runtime, call_key, call_prompt, call_payload, RouteOutput,
+                capability='minutes_route', budget=budget, reserve_for_required=reserve_for_required,
+            )
+        except _MinutesBudgetExhausted:
+            log.warning('minutes_route_soft_budget_exhausted work_key=%s', call_key)
+            return [], [('MODEL_INVALID_OUTPUT', '纪要阶段软调用预算耗尽')]
         except Exception as exc:
             err_code = getattr(exc, 'code', None)
             if not isinstance(exc, ValidationError) and err_code not in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT'):
@@ -389,11 +480,12 @@ def _route_window(runtime, work_key: str, rules: list[dict], include_other: bool
             retry_payload = {**payload, 'validation_errors': [msg for _, msg in errors[:3]]}
         if not runtime.fits(retry_prompt, retry_payload, RouteOutput):
             break
-        if not _minutes_retry_backoff(runtime, retry_idx):
+        if not _minutes_retry_backoff(runtime, retry_idx, budget=budget):
             break
         is_final_retry = retry_idx == len(retry_keys) - 1
         cleaned, errors = attempt(
-            current_retry_key, retry_prompt, retry_payload, salvage_invalid_seqs=is_final_retry,
+            current_retry_key, retry_prompt, retry_payload,
+            salvage_invalid_seqs=is_final_retry, reserve_for_required=True,
         )
         if not errors:
             return {'routes': cleaned}
@@ -441,40 +533,102 @@ def _collect_citable_and_context(
     return citable, context
 
 
+def _is_qa_boundary_pair(prev_seg: dict, next_seg: dict) -> bool:
+    """Detect adjacent Q->A speaker-alternating pair that should not be split across draft windows (M10d)."""
+    if prev_seg.get('phase') != next_seg.get('phase'):
+        return False
+    prev_spk = prev_seg.get('speaker_ref')
+    next_spk = next_seg.get('speaker_ref')
+    if prev_spk is not None and next_spk is not None and prev_spk != next_spk:
+        return True
+    prev_text = prev_seg.get('text') or ''
+    return '？' in prev_text or '?' in prev_text
+
+
+def _window_scoped_base_payload(
+    base_payload: dict,
+    win: list[dict],
+    win_required: list[dict],
+    *,
+    main_seqs: list[int],
+    supp_seqs: list[int],
+    visible_optional: list[dict] | None = None,
+) -> dict:
+    """Scope coverage_evidence, routed_seqs, and optional_anchors strictly to the segments in win (M10d)."""
+    win_positions = {(seg['phase'], seg['seq']) for seg in win}
+    scoped = {
+        **base_payload,
+        'coverage_evidence': _light_coverage_evidence(win_required),
+        'routed_seqs': {
+            'main': [s for s in main_seqs if ('main', s) in win_positions],
+            'supplement': [s for s in supp_seqs if ('supplement', s) in win_positions],
+        },
+    }
+    if visible_optional is not None:
+        win_opt = [ref for ref in visible_optional if (ref['phase'], ref['seq']) in win_positions]
+        if win_opt:
+            scoped['optional_anchors'] = _light_coverage_evidence(win_opt)
+        else:
+            scoped.pop('optional_anchors', None)
+    return scoped
+
+
+def _retry_margin_payload(win_base: dict, win: list[dict], win_required: list[dict]) -> dict:
+    """Representative retry payload for M10c fits margin reservation."""
+    return {
+        **win_base,
+        'operation': 'minutes_draft_retry',
+        'validation_errors': ['重试校验反馈占位：请核对引用段号、原文锚点并完整覆盖终审必需依据段址。'] * 3,
+        'valid_seqs': _valid_seqs(win),
+        'missing_required_anchors': [{'phase': r['phase'], 'seq': r['seq']} for r in win_required],
+        'segments': _llm_segments(win),
+    }
+
+
 def _topic_segments(runtime, prompt: str, payload: dict, main_seqs: list[int], supplement_seqs: list[int],
-                    required: list[dict], by_position: dict) -> tuple[list[list[dict]], list[dict]]:
-    """Plan citable segment windows while keeping ±1 context physically isolated from citable segments."""
+                    required: list[dict], by_position: dict, *,
+                    visible_optional: list[dict] | None = None,
+                    draft_retry_prompt: str = DRAFT_RETRY_PROMPT) -> tuple[list[list[dict]], list[dict]]:
+    """Plan citable segment windows with retry-feedback margin (M10c) and Q->A boundary preservation (M10d)."""
     citable, context = _collect_citable_and_context(main_seqs, supplement_seqs, required, by_position)
     if not citable:
         return [], []
 
+    def window_fits(win: list[dict], *, require_retry_margin: bool = True) -> bool:
+        win_req = _scope_required(win, required)
+        win_base = _window_scoped_base_payload(
+            payload, win, win_req,
+            main_seqs=main_seqs, supp_seqs=supplement_seqs, visible_optional=visible_optional,
+        )
+        if not runtime.fits(prompt, {**win_base, 'segments': _llm_segments(win)}, DraftOutput):
+            return False
+        if require_retry_margin and len(win) > 1:
+            return runtime.fits(draft_retry_prompt, _retry_margin_payload(win_base, win, win_req), DraftOutput)
+        return True
+
     if context:
         with_ctx = {**payload, 'segments': _llm_segments(citable), 'context_segments': _llm_segments(context)}
-        if runtime.fits(prompt, with_ctx, DraftOutput):
+        if runtime.fits(prompt, with_ctx, DraftOutput) and window_fits(citable, require_retry_margin=True):
             return [citable], context
 
-    if runtime.fits(prompt, {**payload, 'segments': _llm_segments(citable)}, DraftOutput):
+    if window_fits(citable, require_retry_margin=True):
         return [citable], []
-
-    def window_fits(win: list[dict]) -> bool:
-        win_req = _scope_required(win, required)
-        return runtime.fits(
-            prompt,
-            {**payload, 'coverage_evidence': _light_coverage_evidence(win_req), 'segments': _llm_segments(win)},
-            DraftOutput,
-        )
 
     windows: list[list[dict]] = []
     current: list[dict] = []
     for seg in citable:
         candidate = [*current, seg]
-        if window_fits(candidate):
+        if window_fits(candidate, require_retry_margin=True):
             current = candidate
             continue
-        if not current or not window_fits([seg]):
+        if not current or not window_fits([seg], require_retry_margin=False):
             raise _context_limit()
-        windows.append(current)
-        current = [seg]
+        if len(current) >= 2 and _is_qa_boundary_pair(current[-1], seg) and window_fits([current[-1], seg], require_retry_margin=True):
+            windows.append(current[:-1])
+            current = [current[-1], seg]
+        else:
+            windows.append(current)
+            current = [seg]
     if current:
         windows.append(current)
     if not windows:
@@ -484,7 +638,11 @@ def _topic_segments(runtime, prompt: str, payload: dict, main_seqs: list[int], s
 
 def _validate_draft_output(output: DraftOutput, presented: Presented, *,
                            required: list[dict], supplement_required: bool,
-                           salvage: bool = False, topic_label: str = '') -> tuple[list[dict], list[tuple[str, str]]]:
+                           salvage: bool = False, topic_label: str = '',
+                           is_macro: bool = False,
+                           has_citable: bool = False,
+                           allow_empty: bool = False,
+                           asr_glossary: dict[str, str] | None = None) -> tuple[list[dict], list[tuple[str, str]]]:
     valid: list[dict] = []
     errors: list[tuple[str, str]] = []
     for idx, block in enumerate(output.blocks):
@@ -496,7 +654,60 @@ def _validate_draft_output(output: DraftOutput, presented: Presented, *,
         except MinutesError as exc:
             errors.append((exc.code, f'第 {idx + 1} 个块校验失败：{exc}'))
             continue
+
+        # M10a: Macro overview rules must deterministically output paragraph only.
+        if is_macro and public['kind'] in ('qa', 'case'):
+            log.info(
+                'minutes_macro_block_converted_to_paragraph topic=%s orig_kind=%s',
+                topic_label, public['kind'],
+            )
+            public = convert_block_to_paragraph(public)
+
+        # M2: Real-answer QA deterministic validation & degradation (no extra LLM call).
+        if public['kind'] == 'qa':
+            public = _validate_qa_turns(public, presented.sources, asr_glossary=asr_glossary)
+
+        # M3: Deterministic factual-anchoring check against cited evidence & full source segment.
+        ungrounded = find_ungrounded_facts(public, presented.sources, asr_glossary=asr_glossary)
+        if ungrounded:
+            if salvage:
+                cleaned = strip_ungrounded_sentences(public, presented.sources, asr_glossary=asr_glossary)
+                if cleaned is not None:
+                    log.warning(
+                        'minutes_factual_hallucination_stripped topic=%s tokens=%s',
+                        topic_label, ungrounded,
+                    )
+                    valid.append(cleaned)
+                else:
+                    log.warning(
+                        'minutes_factual_hallucination_dropped_block topic=%s tokens=%s',
+                        topic_label, ungrounded,
+                    )
+                    errors.append((
+                        'INVALID_EVIDENCE',
+                        f'第 {idx + 1} 个块包含原文未提及的事实/数字/专名（{", ".join(ungrounded)}）',
+                    ))
+                continue
+            errors.append((
+                'INVALID_EVIDENCE',
+                f'第 {idx + 1} 个块包含原文未提及的事实/数字/专名（{", ".join(ungrounded)}），'
+                '请严格依据已引用 segments 原文修改并删除未提及细节',
+            ))
+            continue
+
         valid.append(public)
+
+    # M7: Reject unexpected empty blocks when citable segments or required anchors exist.
+    if not output.blocks and (has_citable or required):
+        if required:
+            errors.append(('MODEL_INVALID_OUTPUT', 'EMPTY_DRAFT: 本议题存在终审必需依据，禁止返回空 blocks 列表'))
+        elif allow_empty:
+            pass
+        elif salvage:
+            log.warning('minutes_draft_empty_accepted topic=%s', topic_label)
+            return [], []
+        else:
+            errors.append(('MODEL_INVALID_OUTPUT', 'EMPTY_DRAFT: 本议题存在可引用发言段，不得返回空 blocks 列表'))
 
     missing_anchors = _missing_required_anchors(valid, required)
     for anchor in missing_anchors:
@@ -506,13 +717,84 @@ def _validate_draft_output(output: DraftOutput, presented: Presented, *,
         ))
 
     if salvage and errors and not missing_anchors and (valid or not required):
-        dropped = len(output.blocks) - len(valid)
-        log.warning(
-            'minutes_draft_salvaged_blocks topic=%s valid=%d dropped=%d errors=%s',
-            topic_label, len(valid), dropped, '; '.join(msg for _, msg in errors[:3]),
-        )
+        if not valid and not required and has_citable:
+            log.warning('minutes_draft_empty_accepted topic=%s', topic_label)
+        else:
+            dropped = len(output.blocks) - len(valid)
+            log.warning(
+                'minutes_draft_salvaged_blocks topic=%s valid=%d dropped=%d errors=%s',
+                topic_label, len(valid), dropped, '; '.join(msg for _, msg in errors[:3]),
+            )
         return valid, []
     return valid, errors
+
+
+def _build_degraded_fallback_blocks(
+    required: list[dict],
+    *,
+    supplement_required: bool,
+    sources: dict,
+    explanation: str = '',
+    topic_label: str = '',
+    shared_positions: set[tuple[str, int]] | None = None,
+) -> list[dict]:
+    """M7 deterministic paragraph fallback built from verified required anchor excerpts + final_review explanation."""
+    by_phase: dict[str, list[dict]] = {'main': [], 'supplement': []}
+    seen_addr: set[tuple[str, str, int]] = set()
+    shared = shared_positions or set()
+    for ref in required:
+        phase = ref['phase']
+        if phase == 'supplement' and not supplement_required:
+            continue
+        addr = address(ref)
+        if addr in seen_addr:
+            continue
+        seen_addr.add(addr)
+        src = sources.get(addr)
+        quote = ref.get('quote', '')
+        if isinstance(src, dict) and src.get('text'):
+            src_text = src['text']
+            pos = src_text.find(quote) if quote else -1
+            if pos >= 0:
+                prefer_sent = (phase, ref['seq']) in shared
+                quote = _extract_sentence_excerpt(
+                    src_text, pos, pos + len(quote), prefer_sentence_window=prefer_sent,
+                )
+            elif len(src_text) <= 260:
+                quote = src_text.strip()
+            else:
+                quote = _extract_sentence_excerpt(src_text, 0, min(len(src_text), 120))
+        norm_ref = normalize_evidence(
+            {'phase': phase, 'segment_id': ref['segment_id'], 'seq': ref['seq'], 'quote': quote},
+            sources,
+        )
+        by_phase[phase].append(norm_ref)
+
+    clean_expl = ' '.join((explanation or '').split()).strip()
+    blocks: list[dict] = []
+    for phase in ('main', 'supplement'):
+        refs = sorted(by_phase[phase], key=order)
+        if not refs:
+            continue
+        snippets = [r['quote'].strip() for r in refs if r.get('quote', '').strip()]
+        joined_snippets = '；'.join(snippets)
+        if len(joined_snippets) > 260:
+            joined_snippets = joined_snippets[:257] + '…'
+        if clean_expl and joined_snippets:
+            sep = '' if clean_expl[-1] in '。！？；' else '。'
+            text = f'{clean_expl}{sep}{joined_snippets}'
+        elif clean_expl:
+            text = clean_expl
+        elif joined_snippets:
+            text = joined_snippets
+        else:
+            text = f'会上已涉及{topic_label or "本议题"}相关要求。'
+        blocks.append({
+            'kind': 'paragraph',
+            'text': text,
+            'evidence': refs,
+        })
+    return blocks
 
 
 def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
@@ -520,20 +802,37 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
                   supplement_required: bool, sources: dict, rule: dict | None,
                   context_segments: list[dict] | None = None,
                   draft_prompt: str = DRAFT_PROMPT,
-                  draft_retry_prompt: str = DRAFT_RETRY_PROMPT) -> dict:
+                  draft_retry_prompt: str = DRAFT_RETRY_PROMPT,
+                  asr_glossary: dict[str, str] | None = None,
+                  budget: _MinutesBudget | None = None,
+                  explanation: str = '',
+                  allow_empty: bool = False,
+                  shared_positions: set[tuple[str, int]] | None = None) -> dict:
     win_base = {**base_payload, 'coverage_evidence': _light_coverage_evidence(win_required)}
     payload = {**win_base, 'segments': _llm_segments(win_citable)}
     if context_segments:
         payload['context_segments'] = _llm_segments(context_segments)
     # Pass ±1 context_segments separately for controlled Stage 1.5 verbatim-anchor promotion.
-    presented = Presented(win_citable, sources, context_segments=context_segments)
+    presented = Presented(win_citable, sources, context_segments=context_segments, shared_positions=shared_positions)
     topic_label = rule['name'] if rule is not None else _OTHER
+    is_macro = _is_macro_overview_rule(rule)
+    has_citable = bool(win_citable)
+    budget_hit = False
 
     def attempt(call_key: str, call_prompt: str, call_payload: dict, *,
                 salvage: bool = False,
+                reserve_for_required: bool = False,
                 call_presented: Presented = presented) -> tuple[list[dict], list[tuple[str, str]], DraftOutput | None]:
+        nonlocal budget_hit
         try:
-            output = _call_minutes(runtime, call_key, call_prompt, call_payload, DraftOutput)
+            output = _call_minutes(
+                runtime, call_key, call_prompt, call_payload, DraftOutput,
+                budget=budget, reserve_for_required=reserve_for_required,
+            )
+        except _MinutesBudgetExhausted:
+            budget_hit = True
+            log.warning('minutes_draft_soft_budget_exhausted work_key=%s topic=%s', call_key, topic_label)
+            return [], [('SOFT_BUDGET_EXHAUSTED', '纪要阶段软调用预算耗尽')], None
         except Exception as exc:
             err_code = getattr(exc, 'code', None)
             if not isinstance(exc, ValidationError) and err_code not in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT'):
@@ -545,68 +844,106 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
             return [], [('MODEL_INVALID_OUTPUT', '模型输出不符合 DraftOutput JSON 结构规范')], None
         valid, errors = _validate_draft_output(
             output, call_presented, required=win_required, supplement_required=supplement_required,
-            salvage=salvage, topic_label=topic_label,
+            salvage=salvage, topic_label=topic_label, is_macro=is_macro,
+            has_citable=has_citable, allow_empty=allow_empty, asr_glossary=asr_glossary,
         )
         return valid, errors, output
 
-    valid, errors, prev_output = attempt(draft_key, draft_prompt, payload, salvage=False)
+    valid, errors, prev_output = attempt(draft_key, draft_prompt, payload, salvage=False, reserve_for_required=False)
     if not errors:
         return {'blocks': valid}
 
     # Up to 3 targeted rewrite retries for this window with explicit validation feedback and bounded backoff.
     retry_keys = (retry_key, f'{retry_key}:2', f'{retry_key}:3')
-    for retry_idx, current_retry_key in enumerate(retry_keys):
-        missing_anchors = _missing_required_anchors(valid, win_required)
-        retry_base = {
-            **win_base,
-            'operation': 'minutes_draft_retry',
-            'validation_errors': [msg for _, msg in errors],
-            'valid_seqs': _valid_seqs(win_citable),
-            'missing_required_anchors': missing_anchors,
-        }
-        if prev_output is not None:
-            retry_base['previous_output'] = prev_output.model_dump(exclude_none=True)
+    if not budget_hit:
+        for retry_idx, current_retry_key in enumerate(retry_keys):
+            missing_anchors = _missing_required_anchors(valid, win_required)
+            retry_base = {
+                **win_base,
+                'operation': 'minutes_draft_retry',
+                'validation_errors': [msg for _, msg in errors],
+                'valid_seqs': _valid_seqs(win_citable),
+                'missing_required_anchors': missing_anchors,
+            }
+            if prev_output is not None:
+                retry_base['previous_output'] = prev_output.model_dump(exclude_none=True)
 
-        retry_payload = {**retry_base, 'segments': _llm_segments(win_citable)}
-        if context_segments:
-            retry_payload['context_segments'] = _llm_segments(context_segments)
-        if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput) and 'context_segments' in retry_payload:
-            retry_payload = {k: v for k, v in retry_payload.items() if k != 'context_segments'}
-        if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput) and 'previous_output' in retry_base:
-            retry_base = {k: v for k, v in retry_base.items() if k != 'previous_output'}
             retry_payload = {**retry_base, 'segments': _llm_segments(win_citable)}
-        if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput):
-            retry_base = {**retry_base, 'validation_errors': [msg for _, msg in errors[:3]]}
-            retry_payload = {**retry_base, 'segments': _llm_segments(win_citable)}
-        if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput):
-            raise _context_limit()
+            if context_segments:
+                retry_payload['context_segments'] = _llm_segments(context_segments)
+            if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput) and 'context_segments' in retry_payload:
+                retry_payload = {k: v for k, v in retry_payload.items() if k != 'context_segments'}
+            if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput) and 'previous_output' in retry_base:
+                retry_base = {k: v for k, v in retry_base.items() if k != 'previous_output'}
+                retry_payload = {**retry_base, 'segments': _llm_segments(win_citable)}
+            if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput):
+                retry_base = {**retry_base, 'validation_errors': [msg for _, msg in errors[:3]]}
+                retry_payload = {**retry_base, 'segments': _llm_segments(win_citable)}
+            if not runtime.fits(draft_retry_prompt, retry_payload, DraftOutput):
+                # M10c: Do not crash the document with MODEL_CONTEXT_LIMIT on retry overflow; fall back to salvage/M7.
+                log.warning('minutes_draft_retry_context_limit work_key=%s topic=%s', current_retry_key, topic_label)
+                break
 
-        if not _minutes_retry_backoff(runtime, retry_idx):
-            break
-        is_final_retry = retry_idx == len(retry_keys) - 1
-        retry_presented = (
-            presented
-            if ('context_segments' in retry_payload or not context_segments)
-            else Presented(win_citable, sources)
-        )
-        valid, errors, prev_output = attempt(
-            current_retry_key, draft_retry_prompt, retry_payload,
-            salvage=is_final_retry, call_presented=retry_presented,
-        )
-        if not errors:
-            return {'blocks': valid}
+            if not _minutes_retry_backoff(runtime, retry_idx, budget=budget):
+                break
+            is_final_retry = retry_idx == len(retry_keys) - 1
+            retry_presented = (
+                presented
+                if ('context_segments' in retry_payload or not context_segments)
+                else Presented(win_citable, sources, shared_positions=shared_positions)
+            )
+            valid, errors, prev_output = attempt(
+                current_retry_key, draft_retry_prompt, retry_payload,
+                salvage=is_final_retry, reserve_for_required=True, call_presented=retry_presented,
+            )
+            if not errors:
+                return {'blocks': valid}
+            if budget_hit:
+                break
 
-    if any(c == 'INVALID_EVIDENCE' for c, _ in errors):
+    # Try salvage if valid blocks already cover all required anchors (e.g., retry stopped early by budget/context).
+    missing_final = _missing_required_anchors(valid, win_required)
+    if not missing_final and (valid or (not win_required and allow_empty)):
+        if valid:
+            log.warning(
+                'minutes_draft_salvaged_blocks topic=%s valid=%d reason=%s',
+                topic_label, len(valid), '; '.join(msg for _, msg in errors[:3]),
+            )
+        return {'blocks': valid}
+
+    if any(c == 'SOFT_BUDGET_EXHAUSTED' for c, _ in errors):
+        code = 'SOFT_BUDGET_EXHAUSTED'
+    elif any(c == 'INVALID_EVIDENCE' for c, _ in errors):
         code = 'INVALID_EVIDENCE'
     elif any(c == 'MODEL_OUTPUT_LIMIT' for c, _ in errors):
         code = 'MODEL_OUTPUT_LIMIT'
     else:
         code = 'MODEL_INVALID_OUTPUT'
-    raise MinutesError(
-        code,
-        f'议题「{topic_label}」重写校验仍失败：{"; ".join(msg for _, msg in errors[:3])}',
-        retryable=True,
+
+    # M7/M8: Never fail the whole minutes document on topic draft failure; emit deterministic degraded fallback blocks.
+    if win_required:
+        missing_keys = {(a['phase'], a['seq']) for a in missing_final}
+        missing_refs = [r for r in win_required if (r['phase'], r['seq']) in missing_keys]
+        fallback_blocks = _build_degraded_fallback_blocks(
+            missing_refs or win_required,
+            supplement_required=supplement_required,
+            sources=sources,
+            explanation=explanation,
+            topic_label=topic_label,
+            shared_positions=shared_positions,
+        )
+        combined_blocks = [*valid, *fallback_blocks] if (valid and missing_refs) else fallback_blocks
+        log.warning(
+            'minutes_topic_degraded_fallback topic=%s rule_id=%s code=%s fallback_blocks=%d',
+            topic_label, rule['id'] if rule is not None else '__other__', code, len(fallback_blocks),
+        )
+        return {'blocks': combined_blocks, 'degraded': True, 'degraded_reason': code}
+
+    log.warning(
+        'minutes_topic_degraded_empty topic=%s rule_id=%s code=%s',
+        topic_label, rule['id'] if rule is not None else '__other__', code,
     )
+    return {'blocks': valid, 'degraded': True, 'degraded_reason': code}
 
 
 def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
@@ -616,7 +953,12 @@ def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
                  optional_anchors: list[dict] | None = None,
                  sibling_covered_topics: list[str] | None = None,
                  draft_prompt: str = DRAFT_PROMPT,
-                 draft_retry_prompt: str = DRAFT_RETRY_PROMPT) -> dict:
+                 draft_retry_prompt: str = DRAFT_RETRY_PROMPT,
+                 asr_glossary: dict[str, str] | None = None,
+                 budget: _MinutesBudget | None = None,
+                 explanation: str = '',
+                 allow_empty: bool = False,
+                 shared_positions: set[tuple[str, int]] | None = None) -> dict:
     main_seqs = route_entry['main_seqs']
     supp_seqs = route_entry['supplement_seqs'] if supplement_required else []
     if not main_seqs and not supp_seqs and not required:
@@ -644,6 +986,7 @@ def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
 
     windows, context = _topic_segments(
         runtime, draft_prompt, base_payload, main_seqs, supp_seqs, required, by_position,
+        visible_optional=visible_optional, draft_retry_prompt=draft_retry_prompt,
     )
     if not windows:
         return {'blocks': []}
@@ -652,101 +995,87 @@ def _draft_topic(runtime, draft_key: str, retry_key: str, rule: dict | None,
             runtime, draft_key, retry_key, base_payload, windows[0], required,
             supplement_required=supplement_required, sources=sources, rule=rule,
             context_segments=context or None, draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
+            asr_glossary=asr_glossary, budget=budget, explanation=explanation,
+            allow_empty=allow_empty, shared_positions=shared_positions,
         )
 
     combined: list[dict] = []
+    degraded = False
     for i, win in enumerate(windows):
         win_draft_key = f'{draft_key}:w{i}'
         win_retry_key = f'{retry_key}:w{i}'
         win_required = _scope_required(win, required)
+        win_base_payload = _window_scoped_base_payload(
+            base_payload, win, win_required,
+            main_seqs=main_seqs, supp_seqs=supp_seqs, visible_optional=visible_optional,
+        )
         res = runtime.memo(
             win_draft_key,
-            lambda dk=win_draft_key, rk=win_retry_key, w=win, wreq=win_required: _draft_window(
-                runtime, dk, rk, base_payload, w, wreq,
+            lambda dk=win_draft_key, rk=win_retry_key, wbp=win_base_payload, w=win, wreq=win_required: _draft_window(
+                runtime, dk, rk, wbp, w, wreq,
                 supplement_required=supplement_required, sources=sources, rule=rule,
                 context_segments=None, draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
+                asr_glossary=asr_glossary, budget=budget, explanation=explanation,
+                allow_empty=allow_empty, shared_positions=shared_positions,
             ),
+            cache_if=lambda r: not r.get('degraded'),
         )
         combined.extend(res['blocks'])
-    return {'blocks': combined}
+        if res.get('degraded'):
+            degraded = True
+    out: dict = {'blocks': combined}
+    if degraded:
+        out['degraded'] = True
+    return out
 
 
-def _is_batch_eligible(rule: dict | None, route_entry: dict, citable: list[dict]) -> bool:
-    if rule is None or not citable or len(citable) > _BATCH_MAX_SEGMENTS:
-        return False
-    if rule.get('sopStage') == _COMPLEX_QA_STAGE:
-        return False
-    name = rule.get('name') or ''
-    notes = route_entry.get('notes') or ''
-    if any(kw in name or kw in notes for kw in _COMPLEX_QA_KEYWORDS):
-        return False
-    question_marks = sum((seg.get('text') or '').count('？') + (seg.get('text') or '').count('?') for seg in citable)
-    if question_marks >= 3:
-        return False
-    return True
+def _dedup_macro_blocks(
+    covered_rules: list[dict],
+    effective_required: dict[str, list[dict]],
+    sop_results: list[dict],
+) -> None:
+    """M6: Drop macro overview blocks that duplicate a specialized rule's fact on a specialized-required seq."""
+    specialized_required_pos: set[tuple[str, int]] = set()
+    specialized_texts_by_pos: dict[tuple[str, int], list[str]] = {}
+    for rule, res in zip(covered_rules, sop_results):
+        if _is_macro_overview_rule(rule):
+            continue
+        ident = rule['id']
+        for ref in effective_required.get(ident, ()):
+            specialized_required_pos.add((ref['phase'], ref['seq']))
+        for blk in res.get('blocks') or ():
+            blk_text = (blk.get('text') or '') + ' ' + ' '.join(t.get('text', '') for t in blk.get('turns') or ())
+            for cite in blk.get('evidence') or ():
+                specialized_texts_by_pos.setdefault((cite['phase'], cite['seq']), []).append(blk_text)
 
+    if not specialized_required_pos:
+        return
 
-def _build_batch_payload(
-    stage: str,
-    entries: list[dict],
-    *,
-    by_position: dict,
-    other_stage_siblings: list[str],
-    include_context: bool = True,
-) -> tuple[dict, list[dict]]:
-    shared_citable_map: dict[tuple[str, str, int], dict] = {}
-    for entry in entries:
-        for seg in entry['citable']:
-            shared_citable_map[address(seg)] = seg
-    shared_citable = sorted(shared_citable_map.values(), key=order)
-    citable_positions = {(seg['phase'], seg['seq']) for seg in shared_citable}
-
-    shared_context: list[dict] = []
-    if include_context:
-        ctx_map: dict[tuple[str, str, int], dict] = {}
-        for phase, seq in citable_positions:
-            for nearby in (seq - 1, seq + 1):
-                if (phase, nearby) in citable_positions:
+    for rule, res in zip(covered_rules, sop_results):
+        if not _is_macro_overview_rule(rule):
+            continue
+        ident = rule['id']
+        macro_req_pos = {(ref['phase'], ref['seq']) for ref in effective_required.get(ident, ())}
+        blocks = list(res.get('blocks') or ())
+        if len(blocks) <= 1:
+            continue
+        kept: list[dict] = []
+        dropped = 0
+        for blk in blocks:
+            blk_pos = {(c['phase'], c['seq']) for c in blk.get('evidence') or ()}
+            if blk_pos & macro_req_pos:
+                kept.append(blk)
+                continue
+            if blk_pos and blk_pos <= specialized_required_pos:
+                blk_text = (blk.get('text') or '') + ' ' + ' '.join(t.get('text', '') for t in blk.get('turns') or ())
+                peer_texts = [t for pos in blk_pos for t in specialized_texts_by_pos.get(pos, ())]
+                if any(text_bigram_overlap(blk_text, pt) >= _MACRO_DEDUP_MIN_OVERLAP for pt in peer_texts):
+                    dropped += 1
                     continue
-                neighbor = by_position.get((phase, nearby))
-                if neighbor is not None:
-                    ctx_map[address(neighbor)] = neighbor
-        shared_context = sorted(ctx_map.values(), key=order)
-
-    topics_payload = []
-    for entry in entries:
-        item: dict = {
-            'topic_id': entry['rule']['id'],
-            'rule': entry['rule'],
-            'supplement_required': entry['supp_req'],
-            'final_review': entry['final_review'],
-            'coverage_evidence': _light_coverage_evidence(entry['refs']),
-            'citable_seqs': _valid_seqs(entry['citable']),
-            'routed_seqs': {
-                'main': entry['route_entry']['main_seqs'],
-                'supplement': entry['route_entry']['supplement_seqs'] if entry['supp_req'] else [],
-            },
-            'route_notes': entry['route_entry']['notes'],
-        }
-        entry_citable_pos = {(seg['phase'], seg['seq']) for seg in entry['citable']}
-        visible_optional = [
-            ref for ref in entry['optional_anchors']
-            if (ref['phase'], ref['seq']) in entry_citable_pos
-        ]
-        if visible_optional:
-            item['optional_anchors'] = _light_coverage_evidence(visible_optional)
-        topics_payload.append(item)
-
-    payload: dict = {
-        'operation': 'minutes_draft_batch',
-        'sop_stage': stage,
-        'segments': _llm_segments(shared_citable),
-        'topics': topics_payload,
-        'sibling_covered_topics': other_stage_siblings,
-    }
-    if shared_context:
-        payload['context_segments'] = _llm_segments(shared_context)
-    return payload, shared_citable
+            kept.append(blk)
+        if dropped and kept:
+            log.info('minutes_macro_cross_topic_deduped rule_id=%s dropped=%d kept=%d', ident, dropped, len(kept))
+            res['blocks'] = kept
 
 
 def _block_order(block: dict) -> tuple[bool, float, int]:
@@ -826,54 +1155,6 @@ def _verified_route_key(
     return f'{base_prefix}/verified/route/{group}/{index}/{sha256(deps.encode()).hexdigest()[:16]}'
 
 
-def pre_route_meeting(*, runtime, rules: list[dict], segments: list[dict], supplement_used: bool,
-                      align_final_evidence: bool = False, retry_generation: int = 0,
-                      asr_glossary: dict[str, str] | None = None) -> dict:
-    """Run Stage 1 topic routing at t=0 in parallel with independent final SOP review."""
-    sources, _ = locked_sources(segments, supplement_used)
-    base_prefix = f'{_PREFIX}/aligned' if align_final_evidence else _PREFIX
-    prefix = f'{base_prefix}/rerun/{retry_generation}' if retry_generation else base_prefix
-    compact_rules = [_compact_rule(rule) for rule in rules]
-    inputs, by_position = _prepare_inputs(segments)
-    effective_glossary = asr_glossary if asr_glossary is not None else getattr(runtime, 'asr_glossary', None)
-    route_prompt = build_route_prompt(effective_glossary)
-    route_retry_prompt = build_route_retry_prompt(effective_glossary)
-    if not inputs:
-        return {'raw_results': [], 'inputs': inputs, 'by_position': by_position, 'sources': sources}
-    plans = _route_plan(runtime, compact_rules, inputs, {}, route_prompt=route_prompt)
-    items = []
-    for group, (batch, include_other, windows) in enumerate(plans):
-        _verify_route_windows(windows, sources)
-        for index, window in enumerate(windows):
-            items.append((group, index, batch, include_other, window))
-
-    def run_window(item):
-        group, index, batch, include_other, window = item
-        window_key = f'{prefix}/route/{group}/{index}'
-        verified_key = _verified_route_key(
-            base_prefix, group, index, batch, include_other, len(plans),
-            required_anchors=[], retry_generation=retry_generation,
-        )
-
-        def execute_window():
-            try:
-                return _route_window(
-                    runtime, window_key, batch, include_other, window, {},
-                    route_prompt=route_prompt, route_retry_prompt=route_retry_prompt,
-                )
-            except MinutesError as exc:
-                return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
-
-        return runtime.memo(verified_key, execute_window, cache_if=lambda res: 'error' not in res)
-
-    results = ordered_parallel(items, run_window, limit=_parallel_limit(runtime))
-    for result in results:
-        if 'error' in result:
-            err = result['error']
-            raise MinutesError(err['code'], err['message'], retryable=err['retryable'])
-    return {'raw_results': results, 'inputs': inputs, 'by_position': by_position, 'sources': sources}
-
-
 def verified_topic_key_for(
     base_prefix: str,
     rule: dict | None,
@@ -882,8 +1163,11 @@ def verified_topic_key_for(
     final_review: dict | None = None,
     supplement_required: bool = False,
     optional_anchors: list[dict] | None = None,
+    *,
+    sibling_covered_topics: list[str] | None = None,
+    asr_glossary: dict[str, str] | None = None,
 ) -> str:
-    """Stable per-topic memo key depending solely on this rule's own (rule_id, anchors, optional_anchors, segments, review)."""
+    """Stable per-topic memo key depending on rule, anchors, optional_anchors, segments, review, notes, siblings & glossary."""
     rule_id = rule['id'] if rule is not None else '__other__'
     anchor_sigs = sorted(
         (ref['phase'], ref['seq'], ref.get('segment_id', ''), ref.get('quote', ''))
@@ -897,8 +1181,18 @@ def verified_topic_key_for(
         'main': sorted(set(route_entry.get('main_seqs', ()))),
         'supplement': sorted(set(route_entry.get('supplement_seqs', ()))) if supplement_required else [],
     }
+    extra_sig = sha256(json.dumps(
+        {
+            'route_notes': (route_entry.get('notes') or '').strip(),
+            'sibling_covered_topics': list(sibling_covered_topics or ()),
+            'asr_glossary': sorted((str(k), str(v)) for k, v in (asr_glossary or {}).items()),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(',', ':'),
+    ).encode('utf-8')).hexdigest()[:16]
     deps = json.dumps(
-        [rule_id, anchor_sigs, opt_sigs, seg_sigs, final_review, bool(supplement_required)],
+        [rule_id, anchor_sigs, opt_sigs, seg_sigs, final_review, bool(supplement_required), extra_sig],
         sort_keys=True,
         ensure_ascii=False,
         separators=(',', ':'),
@@ -909,9 +1203,7 @@ def verified_topic_key_for(
 
 def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: dict,
              main_baseline: dict, final_coverage: dict, align_final_evidence: bool = False,
-             retry_generation: int = 0, asr_glossary: dict[str, str] | None = None,
-             precomputed_routes: dict | None = None,
-             prelaunched_drafts: dict | None = None) -> dict:
+             retry_generation: int = 0, asr_glossary: dict[str, str] | None = None) -> dict:
     """Generate a V0.8 MinutesDocument via a 2-stage Map-Reduce pipeline (direct ordered_parallel + memo)."""
     try:
         MeetingInfo.model_validate(meeting_info)
@@ -929,7 +1221,10 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
     covered_ids = covered_rule_ids(final_coverage)
     uncovered_ids = {rule['id'] for rule in rules} - covered_ids
     supplement_allowed = supplement_rule_ids(main_baseline, final_coverage)
+    originally_omitted = set(main_baseline['omitted_rule_ids'])
     contexts = final_contexts(main_baseline, final_coverage)
+    explanations = final_explanations(final_coverage)
+    budget = _resolve_soft_budget(runtime)
 
     base_prefix = f'{_PREFIX}/aligned' if align_final_evidence else _PREFIX
     prefix = f'{base_prefix}/rerun/{retry_generation}' if retry_generation else base_prefix
@@ -950,6 +1245,11 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         ctx = contexts[rule['id']]
         return {k: ctx[k] for k in ('status', 'covered_by', 'missing_points')}
 
+    def explanation_for(rule: dict | None) -> str:
+        if rule is None:
+            return ''
+        return explanations.get(rule['id'], '')
+
     def sibling_topics_for(rule: dict | None) -> list[str]:
         return [r['name'] for r in covered_compact_rules if rule is None or r['id'] != rule['id']]
 
@@ -965,51 +1265,49 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         reclaimed_other_main: set[int] = set()
 
         if inputs:
-            if precomputed_routes is not None and 'raw_results' in precomputed_routes:
-                results = precomputed_routes['raw_results']
-            else:
-                plans = _route_plan(runtime, covered_compact_rules, inputs, raw_required, route_prompt=route_prompt)
-                items = []
-                for group, (batch, include_other, windows) in enumerate(plans):
-                    _verify_route_windows(windows, sources)
-                    for index, window in enumerate(windows):
-                        items.append((group, index, batch, include_other, window))
+            plans = _route_plan(runtime, covered_compact_rules, inputs, raw_required, route_prompt=route_prompt)
+            items = []
+            for group, (batch, include_other, windows) in enumerate(plans):
+                _verify_route_windows(windows, sources)
+                for index, window in enumerate(windows):
+                    items.append((group, index, batch, include_other, window))
 
-                def run_window(item):
-                    group, index, batch, include_other, window = item
-                    window_key = f'{prefix}/route/{group}/{index}'
-                    win_anchors = _window_anchors(batch, raw_required, window)
-                    verified_key = _verified_route_key(
-                        base_prefix, group, index, batch, include_other, len(plans),
-                        required_anchors=win_anchors, retry_generation=retry_generation,
-                    )
+            def run_window(item):
+                group, index, batch, include_other, window = item
+                window_key = f'{prefix}/route/{group}/{index}'
+                win_anchors = _window_anchors(batch, raw_required, window)
+                verified_key = _verified_route_key(
+                    base_prefix, group, index, batch, include_other, len(plans),
+                    required_anchors=win_anchors, retry_generation=retry_generation,
+                )
 
-                    def execute_window():
-                        try:
-                            return _route_window(
-                                runtime, window_key, batch, include_other, window, raw_required,
-                                ignored_rule_ids=uncovered_ids,
-                                route_prompt=route_prompt, route_retry_prompt=route_retry_prompt,
-                            )
-                        except MinutesError as exc:
-                            return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
+                def execute_window():
+                    try:
+                        return _route_window(
+                            runtime, window_key, batch, include_other, window, raw_required,
+                            ignored_rule_ids=uncovered_ids,
+                            route_prompt=route_prompt, route_retry_prompt=route_retry_prompt,
+                            budget=budget,
+                        )
+                    except MinutesError as exc:
+                        return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
 
-                    return runtime.memo(verified_key, execute_window, cache_if=lambda res: 'error' not in res)
+                return runtime.memo(verified_key, execute_window, cache_if=lambda res: 'error' not in res)
 
-                results = ordered_parallel(items, run_window, limit=parallel_limit)
+            results = ordered_parallel(items, run_window, limit=parallel_limit)
             for result in results:
                 if 'error' in result:
                     err = result['error']
                     raise MinutesError(err['code'], err['message'], retryable=err['retryable'])
+            # M1: Only suppress stray main routes for rules originally omitted in main_baseline with no main final anchors.
             pure_supplement_ids = {
-                ident for ident in supplement_allowed
+                ident for ident in (supplement_allowed & originally_omitted)
                 if not any(ref['phase'] == 'main' for ref in raw_required.get(ident, ()))
             } if align_final_evidence else set()
             for result in results:
                 for entry in result['routes']:
                     ident = entry['rule_id']
                     if ident is not None and ident not in covered_ids:
-                        # Reassign main segments pre-routed to uncovered rules into __other__ instead of dropping.
                         reclaimed_other_main.update(entry['main_seqs'])
                         continue
                     if ident not in pure_supplement_ids:
@@ -1034,7 +1332,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                 elif ident in supplement_allowed:
                     by_rule_supp[ident].add(ref['seq'])
 
-        # Flow uncovered-rule pre-routed segments to __other__, then deduct all segments claimed by covered rules.
+        # Flow uncovered-rule routed segments to __other__, then deduct all segments claimed by covered rules.
         claimed_main: set[int] = set()
         for rule in covered_compact_rules:
             claimed_main.update(by_rule_main[rule['id']])
@@ -1059,104 +1357,168 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         routed = routed_data['routes']
         eff_required = routed_data['effective_required']
         opt_anchors = routed_data['optional_anchors']
-        speculative = prelaunched_drafts or {}
 
-        items: list[tuple[dict | None, dict, list[dict]]] = [
+        sop_items: list[tuple[dict, dict, list[dict]]] = [
             (rule, routed[rule['id']], eff_required.get(rule['id'], []))
             for rule in covered_compact_rules
         ]
-        items.append((None, routed['__other__'], []))
 
-        topic_results: list[dict | None] = [None] * len(items)
+        # M10h: Identify segments shared across >= 2 covered topics so quotes prefer focused anchor-sentence windows.
+        pos_owners: dict[tuple[str, int], set[str]] = {}
+        for rule, r_entry, refs in sop_items:
+            ident = rule['id']
+            supp_req = ident in supplement_allowed
+            for seq in r_entry['main_seqs']:
+                pos_owners.setdefault(('main', seq), set()).add(ident)
+            if supp_req:
+                for seq in r_entry['supplement_seqs']:
+                    pos_owners.setdefault(('supplement', seq), set()).add(ident)
+            for ref in refs:
+                pos_owners.setdefault((ref['phase'], ref['seq']), set()).add(ident)
+        shared_positions = {pos for pos, owners in pos_owners.items() if len(owners) >= 2}
 
-        def execute_single_topic(index: int, rule: dict | None, route_entry: dict, refs: list[dict]) -> dict:
+        sop_results: list[dict | None] = [None] * len(sop_items)
+
+        def execute_single_topic(index: int, rule: dict | None, route_entry: dict, refs: list[dict], *,
+                                 allow_empty: bool = False,
+                                 count_required_start: bool = False) -> dict:
             ident = rule['id'] if rule is not None else None
             supp_req = ident in supplement_allowed
             opt_refs = opt_anchors.get(ident, []) if ident is not None else []
+            siblings = sibling_topics_for(rule)
             draft_key = f'{prefix}/draft/{index}'
             retry_key = f'{prefix}/draft-retry/{index}'
             vkey = verified_topic_key_for(
                 base_prefix, rule, route_entry, refs, review_for(rule), supp_req,
                 optional_anchors=opt_refs or None,
+                sibling_covered_topics=siblings,
+                asr_glossary=effective_glossary,
             )
 
             def execute_topic():
+                if count_required_start:
+                    budget.mark_required_started()
                 try:
                     return _draft_topic(
                         runtime, draft_key, retry_key, rule, route_entry, refs,
                         supplement_required=supp_req, final_review=review_for(rule),
                         sources=sources, by_position=by_position,
                         optional_anchors=opt_refs or None,
-                        sibling_covered_topics=sibling_topics_for(rule),
+                        sibling_covered_topics=siblings,
                         draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
+                        asr_glossary=effective_glossary, budget=budget,
+                        explanation=explanation_for(rule),
+                        allow_empty=allow_empty,
+                        shared_positions=shared_positions,
                     )
                 except MinutesError as exc:
                     return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
 
-            return runtime.memo(vkey, execute_topic, cache_if=lambda res: 'error' not in res)
+            return runtime.memo(vkey, execute_topic, cache_if=lambda res: 'error' not in res and not res.get('degraded'))
 
-        # Dispatch all non-empty covered topics + __other__ via dedicated single-topic drafting.
-        work_units: list[tuple[str, object]] = []
-        used_spec_ids: set[str] = set()
-
-        def _cancel_spec(spec_entry) -> None:
-            if len(spec_entry) >= 3 and spec_entry[2] is not None:
-                spec_entry[2].set()
-            spec_entry[1].cancel()
-
-        for index, (rule, route_entry, refs) in enumerate(items):
-            ident = rule['id'] if rule is not None else None
-            if ident is not None and ident not in covered_ids:
-                topic_results[index] = {'blocks': []}
+        # Phase 1 of drafting: all covered SOP topics in parallel with M8 pending-required budget reservation.
+        work_units: list[tuple[int, dict, dict, list[dict], bool]] = []
+        pending_req = 0
+        for index, (rule, route_entry, refs) in enumerate(sop_items):
+            ident = rule['id']
+            if ident not in covered_ids:
+                sop_results[index] = {'blocks': []}
                 continue
             supp_req = ident in supplement_allowed
             if not route_entry['main_seqs'] and not (supp_req and route_entry['supplement_seqs']) and not refs:
-                topic_results[index] = {'blocks': []}
+                sop_results[index] = {'blocks': []}
                 continue
-
-            opt_refs = opt_anchors.get(ident, []) if ident is not None else []
+            opt_refs = opt_anchors.get(ident, [])
             vkey = verified_topic_key_for(
                 base_prefix, rule, route_entry, refs, review_for(rule), supp_req,
                 optional_anchors=opt_refs or None,
+                sibling_covered_topics=sibling_topics_for(rule),
+                asr_glossary=effective_glossary,
             )
-            if ident in speculative:
-                spec_entry = speculative[ident]
-                spec_vkey, spec_future = spec_entry[0], spec_entry[1]
-                if spec_vkey == vkey:
-                    used_spec_ids.add(ident)
-                    work_units.append(('spec', (index, spec_future)))
-                    continue
-                _cancel_spec(spec_entry)
             cached = _cached_memo(runtime, vkey)
-            if isinstance(cached, dict) and 'error' not in cached:
-                topic_results[index] = cached
+            if isinstance(cached, dict) and 'error' not in cached and not cached.get('degraded'):
+                sop_results[index] = cached
                 continue
+            has_req = bool(refs)
+            if has_req:
+                pending_req += 1
+            work_units.append((index, rule, route_entry, refs, has_req))
 
-            work_units.append(('single', (index, rule, route_entry, refs)))
+        budget.set_pending_required(pending_req)
 
-        for spec_id, spec_entry in speculative.items():
-            if spec_id not in used_spec_ids:
-                _cancel_spec(spec_entry)
+        def run_sop_unit(unit):
+            index, rule, route_entry, refs, has_req = unit
+            return index, execute_single_topic(index, rule, route_entry, refs, count_required_start=has_req)
 
-        def run_unit(unit):
-            kind, arg = unit
-            if kind == 'spec':
-                index, spec_future = arg
-                return [(index, spec_future.result())]
-            index, rule, route_entry, refs = arg
-            return [(index, execute_single_topic(index, rule, route_entry, refs))]
+        for index, res in ordered_parallel(work_units, run_sop_unit, limit=parallel_limit):
+            sop_results[index] = res
 
-        unit_outputs = ordered_parallel(work_units, run_unit, limit=parallel_limit)
-        for pairs in unit_outputs:
-            for index, res in pairs:
-                topic_results[index] = res
-
-        finalized = [res if res is not None else {'blocks': []} for res in topic_results]
-        errors = [res['error'] for res in finalized if 'error' in res]
-        if errors:
-            chosen = next((e for e in errors if e['code'] == 'INVALID_EVIDENCE'), errors[0])
+        finalized_sop = [res if res is not None else {'blocks': []} for res in sop_results]
+        sop_errors = [res['error'] for res in finalized_sop if 'error' in res]
+        if sop_errors:
+            chosen = next((e for e in sop_errors if e['code'] == 'INVALID_EVIDENCE'), sop_errors[0])
             raise MinutesError(chosen['code'], chosen['message'], retryable=chosen['retryable'])
-        return {'topics': finalized}
+
+        # M6: Cross-topic dedup for macro overview rules against specialized covered rules.
+        _dedup_macro_blocks(covered_compact_rules, eff_required, finalized_sop)
+
+        # M5: Backfill unreferenced substantive main segments (>=25 chars) into __other__ subject to M8 budget (>=2).
+        referenced_pairs: set[tuple[str, int]] = set()
+        for res in finalized_sop:
+            for blk in res.get('blocks') or ():
+                for cite in blk.get('evidence') or ():
+                    referenced_pairs.add((cite['phase'], cite['seq']))
+
+        other_entry = dict(routed['__other__'])
+        orig_other_main = list(other_entry['main_seqs'])
+        orig_other_set = set(orig_other_main)
+        unreferenced_main = [
+            seg['seq']
+            for seg in inputs
+            if seg['phase'] == 'main'
+            and len(seg['text'].strip()) >= _BACKFILL_MIN_CHARS
+            and ('main', seg['seq']) not in referenced_pairs
+            and seg['seq'] not in orig_other_set
+        ]
+        backfill_only = False
+        backfill_added = False
+        if unreferenced_main:
+            if budget.can_backfill():
+                other_entry['main_seqs'] = sorted(orig_other_set | set(unreferenced_main))
+                backfill_note = '包含未归属SOP议题的候选主会段，有实质会议事项请整理输出，纯寒暄可留空'
+                other_entry['notes'] = (
+                    f'{other_entry["notes"]}；{backfill_note}'[:200]
+                    if other_entry.get('notes') else backfill_note
+                )
+                backfill_added = True
+                backfill_only = not orig_other_main
+                log.info('minutes_backfill_scheduled seqs=%s backfill_only=%s', unreferenced_main, backfill_only)
+            else:
+                log.warning(
+                    'minutes_backfill_skipped_budget remaining=%d unreferenced_count=%d',
+                    budget.remaining(), len(unreferenced_main),
+                )
+
+        # Phase 2 of drafting: __other__ (original routed main seqs + M5 unreferenced substantive backfill).
+        other_index = len(covered_compact_rules)
+        if other_entry['main_seqs']:
+            other_res = execute_single_topic(other_index, None, other_entry, [], allow_empty=backfill_only)
+            if 'error' in other_res:
+                err = other_res['error']
+                raise MinutesError(err['code'], err['message'], retryable=err['retryable'])
+            if backfill_added and not other_res.get('blocks'):
+                log.info('minutes_backfill_empty seqs=%s', unreferenced_main)
+        else:
+            other_res = {'blocks': []}
+
+        finalized = [*finalized_sop, other_res]
+        all_items: list[tuple[dict | None, dict, list[dict]]] = [*sop_items, (None, other_entry, [])]
+        degraded_topic_ids = [
+            (rule['id'] if rule is not None else '__other__')
+            for (rule, _, _), res in zip(all_items, finalized)
+            if res.get('degraded')
+        ]
+        return {'topics': finalized, 'degraded_topic_ids': degraded_topic_ids}
 
     def build_document():
         routed_data = runtime.memo(f'{prefix}/routed', compute_routed)
@@ -1169,7 +1531,7 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         ]
         items.append((None, routed['__other__'], []))
         stage_order = [rule['sopStage'] for rule in compact_rules]
-        return {
+        doc = {
             'title': f"{meeting_info['flight_no']} 航前协作会议纪要",
             'generated_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
             'meeting_info': dict(meeting_info),
@@ -1178,5 +1540,17 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                 items, drafted_data['topics'], 'supplement', covered_ids=covered_ids, stage_order=stage_order,
             ),
         }
+        degraded_ids = drafted_data.get('degraded_topic_ids') or []
+        if degraded_ids:
+            log.warning(
+                'minutes_document_degraded degraded_count=%d degraded_topic_ids=%s',
+                len(degraded_ids), degraded_ids,
+            )
+            doc['summary'] = {
+                'degraded': True,
+                'degraded_topic_count': len(degraded_ids),
+                'degraded_topic_ids': list(degraded_ids),
+            }
+        return doc
 
     return runtime.memo(document_key, build_document)

@@ -19,26 +19,46 @@ from test_sop_v07_minutes import (
 )
 
 
-def test_rule_not_in_main_omitted_never_enters_supplement_sections_or_receives_supplement_segments():
+def test_rule_not_in_main_omitted_releases_supplement_only_when_final_coverage_cites_supplement():
     rules = [rule('service', '服务投诉交接')]
     main = source('main', 1, '客舱内今次检查的是备用电池。')
     actual = source('supplement', 1, '本班餐食投诉由二号位跟进。')
-    work = data(rules, [main, actual], used=True,
-                claims={('service', '确认'): [actual]}, origins={'service': 'supplement'})
-    # Rule was NOT omitted in main_baseline, so it is never eligible for supplement_sections.
-    work['main_baseline'] = coverage(rules, 1, scope='main', claims={('service', '确认'): [main]},
-                                     origins={'service': 'main'})
 
-    def respond(key, payload):
+    # M1: Rule covered in main_baseline whose final_coverage cites supplement evidence MUST release supplement!
+    work_with_supp = data(rules, [main, actual], used=True,
+                          claims={('service', '确认'): [actual]}, origins={'service': 'supplement'})
+    work_with_supp['main_baseline'] = coverage(rules, 1, scope='main', claims={('service', '确认'): [main]},
+                                               origins={'service': 'main'})
+
+    def respond_with_supp(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('service', main_seqs=[1], supplement_seqs=[1])]}
+        assert payload['supplement_required'] is True
+        assert {(seg['phase'], seg['seq']) for seg in payload['segments']} == {('main', 1), ('supplement', 1)}
+        return {'blocks': [
+            paragraph(main, '主会围绕备用电池检查情况进行了说明。'),
+            paragraph(actual, '补录明确本班餐食投诉由二号位跟进。'),
+        ]}
+
+    doc_supp = generate(runtime=Replay(respond_with_supp), align_final_evidence=True, **work_with_supp)
+    assert schema_accepts(doc_supp, SCHEMAS['MinutesDocument'])
+    assert topic(doc_supp['sections'], 'service')['blocks'][0]['evidence'] == [ref(main)]
+    assert topic(doc_supp['supplement_sections'], 'service')['blocks'][0]['evidence'] == [ref(actual)]
+
+    # Rule covered in main_baseline whose final_coverage cites ONLY main evidence NEVER enters supplement_sections!
+    work_main_only = data(rules, [main, actual], used=True,
+                          claims={('service', '确认'): [main]}, origins={'service': 'main'})
+    work_main_only['main_baseline'] = coverage(rules, 1, scope='main', claims={('service', '确认'): [main]},
+                                               origins={'service': 'main'})
+
+    def respond_main_only(key, payload):
         if payload['operation'] == 'minutes_route':
             return {'routes': [route_item('service', main_seqs=[1], supplement_seqs=[1])]}
         assert payload['supplement_required'] is False
-        assert payload['final_review']['covered_by'] == 'supplement'
-        # Stage 2 does not even receive supplement segments when supplement_required is False!
         assert [seg['phase'] for seg in payload['segments']] == ['main']
         return {'blocks': [paragraph(main, '主会围绕备用电池检查情况进行了说明。')]}
 
-    document = generate(runtime=Replay(respond), align_final_evidence=True, **work)
+    document = generate(runtime=Replay(respond_main_only), align_final_evidence=True, **work_main_only)
     assert schema_accepts(document, SCHEMAS['MinutesDocument'])
     assert document['supplement_sections'] == []
     block, = topic(document['sections'], 'service')['blocks']
@@ -134,16 +154,16 @@ def test_missing_required_anchor_triggers_retry_and_never_falls_back_to_literal_
         return {'blocks': []}
 
     replay = Replay(respond)
+    document = generate(runtime=replay, align_final_evidence=True, **work)
+    assert schema_accepts(document, SCHEMAS['MinutesDocument'])
+    block, = topic(document['sections'], 'check')['blocks']
+    assert '原文摘录：' not in block['text'] and '主会发言摘录' not in block['text']
+    assert block['evidence'] == [ref(main)]
     if recovers_on_retry:
-        document = generate(runtime=replay, align_final_evidence=True, **work)
-        block, = topic(document['sections'], 'check')['blocks']
         assert block['text'] == '会上要求起飞前查验移动终端电量。'
-        assert '原文摘录：' not in block['text'] and '主会发言摘录' not in block['text']
-        assert block['evidence'] == [ref(main)]
+        assert 'summary' not in document
     else:
-        with pytest.raises(MinutesError) as exc:
-            generate(runtime=replay, align_final_evidence=True, **work)
-        assert exc.value.code == 'INVALID_EVIDENCE' and exc.value.retryable is True
+        assert document['summary'] == {'degraded': True, 'degraded_topic_count': 1, 'degraded_topic_ids': ['check']}
     assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == (1 if recovers_on_retry else 3)
 
 
@@ -153,16 +173,19 @@ def test_supplement_block_rejected_when_supplement_required_is_false():
     work = data([rule('door', '舱门分工')], [main, supp], used=True,
                 claims={('door', '确认'): [main]}, origins={'door': 'main'})
 
-    # When only an illegal supplement block is emitted (required main anchor missing), fail after 2 retries.
+    # When only an illegal supplement block is emitted (required main anchor missing), retries exhaust and M7
+    # emits a deterministic degraded main paragraph while keeping supplement_sections strictly empty!
     def respond_only_supp(key, payload):
         if payload['operation'] == 'minutes_route':
             return {'routes': [route_item('door', main_seqs=[1], supplement_seqs=[1])]}
         return {'blocks': [paragraph(supp, '补录重复说明。')]}
 
     replay = Replay(respond_only_supp)
-    with pytest.raises(MinutesError) as exc:
-        generate(runtime=replay, align_final_evidence=True, **work)
-    assert exc.value.code == 'INVALID_EVIDENCE' and exc.value.retryable is True
+    degraded_doc = generate(runtime=replay, align_final_evidence=True, **work)
+    assert schema_accepts(degraded_doc, SCHEMAS['MinutesDocument'])
+    assert degraded_doc['supplement_sections'] == []
+    assert topic(degraded_doc['sections'], 'door')['blocks'][0]['evidence'] == [ref(main)]
+    assert degraded_doc['summary'] == {'degraded': True, 'degraded_topic_count': 1, 'degraded_topic_ids': ['door']}
     assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == 3
 
     # When valid main blocks cover 100% of required anchors alongside a stray supplement block,
@@ -218,9 +241,9 @@ def test_openapi_schema_compliance_across_all_block_kinds():
         rule('handover', '补讲项', stage='服务必讲'),
     ]
     segs = [
-        source('main', 1, '请大家复习今天的安全职责。'),
-        source('main', 2, '组员复述舱门操作分工和应急撤离区域。'),
-        source('main', 3, '全航程牢记分工落实安全职责。'),
+        source('main', 1, '请大家复习今天的安全职责。', speaker='leader'),
+        source('main', 2, '组员复述舱门操作分工和应急撤离区域。', speaker='crew-1'),
+        source('main', 3, '全航程牢记分工落实安全职责。', speaker='leader'),
         source('main', 4, '充电宝和电子烟发现使用要及时劝阻。'),
         source('main', 5, '某航班电子设备巡航时冒烟，乘务组迅速控制。'),
         source('main', 6, '遇火情成立三人灭火小组并做好报告。'),

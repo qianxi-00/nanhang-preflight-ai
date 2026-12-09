@@ -17,13 +17,29 @@ def covered_rule_ids(final_coverage: dict) -> set[str]:
 
 
 def supplement_rule_ids(main_baseline: dict, final_coverage: dict) -> set[str]:
-    """Return rule IDs that were omitted in main_baseline and covered by supplement in final_coverage."""
+    """Return covered rule IDs eligible for supplement output: originally omitted and covered by supplement,
+    or whose final_coverage covered points cite any supplement evidence."""
     originally_omitted = set(main_baseline['omitted_rule_ids'])
-    return {
-        row['rule_id']
-        for row in final_coverage['rules']
-        if row['status'] == 'covered' and row['rule_id'] in originally_omitted and row['covered_by'] == 'supplement'
-    }
+    allowed: set[str] = set()
+    for row in final_coverage['rules']:
+        if row['status'] != 'covered':
+            continue
+        ident = row['rule_id']
+        if ident in originally_omitted and row['covered_by'] == 'supplement':
+            allowed.add(ident)
+            continue
+        covered_seg_ids = {
+            seg_id
+            for pt in row.get('point_results', ())
+            if pt.get('status') == 'covered'
+            for seg_id in pt.get('evidence_segment_ids', ())
+        }
+        if any(
+            cite.get('phase') == 'supplement' and cite.get('segment_id') in covered_seg_ids
+            for cite in row.get('evidence', ())
+        ):
+            allowed.add(ident)
+    return allowed
 
 
 def review_anchors(rules: list[dict], sources: dict, through: dict, *,
@@ -45,7 +61,7 @@ def review_anchors(rules: list[dict], sources: dict, through: dict, *,
         if row['status'] != 'covered':
             continue
         ident = row['rule_id']
-        show_supplement = ident in supplement_allowed
+        show_supplement = ident in supplement_allowed or any(ref['phase'] == 'supplement' for ref in support[ident])
         refs = [ref for ref in support[ident] if ref['phase'] == 'main' or show_supplement]
         if not refs and not show_supplement:
             refs = [ref for ref in main_support.get(ident, ()) if ref['phase'] == 'main']
@@ -62,6 +78,14 @@ def final_contexts(main_baseline: dict | None, final_coverage: dict) -> dict[str
     """Expose the final disposition for each rule."""
     return {
         final['rule_id']: {key: final[key] for key in ('status', 'covered_by', 'missing_points')}
+        for final in final_coverage['rules']
+    }
+
+
+def final_explanations(final_coverage: dict) -> dict[str, str]:
+    """Return final_coverage explanation text per rule_id for deterministic M7 fallback."""
+    return {
+        final['rule_id']: str(final.get('explanation') or '').strip()
         for final in final_coverage['rules']
     }
 

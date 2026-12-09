@@ -42,7 +42,6 @@ from preflight_ai.modules.meeting_minutes.v07 import (
     _collect_citable_and_context,
     _verified_route_key,
     generate,
-    pre_route_meeting,
     verified_topic_key_for,
 )
 from preflight_ai.modules.risk_interpretation.budget import (
@@ -280,7 +279,7 @@ def test_public_block_qa_interval_blocks_tail_smuggling_and_case_enforces_xor(ca
     assert any('minutes_case_normalized_both_text_and_turns' in rec.getMessage() for rec in caplog.records)
 
 
-def test_pre_route_reclaims_uncovered_rule_segments_to_other_and_deducts_claimed_from_other():
+def test_direct_route_reclaims_uncovered_rule_segments_to_other_and_deducts_claimed_from_other():
     rules = [
         rule('covered_r', '已覆盖规则', stage='协作确认'),
         rule('uncovered_r', '未覆盖规则', stage='安全必讲'),
@@ -290,20 +289,17 @@ def test_pre_route_reclaims_uncovered_rule_segments_to_other_and_deducts_claimed
     s3 = source('main', 3, '散会后注意关好协作室空调。')
     segs = [s1, s2, s3]
 
-    def pre_route_resp(key, payload):
-        assert payload['operation'] == 'minutes_route'
-        return {'routes': [
-            route_item('covered_r', main_seqs=[1]),
-            route_item('uncovered_r', main_seqs=[2]),
-            # Simulate multi-batch overlap where __other__ also mentions seq 1 (claimed by covered_r) + seq 3
-            route_item(None, main_seqs=[1, 3]),
-        ]}
-
-    pre = pre_route_meeting(runtime=Replay(pre_route_resp), rules=rules, segments=segs, supplement_used=False)
     work = data(rules, segs, claims={('covered_r', '确认'): [s1]}, origins={'covered_r': 'main'})
     draft_payloads = {}
 
-    def draft_resp(key, payload):
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [
+                route_item('covered_r', main_seqs=[1]),
+                route_item('uncovered_r', main_seqs=[2]),
+                # Simulate multi-batch overlap where __other__ also mentions seq 1 (claimed by covered_r) + seq 3
+                route_item(None, main_seqs=[1, 3]),
+            ]}
         ident = payload['rule']['id'] if payload['rule'] else None
         draft_payloads[ident] = payload
         if ident == 'covered_r':
@@ -318,7 +314,7 @@ def test_pre_route_reclaims_uncovered_rule_segments_to_other_and_deducts_claimed
             paragraph(s3, '散会后注意关闭协作室空调。'),
         ]}
 
-    doc = generate(runtime=Replay(draft_resp), precomputed_routes=pre, align_final_evidence=True, **work)
+    doc = generate(runtime=Replay(respond), align_final_evidence=True, **work)
     all_rule_ids = [t['rule_id'] for sec in doc['sections'] for t in sec['topics']]
     assert 'covered_r' in all_rule_ids
     assert 'uncovered_r' not in all_rule_ids
@@ -327,10 +323,10 @@ def test_pre_route_reclaims_uncovered_rule_segments_to_other_and_deducts_claimed
     assert other_seqs == [2, 3]
 
     # Verify _verified_route_key depends on batch_rule_ids, required_anchors, and retry_generation
-    k_base = _verified_route_key('minutes/v10', 0, 0, [rules[0]], True, 1, required_anchors=[{'rule_id': 'covered_r', 'phase': 'main', 'seq': 1}], retry_generation=0)
-    k_diff_rules = _verified_route_key('minutes/v10', 0, 0, rules, True, 1, required_anchors=[{'rule_id': 'covered_r', 'phase': 'main', 'seq': 1}], retry_generation=0)
-    k_diff_anchor = _verified_route_key('minutes/v10', 0, 0, [rules[0]], True, 1, required_anchors=[{'rule_id': 'covered_r', 'phase': 'main', 'seq': 2}], retry_generation=0)
-    k_diff_gen = _verified_route_key('minutes/v10', 0, 0, [rules[0]], True, 1, required_anchors=[{'rule_id': 'covered_r', 'phase': 'main', 'seq': 1}], retry_generation=1)
+    k_base = _verified_route_key('minutes/v12', 0, 0, [rules[0]], True, 1, required_anchors=[{'rule_id': 'covered_r', 'phase': 'main', 'seq': 1}], retry_generation=0)
+    k_diff_rules = _verified_route_key('minutes/v12', 0, 0, rules, True, 1, required_anchors=[{'rule_id': 'covered_r', 'phase': 'main', 'seq': 1}], retry_generation=0)
+    k_diff_anchor = _verified_route_key('minutes/v12', 0, 0, [rules[0]], True, 1, required_anchors=[{'rule_id': 'covered_r', 'phase': 'main', 'seq': 2}], retry_generation=0)
+    k_diff_gen = _verified_route_key('minutes/v12', 0, 0, [rules[0]], True, 1, required_anchors=[{'rule_id': 'covered_r', 'phase': 'main', 'seq': 1}], retry_generation=1)
     assert len({k_base, k_diff_rules, k_diff_anchor, k_diff_gen}) == 4
 
 

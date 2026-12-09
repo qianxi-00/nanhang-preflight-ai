@@ -260,7 +260,7 @@ def test_two_stage_map_reduce_reconciles_main_supplement_and_other_matters():
     assert 'speaker_id' not in json.dumps(result) and 'anonymous-replay-id' not in json.dumps(result)
     assert work['final_coverage']['omitted_rule_ids'] == ['record', 'extra']
     # Single Stage 1 route call + dedicated single-topic Stage 2 draft calls (duty, equipment, other).
-    assert [key for key, _ in replay.calls if '/route/' in key] == ['minutes/v11/route/0/0']
+    assert [key for key, _ in replay.calls if '/route/' in key] == ['minutes/v12/route/0/0']
     assert len([key for key, _ in replay.calls if '/draft' in key]) == 3
     assert replay.capabilities == ['minutes_route', 'minutes_compose', 'minutes_compose', 'minutes_compose']
 
@@ -398,6 +398,12 @@ def test_three_turn_qa_and_case_card_contracts():
     assert [line['role'] for line in qa_multi_close['turns']] == ['question', 'answer', 'question', 'answer', 'question']
     assert [cite['seq'] for cite in qa_multi_close['evidence']] == [1, 2, 3, 4, 5]
 
+    # M10e: qa with both turns and redundant text normalizes symmetrically with case (drops text, keeps turns).
+    qa_with_text = public_block(Block.model_validate(
+        {**qa('归一化多余text', [turn('question', q_open), turn('answer', a_mid)]), 'text': '多余正文'}
+    ), shown)
+    assert qa_with_text['kind'] == 'qa' and 'text' not in qa_with_text and len(qa_with_text['turns']) == 2
+
     # Invalid structures rejected as MODEL_INVALID_OUTPUT
     invalid_blocks = [
         qa('无效归纳未答', [turn('question', unanswered)], mode='summarized'),
@@ -405,7 +411,6 @@ def test_three_turn_qa_and_case_card_contracts():
         qa('无效末尾连续两问', [turn('question', q_open), turn('answer', a_mid), turn('question', q_close), turn('question', unanswered)], mode='dialogue'),
         qa('无效倒序回答', [turn('question', q_close), turn('answer', a_mid)], mode='dialogue'),
         qa('无效跨轮倒序', [turn('question', a_mid2), turn('answer', q_close), turn('question', a_mid), turn('answer', unanswered)], mode='dialogue'),
-        {**qa('禁止带text', [turn('question', q_open), turn('answer', a_mid)]), 'text': '非法正文'},
         {'phase': 'main', 'kind': 'paragraph', 'text': q_open['text'], 'title': '禁止标题', 'evidence': [source_ref(q_open)]},
         {'phase': 'main', 'kind': 'case', 'title': '空案例', 'text': '', 'turns': []},
     ]
@@ -501,21 +506,23 @@ def test_single_topic_targeted_retry_on_invalid_address_and_missing_anchor():
     assert topic(result['supplement_sections'], 'duty')['blocks'][0]['evidence'] == [ref(handover)]
     assert len([key for key, _ in replay.calls if '/draft-retry/' in key]) == 1
 
-    # When retry STILL fails, raise retryable INVALID_EVIDENCE (NO literal 原文摘录： fallback!).
+    # M7: When retries STILL miss required supplement anchor, emit deterministic degraded paragraph fallback
+    # (never crash the entire minutes document) and record degraded metadata in summary!
     def respond_always_bad(key, payload):
         if payload['operation'] == 'minutes_route':
             return {'routes': [route_item('duty', main_seqs=[1], supplement_seqs=[1])]}
         return {'blocks': [paragraph(check)]}  # missing required supplement anchor
 
     bad_replay = Replay(respond_always_bad)
-    with pytest.raises(MinutesError) as failure:
-        generate(runtime=bad_replay, **work)
-    assert failure.value.code == 'INVALID_EVIDENCE' and failure.value.retryable is True
+    degraded_doc = generate(runtime=bad_replay, **work)
+    assert schema_accepts(degraded_doc, SCHEMAS['MinutesDocument'])
+    assert degraded_doc['summary'] == {'degraded': True, 'degraded_topic_count': 1, 'degraded_topic_ids': ['duty']}
+    assert topic(degraded_doc['supplement_sections'], 'duty')['blocks'][0]['evidence'] == [ref(handover)]
     assert len([key for key, _ in bad_replay.calls if '/draft/' in key]) == 1
     assert [key for key, _ in bad_replay.calls if '/draft-retry/' in key] == [
-        'minutes/v11/draft-retry/0',
-        'minutes/v11/draft-retry/0:2',
-        'minutes/v11/draft-retry/0:3',
+        'minutes/v12/draft-retry/0',
+        'minutes/v12/draft-retry/0:2',
+        'minutes/v12/draft-retry/0:3',
     ]
 
 

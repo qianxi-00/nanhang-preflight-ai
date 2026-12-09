@@ -34,9 +34,7 @@ from preflight_ai.modules.meeting_minutes._v07_content import (
     public_block,
 )
 from preflight_ai.modules.meeting_minutes.v07 import (
-    _BATCH_MAX_TOPICS,
     _arbitrate_required_anchors,
-    _build_batch_payload,
     _draft_topic,
     generate,
 )
@@ -308,29 +306,11 @@ def test_p1_2_macro_arbitration_authoritative_only_phase_guard_and_optional_cita
     )
     assert 'optional_anchors' not in seen_payloads[0]
 
-    # Same filter holds in _build_batch_payload
-    batch_payload, _ = _build_batch_payload(
-        '航班信息',
-        [{
-            'rule': macro,
-            'supp_req': False,
-            'final_review': {'status': 'covered', 'covered_by': 'main', 'missing_points': []},
-            'refs': [ref(s1)],
-            'citable': [s1],
-            'route_entry': {'main_seqs': [1], 'supplement_seqs': [], 'notes': ''},
-            'optional_anchors': [ref(s2)],
-        }],
-        by_position=by_pos,
-        other_stage_siblings=[],
-    )
-    assert 'optional_anchors' not in batch_payload['topics'][0]
 
-
-# ── P1-3: Batch max topics=4, batch siblings, & MODEL_TIMEOUT fallback ───────
+# ── P1-3: Independent topic drafting, siblings, & SOP MODEL_TIMEOUT fallback ─
 
 
 def test_p1_3_batch_max_topics_siblings_and_timeout_fallback():
-    assert _BATCH_MAX_TOPICS == 4
     rules = [rule(f'r{i}', f'短议题{i}', stage='协作确认') for i in range(1, 7)]
     segs = [source('main', i, f'已完成短议题{i}的标准确认。') for i in range(1, 7)]
     claims = {(f'r{i}', '确认'): [segs[i - 1]] for i in range(1, 7)}
@@ -396,33 +376,7 @@ def test_p1_3_batch_max_topics_siblings_and_timeout_fallback():
     assert sop_low_err.value.code == 'MODEL_TIMEOUT'
 
 
-# ── P1-4: Speculative draft cancel cleanup, siblings & supp_req parity ──────
-
-
-def test_p1_4_speculative_miss_cancels_event_and_future():
-    r1 = rule('r1', '已覆盖规则', stage='协作确认')
-    s1 = source('main', 1, '已落实核心检查。')
-    work = data([r1], [s1], claims={('r1', '确认'): [s1]}, origins={'r1': 'main'})
-
-    miss_cancel = _ScopedCancelEvent()
-    miss_fut: Future = Future()
-    assert not miss_cancel.is_set()
-
-    def respond(key, payload):
-        if payload['operation'] == 'minutes_route':
-            return {'routes': [route_item('r1', main_seqs=[1])]}
-        return {'blocks': [paragraph(s1, '已落实核心检查。')]}
-
-    doc = generate(
-        runtime=Replay(respond),
-        align_final_evidence=True,
-        prelaunched_drafts={'r1': ('mismatched-vkey', miss_fut, miss_cancel)},
-        **work,
-    )
-    assert topic(doc['sections'], 'r1')['blocks'][0]['text'] == '已落实核心检查。'
-    # Mismatched speculative draft must be cancelled immediately!
-    assert miss_cancel.is_set() is True
-    assert miss_fut.cancelled() is True
+# ── P1-4: Scoped cancel event & siblings exclude uncovered ──────────────────
 
 
 def test_p1_4_scoped_cancel_event_tracks_parent_and_local():
