@@ -307,9 +307,13 @@ def test_fresh_db_ensure_fresh_faq_ready_allows_immediate_qa_and_preserves_003_c
     finally:
         fresh_store.close()
 
+    import inspect
+
+    _legacy_kw = {'legacy_cutover': True} if 'legacy_cutover' in inspect.signature(TurnStore.__init__).parameters else {}
+
     # 2. Stuck v1.0.0 fresh DB with pushed enabled FAQ but zero snapshots -> self-heals on upgrade
     stuck_url = f'sqlite:///{(tmp_path / "stuck_qa.db").as_posix()}'
-    stuck_store = TurnStore(stuck_url, initialize=True)
+    stuck_store = TurnStore(stuck_url, initialize=True, **_legacy_kw)
     try:
         assert stuck_store.sync_item({
             'faq_id': 'faq-1', 'version': 'v1', 'operation': 'create',
@@ -317,15 +321,19 @@ def test_fresh_db_ensure_fresh_faq_ready_allows_immediate_qa_and_preserves_003_c
         })['result'] == 'ok'
         assert stuck_store.sync_item({'faq_id': 'faq-1', 'version': 'v2', 'operation': 'enable'})['result'] == 'ok'
         assert stuck_store.current_faq() is None
-        assert stuck_store.ensure_fresh_faq_ready() is True
-        items = stuck_store.current_faq()
-        assert len(items) == 1 and items[0]['faq_id'] == 'faq-1'
     finally:
         stuck_store.close()
+    healed_store = TurnStore(stuck_url, initialize=False)
+    try:
+        assert healed_store.ensure_fresh_faq_ready() is True
+        items = healed_store.current_faq()
+        assert len(items) == 1 and items[0]['faq_id'] == 'faq-1'
+    finally:
+        healed_store.close()
 
     # 3. Legacy DB undergoing 003 cutover (begin_faq_sync) must NEVER be prematurely published
     legacy_url = f'sqlite:///{(tmp_path / "legacy_qa.db").as_posix()}'
-    legacy_store = TurnStore(legacy_url, initialize=True)
+    legacy_store = TurnStore(legacy_url, initialize=True, **_legacy_kw)
     try:
         assert legacy_store.replace_faq(0, '"legacy-v1"', [{
             'faq_id': 'old-1', 'version': 'v1', 'question': '旧问题？', 'answer': '旧答案。',

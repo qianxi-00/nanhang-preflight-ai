@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 import json
 import logging
+import re
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Request
@@ -16,10 +17,12 @@ from preflight_ai.contracts.risk_interpretation import (
 )
 from preflight_ai.modules.risk_interpretation.service import RiskInterpretationService, RiskServiceError
 from preflight_ai.platform.asgi_auth import BearerAuthMiddleware
+from preflight_ai.platform.logging_setup import sanitize_log_value
 
 
 PREFIX = '/api/v1/risk'
 log = logging.getLogger('preflight.risk.api')
+_SAFE_REQUEST_ID_RE = re.compile(r'^[A-Za-z0-9._:-]{1,128}$')
 
 _MESSAGES: dict[RiskErrorCode, str] = {
     'UNAUTHENTICATED': '服务凭证缺失或无效。',
@@ -73,10 +76,10 @@ def _risk_access_log(scope: dict, status: int, elapsed_ms: float, request_id: st
     final_req_id = scope.get('state', {}).get('request_id') or request_id
     log.info(
         'risk_api_access method=%s path=%s status=%s request_id=%s duration_ms=%.1f',
-        scope.get('method', '-'),
-        scope.get('path', '-'),
+        sanitize_log_value(scope.get('method', '-')),
+        sanitize_log_value(scope.get('path', '-')),
         status,
-        final_req_id,
+        sanitize_log_value(final_req_id),
         elapsed_ms,
     )
 
@@ -157,7 +160,12 @@ def create_risk_app(
     @app.exception_handler(Exception)
     async def unexpected_error(request: Request, exc: Exception):
         req_id = _request_id_for(request)
-        log.error('risk_api_unexpected_error request_id=%s error_type=%s', req_id, type(exc).__name__, exc_info=True)
+        log.error(
+            'risk_api_unexpected_error request_id=%s error_type=%s',
+            sanitize_log_value(req_id),
+            type(exc).__name__,
+            exc_info=True,
+        )
         return _problem(503, 'SERVICE_UNAVAILABLE', req_id, retryable=True)
 
     async def parsed_request(request: Request) -> RiskInterpretRequest:
@@ -196,23 +204,56 @@ def create_risk_app(
             )
 
         candidate_req_id = decoded.get('request_id')
-        if isinstance(candidate_req_id, str) and 1 <= len(candidate_req_id) <= 128 and candidate_req_id.strip():
+        if isinstance(candidate_req_id, str):
+            if not _SAFE_REQUEST_ID_RE.fullmatch(candidate_req_id):
+                log.warning(
+                    'risk_api_invalid_request_id request_id=%s candidate=%s',
+                    sanitize_log_value(req_id),
+                    sanitize_log_value(candidate_req_id, max_len=128),
+                )
+                flight_raw = decoded.get('flight') if isinstance(decoded.get('flight'), dict) else {}
+                rule_raw = decoded.get('rule') if isinstance(decoded.get('rule'), dict) else {}
+                await active_service.record_run_best_effort(
+                    request_id=req_id,
+                    rule_id=sanitize_log_value(rule_raw.get('rule_id') or '-'),
+                    rule_name=sanitize_log_value(rule_raw.get('rule_name') or ''),
+                    flight_no=sanitize_log_value(flight_raw.get('flight_no') or ''),
+                    flight_date=sanitize_log_value(flight_raw.get('flight_date') or ''),
+                    status='failed',
+                    http_status=422,
+                    error_code='INVALID_REQUEST',
+                    retryable=False,
+                    request_payload=None,
+                    response_payload={
+                        'code': 'INVALID_REQUEST',
+                        'message': _MESSAGES['INVALID_REQUEST'],
+                        'request_id': req_id,
+                        'retryable': False,
+                    },
+                )
+                raise RiskServiceError(
+                    422,
+                    'INVALID_REQUEST',
+                    _MESSAGES['INVALID_REQUEST'],
+                    retryable=False,
+                    request_id=req_id,
+                )
             req_id = candidate_req_id
             request.state.request_id = req_id
 
         try:
             return RiskInterpretRequest.model_validate(decoded)
         except ValidationError as exc:
-            locs = ['.'.join(str(p) for p in err.get('loc', ())) for err in exc.errors()[:5]]
-            log.warning('risk_api_validation_error request_id=%s fields=%s', req_id, locs)
+            locs = [sanitize_log_value('.'.join(str(p) for p in err.get('loc', ()))) for err in exc.errors()[:5]]
+            log.warning('risk_api_validation_error request_id=%s fields=%s', sanitize_log_value(req_id), locs)
             flight_raw = decoded.get('flight') if isinstance(decoded.get('flight'), dict) else {}
             rule_raw = decoded.get('rule') if isinstance(decoded.get('rule'), dict) else {}
             await active_service.record_run_best_effort(
                 request_id=req_id,
-                rule_id=str(rule_raw.get('rule_id') or '-'),
-                rule_name=str(rule_raw.get('rule_name') or ''),
-                flight_no=str(flight_raw.get('flight_no') or ''),
-                flight_date=str(flight_raw.get('flight_date') or ''),
+                rule_id=sanitize_log_value(rule_raw.get('rule_id') or '-'),
+                rule_name=sanitize_log_value(rule_raw.get('rule_name') or ''),
+                flight_no=sanitize_log_value(flight_raw.get('flight_no') or ''),
+                flight_date=sanitize_log_value(flight_raw.get('flight_date') or ''),
                 status='failed',
                 http_status=422,
                 error_code='INVALID_REQUEST',

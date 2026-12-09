@@ -11,6 +11,10 @@ services:
     image: ${APP_IMAGE:-nanhang-preflight-ai}:${APP_VERSION:-v2.0.0}
     restart: unless-stopped
     stop_grace_period: 35s
+    security_opt:
+      - 'no-new-privileges:true'
+    pids_limit: ${APP_PIDS_LIMIT:-512}
+    mem_limit: ${APP_MEM_LIMIT:-4g}
     command: ['python', '-m', 'preflight_ai.app.allinone']
     # allinone.py 启动前会执行 wait_for_database 持续探测直至外接 OceanBase / MySQL 响应 SELECT 1。
     ports:

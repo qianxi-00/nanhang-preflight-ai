@@ -19,6 +19,8 @@ from preflight_ai.contracts.risk_interpretation import (
 )
 from preflight_ai.modules.risk_interpretation.budget import InputTooLargeError, assemble_budgeted_context
 from preflight_ai.modules.risk_interpretation.validator import validate_risk_output
+from preflight_ai.platform.hiagent_model import track_hiagent_request
+from preflight_ai.platform.logging_setup import sanitize_log_value
 from preflight_ai.platform.retry import RetryPolicy, arun_with_retry, asleep_with_cancel, compute_backoff
 from preflight_ai.platform.sop_v07_model import (
     CallCancelled,
@@ -364,11 +366,11 @@ class RiskInterpretationService:
         # Never persist 256KB request bodies for 422/429 rejection storms.
         stored_request_payload = None if http_status in (422, 429) else request_payload
         item: dict[str, Any] = {
-            'request_id': request_id,
-            'rule_id': rule_id,
-            'rule_name': rule_name,
-            'flight_no': flight_no,
-            'flight_date': flight_date,
+            'request_id': sanitize_log_value(request_id),
+            'rule_id': sanitize_log_value(rule_id),
+            'rule_name': sanitize_log_value(rule_name),
+            'flight_no': sanitize_log_value(flight_no),
+            'flight_date': sanitize_log_value(flight_date),
             'status': status,
             'http_status': http_status,
             'error_code': error_code,
@@ -463,6 +465,8 @@ class RiskInterpretationService:
         prompt: str,
         payload: dict[str, Any],
         remaining: float,
+        tracker: dict[str, Any] | None = None,
+        max_submissions: int | None = None,
     ) -> RiskModelOutput:
         if remaining <= 0:
             raise RiskServiceError(
@@ -487,6 +491,7 @@ class RiskInterpretationService:
             if left <= 0:
                 raise TransportError('MODEL_TIMEOUT')
             cancel_event = asyncio.Event() if use_native_async else Event()
+            before_subs = tracker['submissions'] if tracker is not None else 0
 
             def _call_sync() -> RiskModelOutput:
                 return self._model(
@@ -520,8 +525,14 @@ class RiskInterpretationService:
             except asyncio.CancelledError:
                 cancel_event.set()
                 raise
+            finally:
+                if tracker is not None and tracker['submissions'] == before_subs:
+                    tracker['submissions'] += 1
 
         def _is_retryable_invoke_error(exc: Exception) -> bool:
+            # Cap total upstream submissions across transport retries + 504 async fallbacks.
+            if tracker is not None and max_submissions is not None and tracker['submissions'] >= max_submissions:
+                return False
             # Never blindly retry MODEL_INVALID_OUTPUT here; interpret()'s REPAIR_PROMPT loop owns it.
             return (
                 isinstance(exc, TransportError)
@@ -536,7 +547,7 @@ class RiskInterpretationService:
                 remaining_fn=lambda: max(0.0, call_deadline - monotonic()),
                 on_retry=lambda attempt, delay, exc: log.warning(
                     'risk_model_retry key=%s attempt=%d delay=%.2f code=%s',
-                    key,
+                    sanitize_log_value(key),
                     attempt,
                     delay,
                     getattr(exc, 'code', type(exc).__name__),
@@ -571,6 +582,13 @@ class RiskInterpretationService:
                     503,
                     'SERVICE_UNAVAILABLE',
                     '风险解读模型网关配置暂不可用，请稍后重试。',
+                    retryable=True,
+                ) from None
+            if exc.code == 'MODEL_TIMEOUT':
+                raise RiskServiceError(
+                    504,
+                    'MODEL_TIMEOUT',
+                    '风险解读处理超时，请稍后重试或点击重新生成。',
                     retryable=True,
                 ) from None
             if exc.code == 'MODEL_INVALID_OUTPUT':
@@ -766,7 +784,9 @@ class RiskInterpretationService:
 
                 result_obj: _CachedRiskResult | None = None
                 try:
-                    max_retries = int(self.settings.risk_interpretation_validation_retries)
+                    max_model_retries = max(0, int(getattr(self.settings, 'risk_interpretation_model_retries', 3)))
+                    max_retries = max(0, int(self.settings.risk_interpretation_validation_retries))
+                    max_upstream_submissions = max(1, max(max_model_retries, max_retries) + 1)
                     repair_policy = RetryPolicy(
                         max_retries=max_retries,
                         base_delay=0.3,
@@ -777,74 +797,81 @@ class RiskInterpretationService:
                     payload = base_payload
                     call_key = f'risk:{request.rule.rule_id}'
 
-                    while True:
-                        attempts += 1
-                        remaining = deadline - monotonic()
-                        previous_output: dict[str, Any] | None = None
-                        violations: tuple[str, ...] = ()
+                    with track_hiagent_request() as tracker:
+                        while True:
+                            attempts += 1
+                            remaining = deadline - monotonic()
+                            previous_output: dict[str, Any] | None = None
+                            violations: tuple[str, ...] = ()
 
-                        try:
-                            raw_output = await self._invoke_model(
-                                key=call_key,
-                                prompt=prompt,
-                                payload=payload,
-                                remaining=remaining,
-                            )
-                        except ExecutionError as exc:
-                            if exc.code != 'MODEL_INVALID_OUTPUT':
-                                raise RiskServiceError(
-                                    502,
-                                    'MODEL_CALL_FAILED',
-                                    '模型服务调用失败，请稍后重试或点击重新生成。',
-                                    retryable=True,
-                                    request_id=req_id,
-                                ) from None
-                            violations = ('输出格式错误：模型未返回符合目标结构的 JSON 对象。',)
-                        else:
-                            validation = validate_risk_output(raw_output, request, budgeted)
-                            if validation.ok and validation.cleaned is not None:
-                                result_obj = _CachedRiskResult(
-                                    risk_summary=validation.cleaned.risk_summary,
-                                    briefing_points=tuple(validation.cleaned.briefing_points),
-                                    references=tuple(validation.cleaned.references),
-                                    knowledge_truncated=budgeted.knowledge_truncated,
+                            try:
+                                raw_output = await self._invoke_model(
+                                    key=call_key,
+                                    prompt=prompt,
+                                    payload=payload,
+                                    remaining=remaining,
+                                    tracker=tracker,
+                                    max_submissions=max_upstream_submissions,
                                 )
-                                break
-                            previous_output = raw_output.model_dump(mode='json')
-                            violations = validation.violations
+                            except ExecutionError as exc:
+                                if exc.code != 'MODEL_INVALID_OUTPUT':
+                                    raise RiskServiceError(
+                                        502,
+                                        'MODEL_CALL_FAILED',
+                                        '模型服务调用失败，请稍后重试或点击重新生成。',
+                                        retryable=True,
+                                        request_id=req_id,
+                                    ) from None
+                                violations = ('输出格式错误：模型未返回符合目标结构的 JSON 对象。',)
+                            else:
+                                validation = validate_risk_output(raw_output, request, budgeted)
+                                if validation.ok and validation.cleaned is not None:
+                                    result_obj = _CachedRiskResult(
+                                        risk_summary=validation.cleaned.risk_summary,
+                                        briefing_points=tuple(validation.cleaned.briefing_points),
+                                        references=tuple(validation.cleaned.references),
+                                        knowledge_truncated=budgeted.knowledge_truncated,
+                                    )
+                                    break
+                                previous_output = raw_output.model_dump(mode='json')
+                                violations = validation.violations
 
-                        remaining_after = deadline - monotonic()
-                        if attempts <= max_retries and remaining_after >= _MIN_REPAIR_REMAINING_SECONDS:
-                            delay = compute_backoff(
-                                attempts - 1,
-                                policy=repair_policy,
-                                remaining=max(0.0, remaining_after - _MIN_REPAIR_REMAINING_SECONDS),
+                            remaining_after = deadline - monotonic()
+                            if (
+                                attempts <= max_retries
+                                and tracker['submissions'] < max_upstream_submissions
+                                and remaining_after >= _MIN_REPAIR_REMAINING_SECONDS
+                            ):
+                                delay = compute_backoff(
+                                    attempts - 1,
+                                    policy=repair_policy,
+                                    remaining=max(0.0, remaining_after - _MIN_REPAIR_REMAINING_SECONDS),
+                                )
+                                if delay > 0:
+                                    await asleep_with_cancel(delay)
+                                if deadline - monotonic() > 0:
+                                    prompt = REPAIR_PROMPT
+                                    payload = {
+                                        **base_payload,
+                                        'previous_output': previous_output,
+                                        'violations': list(violations),
+                                    }
+                                    continue
+
+                            log.warning(
+                                'risk_validation_failed request_id=%s rule_id=%s attempts=%d violations=%d',
+                                sanitize_log_value(req_id),
+                                sanitize_log_value(request.rule.rule_id),
+                                attempts,
+                                len(violations),
                             )
-                            if delay > 0:
-                                await asleep_with_cancel(delay)
-                            if deadline - monotonic() > 0:
-                                prompt = REPAIR_PROMPT
-                                payload = {
-                                    **base_payload,
-                                    'previous_output': previous_output,
-                                    'violations': list(violations),
-                                }
-                                continue
-
-                        log.warning(
-                            'risk_validation_failed request_id=%s rule_id=%s attempts=%d violations=%d',
-                            req_id,
-                            request.rule.rule_id,
-                            attempts,
-                            len(violations),
-                        )
-                        raise RiskServiceError(
-                            502,
-                            'VALIDATION_FAILED',
-                            '模型输出未通过反幻觉事实核验，请稍后重试或点击重新生成。',
-                            retryable=True,
-                            request_id=req_id,
-                        )
+                            raise RiskServiceError(
+                                502,
+                                'VALIDATION_FAILED',
+                                '模型输出未通过反幻觉事实核验，请稍后重试或点击重新生成。',
+                                retryable=True,
+                                request_id=req_id,
+                            )
                 finally:
                     # Release concurrency permit immediately BEFORE audit logging!
                     semaphore.release()
@@ -927,10 +954,10 @@ class RiskInterpretationService:
             log.info(
                 'risk_interpret request_id=%s flight_id=%s flight_no=%s rule_id=%s '
                 'factor_count=%d knowledge_truncated=%s attempts=%d cache=%s duration_ms=%d outcome=%s error_type=%s',
-                req_id,
-                request.flight.flight_id or '-',
-                request.flight.flight_no,
-                request.rule.rule_id,
+                sanitize_log_value(req_id),
+                sanitize_log_value(request.flight.flight_id or '-'),
+                sanitize_log_value(request.flight.flight_no),
+                sanitize_log_value(request.rule.rule_id),
                 len(request.factors),
                 knowledge_truncated,
                 attempts,

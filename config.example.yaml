@@ -64,6 +64,7 @@ model:
 sop:
   group_max_points: 8
   final_group_max_points: 8
+  max_task_calls_cap: 400       # 单任务动态模型调用预算硬上限
   asr_glossary: {}              # 附加 ASR 同音误识别词表（错词: 标准词），与内置词表合并
   main_min_segments: 50
   main_max_wait_seconds: 300
@@ -79,11 +80,14 @@ sop:
 
 minutes:
   deadline_seconds: 600
+  max_calls: 40                 # 单场纪要生成软调用预算（不含终审）
   final_reruns: 1
   final_rerun_delay_seconds: 30
 
 qa:
   enabled: false
+  legacy_cutover: false         # 仅 003 存量平滑切换期置 true；默认 false 允许空 head 即时发布 FAQ
+  synonyms: {}                  # 附加同义词/缩写扩展表（词: [同义词...]），与内置民航同义词合并
   chunk_max_chars: 600          # 硬上限 200..4000，兼容后续 Embedding/Rerank 模型
   chunk_overlap_chars: 80       # 句边界滑窗重叠 0..500
   retrieval_top_k: 10           # 检索召回条数 1..50

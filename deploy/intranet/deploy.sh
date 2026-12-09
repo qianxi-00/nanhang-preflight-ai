@@ -105,25 +105,145 @@ database_url_issue() {
   return 1
 }
 
+read_env_var() {
+  local key="$1"
+  local file="${2:-$ENV_FILE}"
+  awk -v target="$key" '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      sub(/^[[:space:]]+/, "", line)
+      if (line == "" || substr(line, 1, 1) == "#") next
+      if (substr(line, 1, 7) == "export ") {
+        sub(/^export[[:space:]]+/, "", line)
+      }
+      eq = index(line, "=")
+      if (eq == 0) next
+      k = substr(line, 1, eq - 1)
+      sub(/[[:space:]]+$/, "", k)
+      if (k != target) next
+      v = substr(line, eq + 1)
+      sub(/^[[:space:]]+/, "", v)
+      if (substr(v, 1, 1) == "\047") {
+        rest = substr(v, 2)
+        endq = index(rest, "\047")
+        if (endq > 0) {
+          v = substr(rest, 1, endq - 1)
+        } else {
+          v = rest
+        }
+      } else if (substr(v, 1, 1) == "\"") {
+        rest = substr(v, 2)
+        out = ""
+        escaped = 0
+        n = length(rest)
+        for (i = 1; i <= n; i++) {
+          ch = substr(rest, i, 1)
+          if (escaped) {
+            if (ch == "\"" || ch == "\\" || ch == "$") {
+              out = out ch
+            } else if (ch == "n") {
+              out = out "\n"
+            } else if (ch == "t") {
+              out = out "\t"
+            } else {
+              out = out "\\" ch
+            }
+            escaped = 0
+          } else if (ch == "\\") {
+            escaped = 1
+          } else if (ch == "\"") {
+            break
+          } else {
+            out = out ch
+          }
+        }
+        v = out
+      } else {
+        sub(/[[:space:]]+#.*$/, "", v)
+        sub(/[[:space:]]+$/, "", v)
+      }
+      val = v
+      found = 1
+    }
+    END {
+      if (found) printf "%s", val
+    }
+  ' "$file"
+}
+
+validate_safe_dir() {
+  local label="$1"
+  local raw="${2:-}"
+  if [[ -z "$raw" ]]; then
+    echo "[ERROR] ${label} 路径为空，拒绝执行目录与权限操作。" >&2
+    exit 1
+  fi
+  if [[ "$raw" == *$'\n'* || "$raw" == *$'\r'* ]]; then
+    echo "[ERROR] ${label} 路径包含非法控制字符，拒绝操作。" >&2
+    exit 1
+  fi
+  if [[ "$raw" != /* ]]; then
+    echo "[ERROR] ${label} 必须为绝对路径（当前: ${raw}），拒绝执行目录与权限操作。" >&2
+    exit 1
+  fi
+  if [[ "$raw" =~ (^|/)\.\.(/|$) ]]; then
+    echo "[ERROR] ${label} 包含非法上级目录跳转 '..'（当前: ${raw}），拒绝操作。" >&2
+    exit 1
+  fi
+  local norm
+  norm="$(printf '%s' "$raw" | sed -E 's|/+|/|g; s|/$||')"
+  [[ -z "$norm" ]] && norm="/"
+  case "$norm" in
+    /|/var|/var/log|/var/lib|/etc|/etc/*|/usr|/usr/*|/root|/root/*|\
+    /bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib64|/lib64/*|\
+    /boot|/boot/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|\
+    /run|/home|/opt|/tmp|/srv|/mnt|/media)
+      echo "[ERROR] ${label} 指向系统关键目录或受保护路径（${norm}），严禁执行 mkdir/chown -R/chmod 操作！" >&2
+      exit 1
+      ;;
+  esac
+}
+
 load_env() {
   if [[ ! -f "$ENV_FILE" ]]; then
     echo "[ERROR] 未找到配置文件: $ENV_FILE" >&2
     echo "        请先复制 .env.example 为 .env 并填入外接 DATABASE_URL 与 HIAGENT_API_KEY 等配置。" >&2
     exit 1
   fi
-  set -a
-  # shellcheck disable=SC1090
-  source "$ENV_FILE"
-  set +a
 
-  DATA_DIR="${OVERRIDE_DATA_DIR:-${DATA_DIR:-./data}}"
-  LOG_DIR="${OVERRIDE_LOG_DIR:-${LOG_DIR:-./logs}}"
-  API_PORT="${API_PORT:-18117}"
-  CONSOLE_PORT="${CONSOLE_PORT:-18118}"
-  CONSOLE_ENABLED="${CONSOLE_ENABLED:-true}"
-  APP_IMAGE="${APP_IMAGE:-nanhang-preflight-ai}"
-  APP_VERSION="${APP_VERSION:-v2.0.0}"
-  DATABASE_URL="${DATABASE_URL:-}"
+  local env_data_dir env_log_dir env_api_port env_console_port env_console_enabled
+  local env_app_image env_app_version
+  env_data_dir="$(read_env_var DATA_DIR "$ENV_FILE")"
+  env_log_dir="$(read_env_var LOG_DIR "$ENV_FILE")"
+  env_api_port="$(read_env_var API_PORT "$ENV_FILE")"
+  env_console_port="$(read_env_var CONSOLE_PORT "$ENV_FILE")"
+  env_console_enabled="$(read_env_var CONSOLE_ENABLED "$ENV_FILE")"
+  env_app_image="$(read_env_var APP_IMAGE "$ENV_FILE")"
+  env_app_version="$(read_env_var APP_VERSION "$ENV_FILE")"
+
+  DATABASE_URL="$(read_env_var DATABASE_URL "$ENV_FILE")"
+  HIAGENT_BASE_URL="$(read_env_var HIAGENT_BASE_URL "$ENV_FILE")"
+  HIAGENT_API_KEY="$(read_env_var HIAGENT_API_KEY "$ENV_FILE")"
+  AUTH_DISABLED="$(read_env_var AUTH_DISABLED "$ENV_FILE")"
+  AUTH_DISABLED="${AUTH_DISABLED:-false}"
+
+  DATA_DIR="${OVERRIDE_DATA_DIR:-${env_data_dir:-./data}}"
+  LOG_DIR="${OVERRIDE_LOG_DIR:-${env_log_dir:-./logs}}"
+  API_PORT="${env_api_port:-18117}"
+  CONSOLE_PORT="${env_console_port:-18118}"
+  CONSOLE_ENABLED="${env_console_enabled:-true}"
+  APP_IMAGE="${env_app_image:-nanhang-preflight-ai}"
+  APP_VERSION="${env_app_version:-v2.0.0}"
+
+  if [[ "$DATA_DIR" =~ (^|/)\.\.(/|$) ]]; then
+    echo "[ERROR] DATA_DIR 包含非法路径跳转 '..': ${DATA_DIR}" >&2
+    exit 1
+  fi
+  if [[ "$LOG_DIR" =~ (^|/)\.\.(/|$) ]]; then
+    echo "[ERROR] LOG_DIR 包含非法路径跳转 '..': ${LOG_DIR}" >&2
+    exit 1
+  fi
 
   # 将相对路径规范为基于 ENV_FILE 所在目录的绝对路径
   local env_dir
@@ -143,6 +263,10 @@ required_dirs() {
 }
 
 ensure_dirs() {
+  validate_safe_dir "DATA_DIR" "${DATA_DIR}"
+  validate_safe_dir "DATA_DIR/console" "${DATA_DIR}/console"
+  validate_safe_dir "LOG_DIR" "${LOG_DIR}"
+
   local dirs=()
   while IFS= read -r d; do
     dirs+=("$d")
@@ -211,7 +335,7 @@ wait_healthy() {
   echo "[ERROR] 等待超时（app=${app_status:-unknown}），请检查外接 OceanBase/MySQL 连通性与日志：" >&2
   echo "        bash deploy.sh logs supervisor" >&2
   echo "        bash deploy.sh logs docker" >&2
-  exit 1
+  return 1
 }
 
 cmd_check() {
@@ -239,7 +363,10 @@ cmd_check() {
     echo "  [WARN] ${db_issue}"
   fi
   warn_legacy_postgres
-  echo "=== 3. 目录存在性与磁盘空间 ==="
+  echo "=== 3. 目录安全性、存在性与磁盘空间 ==="
+  validate_safe_dir "DATA_DIR" "${DATA_DIR}"
+  validate_safe_dir "DATA_DIR/console" "${DATA_DIR}/console"
+  validate_safe_dir "LOG_DIR" "${LOG_DIR}"
   while IFS= read -r d; do
     if [[ -d "$d" ]]; then
       echo "  [OK] 目录存在: $d"
@@ -340,6 +467,22 @@ sync_upgrade_configs() {
   fi
 }
 
+set_env_app_version() {
+  local ver="$1"
+  if [[ -z "$ver" || ! "$ver" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "[ERROR] 非法 APP_VERSION 值: ${ver}" >&2
+    exit 1
+  fi
+  if grep -q '^APP_VERSION=' "$ENV_FILE"; then
+    sed -i.bak "s|^APP_VERSION=.*|APP_VERSION=${ver}|" "$ENV_FILE"
+    rm -f "${ENV_FILE}.bak"
+  else
+    echo "APP_VERSION=${ver}" >> "$ENV_FILE"
+  fi
+  chmod 600 "$ENV_FILE" 2>/dev/null || true
+  export APP_VERSION="$ver"
+}
+
 cmd_upgrade() {
   local sync_config=0
   local positional=()
@@ -398,22 +541,30 @@ cmd_upgrade() {
     sync_upgrade_configs "$pkg_dir" "$sync_config"
   fi
 
+  local PREV_VERSION="${APP_VERSION:-}"
+  local env_updated=0
   if [[ -n "$new_version" ]]; then
-    echo "=== 步骤 3/4: 更新 ${ENV_FILE} 中 APP_VERSION=${new_version} 并平滑重建 app 容器（保留既有 .env 业务/HiAgent/数据库配置） ==="
-    if grep -q '^APP_VERSION=' "$ENV_FILE"; then
-      sed -i.bak "s|^APP_VERSION=.*|APP_VERSION=${new_version}|" "$ENV_FILE"
-      rm -f "${ENV_FILE}.bak"
-    else
-      echo "APP_VERSION=${new_version}" >> "$ENV_FILE"
-    fi
-    chmod 600 "$ENV_FILE" 2>/dev/null || true
-    export APP_VERSION="$new_version"
+    echo "=== 步骤 3/4: 更新 ${ENV_FILE} 中 APP_VERSION=${new_version}（升级前版本: ${PREV_VERSION:-<未设置>}）并平滑重建 app 容器（保留既有 .env 业务/HiAgent/数据库配置） ==="
+    set_env_app_version "$new_version"
+    env_updated=1
   else
     echo "=== 步骤 3/4: 仅重建 app 容器 ==="
   fi
-  dc up -d --no-deps --force-recreate app
-  echo "=== 步骤 4/4: 验证服务健康 ==="
-  wait_healthy 120
+
+  local upgrade_timeout="${UPGRADE_HEALTH_TIMEOUT:-120}"
+  echo "=== 步骤 4/4: 验证服务健康（失败将自动回滚至 ${PREV_VERSION:-原版本}） ==="
+  if ! dc up -d --no-deps --force-recreate app || ! wait_healthy "$upgrade_timeout"; then
+    if [[ "$env_updated" -eq 1 && -n "$PREV_VERSION" && "$PREV_VERSION" != "$new_version" ]]; then
+      echo "[WARN] 新版本 APP_VERSION=${new_version} 启动或健康检查失败，开始自动回滚至旧版本 APP_VERSION=${PREV_VERSION} ..." >&2
+      set_env_app_version "$PREV_VERSION"
+      if dc up -d --no-deps --force-recreate app && wait_healthy "$upgrade_timeout"; then
+        echo "[OK] 自动回滚成功：已恢复 ${ENV_FILE} 中 APP_VERSION=${PREV_VERSION} 并重建旧版本 app 容器（healthy）。" >&2
+      else
+        echo "[ERROR] 自动回滚至 APP_VERSION=${PREV_VERSION} 后仍未恢复健康，请立即人工排查外接数据库与日志！" >&2
+      fi
+    fi
+    exit 1
+  fi
 }
 
 cmd_status() {

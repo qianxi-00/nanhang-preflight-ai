@@ -54,6 +54,7 @@ model:
 sop:
   group_max_points: 8
   final_group_max_points: 8
+  max_task_calls_cap: 400
   asr_glossary: {}
   main_min_segments: 50
   main_max_wait_seconds: 300
@@ -69,11 +70,14 @@ sop:
 
 minutes:
   deadline_seconds: 600
+  max_calls: 40
   final_reruns: 1
   final_rerun_delay_seconds: 30
 
 qa:
   enabled: true
+  legacy_cutover: false
+  synonyms: {}
   share_sop_ingress_token: true
   chunk_max_chars: 600
   chunk_overlap_chars: 80

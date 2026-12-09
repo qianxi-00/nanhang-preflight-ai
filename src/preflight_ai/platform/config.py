@@ -73,6 +73,7 @@ _YAML_SECTION_MAP: dict[str, dict[str, str]] = {
     'sop': {
         'group_max_points': 'sop_group_max_points',
         'final_group_max_points': 'sop_final_group_max_points',
+        'max_task_calls_cap': 'sop_max_task_calls_cap',
         'main_min_segments': 'main_review_min_segments',
         'main_max_wait_seconds': 'main_review_max_wait_seconds',
         'main_overlap_segments': 'main_review_overlap_segments',
@@ -87,11 +88,13 @@ _YAML_SECTION_MAP: dict[str, dict[str, str]] = {
     },
     'minutes': {
         'deadline_seconds': 'v07_minutes_deadline_seconds',
+        'max_calls': 'minutes_max_calls',
         'final_reruns': 'v08_final_reruns',
         'final_rerun_delay_seconds': 'v08_final_rerun_delay_seconds',
     },
     'qa': {
         'enabled': 'qa_enabled',
+        'legacy_cutover': 'qa_legacy_cutover',
         'chunk_max_chars': 'qa_chunk_max_chars',
         'chunk_overlap_chars': 'qa_chunk_overlap_chars',
         'retrieval_top_k': 'qa_retrieval_top_k',
@@ -235,6 +238,19 @@ def _flatten_yaml_config(raw: Any) -> dict[str, Any]:
                         raise ValueError("config.yaml section 'sop.asr_glossary' keys and values must be strings")
                     glossary[g_key] = g_val
                 out['asr_glossary'] = glossary
+            elif section == 'qa' and key == 'synonyms':
+                if val is None:
+                    continue
+                if not isinstance(val, dict):
+                    raise ValueError("config.yaml section 'qa.synonyms' must be a YAML mapping")
+                synonyms: dict[str, list[str]] = {}
+                for s_key, s_val in val.items():
+                    if not isinstance(s_key, str) or not s_key.strip():
+                        raise ValueError("config.yaml section 'qa.synonyms' keys must be non-empty strings")
+                    if not isinstance(s_val, list) or not all(isinstance(item, str) for item in s_val):
+                        raise ValueError("config.yaml section 'qa.synonyms' values must be lists of strings")
+                    synonyms[s_key.strip()] = [item.strip() for item in s_val if item.strip()]
+                out['qa_synonyms'] = synonyms
             elif section == 'model' and key == 'capabilities':
                 if val is None:
                     continue
@@ -385,6 +401,7 @@ class Settings(BaseSettings):
     sop_result_ca_file: str = ''
     sop_group_max_points: int = Field(8, ge=1)
     sop_final_group_max_points: int = Field(8, ge=1)
+    sop_max_task_calls_cap: int = Field(400, ge=1)
     asr_glossary: dict[str, str] = Field(default_factory=dict)
     main_review_min_segments: int = Field(50, ge=1)
     main_review_max_wait_seconds: float = Field(300, gt=0)
@@ -400,6 +417,7 @@ class Settings(BaseSettings):
     v08_main_final_reruns: int = Field(1, ge=0, le=3)
     v08_main_final_rerun_delay_seconds: float = Field(5, ge=0, le=120)
     v07_minutes_deadline_seconds: int = Field(600, ge=1)
+    minutes_max_calls: int = Field(40, ge=1)
     v07_max_recoveries: int = Field(2, ge=0)
     v08_final_reruns: int = Field(1, ge=0, le=3)
     v08_final_rerun_delay_seconds: float = Field(30, ge=0)
@@ -479,6 +497,8 @@ class Settings(BaseSettings):
     risk_interpretation_audit_max_rows: int = Field(50_000, ge=100, le=5_000_000)
 
     qa_enabled: bool = False
+    qa_legacy_cutover: bool = False
+    qa_synonyms: dict[str, list[str]] = Field(default_factory=dict)
     qa_chunk_max_chars: int = Field(600, ge=200, le=4000)
     qa_chunk_overlap_chars: int = Field(80, ge=0, le=500)
     qa_retrieval_top_k: int = Field(10, ge=1, le=50)
@@ -539,6 +559,22 @@ class Settings(BaseSettings):
         if value is None or (isinstance(value, str) and not value.strip()):
             return None
         return value.strip() if isinstance(value, str) else value
+
+    @field_validator('qa_synonyms', mode='before')
+    @classmethod
+    def _coerce_qa_synonyms(cls, value: Any) -> dict[str, list[str]]:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError('qa_synonyms must be a mapping of term to list of synonym strings')
+        cleaned: dict[str, list[str]] = {}
+        for k, v in value.items():
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError('qa_synonyms keys must be non-empty strings')
+            if not isinstance(v, list) or not all(isinstance(item, str) for item in v):
+                raise ValueError('qa_synonyms values must be lists of strings')
+            cleaned[k.strip()] = [item.strip() for item in v if item.strip()]
+        return cleaned
 
     @field_validator('qa_embedding_dimensions', mode='before')
     @classmethod

@@ -18,6 +18,8 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Engine, URL, make_url
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.schema import CreateTable
 
 
 __all__ = [
@@ -63,6 +65,22 @@ ROLE_POOL_QUOTAS: dict[str, tuple[int, int]] = {
 }
 
 _IDENT_RE = re.compile(r'^[A-Za-z0-9_]+$')
+
+
+@compiles(CreateTable, 'mysql')
+def _compile_mysql_create_table_utf8mb4(element: CreateTable, compiler: Any, **kw: Any) -> str:
+    """Ensure MySQL/OceanBase CREATE TABLE DDL always specifies DEFAULT CHARSET=utf8mb4."""
+    ddl = compiler.visit_create_table(element, **kw)
+    tail_idx = ddl.rfind(')')
+    tail_upper = ddl[tail_idx:].upper() if tail_idx != -1 else ddl.upper()
+    if 'CHARSET' not in tail_upper and 'CHARACTER SET' not in tail_upper:
+        stripped = ddl.rstrip()
+        suffix = ddl[len(stripped):]
+        if stripped.endswith(';'):
+            ddl = f'{stripped[:-1]} DEFAULT CHARSET=utf8mb4;{suffix}'
+        else:
+            ddl = f'{stripped} DEFAULT CHARSET=utf8mb4{suffix}'
+    return ddl
 
 
 def compact_json_serializer(value: Any) -> str:
@@ -443,7 +461,11 @@ def schema_lock(
                 {'name': lock_name, 'timeout': int(timeout_seconds)},
             )
         except SQLAlchemyError as exc:
-            log.warning('MySQL GET_LOCK(%r) unavailable (%s); proceeding without advisory lock', lock_name, exc)
+            log.warning(
+                'MySQL/OceanBase GET_LOCK(%r) unavailable (%s); degrading to idempotent DDL without advisory lock',
+                lock_name,
+                exc,
+            )
         else:
             if result == 1:
                 acquired = True
@@ -452,7 +474,11 @@ def schema_lock(
                     f'failed to acquire MySQL schema lock {lock_name!r} within {timeout_seconds}s'
                 )
             else:
-                log.warning('MySQL GET_LOCK(%r) returned %r; proceeding idempotently', lock_name, result)
+                log.warning(
+                    'MySQL/OceanBase GET_LOCK(%r) returned %r; degrading to idempotent DDL without advisory lock',
+                    lock_name,
+                    result,
+                )
         try:
             yield
         finally:

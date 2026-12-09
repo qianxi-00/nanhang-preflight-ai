@@ -110,6 +110,7 @@ DATABASE_URL='mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:3306/preflight?ch
 | `HIAGENT_TRANSPORT_MODE` / `HIAGENT_PREFER_SYNC_CAPABILITIES` | `async` / 3 项同步优先 | 一般不改 | 传输模式与同步优先能力（`docker-compose.yaml` 已带默认值，如需调整请在 `.env` 中覆盖而非仅改 `config.prod.yaml`；默认 `risk_interpretation`/`minutes_route`/`qa`，覆写列表须使用 JSON 数组格式如 `'["risk_interpretation","qa"]'`，切勿写空串） |
 | `QA_CHUNK_MAX_CHARS` / `QA_CHUNK_OVERLAP_CHARS` | `600` / `80` | 一般不改 | 知识库文档单切片最大字符数与重叠字符数（测试控制台动态同步该阈值） |
 | `APP_IMAGE` / `APP_VERSION` | `nanhang-preflight-ai` / `v2.0.0` | 升级时改 | 应用镜像名与版本号 |
+| `APP_MEM_LIMIT` / `APP_PIDS_LIMIT` | `4g` / `512` | 可选 | 应用容器内存与进程数上限（容器默认同时启用 `no-new-privileges:true`） |
 | `LOG_LEVEL` | `INFO` | 排障时改 | 日志级别；排查问题可临时改 `DEBUG` 并 `restart` |
 | `SOP_RESULT_URL` / `SOP_RESULT_TOKEN` / `SOP_RESULT_ALLOW_HTTP_URLS` | 留空 | 对接回调时填 | 业务后端接收 SOP/纪要异步推送回调地址、独立 Token 与 HTTP 放行白名单 |
 | `QA_EMBEDDING_*` / `QA_RERANK_*` | **默认注释关闭** | 进阶按需启用 | 详见第 9.1 节，内网交付默认关闭，严禁向模板写入真实 API Key |
@@ -203,6 +204,10 @@ chmod 0755 deploy.sh
 bash deploy.sh --no-mkdir upgrade --sync-config /tmp/nanhang-preflight-ai-v2.0.0-upgrade-offline v2.0.0
 ```
 
+> **升级失败自动回滚**：`deploy.sh upgrade` 在写入新 `APP_VERSION` 前会自动记录当前版本（`PREV_VERSION`）。若新版本容器启动失败或在健康检查超时内未能达到 `healthy`，脚本会自动将 `.env` 恢复为 `PREV_VERSION` 并重新拉起旧版本 `app` 容器，同时输出明确的回滚成功/失败状态（并返回非零退出码以便运维感知升级未生效）。
+>
+> **配置解析安全与目录保护**：`deploy.sh` 通过只读 `awk` 解析器读取 `.env` 中所需键（与 Docker Compose `--env-file` 语义一致，不以 Shell 执行 `.env`）；执行 `mkdir` / `chown -R` 前会拒绝 `/`、`/var`、`/var/log`、`/etc`、`/usr`、`/root`、空路径与含 `..` 的非法路径。
+
 > **从旧版内嵌数据库环境升级提示**：若既有环境此前在 `.env` 中指向旧版内置容器 `@mysql:3306`，请先在 `.env` 中将 `DATABASE_URL` 切换为外接 OceanBase / MySQL 8.0 连接串，再执行上述升级；如需清理旧版孤立容器，执行 `bash deploy.sh --no-mkdir up`（附带 `--remove-orphans`，绝不删除任何宿主机数据目录）。
 
 升级完成后必做核对：
@@ -250,45 +255,48 @@ cd /opt/旧v1.0.x部署目录 && docker compose up -d
 
 ---
 
-## 6. 彻底清理旧 PostgreSQL 容器、镜像、数据目录与残留配置
+## 6. 彻底清理旧 PostgreSQL / 旧版内置 MySQL 容器、镜像、数据目录与残留配置
 
 > **⚠️ 安全前提（务必确认）**：
-> 1. 必须先完成外接 OceanBase / MySQL 上线验收，且确认业务运行稳定、不再需要回滚至 `v1.0.x` PostgreSQL；
-> 2. 清理前请确认已按第 5.2 节步骤 1 完成 `pg_dump` 离线归档，并妥善保存至少 30 天；
+> 1. 必须先完成外接 OceanBase / MySQL 上线验收，且确认业务运行稳定、不再需要回滚至 `v1.0.x` PostgreSQL 或旧版内置 MySQL 容器；
+> 2. 清理前请确认已按第 5.2 节步骤 1 完成 `pg_dump` 离线归档（如曾使用旧版内置 MySQL 容器，亦请完成逻辑导出留档），并妥善保存至少 30 天；
 > 3. **严禁误删 `${DATA_DIR}/console`**！
 
 按以下 6 步逐条核对并执行：
 
 ```bash
-# 第 1 步：如旧 PG 仍在运行且尚未留档，先做一次最终逻辑备份
-docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}' | grep -iE 'postgres|pgvector'
+# 第 1 步：如旧 PG / 旧版内置 MySQL 容器仍在运行且尚未留档，先做一次最终逻辑备份
+docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}' | grep -iE 'postgres|pgvector|mysql'
 # 若旧 PG 容器仍在运行，先备份：
 # docker exec <旧PG容器名> pg_dump -U preflight -Fc preflight > /data/nanhang-preflight/backups/final-legacy-pg.dump
 
-# 第 2 步：停止并删除所有旧版 PostgreSQL 容器（逐个核对容器名后再删，避免误删同机其他业务库！）
-docker rm -f <旧PG容器名或ID>
-# 验证已无残留 PG 容器：
-docker ps -a | grep -iE 'postgres|pgvector' || echo "无残留 PG 容器"
+# 第 2 步：停止并删除所有旧版 PostgreSQL / 旧版内置 MySQL 容器（逐个核对容器名后再删，避免误删同机其他业务库！）
+docker rm -f <旧PG或旧内置MySQL容器名或ID>
+# 验证已无残留旧库容器：
+docker ps -a | grep -iE 'postgres|pgvector|preflight.*mysql' || echo "无残留旧数据库容器"
 
-# 第 3 步：检查并删除不再使用的旧 PostgreSQL / pgvector 镜像（释放磁盘空间）
-docker images | grep -iE 'postgres|pgvector'
+# 第 3 步：检查并删除不再使用的旧 PostgreSQL / pgvector / 旧版内置 MySQL 镜像（释放磁盘空间）
+docker images | grep -iE 'postgres|pgvector|mysql'
 docker rmi pgvector/pgvector:0.8.2-pg16
-# 如有旧测试镜像 postgres:16-alpine 且确认无其他服务使用，也可一并清理：
+# 如有旧测试镜像 postgres:16-alpine 或已废弃的旧版内置 MySQL 镜像且确认同机无其他服务使用，核对 TAG 后清理：
 # docker rmi postgres:16-alpine
+# docker rmi <旧版内置MySQL镜像名:TAG>
 
-# 第 4 步：清理旧版宿主机 PostgreSQL 数据目录（仅删 pgdata，绝不动 console！）
+# 第 4 步：清理旧版宿主机数据库数据目录（仅删旧 pgdata / 旧 mysqldata，绝不动 console！）
 ls -ld /data/nanhang-preflight/data/*
-# 确认路径仅为旧 pgdata 后再删除：
+# 确认路径仅为旧数据库目录后再删除：
 rm -rf /data/nanhang-preflight/data/pgdata
+# 若曾使用旧版内置 MySQL 数据目录且已确认迁移完毕：
+# rm -rf /data/nanhang-preflight/data/mysql
 
-# 第 5 步：检查并清理旧版 Docker 命名卷（如早年使用 Compose 命名卷存放 PG 数据）
-docker volume ls | grep -iE 'pg|postgres'
-# 逐条核对卷名确属本平台旧 PG 卷后再执行删除：
-# docker volume rm <旧PG卷名>
+# 第 5 步：检查并清理旧版 Docker 命名卷（如早年使用 Compose 命名卷存放 PG/MySQL 数据）
+docker volume ls | grep -iE 'pg|postgres|mysql'
+# 逐条核对卷名确属本平台旧库卷后再执行删除：
+# docker volume rm <旧数据库卷名>
 
-# 第 6 步：清理现网 .env 中已废弃的 POSTGRES_* 残留项（核对无误后手工删行）
-grep -n 'POSTGRES_' /opt/nanhang-preflight-ai-v2.0.0-offline/.env || echo ".env 已无 POSTGRES_ 残留"
-# 如输出了旧的 POSTGRES_IMAGE / POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD，使用 vi .env 删除这些行，
+# 第 6 步：清理现网 .env 中已废弃的 POSTGRES_* / MYSQL_* 残留项（核对无误后手工删行）
+grep -nE 'POSTGRES_|MYSQL_' /opt/nanhang-preflight-ai-v2.0.0-offline/.env || echo ".env 已无旧数据库残留项"
+# 如输出了旧的 POSTGRES_IMAGE / POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD 或旧内置 MySQL 项，使用 vi .env 删除这些行，
 # 确认 DATABASE_URL 为外接 mysql+pymysql://... 后执行预检确认干净：
 bash deploy.sh --no-mkdir check
 ```
@@ -407,12 +415,14 @@ bash deploy.sh --no-mkdir down
 
 - **HiAgent 工作流仅做单节点性能调优，调用信息零改动**：
   - `docs/生产HiAgentDSL/南航航前协作.yaml` 中大模型（LLM）节点已更新为 **`Retries: 0`** + **`MaxTokens: 16384`**（`OutputFormat: json` 保持不变）：
-    - `Retries: 0`：将重试权完全收敛至算法侧统一管理（默认 3 次指数退避且严格受任务截止时间约束），避免平台层与算法层双重重试导致尾部超时放大；
+    - `Retries: 0`：将重试权完全收敛至算法侧统一管理，避免平台层与算法层双重重试导致尾部超时放大；
     - `MaxTokens: 16384`：满足结构化 SOP 审查、纪要起草与问答输出的合理上限，避免过大输出预算拖慢推理分配。
   - **原有 `HIAGENT_BASE_URL`、应用 `HIAGENT_API_KEY`、`HIAGENT_USER_ID` 均无需任何变更**；在 HiAgent 平台直接修改该工作流 LLM 节点的 `Retries` 为 `0`、`MaxTokens` 为 `16384` 并重新发布即可生效（或重新导入最新版 YAML）。
-- **算法侧上下文预算与分层重试参数**：
+- **算法侧两层重试架构与模型预算调优**：
+  - **传输层重试（`platform/retry.py` + `TaskRuntime` / `RiskInterpretationService`）**：对瞬时网络异常、超时、`5xx` 与 `408`/`425`/`429` 执行带抖动的指数退避重试（默认 `V07_MODEL_RETRIES=3`、`QA_MODEL_RETRIES=3`、`RISK_INTERPRETATION_MODEL_RETRIES=3`，严格受任务截止时间与上游提交总次数上限约束）；非 `408`/`425`/`429` 的 `4xx` 确定性错误及同步调用读超时不重试，防止重复执行上游工作流。
+  - **模块级修复循环（各业务模块自有修复逻辑）**：对于非法 JSON、引文核验失败、截断输出或反幻觉校验失败，不依赖底层传输层盲目重试，而是由 SOP 审查（拆组与定点复判）、会议纪要（带错误反馈重试与锚点兜底）、智能问答与风险解读（`REPAIR_PROMPT` 带违规明细定向修复，默认 `RISK_INTERPRETATION_VALIDATION_RETRIES=3`）各自的修复循环处理。
   - `V07_MODEL_CONTEXT_TOKENS` 默认 `112000`（UTF-8 输入字节保守预算，约合 28K–35K tokens）；如内网实际模型总上下文窗口为 32K tokens，可在 `.env` 中调小为 `60000`–`80000` 并 `restart`，系统自动滑窗拆批不溢出。
-  - `V07_MODEL_OUTPUT_TOKENS` 默认 `16384`（算法侧输出预算上限），全链路重试默认 `V07_MODEL_RETRIES=3`、`QA_MODEL_RETRIES=3`、`RISK_INTERPRETATION_MODEL_RETRIES=3`、`RISK_INTERPRETATION_VALIDATION_RETRIES=3`。
+  - `V07_MODEL_OUTPUT_TOKENS` 默认 `16384`（算法侧输出预算上限）。
 
 ### 9.3 Test Console 外置与置顶长会议标杆预设
 
@@ -423,3 +433,24 @@ bash deploy.sh --no-mkdir down
 3. **内置长文脱敏合成预设兜底**：上述两项均不存在时，自动回退至代码内置的 3 场脱敏长会议合成预设。
 
 > **合规提示**：包含真实业务录音转写的外置标杆文件仅保存在服务器数据目录，严禁提交到 Git 代码仓库。
+
+---
+
+## 10. 安全说明（内网已接受的默认行为与可选加固项）
+
+### 10.1 已评估并接受的内网默认配置（为兼容现有联调验收保持不变）
+
+为保障南航内网隔离环境开箱联调与零改造接入，本交付包保持以下默认行为不变，运维在对外开放端口前须充分知晓对应风险边界：
+
+1. **测试控制台默认免密监听 `0.0.0.0:18118`**：默认 `CONSOLE_ENABLED=true`、`CONSOLE_BIND=0.0.0.0`、`CONSOLE_ACCESS_PASSWORD` 留空，且控制台后端自动注入同容器 `SERVICE_TOKEN` 代理调用算法接口，局域网内可直达该端口的主机均能操作测试台。
+2. **统一默认 Token 与明文 HTTP 传输**：三模块默认共用 `SERVICE_TOKEN=NH-Preflight-AI-2026`，交付包不含 Nginx/TLS 终止层，对外通过明文 HTTP（默认 `18117` / `18118`）提供服务，须依赖内网安全域隔离或前置公司统一网关保护传输安全。
+3. **测试台 SSRF 与异常鉴权头边界**：测试控制台对外部目标地址仅做字面 IP/网段校验（若内网 DNS 存在指向敏感内网地址的自定义域名解析，存在绕过面）；`Authorization` 鉴权头传入非 ASCII 字符时可能触发 `500` 响应而非 `401`。上述边界在纯受控内网验收场景下已评估接受。
+
+### 10.2 生产环境可选加固建议（无需改代码，调整 `.env` 后 `restart` 即生效）
+
+若后续需满足更严格的安全合规或等保基线，可在 `.env` 中按需启用以下加固项后执行 `bash deploy.sh --no-mkdir restart`：
+
+- **为测试台加密码或上线后关闭**：设置强口令 `CONSOLE_ACCESS_PASSWORD=<强密码>`；验收完成后可将 `CONSOLE_ENABLED=false` 关闭测试台，或设 `CONSOLE_BIND=127.0.0.1` 仅允许本机/SSH 隧道访问。
+- **收敛 API 绑定与轮换强 Token**：将 `SERVICE_TOKEN` 替换为高熵随机字符串（与业务后端同步更新）；按需设置 `API_BIND=<内网业务网卡IP>` 并配合宿主机防火墙/安全组仅放行业务后端网段。
+- **TLS/HTTPS 接入**：如需加密传输，请在前端接入公司既有内网 Nginx / F5 / API 网关终结 HTTPS，后端转发至本容器 `127.0.0.1:${API_PORT}`。
+- **容器运行时最小权限与资源隔离（已默认启用）**：`docker-compose.yaml` 已默认配置非 root 运行（UID `10001`）、`security_opt: ["no-new-privileges:true"]`、`mem_limit: ${APP_MEM_LIMIT:-4g}` 与 `pids_limit: ${APP_PIDS_LIMIT:-512}`，可按宿主机规格在 `.env` 中调整上限。

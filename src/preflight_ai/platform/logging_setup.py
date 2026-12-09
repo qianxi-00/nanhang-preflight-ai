@@ -15,13 +15,40 @@ _NOISY_LOGGERS = ('httpx', 'httpcore', 'openai', 'urllib3', 'multipart')
 
 _BEARER_RE = re.compile(r'(?i)\b(Bearer|Apikey)\s+([^\s,;\]}"\']+)')
 _KV_SECRET_RE = re.compile(
-    r'(?i)(?<![a-z0-9_-])('
+    r'(?i)(?<![a-z0-9_-])(["\']?)('
     r'(?!has[_-])[a-z0-9_-]*(?:api[_-]?key|password|passwd|secret(?:[_-]?key)?)'
     r'|(?!(?:cost|input|output|prompt|completion|total|reasoning|max|context|qa_share|has(?:[_-][a-z0-9-]+)*)[_-]?token\b)[a-z0-9_-]*token'
     r'|authorization'
-    r')(\s*[:=]\s*)(["\']?)([^\s,;\'"}]+)\3'
+    r')(\1\s*[:=]\s*)(?:(")([^"\r\n]+)"|(\')([^\'\r\n]+)\'|([^\s,;\'"}]+))'
 )
 _DSN_CRED_RE = re.compile(r'(?i)\b((?:postgres(?:ql)?|mysql)(?:\+\w+)?://[^:/\s]+:)([^/\s]+)(@)')
+_CTRL_CHAR_RE = re.compile(r'[\x00-\x1f\x7f]')
+
+
+def _mask_kv_secret(match: re.Match[str]) -> str:
+    quote = match.group(4) or match.group(6) or ''
+    return f'{match.group(1)}{match.group(2)}{match.group(3)}{quote}***{quote}'
+
+
+def _escape_ctrl_char(match: re.Match[str]) -> str:
+    ch = match.group(0)
+    if ch == '\r':
+        return '\\r'
+    if ch == '\n':
+        return '\\n'
+    if ch == '\t':
+        return '\\t'
+    return f'\\x{ord(ch):02x}'
+
+
+def sanitize_log_value(value: object, *, max_len: int | None = None) -> str:
+    """Escape ASCII control characters (CR/LF/NUL/etc.) so untrusted values cannot inject log lines."""
+    if value is None:
+        return '-'
+    text = _CTRL_CHAR_RE.sub(_escape_ctrl_char, str(value))
+    if max_len is not None and len(text) > max_len:
+        return text[:max_len]
+    return text
 
 
 def redact_secrets(text: str) -> str:
@@ -29,7 +56,7 @@ def redact_secrets(text: str) -> str:
     if not text:
         return text
     masked = _BEARER_RE.sub(r'\1 ***', text)
-    masked = _KV_SECRET_RE.sub(r'\1\2\3***\3', masked)
+    masked = _KV_SECRET_RE.sub(_mask_kv_secret, masked)
     masked = _DSN_CRED_RE.sub(r'\1***\3', masked)
     return masked
 

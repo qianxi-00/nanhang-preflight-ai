@@ -1,10 +1,14 @@
 import asyncio
+from collections import OrderedDict
+from collections.abc import Iterator
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import json
 import logging
 import os
+import random
 import re
 import ssl
 from threading import Event, Lock
@@ -35,6 +39,19 @@ from preflight_ai.platform.sop_v07_model import (
 
 
 log = logging.getLogger('preflight.hiagent')
+_REQUEST_TRACKER: ContextVar[dict | None] = ContextVar('hiagent_request_tracker', default=None)
+_FALLBACK_KEY_CACHE_LIMIT = 256
+
+
+@contextmanager
+def track_hiagent_request() -> Iterator[dict]:
+    """Track upstream HiAgent workflow submissions and 504 fallbacks across retries of one request."""
+    state = {'submissions': 0, 'sync_504_fallback_used': False}
+    token = _REQUEST_TRACKER.set(state)
+    try:
+        yield state
+    finally:
+        _REQUEST_TRACKER.reset(token)
 PROBE_METHOD = 'hiagent_workflow_json'
 _API_PREFIX = '/api/proxy/api/v1'
 _PENDING_STATUSES = ('to_start', 'processing')
@@ -174,44 +191,46 @@ def _unconfigured(settings, route=None, *, cached_base: str | None = None, ca_ch
 
 
 def _detect_error_code(body: dict) -> str | None:
+    """Match known HiAgent error codes strictly from structured error-code fields (never free-text message)."""
     candidates: list[str] = []
     for key in ('error_code', 'errorCode', 'code'):
         value = body.get(key)
-        if isinstance(value, str) and value:
-            candidates.append(value)
+        if isinstance(value, str) and value.strip():
+            candidates.append(value.strip())
     err = body.get('error')
     if isinstance(err, dict):
-        for key in ('error_code', 'errorCode', 'code', 'type', 'message'):
+        for key in ('error_code', 'errorCode', 'code', 'type'):
             value = err.get(key)
-            if isinstance(value, str) and value:
-                candidates.append(value)
-    elif isinstance(err, str) and err:
-        candidates.append(err)
-    for key in ('message', 'msg'):
-        value = body.get(key)
-        if isinstance(value, str) and value:
-            candidates.append(value)
+            if isinstance(value, str) and value.strip():
+                candidates.append(value.strip())
     nodes = body.get('nodes')
     if isinstance(nodes, dict):
         for node in nodes.values():
             if not isinstance(node, dict):
                 continue
-            for key in ('error_code', 'errorCode', 'code', 'message', 'msg'):
+            for key in ('error_code', 'errorCode', 'code'):
                 value = node.get(key)
-                if isinstance(value, str) and value:
-                    candidates.append(value)
+                if isinstance(value, str) and value.strip():
+                    candidates.append(value.strip())
 
     for value in candidates:
         if value in _KNOWN_ERROR_CODES:
             return value
-    for value in candidates:
-        for known in _KNOWN_ERROR_CODES:
-            if known in value:
-                return known
     return None
 
 
 def _raise_for_hiagent_error(error_code: str, *, http_status: int | None = None, retry_after: float | None = None):
+    non_retryable_4xx = (
+        http_status is not None
+        and 400 <= http_status < 500
+        and http_status not in (408, 425, 429)
+    )
+    if non_retryable_4xx:
+        if error_code in _STRUCTURE_EXEC_ERROR_CODES:
+            raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED', retryable=False)
+        if error_code in _OUTPUT_LIMIT_EXEC_ERROR_CODES:
+            raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=False)
+        raise ExecutionError('MODEL_REQUEST_REJECTED', retryable=False)
     if error_code == 'LLMTimeoutError':
         raise TransportError('MODEL_TIMEOUT')
     if error_code == 'LLMRateLimitError':
@@ -290,25 +309,84 @@ def _strip_trailing_commas(text: str) -> str:
     return ''.join(out)
 
 
+def _next_non_ws(text: str, start: int) -> str:
+    n = len(text)
+    j = start
+    while j < n and text[j] in ' \t\r\n':
+        j += 1
+    return text[j] if j < n else ''
+
+
 def _scan_json_objects(text: str) -> tuple[dict | None, str]:
-    """Scan prose for an unambiguous single top-level JSON object via C-backed raw_decode."""
+    """Scan prose for an unambiguous single depth-0 JSON object without descending into nested objects."""
     valid_dicts: list[dict] = []
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    saw_unbalanced = False
     i = 0
     n = len(text)
+
     while i < n:
-        pos = text.find('{', i)
-        if pos == -1:
-            break
-        try:
-            obj, end = _JSON_DECODER.raw_decode(text, pos)
-        except (ValueError, RecursionError):
-            i = pos + 1
+        ch = text[i]
+        if stack:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == '\\':
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+            else:
+                if ch == '"':
+                    in_string = True
+                elif ch in ('{', '['):
+                    stack.append(ch)
+                elif ch == '}':
+                    if stack[-1] == '{':
+                        stack.pop()
+                    else:
+                        saw_unbalanced = True
+                elif ch == ']':
+                    if stack[-1] == '[':
+                        stack.pop()
+                    else:
+                        saw_unbalanced = True
+            i += 1
             continue
-        if isinstance(obj, dict):
-            valid_dicts.append(obj)
-            if len(valid_dicts) > 1:
-                return None, 'multiple_objects'
-        i = max(end, pos + 1)
+
+        if ch == '{':
+            try:
+                obj, end = _JSON_DECODER.raw_decode(text, i)
+            except (ValueError, RecursionError):
+                nxt = _next_non_ws(text, i + 1)
+                if nxt == '' or nxt in ('"', '}'):
+                    stack.append('{')
+                i += 1
+                continue
+            if isinstance(obj, dict):
+                valid_dicts.append(obj)
+                if len(valid_dicts) > 1:
+                    return None, 'multiple_objects'
+            i = max(end, i + 1)
+            continue
+
+        if ch == '[':
+            try:
+                _, end = _JSON_DECODER.raw_decode(text, i)
+            except (ValueError, RecursionError):
+                nxt = _next_non_ws(text, i + 1)
+                if nxt == '' or nxt in ('{', '[', '"', ']', 't', 'f', 'n', '-') or nxt.isdigit():
+                    stack.append('[')
+                i += 1
+                continue
+            i = max(end, i + 1)
+            continue
+
+        i += 1
+
+    if stack or in_string or saw_unbalanced:
+        return None, 'truncated_json'
     if len(valid_dicts) == 1:
         return valid_dicts[0], 'ok'
     return None, 'json_decode_error'
@@ -361,14 +439,14 @@ def _parse_json_dict_with_reason(value, *, _depth: int = 0) -> tuple[dict | None
                     return _parse_json_dict_with_reason(parsed, _depth=1)
                 return None, 'not_json_object'
 
-    # Fallback: C-backed raw_decode scan in prose, preferring trailing-comma-repaired text when changed.
+    # Fallback: depth-0 C-backed raw_decode scan in prose, preferring trailing-comma-repaired text when changed.
     stripped_tc = _strip_trailing_commas(cleaned)
     if stripped_tc != cleaned:
         found, reason = _scan_json_objects(stripped_tc)
-        if found is not None or reason == 'multiple_objects':
+        if found is not None or reason in ('multiple_objects', 'truncated_json'):
             return found, reason
     found, reason = _scan_json_objects(cleaned)
-    if found is not None or reason == 'multiple_objects':
+    if found is not None or reason in ('multiple_objects', 'truncated_json'):
         return found, reason
     if '</think>' in cleaned:
         after_think = _ORPHAN_THINK_END.sub('', cleaned).strip()
@@ -549,13 +627,14 @@ def _validate_structured_output(output, schema):
     except (ValidationError, TypeError, ValueError) as exc:
         last_err = exc
 
+    truncated_inner = False
     frontier = [candidate]
     for _ in range(2):
         next_frontier = []
         for current in frontier:
             for key in _WRAPPER_KEYS:
                 if key in current:
-                    unwrapped = _parse_json_dict(current[key])
+                    unwrapped, inner_reason = _parse_json_dict_with_reason(current[key])
                     if unwrapped is not None:
                         candidates.append(unwrapped)
                         try:
@@ -563,6 +642,8 @@ def _validate_structured_output(output, schema):
                         except (ValidationError, TypeError, ValueError) as exc:
                             last_err = exc
                             next_frontier.append(unwrapped)
+                    elif inner_reason == 'truncated_json':
+                        truncated_inner = True
         if not next_frontier:
             break
         frontier = next_frontier
@@ -575,6 +656,9 @@ def _validate_structured_output(output, schema):
         except (ValidationError, TypeError, ValueError) as exc:
             if coerced_err is None:
                 coerced_err = exc
+
+    if truncated_inner and len(candidates) == 1:
+        return None, 'json_parse', 'truncated_json'
 
     return None, 'schema_validate', _format_validation_detail(coerced_err or last_err)
 
@@ -591,6 +675,8 @@ def _validate_output(output, schema, *, capability: str | None = None):
         detail,
         _raw_output_len(output),
     )
+    if stage == 'json_parse' and detail == 'truncated_json':
+        raise ExecutionError('MODEL_OUTPUT_LIMIT', retryable=True)
     raise ExecutionError('MODEL_INVALID_OUTPUT', retryable=True)
 
 
@@ -615,12 +701,14 @@ def _extract_cost_ms(body: dict) -> int | None:
     return value if type(value) is int else None
 
 
-def _transient_wait_delay(exc: TransportError, transient_backoff: float, rem: float) -> float:
+def _transient_wait_delay(exc: TransportError, transient_backoff: float, rem: float, *, rng=None) -> float:
     retry_after = getattr(exc, 'retry_after', None)
-    wait_s = min(transient_backoff, 4.0)
+    cap = min(max(0.0, float(transient_backoff)), 4.0)
+    uniform = rng.uniform if rng is not None else random.uniform
+    wait_s = float(uniform(0.0, cap)) if cap > 0.0 else 0.0
     if retry_after is not None:
-        wait_s = min(max(wait_s, retry_after), 4.0)
-    return min(wait_s, rem)
+        wait_s = min(max(wait_s, float(retry_after)), 4.0)
+    return max(0.0, min(wait_s, rem))
 
 
 class HiAgentWorkflowClient:
@@ -795,7 +883,7 @@ class HiAgentWorkflowClient:
                 except Exception:
                     pass
 
-    def _send(self, path: str, budget: _Budget, body: dict, *, route) -> httpx.Response:
+    def _send(self, path: str, budget: _Budget, body: dict, *, route, is_sync_workflow: bool = False) -> httpx.Response:
         budget.remaining()
         base = self._validate_request_config(route)
         headers = {'Apikey': route.api_key}
@@ -810,12 +898,16 @@ class HiAgentWorkflowClient:
                     timeout=_timeout_for(budget.remaining()),
                     follow_redirects=False,
                 )
+        except httpx.ConnectTimeout:
+            raise TransportError('MODEL_TIMEOUT') from None
         except httpx.TimeoutException:
+            if is_sync_workflow:
+                raise ExecutionError('MODEL_TIMEOUT', retryable=False) from None
             raise TransportError('MODEL_TIMEOUT') from None
         except httpx.TransportError:
             raise TransportError('MODEL_UNAVAILABLE') from None
 
-    async def _asend(self, path: str, budget: _Budget, body: dict, *, route) -> httpx.Response:
+    async def _asend(self, path: str, budget: _Budget, body: dict, *, route, is_sync_workflow: bool = False) -> httpx.Response:
         budget.remaining()
         base = self._validate_request_config(route)
         headers = {'Apikey': route.api_key}
@@ -830,7 +922,11 @@ class HiAgentWorkflowClient:
                     timeout=_timeout_for(budget.remaining()),
                     follow_redirects=False,
                 )
+        except httpx.ConnectTimeout:
+            raise TransportError('MODEL_TIMEOUT') from None
         except httpx.TimeoutException:
+            if is_sync_workflow:
+                raise ExecutionError('MODEL_TIMEOUT', retryable=False) from None
             raise TransportError('MODEL_TIMEOUT') from None
         except httpx.TransportError:
             raise TransportError('MODEL_UNAVAILABLE') from None
@@ -938,7 +1034,7 @@ class HiAgentWorkflowClient:
         status = response.status_code
         body = _loads(response.content)
         error_code = _detect_error_code(body) if isinstance(body, dict) else None
-        if status in (408, 429) or status >= 500:
+        if status in (408, 425, 429) or status >= 500:
             retry_after = parse_retry_after(response, max_seconds=30.0)
             if error_code == 'LLMTimeoutError':
                 raise TransportError('MODEL_TIMEOUT')
@@ -947,10 +1043,10 @@ class HiAgentWorkflowClient:
             if error_code:
                 _raise_for_hiagent_error(error_code, http_status=status)
             if status in (415, 422):
-                raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
-            raise ExecutionError('MODEL_REQUEST_REJECTED')
+                raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED', retryable=False)
+            raise ExecutionError('MODEL_REQUEST_REJECTED', retryable=False)
         if not isinstance(body, dict):
-            raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED')
+            raise ExecutionError('MODEL_STRUCTURE_UNSUPPORTED', retryable=False)
         return body
 
     def _emit_telemetry(self, event: dict) -> None:
@@ -978,10 +1074,19 @@ class HiAgentWorkflowClient:
         output_tokens: int,
         capability: str | None = None,
         cancel_event=None,
+        allow_sync_fallback: bool = True,
     ) -> HiAgentWorkflowCompletion:
         route = _route_for(self.settings, capability)
         budget = _Budget(self._effective_timeout(timeout, route))
-        return self._run(system_prompt, user_content, budget, output_tokens, route=route, cancel_event=cancel_event)
+        return self._run(
+            system_prompt,
+            user_content,
+            budget,
+            output_tokens,
+            route=route,
+            cancel_event=cancel_event,
+            allow_sync_fallback=allow_sync_fallback,
+        )
 
     async def arun(
         self,
@@ -992,10 +1097,19 @@ class HiAgentWorkflowClient:
         output_tokens: int,
         capability: str | None = None,
         cancel_event=None,
+        allow_sync_fallback: bool = True,
     ) -> HiAgentWorkflowCompletion:
         route = _route_for(self.settings, capability)
         budget = _Budget(self._effective_timeout(timeout, route))
-        return await self._arun(system_prompt, user_content, budget, output_tokens, route=route, cancel_event=cancel_event)
+        return await self._arun(
+            system_prompt,
+            user_content,
+            budget,
+            output_tokens,
+            route=route,
+            cancel_event=cancel_event,
+            allow_sync_fallback=allow_sync_fallback,
+        )
 
     def _build_payload(self, system_prompt: str, user_content: str, route) -> dict:
         thinking = route.thinking if route.thinking in ('enabled', 'disabled') else 'disabled'
@@ -1094,13 +1208,20 @@ class HiAgentWorkflowClient:
         prefer_sync: bool,
         meta: dict,
         budget: _Budget | None = None,
+        allow_504_fallback: bool = True,
     ) -> dict | None:
         """Process /sync_run_app_workflow response; return parsed body or None to fall back to async."""
         if prefer_sync and response.status_code == 504:
+            if not allow_504_fallback or meta.get('sync_504_fallback'):
+                raise TransportError('MODEL_TIMEOUT', status=504)
             if budget is not None:
                 rem = budget.deadline - monotonic()
                 if rem < 5.0:
                     raise TransportError('MODEL_TIMEOUT')
+            meta['sync_504_fallback'] = True
+            tracker = _REQUEST_TRACKER.get()
+            if tracker is not None:
+                tracker['sync_504_fallback_used'] = True
             log.warning('hiagent_sync_504_fallback capability=%s', route.capability or '-')
             return None
         if prefer_sync and self._is_sync_unsupported_response(response):
@@ -1155,12 +1276,17 @@ class HiAgentWorkflowClient:
         *,
         route=None,
         cancel_event=None,
+        allow_sync_fallback: bool = True,
+        skip_prefer_sync: bool = False,
     ) -> HiAgentWorkflowCompletion:
         route = route or _route_for(self.settings)
         sizes = len(system_prompt.encode('utf-8')), len(user_content.encode('utf-8'))
         started = perf_counter()
         payload = self._build_payload(system_prompt, user_content, route)
-        prefer_sync = self._should_prefer_sync(route)
+        tracker = _REQUEST_TRACKER.get()
+        tracker_fallback_used = bool(tracker is not None and tracker.get('sync_504_fallback_used'))
+        prefer_sync = (not skip_prefer_sync) and (not tracker_fallback_used) and self._should_prefer_sync(route)
+        allow_504_fallback = bool(allow_sync_fallback) and not tracker_fallback_used
         meta = {
             'code': 'error',
             'http_status': '-',
@@ -1171,8 +1297,15 @@ class HiAgentWorkflowClient:
             'effective_mode': route.transport_mode,
             'is_async': route.transport_mode != 'sync',
             'terminal_reached': False,
+            'submissions': 0,
+            'sync_504_fallback': False,
         }
         stopped = False
+
+        def record_submission() -> None:
+            meta['submissions'] += 1
+            if tracker is not None:
+                tracker['submissions'] += 1
 
         def stop_once() -> None:
             nonlocal stopped
@@ -1190,9 +1323,17 @@ class HiAgentWorkflowClient:
 
             completion: HiAgentWorkflowCompletion | None = None
             if route.transport_mode == 'sync' or prefer_sync:
-                response = self._send('/sync_run_app_workflow', budget, payload, route=route)
+                record_submission()
+                response = self._send(
+                    '/sync_run_app_workflow', budget, payload, route=route, is_sync_workflow=True,
+                )
                 body = self._consume_sync_response(
-                    response, route=route, prefer_sync=prefer_sync, meta=meta, budget=budget,
+                    response,
+                    route=route,
+                    prefer_sync=prefer_sync,
+                    meta=meta,
+                    budget=budget,
+                    allow_504_fallback=allow_504_fallback,
                 )
                 if body is not None:
                     if _is_cancelled(cancel_event):
@@ -1203,10 +1344,12 @@ class HiAgentWorkflowClient:
             if completion is None:
                 meta['effective_mode'] = 'async'
                 meta['is_async'] = True
+                record_submission()
                 response = self._send('/run_app_workflow', budget, payload, route=route)
                 run_id = self._extract_submitted_run_id(response, meta)
                 initial_wait, poll_interval, max_poll = self._poll_schedule()
                 transient_backoff = 0.5
+                poll_404_retries = 0
                 poll_body = {'RunID': run_id, 'UserID': self.settings.hiagent_user_id}
 
                 if initial_wait > 0:
@@ -1222,6 +1365,33 @@ class HiAgentWorkflowClient:
                     try:
                         poll_response = self._send('/query_run_app_process', budget, poll_body, route=route)
                         meta['http_status'] = poll_response.status_code
+                        if poll_response.status_code == 404:
+                            if poll_404_retries < 1:
+                                poll_404_retries += 1
+                                rem = budget.deadline - monotonic()
+                                if rem <= 0:
+                                    meta['terminal_reached'] = True
+                                    raise ExecutionError('MODEL_REQUEST_REJECTED', retryable=False)
+                                log.warning(
+                                    'hiagent_poll_404_retry capability=%s run=%s attempt=%d',
+                                    route.capability or '-',
+                                    run_id if _SAFE_ID.match(run_id) else '-',
+                                    poll_404_retries,
+                                )
+                                if _sync_wait_cancel(
+                                    _transient_wait_delay(
+                                        TransportError('MODEL_UNAVAILABLE', status=404), transient_backoff, rem,
+                                    ),
+                                    cancel_event,
+                                ):
+                                    stop_once()
+                                    raise CallCancelled
+                                if budget.deadline - monotonic() <= 0:
+                                    meta['terminal_reached'] = True
+                                    raise ExecutionError('MODEL_REQUEST_REJECTED', retryable=False)
+                                transient_backoff = min(transient_backoff * 2.0, 4.0)
+                                continue
+                            meta['terminal_reached'] = True
                         body = self._json(poll_response)
                     except TransportError as exc:
                         rem = budget.deadline - monotonic()
@@ -1254,6 +1424,8 @@ class HiAgentWorkflowClient:
             raise
         except ExecutionError as exc:
             meta['code'] = exc.code
+            exc.hiagent_submissions = meta['submissions']  # type: ignore[attr-defined]
+            exc.hiagent_sync_504_fallback = meta['sync_504_fallback']  # type: ignore[attr-defined]
             if meta['is_async']:
                 stop_once()
             raise
@@ -1285,12 +1457,17 @@ class HiAgentWorkflowClient:
         *,
         route=None,
         cancel_event=None,
+        allow_sync_fallback: bool = True,
+        skip_prefer_sync: bool = False,
     ) -> HiAgentWorkflowCompletion:
         route = route or _route_for(self.settings)
         sizes = len(system_prompt.encode('utf-8')), len(user_content.encode('utf-8'))
         started = perf_counter()
         payload = self._build_payload(system_prompt, user_content, route)
-        prefer_sync = self._should_prefer_sync(route)
+        tracker = _REQUEST_TRACKER.get()
+        tracker_fallback_used = bool(tracker is not None and tracker.get('sync_504_fallback_used'))
+        prefer_sync = (not skip_prefer_sync) and (not tracker_fallback_used) and self._should_prefer_sync(route)
+        allow_504_fallback = bool(allow_sync_fallback) and not tracker_fallback_used
         meta = {
             'code': 'error',
             'http_status': '-',
@@ -1301,8 +1478,15 @@ class HiAgentWorkflowClient:
             'effective_mode': route.transport_mode,
             'is_async': route.transport_mode != 'sync',
             'terminal_reached': False,
+            'submissions': 0,
+            'sync_504_fallback': False,
         }
         stopped = False
+
+        def record_submission() -> None:
+            meta['submissions'] += 1
+            if tracker is not None:
+                tracker['submissions'] += 1
 
         async def astop_once() -> None:
             nonlocal stopped
@@ -1320,9 +1504,17 @@ class HiAgentWorkflowClient:
 
             completion: HiAgentWorkflowCompletion | None = None
             if route.transport_mode == 'sync' or prefer_sync:
-                response = await self._asend('/sync_run_app_workflow', budget, payload, route=route)
+                record_submission()
+                response = await self._asend(
+                    '/sync_run_app_workflow', budget, payload, route=route, is_sync_workflow=True,
+                )
                 body = self._consume_sync_response(
-                    response, route=route, prefer_sync=prefer_sync, meta=meta, budget=budget,
+                    response,
+                    route=route,
+                    prefer_sync=prefer_sync,
+                    meta=meta,
+                    budget=budget,
+                    allow_504_fallback=allow_504_fallback,
                 )
                 if body is not None:
                     if _is_cancelled(cancel_event):
@@ -1333,10 +1525,12 @@ class HiAgentWorkflowClient:
             if completion is None:
                 meta['effective_mode'] = 'async'
                 meta['is_async'] = True
+                record_submission()
                 response = await self._asend('/run_app_workflow', budget, payload, route=route)
                 run_id = self._extract_submitted_run_id(response, meta)
                 initial_wait, poll_interval, max_poll = self._poll_schedule()
                 transient_backoff = 0.5
+                poll_404_retries = 0
                 poll_body = {'RunID': run_id, 'UserID': self.settings.hiagent_user_id}
 
                 if initial_wait > 0:
@@ -1352,6 +1546,33 @@ class HiAgentWorkflowClient:
                     try:
                         poll_response = await self._asend('/query_run_app_process', budget, poll_body, route=route)
                         meta['http_status'] = poll_response.status_code
+                        if poll_response.status_code == 404:
+                            if poll_404_retries < 1:
+                                poll_404_retries += 1
+                                rem = budget.deadline - monotonic()
+                                if rem <= 0:
+                                    meta['terminal_reached'] = True
+                                    raise ExecutionError('MODEL_REQUEST_REJECTED', retryable=False)
+                                log.warning(
+                                    'hiagent_poll_404_retry capability=%s run=%s attempt=%d',
+                                    route.capability or '-',
+                                    run_id if _SAFE_ID.match(run_id) else '-',
+                                    poll_404_retries,
+                                )
+                                if await asleep_with_cancel(
+                                    _transient_wait_delay(
+                                        TransportError('MODEL_UNAVAILABLE', status=404), transient_backoff, rem,
+                                    ),
+                                    cancel_event,
+                                ):
+                                    await astop_once()
+                                    raise CallCancelled
+                                if budget.deadline - monotonic() <= 0:
+                                    meta['terminal_reached'] = True
+                                    raise ExecutionError('MODEL_REQUEST_REJECTED', retryable=False)
+                                transient_backoff = min(transient_backoff * 2.0, 4.0)
+                                continue
+                            meta['terminal_reached'] = True
                         body = self._json(poll_response)
                     except TransportError as exc:
                         rem = budget.deadline - monotonic()
@@ -1392,6 +1613,8 @@ class HiAgentWorkflowClient:
             raise
         except ExecutionError as exc:
             meta['code'] = exc.code
+            exc.hiagent_submissions = meta['submissions']  # type: ignore[attr-defined]
+            exc.hiagent_sync_504_fallback = meta['sync_504_fallback']  # type: ignore[attr-defined]
             if meta['is_async']:
                 await astop_once()
             raise
@@ -1430,6 +1653,7 @@ class HiAgentStructuredModel:
         self.lock = Lock()
         self._probing: dict[tuple[str, str], Event] = {}
         self._aprobing: dict[tuple[int, tuple[str, str]], asyncio.Event] = {}
+        self._fallback_exhausted_keys: OrderedDict[str, None] = OrderedDict()
 
     def close(self):
         self.client.close()
@@ -1451,16 +1675,58 @@ class HiAgentStructuredModel:
         default_route = _route_for(self.settings)
         return self.method is not None and route_key == self._route_key(default_route)
 
-    def _invoke(self, prompt, payload, schema, budget: _Budget, output_tokens: int, *, route=None, cancel_event=None):
+    def _invoke(
+        self,
+        prompt,
+        payload,
+        schema,
+        budget: _Budget,
+        output_tokens: int,
+        *,
+        route=None,
+        cancel_event=None,
+        allow_sync_fallback: bool = True,
+        skip_prefer_sync: bool = False,
+    ):
         (_, system), (_, human) = StructuredModel.messages(prompt, payload, schema, 'json_mode')
-        completion = self.client._run(system, human, budget, output_tokens, route=route, cancel_event=cancel_event)
+        completion = self.client._run(
+            system,
+            human,
+            budget,
+            output_tokens,
+            route=route,
+            cancel_event=cancel_event,
+            allow_sync_fallback=allow_sync_fallback,
+            skip_prefer_sync=skip_prefer_sync,
+        )
         result = _validate_output(completion.output, schema, capability=route.capability if route else None)
         budget.remaining()
         return result
 
-    async def _ainvoke(self, prompt, payload, schema, budget: _Budget, output_tokens: int, *, route=None, cancel_event=None):
+    async def _ainvoke(
+        self,
+        prompt,
+        payload,
+        schema,
+        budget: _Budget,
+        output_tokens: int,
+        *,
+        route=None,
+        cancel_event=None,
+        allow_sync_fallback: bool = True,
+        skip_prefer_sync: bool = False,
+    ):
         (_, system), (_, human) = StructuredModel.messages(prompt, payload, schema, 'json_mode')
-        completion = await self.client._arun(system, human, budget, output_tokens, route=route, cancel_event=cancel_event)
+        completion = await self.client._arun(
+            system,
+            human,
+            budget,
+            output_tokens,
+            route=route,
+            cancel_event=cancel_event,
+            allow_sync_fallback=allow_sync_fallback,
+            skip_prefer_sync=skip_prefer_sync,
+        )
         result = _validate_output(completion.output, schema, capability=route.capability if route else None)
         budget.remaining()
         return result
@@ -1603,15 +1869,100 @@ class HiAgentStructuredModel:
                     self._aprobing.pop(loop_key, None)
                 leader_event.set()
 
-    def __call__(self, key, prompt, payload, schema, *, timeout, output_tokens, capability=None, cancel_event=None):
-        route = _route_for(self.settings, capability)
-        budget = _Budget(self.client._effective_timeout(timeout, route))
-        return self._invoke(prompt, payload, schema, budget, output_tokens, route=route, cancel_event=cancel_event)
+    def _key_exhausted_fallback(self, key: str | None) -> bool:
+        if not key:
+            return False
+        with self.lock:
+            return key in self._fallback_exhausted_keys
 
-    async def ainvoke(self, key, prompt, payload, schema, *, timeout, output_tokens, capability=None, cancel_event=None):
+    def _mark_key_fallback_exhausted(self, key: str | None) -> None:
+        if not key:
+            return
+        with self.lock:
+            self._fallback_exhausted_keys[key] = None
+            self._fallback_exhausted_keys.move_to_end(key)
+            while len(self._fallback_exhausted_keys) > _FALLBACK_KEY_CACHE_LIMIT:
+                self._fallback_exhausted_keys.popitem(last=False)
+
+    def _clear_key_fallback_exhausted(self, key: str | None) -> None:
+        if not key:
+            return
+        with self.lock:
+            self._fallback_exhausted_keys.pop(key, None)
+
+    def __call__(
+        self,
+        key,
+        prompt,
+        payload,
+        schema,
+        *,
+        timeout,
+        output_tokens,
+        capability=None,
+        cancel_event=None,
+        allow_sync_fallback: bool = True,
+    ):
         route = _route_for(self.settings, capability)
         budget = _Budget(self.client._effective_timeout(timeout, route))
-        return await self._ainvoke(prompt, payload, schema, budget, output_tokens, route=route, cancel_event=cancel_event)
+        key_str = str(key) if key is not None else ''
+        used_before = self._key_exhausted_fallback(key_str)
+        try:
+            result = self._invoke(
+                prompt,
+                payload,
+                schema,
+                budget,
+                output_tokens,
+                route=route,
+                cancel_event=cancel_event,
+                allow_sync_fallback=allow_sync_fallback and not used_before,
+                skip_prefer_sync=used_before,
+            )
+        except ExecutionError as exc:
+            if getattr(exc, 'hiagent_sync_504_fallback', False):
+                self._mark_key_fallback_exhausted(key_str)
+            raise
+        if used_before:
+            self._clear_key_fallback_exhausted(key_str)
+        return result
+
+    async def ainvoke(
+        self,
+        key,
+        prompt,
+        payload,
+        schema,
+        *,
+        timeout,
+        output_tokens,
+        capability=None,
+        cancel_event=None,
+        allow_sync_fallback: bool = True,
+    ):
+        route = _route_for(self.settings, capability)
+        budget = _Budget(self.client._effective_timeout(timeout, route))
+        key_str = str(key) if key is not None else ''
+        used_before = self._key_exhausted_fallback(key_str)
+        try:
+            result = await self._ainvoke(
+                prompt,
+                payload,
+                schema,
+                budget,
+                output_tokens,
+                route=route,
+                cancel_event=cancel_event,
+                allow_sync_fallback=allow_sync_fallback and not used_before,
+                skip_prefer_sync=used_before,
+            )
+        except ExecutionError as exc:
+            if getattr(exc, 'hiagent_sync_504_fallback', False):
+                self._mark_key_fallback_exhausted(key_str)
+            raise
+        if used_before:
+            self._clear_key_fallback_exhausted(key_str)
+        return result
 
 
 def binding(settings) -> dict:

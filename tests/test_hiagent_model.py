@@ -361,8 +361,10 @@ def test_hiagent_sop_final_review_route_and_identity():
         (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'error_code': 'LLMAuthorizationError'}), 'MODEL_REQUEST_REJECTED', False, False),
         (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'error_code': 'LLMNotSupportedError'}), 'MODEL_STRUCTURE_UNSUPPORTED', False, False),
         (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'code': 422, 'error_code': 'LLMOutputLimitError', 'message': 'LLMOutputLimitError: upstream response truncated at max_tokens'}), 'MODEL_OUTPUT_LIMIT', False, True),
-        (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'message': 'upstream LLMOutputLimitError'}), 'MODEL_OUTPUT_LIMIT', False, True),
-        (httpx.Response(422, json={'code': 422, 'error_code': 'LLMOutputLimitError', 'message': 'truncated'}), 'MODEL_OUTPUT_LIMIT', False, True),
+        # P2: free-text message substring must NOT trigger error_code classification; status='failed' defaults to MODEL_UNAVAILABLE.
+        (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'message': 'upstream LLMOutputLimitError'}), 'MODEL_UNAVAILABLE', True, True),
+        # P2: HTTP 422 (4xx outside 408/425/429) must ALWAYS be non-retryable.
+        (httpx.Response(422, json={'code': 422, 'error_code': 'LLMOutputLimitError', 'message': 'truncated'}), 'MODEL_OUTPUT_LIMIT', False, False),
         (httpx.Response(200, json={'runId': 'r', 'status': 'timeout'}), 'MODEL_TIMEOUT', True, True),
         (httpx.Response(200, json={'runId': 'r', 'status': 'failed', 'message': 'unknown transient error'}), 'MODEL_UNAVAILABLE', True, True),
         (httpx.Response(200, json={'runId': 'r', 'status': 'stopped'}), 'MODEL_UNAVAILABLE', True, True),
@@ -451,8 +453,13 @@ def test_polling_transient_errors_retry_same_run_id_with_backoff(monkeypatch):
     assert sum(1 for p in paths if p.endswith('/run_app_workflow')) == 1
     assert sum(1 for p in paths if p.endswith('/query_run_app_process')) == 5
     assert sum(1 for p in paths if p.endswith('/stop_run_app_workflow')) == 0
-    # Initial pre-poll wait (0.2 capped by base poll 0.2) + 3 transient backoffs (0.5, 1.0, 2.0) + 1 normal poll backoff (0.3)
-    assert sleeps == pytest.approx([0.2, 0.5, 1.0, 2.0, 0.3], abs=1e-6)
+    # Initial pre-poll wait (0.2 capped by base poll 0.2) + 3 full-jittered transient backoffs (<=0.5, <=1.0, <=2.0) + 1 normal poll backoff (0.3)
+    assert len(sleeps) == 5
+    assert sleeps[0] == pytest.approx(0.2, abs=1e-6)
+    assert 0.0 <= sleeps[1] <= 0.5
+    assert 0.0 <= sleeps[2] <= 1.0
+    assert 0.0 <= sleeps[3] <= 2.0
+    assert sleeps[4] == pytest.approx(0.3, abs=1e-6)
 
 
 def test_normal_polling_interval_uses_exponential_backoff_capped_at_configured_max(monkeypatch):
@@ -606,7 +613,7 @@ def test_json_output_parsing_variants(raw_output, schema, expected):
     'bad_output',
     [
         '',
-        '{"decision":"retain"',
+        '{"decision": invalid}',
         '["retain"]',
         '[{"decision":"retain"}]',
         '{"decision":"unknown"}',
@@ -618,7 +625,7 @@ def test_json_output_parsing_variants(raw_output, schema, expected):
     ],
     ids=[
         'empty',
-        'truncated',
+        'malformed-balanced',
         'array',
         'array-of-objects',
         'bad-enum',
@@ -1183,7 +1190,8 @@ def test_invalid_output_logs_sanitized_diagnostics_without_leaking_content_or_se
     try:
         with pytest.raises(ExecutionError) as err1:
             model('k1', '判断', {}, Choice, timeout=3, output_tokens=256, capability='sop_final_review')
-        assert err1.value.code == 'MODEL_INVALID_OUTPUT'
+        # P3: unbalanced/truncated JSON classifies as MODEL_OUTPUT_LIMIT while keeping sanitized diagnostics.
+        assert err1.value.code == 'MODEL_OUTPUT_LIMIT'
     finally:
         model.close()
 
