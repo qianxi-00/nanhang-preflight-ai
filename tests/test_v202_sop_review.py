@@ -1202,3 +1202,49 @@ def test_sm2_05_artifact_cache_isolates_model_binding_and_deep_verify_uses_reser
     _deep_verify_uncovered(rt, 'dv-k', rules, segs, index, None, retry_generation=0)
     assert seen_fit_prompts
     assert f'第 {_PLAN_RETRY_RESERVE_GENERATION} 次重审' in seen_fit_prompts[0]
+
+
+# ===========================================================================
+# Review Round 3 regression (R3-P2-1)
+# ===========================================================================
+
+
+def test_r3_p2_1_transition_regex_linear_no_redos_and_exact_equivalence():
+    """R3-P2-1: _TRANSITION_ONLY_RE eliminates O(2^N) backtracking while staying 100% language-equivalent."""
+    from time import perf_counter
+
+    # Adversarial repeating prefix inputs that previously caused exponential ReDoS MUST finish in < 10ms.
+    for adversarial in (
+        '下面我们，' * 30 + 'X',
+        '接下来我们' * 30 + 'X',
+        '下面我们' * 50 + 'X',
+        '接下来我们，' * 50 + 'X',
+    ):
+        t0 = perf_counter()
+        assert not _is_pure_transition_quote(adversarial)
+        elapsed_ms = (perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 10.0, f'ReDoS regression on len={len(adversarial)}: {elapsed_ms:.2f}ms'
+
+    # Transition phrases with 下面我们 / 接下来我们 stay 100% caught.
+    for phrase in (
+        '下面我们说一下锂电池。',
+        '接下来我们看一下安全风险。',
+        '好，下面我们说一下客舱颠簸。',
+        '下面，我们转入下一项。',
+        '接下来看下一个议题。',
+        '下面看下一项。',
+        '下面开始下一个话题。',
+        '接下来开始说一下锂电池。',
+    ):
+        assert _is_pure_transition_quote(phrase), phrase
+
+    # Substantive phrases stay 100% preserved.
+    for phrase in (
+        '下面我们已确认3号门滑梯预位，双人交叉检查完好。',
+        '接下来我们看一下今天的中度颠簸预报，预计10点有中度颠簸，立即停止热饮服务。',
+        '开始检查应急设备。',
+        '到了平飞就发餐。',
+        '没问题',
+    ):
+        assert not _is_pure_transition_quote(phrase), phrase
+

@@ -1269,3 +1269,72 @@ def test_sm2_02_multiturn_qa_followup_question_inherits_prior_aspect_context():
         'evidence': [ref(s1), ref(s2), ref(s3), ref(s4)],
     }
     assert _validate_qa_turns(bad_followup_aspect, sources)['kind'] == 'paragraph'
+
+
+# ===========================================================================
+# Review Round 3 regression (R3-P3-3)
+# ===========================================================================
+
+
+def test_r3_p3_3_indefinite_singular_negation_blocks_modified_negated_roles_without_fp():
+    """R3-P3-3: Negations separated by up to ~6 modifier chars (e.g. 没有轮椅旅客 / 无特殊旅客) do not ground 1名/1位."""
+    s_no_wchr = source('main', 1, '本航班没有轮椅旅客，全体正常配合登机。', speaker='purser')
+    s_no_spec = source('main', 2, '本航班无特殊旅客，按常规流程开展服务。', speaker='purser')
+    s_mixed = source('main', 3, '今天没有轮椅旅客，全体旅客按序登机。', speaker='purser')
+    s_zero_wchr = source('main', 4, '本班零轮椅旅客，后舱正常迎客。', speaker='purser')
+    s_150_pax = source('main', 5, '本航班共有150名旅客，客舱秩序平稳。', speaker='purser')
+    s_has_um = source('main', 6, '本航班有无陪旅客，三号位重点照看。', speaker='purser')
+    s_no_um = source('main', 7, '本航班没有无陪旅客，常规巡舱即可。', speaker='purser')
+    s_abnormal = source('main', 8, '非正常情况下乘务员立即报告机长，无准备陆地撤离时旅客应解开安全带。', speaker='purser')
+
+    all_segs = [s_no_wchr, s_no_spec, s_mixed, s_zero_wchr, s_150_pax, s_has_um, s_no_um, s_abnormal]
+    sources = {('main', s['segment_id'], s['seq']): s for s in all_segs}
+
+    # Negated modified roles MUST NOT ground 1名 / 1位 hallucinations!
+    assert '1名' in find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '本班有1名轮椅旅客需要协助。', 'evidence': [ref(s_no_wchr)]},
+        sources,
+    )
+    assert '1' in find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '本班有1位轮椅旅客需要协助。', 'evidence': [ref(s_no_wchr)]},
+        sources,
+    )
+    assert '1名' in find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '本班有1名特殊旅客。', 'evidence': [ref(s_no_spec)]},
+        sources,
+    )
+    assert '1' in find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '本班有1位特殊旅客。', 'evidence': [ref(s_no_spec)]},
+        sources,
+    )
+    assert '1名' in find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '本班有1名轮椅旅客。', 'evidence': [ref(s_mixed)]},
+        sources,
+    )
+    assert '1名' in find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '本班有1名轮椅旅客。', 'evidence': [ref(s_zero_wchr)]},
+        sources,
+    )
+    assert '1名' in find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '本班有1名无陪旅客。', 'evidence': [ref(s_no_um)]},
+        sources,
+    )
+
+    # Legitimate positive mentions (including 无陪, 非正常, 无准备, 150名 ending in 0) MUST NOT false-positive!
+    assert find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '一名旅客按序登机。', 'evidence': [ref(s_mixed)]},
+        sources,
+    ) == []
+    assert find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '一名旅客反馈客舱温度偏低。', 'evidence': [ref(s_150_pax)]},
+        sources,
+    ) == []
+    assert find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '本班有1名无陪旅客由三号位照看。', 'evidence': [ref(s_has_um)]},
+        sources,
+    ) == []
+    assert find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '一位乘务员立即报告机长，一名旅客解开安全带。', 'evidence': [ref(s_abnormal)]},
+        sources,
+    ) == []
+

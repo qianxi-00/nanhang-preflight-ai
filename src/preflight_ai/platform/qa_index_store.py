@@ -1471,11 +1471,17 @@ class IndexStore:
                 _log.debug('qa_startup_lex_warmup_error key=%s error=%s', key, type(exc).__name__)
                 continue
             with self._cache_lock:
+                active_cached_chunks = sum(
+                    self._lex_cache[k]['count'] for k in active_keys if k in self._lex_cache
+                )
+                active_cached_postings = sum(
+                    int(self._lex_cache[k].get('posting_count', 0)) for k in active_keys if k in self._lex_cache
+                )
                 if (
                     key in self._lex_oversized
                     or sum(self._lex_ver_postings.get(k, 0) for k in active_keys) > _LEX_CACHE_MAX_POSTINGS
-                    or self._lex_cache_chunks >= _LEX_CACHE_MAX_CHUNKS
-                    or self._lex_cache_postings >= _LEX_CACHE_MAX_POSTINGS
+                    or active_cached_chunks >= _LEX_CACHE_MAX_CHUNKS
+                    or active_cached_postings >= _LEX_CACHE_MAX_POSTINGS
                 ):
                     break
         return warmed

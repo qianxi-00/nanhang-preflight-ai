@@ -1326,6 +1326,10 @@ _INDEF_SINGULAR_ROLE_GROUPS: dict[str, tuple[str, ...]] = {
     '组员': ('乘务员', '组员'),
     '党员': ('党员',),
 }
+_ROLE_NEGATION_BEFORE_RE = re.compile(
+    r'(?:没有|无(?!陪|成人|准备|需|障碍|座|托运|行李)|非(?!常|法|正常)|(?:零|(?<![0-9])0(?![0-9]))(?!投诉|容忍|差错|事故))'
+    r'[\u4e00-\u9fffA-Za-z0-9、]{0,6}$'
+)
 _CHIME_QTY_RE = re.compile(r'(\d+(?:\.\d+)?)声')
 _HALF_PLUS_HOUR_RE = re.compile(r'(\d+)个半小时')
 _TIME_QTY_RE = re.compile(r'(\d+(?:\.\d+)?)(分钟|小时)')
@@ -1744,6 +1748,22 @@ def _evidence_corpus(
     return ev_norm_num, ev_upper, ev_nums, ev_seats, ev_time_qtys, allowed_codes
 
 
+def _has_positive_role_token(token: str, ev_norm_num: str) -> bool:
+    for m in re.finditer(re.escape(token), ev_norm_num):
+        before = ev_norm_num[max(0, m.start() - 10):m.start()]
+        if not _ROLE_NEGATION_BEFORE_RE.search(before):
+            return True
+    return False
+
+
+def _is_indef_singular_role_grounded(role_match: re.Match[str], ev_norm_num: str) -> bool:
+    full_phrase = role_match.group(0)
+    base_role = role_match.group(1)
+    if full_phrase != base_role and full_phrase in ev_norm_num:
+        return _has_positive_role_token(full_phrase, ev_norm_num)
+    return any(_has_positive_role_token(r, ev_norm_num) for r in _INDEF_SINGULAR_ROLE_GROUPS[base_role])
+
+
 def _find_ungrounded_facts_in_text(
     text: str,
     evidence: list[dict],
@@ -1808,11 +1828,7 @@ def _find_ungrounded_facts_in_text(
         if num == '1' and unit in ('名', '位'):
             role_m = _INDEF_SINGULAR_ROLE_RE.match(text_norm_num[m.end():])
             if role_m:
-                role_group = _INDEF_SINGULAR_ROLE_GROUPS[role_m.group(1)]
-                is_indef_singular = any(
-                    re.search(rf'(?<!无)(?<!没有)(?<!非)(?<!零){re.escape(r)}', ev_norm_num)
-                    for r in role_group
-                )
+                is_indef_singular = _is_indef_singular_role_grounded(role_m, ev_norm_num)
         has_ev_qty = bool(
             re.search(rf'(?<!\d)0*{re.escape(num)}(?:个?人|名|(?<!号)位)', ev_norm_num)
             or re.search(rf'(?<!\d)0*{re.escape(num)}个[^，,。；;！？!?\s]{{0,6}}?{_PERSON_ROLE_NOUN_PAT}', ev_norm_num)
@@ -1901,10 +1917,7 @@ def _find_ungrounded_facts_in_text(
             continue
         if norm_tok == '1' and after_slice.startswith('位'):
             role_m = _INDEF_SINGULAR_ROLE_RE.match(after_slice[1:])
-            if role_m and any(
-                re.search(rf'(?<!无)(?<!没有)(?<!非)(?<!零){re.escape(r)}', ev_norm_num)
-                for r in _INDEF_SINGULAR_ROLE_GROUPS[role_m.group(1)]
-            ):
+            if role_m and _is_indef_singular_role_grounded(role_m, ev_norm_num):
                 continue
         if norm_tok not in ev_nums:
             _record(raw_tok)

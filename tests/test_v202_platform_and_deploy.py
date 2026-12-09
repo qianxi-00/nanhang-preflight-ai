@@ -1358,3 +1358,50 @@ def test_plat_r2_p3_3_basic_auth_unclosed_quote_redaction_and_preamble_trailing_
 
     parsed2, reason2 = _parse_json_dict_with_reason('前言 {注意 3.5" 屏} 然后 {"val": "a,}",}')
     assert reason2 == 'ok' and parsed2 == {'val': 'a,}'}
+
+
+# ── Review Round 3 regression (R3-P3-1) ──────────────────────────────────────
+
+
+def test_r3_p3_1_json_proxy_authorization_redacted_with_linear_latency():
+    """R3-P3-1: JSON/dict prefixed *authorization headers are redacted while has_authorization flags stay intact in O(N)."""
+    from time import perf_counter
+
+    json_payload = json.dumps(
+        {
+            'Proxy-Authorization': 'Basic cHJveHk6cGFzcw==',
+            'X-Custom-Authorization': 'Digest realm="corp", response="deadbeef"',
+            'has_authorization': True,
+            'has-authorization': False,
+        }
+    )
+    masked_json = redact_secrets(json_payload)
+    assert 'cHJveHk6cGFzcw==' not in masked_json
+    assert 'deadbeef' not in masked_json
+    assert '"Proxy-Authorization": "***"' in masked_json
+    assert '"X-Custom-Authorization": "***"' in masked_json
+    assert '"has_authorization": true' in masked_json
+    assert '"has-authorization": false' in masked_json
+
+    dict_payload = repr({'Proxy-Authorization': 'Basic dXNlcjpwYXNz', 'has_authorization': True})
+    masked_dict = redact_secrets(dict_payload)
+    assert 'dXNlcjpwYXNz' not in masked_dict
+    assert "'Proxy-Authorization': '***'" in masked_dict
+    assert "'has_authorization': True" in masked_dict
+
+    unquoted = redact_secrets('Proxy-Authorization=raw-secret-123 has-authorization=true')
+    assert 'raw-secret-123' not in unquoted
+    assert 'Proxy-Authorization=***' in unquoted
+    assert 'has-authorization=true' in unquoted
+
+    # Linear O(N) latency check on long adversarial inputs (no ReDoS backtracking).
+    for adv in (
+        'proxy-authorization-' * 5000,
+        '"' + 'proxy-authorization-' * 5000,
+        'a' * 50000 + '!',
+        'has_' + 'a' * 50000 + '!',
+    ):
+        t0 = perf_counter()
+        redact_secrets(adv)
+        assert (perf_counter() - t0) < 0.15
+

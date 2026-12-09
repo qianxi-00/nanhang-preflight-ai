@@ -1695,3 +1695,96 @@ def test_qa_r2_p3_2_caps_lazy_recheck_and_gc_deadlock_1213_retry(tmp_path, monke
         assert rem_chunks == 0 and rem_postings == 0
     finally:
         store.close()
+
+
+# ── Review Round 3 regression (R3-P3-2) ──────────────────────────────────────
+
+
+def test_r3_p3_2_warm_active_lexical_cache_ignores_stale_inactive_entries_in_budget(tmp_path, monkeypatch):
+    """R3-P3-2: Stale inactive cached versions must not prematurely break warm_active_lexical_cache()."""
+    from preflight_ai.platform import qa_index_store as qis
+
+    def _clear_l1(store: IndexStore) -> None:
+        with store._cache_lock:
+            store._lex_cache.clear()
+            store._lex_cache_chunks = 0
+            store._lex_cache_postings = 0
+            store._lex_oversized.clear()
+            store._lex_ver_postings.clear()
+
+    def _seed_2_active_docs(store: IndexStore) -> list[tuple[str, int]]:
+        scope: list[tuple[str, int]] = []
+        for idx in range(2):
+            doc_id = f'r3-active-{idx}'
+            assert store.sync_item({
+                'document_id': doc_id, 'operation': 'create', 'version': 'v1',
+                'file_name': f'{doc_id}.txt', 'file_url': f'https://files.test/{doc_id}.txt', 'category': '手册',
+            })['result'] == 'ok'
+            assert store.sync_item({'document_id': doc_id, 'operation': 'enable', 'version': 'v2'})['result'] == 'ok'
+            claim = store.claim(60)
+            assert claim is not None
+            recs = [
+                {
+                    'quote': f'文档{idx}第{j}段 锂电池海伦灭火瓶应急处置细则。',
+                    'locator': {'format': 'txt', 'start_line': j + 1, 'end_line': j + 1},
+                    'terms': f' 锂电池 灭火瓶 应急 处置 细则 d{idx}t{j}a d{idx}t{j}b ',
+                    'embedding': None,
+                }
+                for j in range(3)
+            ]
+            assert store.finish(claim, records=recs, actual_format='txt') is True
+            scope.append((doc_id, 1))
+        return scope
+
+    # Case 1: Stale inactive entry pushes global _lex_cache_postings to MAX_POSTINGS after warming doc 0.
+    monkeypatch.setattr(qis, '_LEX_CACHE_MAX_CHUNKS', 100)
+    monkeypatch.setattr(qis, '_LEX_CACHE_MAX_POSTINGS', 10_000)
+    store1 = IndexStore(f'sqlite:///{(tmp_path / "r3_postings.db").as_posix()}', initialize=True)
+    try:
+        active_scope = _seed_2_active_docs(store1)
+        with store1._cache_lock:
+            p0 = int(store1._lex_cache[active_scope[0]]['posting_count'])
+            p1 = int(store1._lex_cache[active_scope[1]]['posting_count'])
+        cap_postings = p0 + p1 + 2
+        stale_postings = cap_postings - p0  # stale + p0 == cap_postings (would break old check!)
+        assert stale_postings > 0
+
+        _clear_l1(store1)
+        monkeypatch.setattr(qis, '_LEX_CACHE_MAX_POSTINGS', cap_postings)
+        with store1._cache_lock:
+            store1._lex_cache[('stale-inactive', 1)] = {'count': 1, 'posting_count': stale_postings}
+            store1._lex_cache_chunks = 1
+            store1._lex_cache_postings = stale_postings
+
+        warmed = store1.warm_active_lexical_cache()
+        assert warmed == 2
+        with store1._cache_lock:
+            assert set(active_scope) <= set(store1._lex_cache.keys())
+            assert ('stale-inactive', 1) not in store1._lex_cache
+            assert store1._lex_cache_postings == p0 + p1
+    finally:
+        store1.close()
+
+    # Case 2: Stale inactive entry pushes global _lex_cache_chunks to MAX_CHUNKS after warming doc 0.
+    monkeypatch.setattr(qis, '_LEX_CACHE_MAX_CHUNKS', 100)
+    monkeypatch.setattr(qis, '_LEX_CACHE_MAX_POSTINGS', 10_000)
+    store2 = IndexStore(f'sqlite:///{(tmp_path / "r3_chunks.db").as_posix()}', initialize=True)
+    try:
+        active_scope = _seed_2_active_docs(store2)
+        cap_chunks = 6  # 3 chunks * 2 active docs
+        _clear_l1(store2)
+        monkeypatch.setattr(qis, '_LEX_CACHE_MAX_CHUNKS', cap_chunks)
+        with store2._cache_lock:
+            store2._lex_cache[('stale-chunks', 1)] = {'count': 3, 'posting_count': 1}
+            store2._lex_cache_chunks = 3
+            store2._lex_cache_postings = 1
+
+        warmed = store2.warm_active_lexical_cache()
+        assert warmed == 2
+        with store2._cache_lock:
+            assert set(active_scope) <= set(store2._lex_cache.keys())
+            assert ('stale-chunks', 1) not in store2._lex_cache
+            assert store2._lex_cache_chunks == 6
+    finally:
+        store2.close()
+
