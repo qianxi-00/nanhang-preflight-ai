@@ -558,6 +558,7 @@ def test_index_store_ensure_schema_ignores_mysql_1060_duplicate_column_race():
             'ALTER TABLE qa_index_versions ADD COLUMN chunk_count INTEGER',
             'ALTER TABLE qa_index_versions ADD COLUMN total_chars INTEGER',
             'ALTER TABLE qa_index_versions ADD COLUMN postings_ready BOOLEAN',
+            'ALTER TABLE qa_index_versions ADD COLUMN updated_at DOUBLE',
             'ALTER TABLE qa_index_chunks ADD COLUMN embedding_blob MEDIUMBLOB',
         ]
 

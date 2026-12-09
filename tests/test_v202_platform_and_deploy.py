@@ -975,3 +975,272 @@ def test_p9_p10_compose_hardening_docs_alignment_and_security_defaults_preserved
         '旧版内置 MySQL',
     ):
         assert marker in doc, f'deployment doc missing {marker!r}'
+
+
+# ── Fix Round 1 Regressions (PLAT-P1-1, PLAT-P3-3/4/5, DEPLOY-P1-4/P2-3/P3-6) ─
+
+
+def test_plat_p1_1_and_p3_5_redact_secrets_redos_free_and_escaped_quotes():
+    from time import perf_counter
+
+    # PLAT-P1-1: O(1) negative lookahead — adversarial hyphenated input must finish in < 5ms (was exponential ReDoS).
+    adversarial = 'has-' + ('a-' * 40) + 'x'
+    t0 = perf_counter()
+    res = redact_secrets(adversarial)
+    elapsed_ms = (perf_counter() - t0) * 1000.0
+    assert res == adversarial
+    assert elapsed_ms < 5.0, f'redact_secrets took {elapsed_ms:.2f}ms on adversarial input'
+
+    # hastoken=secret MUST be redacted, while has_qa_token / has-token / cost_token remain visible.
+    masked = redact_secrets('hastoken=secret123 has_qa_token=True has-token=false cost_token=42')
+    assert 'secret123' not in masked
+    assert 'hastoken=***' in masked
+    assert 'has_qa_token=True' in masked
+    assert 'has-token=false' in masked
+    assert 'cost_token=42' in masked
+
+    # PLAT-P3-5: Escaped quotes inside double- and single-quoted values must not truncate redaction.
+    dq = redact_secrets('{"token":"abc\\"def","ok":"keep"}')
+    assert 'abc' not in dq and 'def' not in dq
+    assert dq == '{"token":"***","ok":"keep"}'
+
+    sq = redact_secrets("{'token':'abc\\'def','ok':'keep'}")
+    assert 'abc' not in sq and 'def' not in sq
+    assert sq == "{'token':'***','ok':'keep'}"
+
+    bs = redact_secrets('{"token":"abc\\\\","ok":"keep"}')
+    assert 'abc' not in bs
+    assert bs == '{"token":"***","ok":"keep"}'
+
+
+def test_plat_p3_3_prose_unmatched_quote_and_bracket_prefix_json_extraction():
+    from preflight_ai.platform.hiagent_model import _parse_json_dict_with_reason
+
+    # Unmatched quote in prose preamble must NOT corrupt ',}' inside a valid JSON string.
+    raw_valid = '说明：3.5" 屏幕\n{"text": "a,}"}'
+    assert _parse_json_dict_with_reason(raw_valid) == ({'text': 'a,}'}, 'ok')
+
+    # Unmatched quote in prose preamble + real trailing comma inside JSON object: preserves "a,}" and strips trailing comma.
+    raw_tc = '说明：3.5" 屏幕\n{"text": "a,}", "k": 1,}'
+    assert _parse_json_dict_with_reason(raw_tc) == ({'text': 'a,}', 'k': 1}, 'ok')
+
+    # Bracketed prose like [3"管] or [2026年] must NOT trigger false truncated_json on subsequent valid JSON.
+    for prose_text in (
+        '前言[3"管]如下：{"decision": "retain"}',
+        '说明[2026年]：{"decision": "retain"}',
+        '参考["标注"说明]：{"decision": "retain"}',
+    ):
+        assert _scan_json_objects(prose_text) == ({'decision': 'retain'}, 'ok')
+        assert _parse_json_dict_with_reason(prose_text) == ({'decision': 'retain'}, 'ok')
+
+    # Genuine truncated top-level JSON arrays remain classified as truncated_json.
+    for trunc in ('[{"decision": "retain"', '[1, 2', '["unterminated'):
+        assert _scan_json_objects(trunc) == (None, 'truncated_json')
+
+
+def test_plat_p3_4_mysql_charset_with_closing_paren_in_table_comment():
+    my_d = mysql_dialect.dialect()
+
+    t1 = Table(
+        'cs_comment_paren',
+        MetaData(),
+        Column('id', String(32), primary_key=True),
+        mysql_charset='utf8mb4',
+        comment='table note (contains ) paren',
+    )
+    ddl1 = str(CreateTable(t1).compile(dialect=my_d))
+    assert ddl1.upper().count('CHARSET') == 1
+
+    t2 = Table(
+        'cs_default_comment_paren',
+        MetaData(),
+        Column('id', String(32), primary_key=True),
+        mysql_default_charset='utf8mb4',
+        comment='note ) paren',
+    )
+    ddl2 = str(CreateTable(t2).compile(dialect=my_d))
+    assert ddl2.upper().count('CHARSET') == 1
+
+    t3 = Table(
+        'no_cs_comment_paren',
+        MetaData(),
+        Column('id', String(32), primary_key=True),
+        comment='note ) paren',
+    )
+    ddl3 = str(CreateTable(t3).compile(dialect=my_d))
+    assert ddl3.upper().count('CHARSET') == 1
+    assert 'DEFAULT CHARSET=utf8mb4' in ddl3
+
+
+def test_deploy_p1_4_p2_3_p3_6_rollback_configs_dir_guard_and_env_edge_cases(tmp_path):
+    deploy_sh = REPO_ROOT / 'deploy' / 'intranet' / 'deploy.sh'
+    deploy_text = deploy_sh.read_text(encoding='utf-8')
+    assert b'\r' not in deploy_sh.read_bytes()
+
+    bash_bin = _find_bash()
+    assert bash_bin is not None
+
+    read_env_fn = re.search(r'read_env_var\(\)\s*\{.*?\n\}', deploy_text, re.DOTALL)
+    validate_dir_fn = re.search(r'validate_safe_dir\(\)\s*\{.*?\n\}', deploy_text, re.DOTALL)
+    set_ver_fn = re.search(r'set_env_app_version\(\)\s*\{.*?\n\}', deploy_text, re.DOTALL)
+    assert read_env_fn and validate_dir_fn and set_ver_fn
+
+    # DEPLOY-P3-6(a): read_env_var strips inline `# comment` on empty unquoted values and accepts `export<TAB>`.
+    env_p3 = tmp_path / 'p3.env'
+    env_p3.write_bytes(
+        (
+            'EMPTY_COMMENT= # inline comment on empty\n'
+            'EMPTY_TAB=\t# tab comment\n'
+            'export\tTAB_KEY=tab_value\n'
+            'HASH_VAL=p#1\n'
+        ).encode('utf-8')
+    )
+    parse_cmd = (
+        f'{read_env_fn.group(0)}\n'
+        f'ENV_FILE={shlex.quote(env_p3.as_posix())}\n'
+        'printf "E1=[%s]\\n" "$(read_env_var EMPTY_COMMENT "$ENV_FILE")"\n'
+        'printf "E2=[%s]\\n" "$(read_env_var EMPTY_TAB "$ENV_FILE")"\n'
+        'printf "T1=[%s]\\n" "$(read_env_var TAB_KEY "$ENV_FILE")"\n'
+        'printf "H1=[%s]\\n" "$(read_env_var HASH_VAL "$ENV_FILE")"\n'
+    )
+    out = subprocess.run([bash_bin], input=parse_cmd.encode('utf-8'), capture_output=True, check=True).stdout.decode('utf-8')
+    assert 'E1=[]' in out
+    assert 'E2=[]' in out
+    assert 'T1=[tab_value]' in out
+    assert 'H1=[p#1]' in out
+
+    # DEPLOY-P3-6(b): set_env_app_version guarantees a leading newline when .env lacks a trailing newline.
+    no_nl_env = tmp_path / 'no_nl.env'
+    no_nl_env.write_bytes(b'DATABASE_URL=mysql://u:p@10.0.0.1:2881/preflight')
+    set_cmd = (
+        f'{set_ver_fn.group(0)}\n'
+        f'ENV_FILE={shlex.quote(no_nl_env.as_posix())}\n'
+        'set_env_app_version v2.0.2\n'
+    )
+    subprocess.run([bash_bin], input=set_cmd.encode('utf-8'), capture_output=True, check=True)
+    lines = no_nl_env.read_text(encoding='utf-8').splitlines()
+    assert lines == ['DATABASE_URL=mysql://u:p@10.0.0.1:2881/preflight', 'APP_VERSION=v2.0.2']
+
+    # DEPLOY-P2-3(a): validate_safe_dir rejects single-dot '.' path segments.
+    for dot_bad in ('/.', '/var/log/.', '/opt/.', '/var/./log', '/tmp/preflight/.'):
+        res = subprocess.run(
+            [bash_bin],
+            input=f'{validate_dir_fn.group(0)}\nvalidate_safe_dir LOG_DIR {shlex.quote(dot_bad)}\n'.encode('utf-8'),
+            capture_output=True,
+        )
+        assert res.returncode != 0, f'dot path {dot_bad!r} was not rejected!'
+
+    # DEPLOY-P2-3(b): validate_safe_dir rejects symlinks & symlink ancestors resolving to protected directories.
+    sym_script = (
+        'set -euo pipefail\n'
+        f'{validate_dir_fn.group(0)}\n'
+        'd="$(mktemp -d)"\n'
+        'trap "rm -rf \\"$d\\"" EXIT\n'
+        'ln -s /etc "$d/sym_etc"\n'
+        'if [[ ! -L "$d/sym_etc" ]]; then echo "NO_SYMLINK_SUPPORT"; exit 0; fi\n'
+        'if (validate_safe_dir LOG_DIR "$d/sym_etc") 2>/dev/null; then echo "FAIL_DIRECT_SYM"; exit 1; fi\n'
+        'if (validate_safe_dir LOG_DIR "$d/sym_etc/preflight") 2>/dev/null; then echo "FAIL_ANCESTOR_SYM"; exit 1; fi\n'
+        'ln -s /nonexistent_target_preflight_999 "$d/sym_dangling"\n'
+        'if (validate_safe_dir LOG_DIR "$d/sym_dangling") 2>/dev/null; then echo "FAIL_DANGLING_DIRECT"; exit 1; fi\n'
+        'if (validate_safe_dir LOG_DIR "$d/sym_dangling/sub") 2>/dev/null; then echo "FAIL_DANGLING_SUB"; exit 1; fi\n'
+        'echo "SYMLINK_GUARD_OK"\n'
+    )
+    import os as _os
+    sym_env = dict(_os.environ, MSYS='winsymlinks:native')
+    sym_res = subprocess.run(
+        [bash_bin],
+        input=sym_script.encode('utf-8'),
+        capture_output=True,
+        env=sym_env,
+        check=True,
+    )
+    assert 'SYMLINK_GUARD_OK' in sym_res.stdout.decode('utf-8')
+
+    # DEPLOY-P1-4: upgrade --sync-config rollback MUST restore backed-up config.prod.yaml & docker-compose.yaml BEFORE dc up!
+    work = tmp_path / 'sync_rollback_work'
+    pkg = tmp_path / 'pkg_v202'
+    work.mkdir()
+    (pkg / 'images').mkdir(parents=True)
+    shutil.copy2(deploy_sh, work / 'deploy.sh')
+    v201_cfg = 'sop:\n  group_max_points: 8\n'
+    v202_cfg = 'sop:\n  group_max_points: 8\n  max_task_calls_cap: 400\nqa:\n  legacy_cutover: false\n'
+    v201_compose = 'services:\n  app:\n    image: nanhang-preflight-ai:${APP_VERSION}\n'
+    v202_compose = 'services:\n  app:\n    image: nanhang-preflight-ai:${APP_VERSION}\n    pids_limit: 512\n'
+    (work / 'config.prod.yaml').write_text(v201_cfg, encoding='utf-8')
+    (work / 'docker-compose.yaml').write_text(v201_compose, encoding='utf-8')
+    (pkg / 'config.prod.yaml').write_text(v202_cfg, encoding='utf-8')
+    (pkg / 'docker-compose.yaml').write_text(v202_compose, encoding='utf-8')
+    (pkg / 'images' / 'nanhang-preflight-ai-v2.0.2.tar').write_bytes(b'fake-v202')
+    (work / 'data' / 'console').mkdir(parents=True)
+    (work / 'logs').mkdir(parents=True)
+    test_env = work / '.env'
+    test_env.write_text(
+        "DATABASE_URL='mysql+pymysql://preflight:realpass@10.0.0.8:2881/preflight?charset=utf8mb4'\n"
+        'HIAGENT_API_KEY=real-key\n'
+        'APP_IMAGE=nanhang-preflight-ai\n'
+        'APP_VERSION=v2.0.1\n'
+        'DATA_DIR=./data\n'
+        'LOG_DIR=./logs\n',
+        encoding='utf-8',
+    )
+
+    mock_bin = work / 'mock_bin'
+    mock_bin.mkdir()
+    state_file = work / 'state_ver.txt'
+    cfg_seen_on_rollback = work / 'cfg_at_rollback_up.txt'
+    compose_seen_on_rollback = work / 'compose_at_rollback_up.txt'
+    mock_docker = mock_bin / 'docker'
+    mock_docker.write_bytes(
+        (
+            '#!/usr/bin/env bash\n'
+            'if [[ "$1" == "compose" && "$2" == "version" ]]; then echo "Docker Compose v2"; exit 0; fi\n'
+            'if [[ "$1" == "load" ]]; then echo "Loaded image: nanhang-preflight-ai:v2.0.2"; exit 0; fi\n'
+            'if [[ "$1" == "compose" ]]; then\n'
+            '  for arg in "$@"; do\n'
+            '    if [[ "$arg" == "up" ]]; then\n'
+            f'      echo "${{APP_VERSION:-}}" > {shlex.quote(state_file.as_posix())}\n'
+            '      if [[ "${APP_VERSION:-}" == "v2.0.1" ]]; then\n'
+            f'        cp {shlex.quote((work / "config.prod.yaml").as_posix())} {shlex.quote(cfg_seen_on_rollback.as_posix())}\n'
+            f'        cp {shlex.quote((work / "docker-compose.yaml").as_posix())} {shlex.quote(compose_seen_on_rollback.as_posix())}\n'
+            '      fi\n'
+            '      exit 0\n'
+            '    fi\n'
+            '    if [[ "$arg" == "ps" ]]; then echo "cid-app-1"; exit 0; fi\n'
+            '  done\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [[ "$1" == "inspect" ]]; then\n'
+            f'  ver="$(cat {shlex.quote(state_file.as_posix())} 2>/dev/null || echo "")"\n'
+            '  if [[ "$ver" == "v2.0.2" ]]; then echo "unhealthy"; else echo "healthy"; fi\n'
+            '  exit 0\n'
+            'fi\n'
+            'exit 0\n'
+        ).encode('utf-8')
+    )
+    mock_docker.chmod(0o755)
+
+    up_proc = subprocess.run(
+        [
+            bash_bin,
+            '-c',
+            'MOCK_DIR=' + shlex.quote(mock_bin.as_posix()) + '; '
+            'if command -v cygpath >/dev/null 2>&1; then MOCK_DIR="$(cygpath -u "$MOCK_DIR")"; fi; '
+            'export PATH="${MOCK_DIR}:${PATH}"; '
+            'export UPGRADE_HEALTH_TIMEOUT=1; '
+            f'cd {shlex.quote(work.as_posix())}; '
+            f'bash deploy.sh --no-mkdir upgrade --sync-config {shlex.quote(pkg.as_posix())} v2.0.2',
+        ],
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+    )
+    assert up_proc.returncode != 0
+    # Configs MUST have been restored to v2.0.1 BEFORE rollback `dc up` ran!
+    assert cfg_seen_on_rollback.read_text(encoding='utf-8') == v201_cfg
+    assert compose_seen_on_rollback.read_text(encoding='utf-8') == v201_compose
+    assert (work / 'config.prod.yaml').read_text(encoding='utf-8') == v201_cfg
+    assert (work / 'docker-compose.yaml').read_text(encoding='utf-8') == v201_compose
+    assert 'APP_VERSION=v2.0.1' in test_env.read_text(encoding='utf-8')
+    assert list(work.glob('config.prod.yaml.bak.*'))
+    assert list(work.glob('docker-compose.yaml.bak.*'))

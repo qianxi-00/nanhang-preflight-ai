@@ -198,6 +198,12 @@ async function requestJson(method, path, options = {}) {
       ? respBody.processing_duration_ms
       : null;
 
+  const effectiveError =
+    errorMessage ||
+    (effectiveStatus >= 400
+      ? respBody?.message || respBody?.detail || respBody?.error?.message || `HTTP ${effectiveStatus}`
+      : '');
+
   if (record) {
     recordTrace({
       module,
@@ -213,7 +219,7 @@ async function requestJson(method, path, options = {}) {
           ? '[multipart/form-data]'
           : body ?? null,
       response_body: respBody,
-      error: errorMessage || (effectiveStatus >= 400 ? respBody?.message || respBody?.detail || `HTTP ${effectiveStatus}` : ''),
+      error: effectiveError,
     });
   }
 
@@ -224,7 +230,7 @@ async function requestJson(method, path, options = {}) {
     latencyMs: effectiveLatency,
     data,
     body: respBody,
-    error: errorMessage,
+    error: effectiveError,
   };
 }
 

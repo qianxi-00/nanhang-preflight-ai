@@ -502,29 +502,52 @@ def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads
             'qa-embed-backfill',
             lambda: _loop(stop, _EMBED_BACKFILL_INTERVAL_SECONDS, _backfill_step, 'embed_backfill'),
         ))
-    faq_precompute_fn = getattr(turns, 'precompute_faq_embeddings', None)
-    if getattr(knowledge, 'embed', None) is not None and callable(faq_precompute_fn):
-        def _faq_prewarm_step():
-            faq_precompute_fn(block=True)
-            return False
-
-        dispatchers.append((
-            'qa-faq-embed-prewarm',
-            lambda: _loop(stop, _FAQ_EMBED_PREWARM_INTERVAL_SECONDS, _faq_prewarm_step, 'faq_embed_prewarm'),
-        ))
     index_store = getattr(knowledge, 'store', None)
+    turn_store = getattr(turns, 'store', None)
     gc_fn = getattr(index_store, 'gc_old_versions', None)
     if callable(gc_fn):
         gc_min_age = max(float(getattr(turns, 'turn_timeout_seconds', 120)) * 2.0, 300.0)
+        supports_exclude = _supports_kwarg(gc_fn, 'exclude_versions')
+        pinned_fn = getattr(turn_store, 'active_pinned_versions', None)
 
         def _gc_step():
-            cleaned = gc_fn(min_age_seconds=gc_min_age)
+            kwargs = {'min_age_seconds': gc_min_age}
+            if supports_exclude and callable(pinned_fn):
+                kwargs['exclude_versions'] = pinned_fn()
+            cleaned = gc_fn(**kwargs)
             return bool(cleaned)
 
         dispatchers.append((
             'qa-index-gc',
             lambda: _loop(stop, _INDEX_GC_INTERVAL_SECONDS, _gc_step, 'index_gc'),
         ))
+
+    faq_precompute_fn = getattr(turns, 'precompute_faq_embeddings', None)
+    faq_prewarm_thread: Thread | None = None
+    if getattr(knowledge, 'embed', None) is not None and callable(faq_precompute_fn):
+        pass_prewarm_raise = _supports_kwarg(faq_precompute_fn, 'raise_on_error')
+
+        def _faq_prewarm_loop() -> None:
+            failures = 0
+            while not stop.is_set():
+                try:
+                    if pass_prewarm_raise:
+                        faq_precompute_fn(block=True, raise_on_error=True)
+                    else:
+                        faq_precompute_fn(block=True)
+                except Exception as exc:
+                    failures += 1
+                    delay = min(300.0, _FAQ_EMBED_PREWARM_INTERVAL_SECONDS * (2 ** min(failures - 1, 5)))
+                    log.warning(
+                        'qa_worker step=faq_embed_prewarm error=%s consecutive_failures=%s retry_in=%s',
+                        type(exc).__name__, failures, delay,
+                    )
+                    stop.wait(delay)
+                else:
+                    failures = 0
+                    stop.wait(_FAQ_EMBED_PREWARM_INTERVAL_SECONDS)
+
+        faq_prewarm_thread = Thread(target=_faq_prewarm_loop, name='qa-faq-embed-prewarm', daemon=True)
 
     threads: list[Thread] = []
     errors: list[BaseException] = []
@@ -543,6 +566,8 @@ def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads
         if not stop.is_set():
             warmup_thread = Thread(target=_startup_warmup, name='qa-startup-warmup', daemon=True)
             warmup_thread.start()
+            if faq_prewarm_thread is not None:
+                faq_prewarm_thread.start()
         for thread_name, fn in dispatchers:
             thread = Thread(target=_run_dispatcher, args=(fn,), name=thread_name, daemon=True)
             thread.start()
@@ -554,6 +579,8 @@ def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads
     finally:
         if warmup_thread is not None and warmup_thread.is_alive():
             warmup_thread.join(timeout=2.0)
+        if faq_prewarm_thread is not None and faq_prewarm_thread.is_alive():
+            faq_prewarm_thread.join(timeout=2.0)
         udp_listener.close()
         if owns_bus:
             bus.close()

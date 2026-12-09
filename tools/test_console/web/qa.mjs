@@ -199,8 +199,14 @@ export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars 
       const res = await api.getQaReadiness();
       if (res.ok && res.body && typeof res.body === 'object') {
         state.readiness = res.body;
-      } else if (!silent) {
-        showToast(res.error || '刷新知识就绪状态失败', 'warning');
+      } else {
+        state.readiness = null;
+        if (!silent) {
+          showToast(
+            res.error || res.body?.message || res.body?.detail || (res.statusCode ? `HTTP ${res.statusCode}` : '刷新知识就绪状态失败'),
+            'warning'
+          );
+        }
       }
     } finally {
       state.loadingReadiness = false;

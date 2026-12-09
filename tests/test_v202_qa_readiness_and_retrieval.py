@@ -819,3 +819,642 @@ def test_q4_console_proxy_qa_readiness(tmp_path):
         assert body['response_body']['detail'] == 'ready'
         assert body['response_body']['active_doc_count'] == 2
         assert seen == [('GET', 'http://127.0.0.1:18117/api/v1/qa/readiness', 'Bearer qa-only-tok')]
+
+
+# ── Fix Round 1 Regressions (QA-P0-1, QA-P0-2, QA-P1-2/3, QA-P2-1/2, QA-P3-1/7) ─
+
+
+def test_qa_p0_1_stage_chunks_and_batched_delete_cas_fence_prevents_overwrite(tmp_path, monkeypatch):
+    dsn = f'sqlite:///{(tmp_path / "p0_1.db").as_posix()}'
+    store = IndexStore(dsn, initialize=True)
+    try:
+        assert store.sync_item({
+            'document_id': 'doc-race', 'operation': 'create', 'version': 'v1',
+            'file_name': 'race.txt', 'file_url': 'https://files.test/race.txt', 'category': '手册',
+        })['result'] == 'ok'
+        assert store.sync_item({'document_id': 'doc-race', 'operation': 'enable', 'version': 'v2'})['result'] == 'ok'
+
+        claim_a = store.claim(30)
+        assert claim_a is not None
+        recs_a = [
+            _record({'quote': f'旧 Worker A 切片 {i} 无向量。', 'locator': {'format': 'txt', 'start_line': i + 1, 'end_line': i + 1}}, 'txt')
+            for i in range(250)
+        ]
+        recs_b = [
+            _record({'quote': f'新 Worker B 生效切片 {i} 带向量。', 'locator': {'format': 'txt', 'start_line': i + 1, 'end_line': i + 1}}, 'txt')
+            | {'embedding': [0.6, 0.8]}
+            for i in range(15)
+        ]
+
+        # Record SQL statements inside _stage_chunks to verify strict lock order: versions CAS UPDATE -> postings -> chunks.
+        sql_events: list[str] = []
+
+        def on_sql(conn, cursor, statement, parameters, context, executemany):
+            sql_events.append(statement.strip().upper())
+
+        # Simulate Worker B stealing lease & finishing v1 WITH embeddings between Worker A's batch 1 and batch 2!
+        orig_tx = store._transaction
+        tx_seen = [0]
+        worker_b_finished = [False]
+        from contextlib import contextmanager as _cm
+
+        @_cm
+        def race_before_batch_2():
+            tx_seen[0] += 1
+            # tx 1 = step 1 initial check, tx 2 = batch 1 (chunks 0..99), tx 3 = batch 2 -> Worker B takes over & finishes v1!
+            if tx_seen[0] == 3 and not worker_b_finished[0]:
+                worker_b_finished[0] = True
+                monkeypatch.setattr(store, '_transaction', orig_tx)
+                with store.engine.begin() as c:
+                    c.execute(
+                        versions_table.update()
+                        .where(versions_table.c.document_id == 'doc-race', versions_table.c.version == 1)
+                        .values(lease_until=0.0)
+                    )
+                claim_b = store.claim(30)
+                assert claim_b is not None and claim_b['lease'] != claim_a['lease']
+                assert store.finish(claim_b, records=recs_b, embedding_id='emb-v1', dimensions=2, actual_format='txt') is True
+            with orig_tx() as conn:
+                yield conn
+
+        monkeypatch.setattr(store, '_transaction', race_before_batch_2)
+        event.listen(store.engine, 'before_cursor_execute', on_sql)
+        try:
+            ok_a = store._stage_chunks(claim_a, 'doc-race', 1, recs_a, lease_seconds=30.0, batch_size=100)
+        finally:
+            event.remove(store.engine, 'before_cursor_execute', on_sql)
+            monkeypatch.setattr(store, '_transaction', orig_tx)
+        assert ok_a is False
+        assert worker_b_finished[0] is True
+
+        # Verify strict lock order in batch 1: UPDATE qa_index_versions precedes DELETE qa_index_postings -> DELETE qa_index_chunks.
+        first_postings_del = next(i for i, s in enumerate(sql_events) if s.startswith('DELETE FROM QA_INDEX_POSTINGS'))
+        first_chunks_del = next(i for i, s in enumerate(sql_events) if s.startswith('DELETE FROM QA_INDEX_CHUNKS'))
+        prior_ver_updates = [
+            i for i, s in enumerate(sql_events[:first_postings_del])
+            if s.startswith('UPDATE QA_INDEX_VERSIONS') and 'LEASE_UNTIL' in s
+        ]
+        assert prior_ver_updates, 'CAS UPDATE on qa_index_versions did not precede batch deletes!'
+        assert first_postings_del < first_chunks_del
+
+        # Stale Worker A now retries _stage_chunks AND _delete_version_rows_batched with its dead lease -> MUST return False & touch ZERO rows!
+        assert store._stage_chunks(claim_a, 'doc-race', 1, recs_a, lease_seconds=30.0, batch_size=100) is False
+        assert store._delete_version_rows_batched('doc-race', 1, has_postings=True, batch_size=5, claim=claim_a, lease_seconds=30.0) is False
+
+        with store.engine.connect() as conn:
+            quotes = conn.scalars(select(chunks_table.c.quote).where(chunks_table.c.document_id == 'doc-race')).all()
+            posting_cnt = conn.scalar(select(func.count()).select_from(postings_table).where(postings_table.c.document_id == 'doc-race'))
+            ver_row = conn.execute(select(versions_table.c.status, versions_table.c.embedding_id).where(versions_table.c.document_id == 'doc-race')).one()
+        assert len(quotes) == 15
+        assert all('Worker B' in q for q in quotes)
+        assert posting_cnt > 0
+        assert ver_row == ('completed', 'emb-v1')
+
+        # Also test mid-flight takeover inside _delete_version_rows_batched(claim=...) on a fresh doc v1!
+        assert store.sync_item({
+            'document_id': 'doc-del-race', 'operation': 'create', 'version': 'v1',
+            'file_name': 'delrace.txt', 'file_url': 'https://files.test/delrace.txt', 'category': '手册',
+        })['result'] == 'ok'
+        assert store.sync_item({'document_id': 'doc-del-race', 'operation': 'enable', 'version': 'v2'})['result'] == 'ok'
+        claim_da = store.claim(30)
+        assert claim_da is not None
+        assert store._stage_chunks(claim_da, 'doc-del-race', 1, recs_a[:12], lease_seconds=30.0, batch_size=100) is True
+
+        del_tx_seen = [0]
+        del_taken = [False]
+
+        @_cm
+        def race_before_second_delete_batch():
+            del_tx_seen[0] += 1
+            if del_tx_seen[0] == 2 and not del_taken[0]:
+                del_taken[0] = True
+                monkeypatch.setattr(store, '_transaction', orig_tx)
+                with store.engine.begin() as c:
+                    c.execute(
+                        versions_table.update()
+                        .where(versions_table.c.document_id == 'doc-del-race', versions_table.c.version == 1)
+                        .values(lease_until=0.0)
+                    )
+                claim_db = store.claim(30)
+                assert claim_db is not None and claim_db['lease'] != claim_da['lease']
+                assert store.finish(claim_db, records=recs_b, embedding_id='emb-v2', dimensions=2, actual_format='txt') is True
+            with orig_tx() as conn:
+                yield conn
+
+        monkeypatch.setattr(store, '_transaction', race_before_second_delete_batch)
+        try:
+            ok_del = store._delete_version_rows_batched(
+                'doc-del-race', 1, has_postings=True, batch_size=5, claim=claim_da, lease_seconds=30.0,
+            )
+        finally:
+            monkeypatch.setattr(store, '_transaction', orig_tx)
+        assert ok_del is False and del_taken[0] is True
+        with store.engine.connect() as conn:
+            del_quotes = conn.scalars(select(chunks_table.c.quote).where(chunks_table.c.document_id == 'doc-del-race')).all()
+        assert len(del_quotes) == 15 and all('Worker B' in q for q in del_quotes)
+    finally:
+        store.close()
+
+
+def test_qa_p0_2_gc_two_phase_deleting_preserves_disabled_fallback_pinned_turns_and_grace(tmp_path, monkeypatch):
+    from preflight_ai.platform.qa_index_store import documents as documents_table
+
+    clock = [1000.0]
+    monkeypatch.setattr(IndexStore, '_now', lambda self, conn: clock[0])
+    dsn = f'sqlite:///{(tmp_path / "p0_2_gc.db").as_posix()}'
+    idx_store = IndexStore(dsn, initialize=True)
+    turn_store = TurnStore(dsn, initialize=True)
+    provider = _MemProvider()
+    try:
+        turn_store.complete_faq_sync()
+        qa = Knowledge(idx_store, provider=provider, parser=DocReader(''))
+
+        # (1) Non-deleted disabled doc with v1=completed, v2=failed MUST NEVER GC its highest completed version (v1)!
+        f1 = provider.publish('海伦灭火瓶铅封检查标准。', name='m1.txt')
+        assert idx_store.sync_item({'document_id': 'doc-dis', 'operation': 'create', 'version': 'v1', 'file_name': 'm1.txt', 'file_url': f1['file_url'], 'category': '手册'})['result'] == 'ok'
+        assert idx_store.sync_item({'document_id': 'doc-dis', 'operation': 'enable', 'version': 'v2'})['result'] == 'ok'
+        assert qa.once() is True
+        while qa.notify_once():
+            pass
+        # Upload v2 that fails parsing, then disable doc.
+        f2 = provider.publish_bytes(b'', name='m1_bad.txt')
+        assert idx_store.sync_item({'document_id': 'doc-dis', 'operation': 'update', 'version': 'v3', 'file_name': 'm1_bad.txt', 'file_url': f2['file_url'], 'category': '手册'})['result'] == 'ok'
+        claim_v3 = idx_store.claim(30)
+        assert idx_store.finish(claim_v3, error={'code': 'PARSE_FAILED', 'message': 'empty'}) is True
+        while qa.notify_once():
+            pass
+        assert idx_store.sync_item({'document_id': 'doc-dis', 'operation': 'disable', 'version': 'v4'})['result'] == 'ok'
+
+        clock[0] = 5000.0
+        assert idx_store.gc_old_versions(min_age_seconds=120.0) == 0
+        # Re-enabling later cleanly restores v1 with intact chunks!
+        assert idx_store.sync_item({'document_id': 'doc-dis', 'operation': 'enable', 'version': 'v5'})['result'] == 'ok'
+        assert qa.search(qa.snapshot(), '海伦灭火瓶铅封')
+
+        # (2) Slow v2 activation grace period uses updated_at (completion time), NOT queued_at!
+        clock[0] = 6000.0
+        qa.submit('doc-slow', 'v1', provider.publish('第一版氧气瓶检查规范。', name='s.txt'))
+        assert qa.once() is True
+        while qa.notify_once():
+            pass
+        clock[0] = 6010.0  # v2 queued at t=6010
+        qa.submit('doc-slow', 'v2', provider.publish('第二版氧气瓶检查规范。', name='s.txt'))
+        clock[0] = 6500.0  # v2 finishes 490s later at t=6500!
+        assert qa.once() is True
+        while qa.notify_once():
+            pass
+        clock[0] = 6510.0  # Only 10s after v2 completed -> MUST NOT GC v1 yet!
+        assert idx_store.gc_old_versions(min_age_seconds=300.0) == 0
+
+        # (3) Active unfinished turn pinning v1 via qa_index_snapshots protects v1 even PAST grace period!
+        clock[0] = 7000.0  # Now 500s past v2 completion
+        turns = Turns(turn_store, knowledge=qa, model=no_model)
+        # Inject an unfinished turn pinning ('doc-slow', 1) via snapshot table.
+        turn_store.submit(SESSION, 'req-pin-v1', '氧气瓶检查？', {'scope': [['doc-slow', 1, 's.txt']]}, 120, qa_turns._timeout)
+        pinned = turn_store.active_pinned_versions()
+        assert ('doc-slow', 1) in pinned
+        assert idx_store.gc_old_versions(min_age_seconds=300.0, exclude_versions=pinned) == 0
+        # Complete the turn -> pinned set clears -> GC now cleans v1!
+        claim_t = turn_store.claim(30, qa_turns._timeout)
+        turn_store.finish(claim_t, [('done', {'request_id': 'req-pin-v1', 'status': 'unsupported', 'answer': '无'})])
+        assert ('doc-slow', 1) not in turn_store.active_pinned_versions()
+
+        # (4) Two-phase 'deleting' state: simulate crash mid-delete -> status='deleting' is invisible to search/enable & resumed on next GC!
+        orig_del = idx_store._delete_version_rows_batched
+
+        def crash_during_delete(*a, **kw):
+            raise RuntimeError('simulated worker crash mid-GC')
+
+        monkeypatch.setattr(idx_store, '_delete_version_rows_batched', crash_during_delete)
+        with pytest.raises(RuntimeError, match='simulated worker crash'):
+            idx_store.gc_old_versions(min_age_seconds=300.0, exclude_versions=turn_store.active_pinned_versions())
+        monkeypatch.setattr(idx_store, '_delete_version_rows_batched', orig_del)
+
+        with idx_store.engine.connect() as conn:
+            st = conn.scalar(select(versions_table.c.status).where(versions_table.c.document_id == 'doc-slow', versions_table.c.version == 1))
+            assert st == 'deleting'
+            # _eligible_versions MUST never select 'deleting' versions!
+            assert idx_store._eligible_versions(conn, [('doc-slow', 1)]) == []
+        # Next GC pass resumes and finishes deleting ('doc-slow', 1) even with huge min_age_seconds!
+        assert idx_store.gc_old_versions(min_age_seconds=999999.0) == 1
+        with idx_store.engine.connect() as conn:
+            assert conn.scalar(select(versions_table.c.version).where(versions_table.c.document_id == 'doc-slow', versions_table.c.version == 1)) is None
+
+        # (5) Deleted doc ALSO respects grace period (updated_at set at delete time).
+        clock[0] = 8000.0
+        f_del1 = provider.publish('待删文档第一版内容。', name='del.txt')
+        assert idx_store.sync_item({'document_id': 'doc-del', 'operation': 'create', 'version': 'v1', 'file_name': 'del.txt', 'file_url': f_del1['file_url'], 'category': '手册'})['result'] == 'ok'
+        assert idx_store.sync_item({'document_id': 'doc-del', 'operation': 'enable', 'version': 'v2'})['result'] == 'ok'
+        assert qa.once() is True
+        while qa.notify_once():
+            pass
+        clock[0] = 8010.0
+        f_del2 = provider.publish('待删文档第二版内容。', name='del2.txt')
+        assert idx_store.sync_item({'document_id': 'doc-del', 'operation': 'update', 'version': 'v3', 'file_name': 'del2.txt', 'file_url': f_del2['file_url'], 'category': '手册'})['result'] == 'ok'
+        clock[0] = 8500.0  # Delete executed at t=8500 while v3 was still pending
+        assert idx_store.sync_item({'document_id': 'doc-del', 'operation': 'delete', 'version': 'v4'})['result'] == 'ok'
+        clock[0] = 8505.0  # Only 5s after delete -> MUST NOT GC v1 yet!
+        assert idx_store.gc_old_versions(min_age_seconds=300.0) == 0
+        clock[0] = 8850.0  # 350s after delete -> v1 IS cleaned!
+        assert idx_store.gc_old_versions(min_age_seconds=300.0) == 1
+        with idx_store.engine.connect() as conn:
+            assert conn.scalar(select(documents_table.c.deleted).where(documents_table.c.document_id == 'doc-del')) is True
+            assert conn.scalar(select(versions_table.c.version).where(versions_table.c.document_id == 'doc-del', versions_table.c.version == 1)) is None
+
+        # (6) qa_worker.serve wires turn_store.active_pinned_versions() into index_store.gc_old_versions(exclude_versions=...).
+        seen_gc_kwargs: list[dict] = []
+        gc_called = Event()
+
+        class _SpyIdxStore:
+            engine = None
+
+            def gc_old_versions(self, *, min_age_seconds, exclude_versions=()):
+                seen_gc_kwargs.append({'min_age_seconds': min_age_seconds, 'exclude_versions': set(exclude_versions)})
+                gc_called.set()
+                return 0
+
+        class _SpyTurnStore:
+            engine = None
+
+            def active_pinned_versions(self):
+                return {('doc-pinned', 7)}
+
+        class _SpyTurns:
+            turn_timeout_seconds = 120
+            store = _SpyTurnStore()
+
+            def once(self):
+                return False
+
+        class _SpyKnowledge:
+            embed = None
+            store = _SpyIdxStore()
+
+            def once(self):
+                return False
+
+            def notify_once(self):
+                return False
+
+        stop_w = Event()
+        from threading import Thread as _Thread
+        t_w = _Thread(target=qa_worker.serve, args=(stop_w,), kwargs={'turns': _SpyTurns(), 'knowledge': _SpyKnowledge(), 'poll_seconds': 0.02}, daemon=True)
+        t_w.start()
+        try:
+            assert gc_called.wait(timeout=3.0)
+        finally:
+            stop_w.set()
+            t_w.join(timeout=3.0)
+        assert seen_gc_kwargs and seen_gc_kwargs[0]['exclude_versions'] == {('doc-pinned', 7)}
+    finally:
+        idx_store.close()
+        turn_store.close()
+
+
+def test_qa_p1_2_sse_hub_tolerates_turn_error_503_through_real_turns_events_batch(tmp_path, monkeypatch):
+    dsn = f'sqlite:///{(tmp_path / "p1_2_sse.db").as_posix()}'
+    store = TurnStore(dsn, initialize=True)
+    try:
+        store.complete_faq_sync()
+        real_turns = Turns(store, knowledge=StubKnowledge(scope=[['d', 1, 'm.txt']], evidence=[EVIDENCE]), model=no_model)
+        real_turns.submit(ask('sse-real-1', '测试瞬断恢复？'))
+        claim = store.claim(30, qa_turns._timeout)
+        store.finish(claim, [('done', {'request_id': 'sse-real-1', 'status': 'supported', 'answer': '恢复成功'})])
+
+        orig_events_batch = store.events_batch
+        calls = [0]
+
+        def flaky_store_events_batch(keys, timeout_frame=None):
+            calls[0] += 1
+            if calls[0] <= 2:
+                # Real Turns.events_batch catches SQLAlchemyError and converts it to TurnError(503, 'SERVICE_UNAVAILABLE')!
+                raise OperationalError('SELECT', {}, Exception('ob transient disconnect'))
+            return orig_events_batch(keys, timeout_frame)
+
+        monkeypatch.setattr(store, 'events_batch', flaky_store_events_batch)
+
+        async def _run():
+            # Case A: 2 transient errors -> TurnError(503, SERVICE_UNAVAILABLE) -> hub retries and succeeds on 3rd!
+            hub = TurnStreamHub(real_turns, poll_seconds=0.02)
+            try:
+                slot = hub.register((SESSION, 'sse-real-1'), immediate=True)
+                await asyncio.wait_for(slot.event.wait(), timeout=3.0)
+                assert slot.error is None
+                assert slot.done is True
+                assert calls[0] == 3
+                hub.unregister(slot)
+            finally:
+                hub.close()
+
+            # Case B: Non-transient TurnError (e.g. 422 INVALID_REQUEST) fails immediately on 1st attempt!
+            nt_calls = [0]
+
+            class _NonTransientTurns:
+                def events_batch(self, keys):
+                    nt_calls[0] += 1
+                    raise TurnError(422, 'INVALID_REQUEST', 'bad')
+
+            hub_nt = TurnStreamHub(_NonTransientTurns(), poll_seconds=0.02)
+            try:
+                slot_nt = hub_nt.register((SESSION, 'sse-nt'), immediate=True)
+                await asyncio.wait_for(slot_nt.event.wait(), timeout=3.0)
+                assert isinstance(slot_nt.error, TurnError) and slot_nt.error.status == 422
+                assert nt_calls[0] == 1
+                hub_nt.unregister(slot_nt)
+            finally:
+                hub_nt.close()
+
+        asyncio.run(_run())
+    finally:
+        store.close()
+
+
+def test_qa_p1_3_smaller_batches_batched_backfill_and_bounded_lex_cache(tmp_path, monkeypatch):
+    from preflight_ai.platform import qa_index_store as qis
+
+    assert qis._STAGE_COMMIT_BATCH == 100
+    assert qis._GC_DELETE_BATCH == 100
+    assert qis._LEX_CACHE_MAX_CHUNKS <= 15_000
+    assert qis._LEX_CACHE_MAX_POSTINGS <= 6_000_000
+
+    # Verify ensure_schema() postings backfill commits in bounded 100-chunk transactions!
+    dsn = f'sqlite:///{(tmp_path / "p1_3_bf.db").as_posix()}'
+    store = IndexStore(dsn, initialize=True)
+    try:
+        assert store.sync_item({
+            'document_id': 'doc-bf', 'operation': 'create', 'version': 'v1',
+            'file_name': 'bf.txt', 'file_url': 'https://files.test/bf.txt', 'category': '手册',
+        })['result'] == 'ok'
+        assert store.sync_item({'document_id': 'doc-bf', 'operation': 'enable', 'version': 'v2'})['result'] == 'ok'
+        claim = store.claim(60)
+        recs = [
+            _record({'quote': f'第{i:03d}条 客舱安全核对条目 uniquetok{i}。', 'locator': {'format': 'txt', 'start_line': i + 1, 'end_line': i + 1}}, 'txt')
+            for i in range(250)
+        ]
+        assert store.finish(claim, records=recs, actual_format='txt') is True
+
+        # Wipe postings and reset postings_ready=FALSE to trigger upgrade backfill.
+        with store.engine.begin() as conn:
+            conn.execute(postings_table.delete())
+            conn.execute(text("UPDATE qa_index_versions SET postings_ready = FALSE WHERE document_id = 'doc-bf'"))
+
+        orig_tx = store._transaction
+        tx_counter = [0]
+
+        from contextlib import contextmanager as _cm
+
+        @_cm
+        def counting_tx():
+            tx_counter[0] += 1
+            with orig_tx() as conn:
+                yield conn
+
+        monkeypatch.setattr(store, '_transaction', counting_tx)
+        store.ensure_schema()
+        monkeypatch.setattr(store, '_transaction', orig_tx)
+
+        # 1 DDL tx + 1 list-missing tx + 3 batched backfill txs (100 + 100 + 50) = 5 txs!
+        assert tx_counter[0] >= 5
+        with store.engine.connect() as conn:
+            ready = conn.scalar(text("SELECT postings_ready FROM qa_index_versions WHERE document_id = 'doc-bf'"))
+            assert bool(ready) is True
+        # Cold L2 search finds chunks from batch 1, batch 2, and batch 3!
+        with store._cache_lock:
+            store._lex_cache.clear()
+            store._lex_cache_chunks = 0
+            store._lex_cache_postings = 0
+        for target in ('uniquetok0', 'uniquetok150', 'uniquetok249'):
+            hits = store.lexical([('doc-bf', 1)], [target], 3, query_text=target)
+            assert hits and target in hits[0]['quote']
+
+        # Verify L1 lexical cache evicts when posting_count exceeds _LEX_CACHE_MAX_POSTINGS.
+        monkeypatch.setattr(qis, '_LEX_CACHE_MAX_POSTINGS', 50)
+        with store._cache_lock:
+            store._lex_cache.clear()
+            store._lex_cache_chunks = 0
+            store._lex_cache_postings = 0
+        assert store._put_lexical_cache(('d1', 1), {'count': 1, 'posting_count': 30, 'total_chars': 10, 'rows': (), 'postings': {}}) is True
+        assert store._put_lexical_cache(('d2', 1), {'count': 1, 'posting_count': 30, 'total_chars': 10, 'rows': (), 'postings': {}}) is True
+        with store._cache_lock:
+            assert list(store._lex_cache.keys()) == [('d2', 1)]
+            assert store._lex_cache_postings == 30
+        assert store._put_lexical_cache(('d3', 1), {'count': 1, 'posting_count': 60, 'total_chars': 10, 'rows': (), 'postings': {}}) is False
+    finally:
+        store.close()
+
+
+def test_qa_p2_1_and_p3_1_ascii_synonym_boundaries_custom_parent_and_empty_dict(tmp_path):
+    # QA-P2-1(a): ASCII abbreviations must NOT trigger inside unrelated English words.
+    w_sb, _, _ = query_terms_with_weights('seatbelt check')
+    assert '应急定位发射机' not in w_sb
+    w_max, _, _ = query_terms_with_weights('maximum weight')
+    assert '无陪儿童' not in w_max and '无人陪伴儿童' not in w_max
+    w_eq, _, _ = query_terms_with_weights('equipped kit')
+    assert '便携式电子设备' not in w_eq
+
+    # Real standalone abbreviations DO trigger cleanly.
+    w_ok, _, _ = query_terms_with_weights('什么是ELT、UM旅客和PED设备规定')
+    assert '应急定位发射机' in w_ok
+    assert '无陪儿童' in w_ok
+    assert '便携式电子设备' in w_ok
+
+    # QA-P2-1(b): Custom synonym key split by jieba keeps parent = key (NOT ordered_primary[0]) so matching first primary never zeroes synonym!
+    words, weights, parents = query_terms_with_weights(
+        '客舱乘务员遇客舱暗火怎么办',
+        synonyms={'客舱暗火': ['隐蔽火源']},
+    )
+    assert '隐蔽火源' in words
+    assert parents['隐蔽火源'] == '客舱暗火'
+
+    # End-to-end scoring check: chunk with both '客舱乘务员' and '隐蔽火源' outranks chunk with only '客舱乘务员'!
+    store = IndexStore(f'sqlite:///{(tmp_path / "p2_1.db").as_posix()}', initialize=True)
+    provider = _MemProvider()
+    try:
+        qa = Knowledge(store, provider=provider, parser=DocReader(''), synonyms={'客舱暗火': ['隐蔽火源']})
+        qa.submit('m-decoy', 'v1', provider.publish('客舱乘务员航前应核对个人证照与制服规范。', name='decoy.txt'))
+        qa.submit('m-real', 'v1', provider.publish('客舱乘务员发现隐蔽火源时，立即定位并持续使用海伦灭火瓶扑救。', name='real.txt'))
+        assert qa.once() is True and qa.once() is True
+        hits = qa.search(qa.snapshot(), '客舱乘务员遇客舱暗火怎么办')
+        assert hits and hits[0]['document_id'] == 'm-real'
+    finally:
+        store.close()
+
+    # QA-P3-1: empty dict synonyms={} preserves built-in DEFAULT_QA_SYNONYMS instead of wiping them!
+    w_empty, _, _ = query_terms_with_weights('充电宝携带规定', synonyms={})
+    assert '移动电源' in w_empty
+
+
+def test_qa_p2_2_sync_item_create_and_ensure_fresh_faq_ready_self_heal(tmp_path):
+    dsn = f'sqlite:///{(tmp_path / "p2_2.db").as_posix()}'
+    store = TurnStore(dsn, initialize=True, legacy_cutover=False)
+    try:
+        # 1. Single sync_item(create, publish=True) on fresh DB must NOT leave head2(etag=NULL)!
+        assert store.sync_item({
+            'faq_id': 'f-create', 'version': 'v1', 'operation': 'create',
+            'question': '初始未启用问题？', 'answer': '初始答案。',
+        })['result'] == 'ok'
+        etag1, rev1 = store.faq_head()
+        assert etag1 is not None and rev1 >= 1
+        assert store.current_faq() == []
+        assert store.faq_readiness() == (etag1, 0)
+
+        # 2. Same for update on a disabled FAQ when head2.etag is NULL (e.g. after begin_faq_sync on legacy DB).
+        with store.engine.begin() as conn:
+            conn.execute(faq_head.update().where(faq_head.c.id == 2).values(etag=None))
+        assert store.sync_item({
+            'faq_id': 'f-create', 'version': 'v2', 'operation': 'update',
+            'question': '修订未启用问题？', 'answer': '修订答案。',
+        })['result'] == 'ok'
+        assert store.faq_head()[0] is not None
+
+        # 3. ensure_fresh_faq_ready self-heals when active_etag is non-NULL but its qa_faq_snapshots row was deleted!
+        assert store.sync_item({'faq_id': 'f-create', 'version': 'v3', 'operation': 'enable'})['result'] == 'ok'
+        active_etag = store.faq_head()[0]
+        assert active_etag is not None
+        assert store.ensure_fresh_faq_ready() is False  # Already healthy -> no-op
+        with store.engine.begin() as conn:
+            conn.execute(faq_snapshots.delete().where(faq_snapshots.c.etag == active_etag))
+        with store._faq_cache_lock:
+            store._faq_cache = None
+            store._faq_by_etag.clear()
+        assert store.faq_readiness() == (None, 0)
+        assert store.ensure_fresh_faq_ready() is True  # Self-healed missing snapshot row!
+        assert store.faq_readiness() == (active_etag, 1)
+    finally:
+        store.close()
+
+
+def test_qa_p3_7_prewarm_backoff_shutdown_doc_sync_sort_readiness_and_none_pinned(tmp_path, monkeypatch):
+    # (a) qa-faq-embed-prewarm backs off on embedding failure AND does not block serve() shutdown!
+    monkeypatch.setattr(qa_worker, '_FAQ_EMBED_PREWARM_INTERVAL_SECONDS', 0.05)
+    prewarm_times: list[float] = []
+    prewarm_blocked = Event()
+    prewarm_release = Event()
+
+    class _FailThenBlockTurns:
+        turn_timeout_seconds = 120
+        store = None
+
+        def once(self):
+            return False
+
+        def precompute_faq_embeddings(self, *, block=False, raise_on_error=False):
+            prewarm_times.append(monotonic())
+            if len(prewarm_times) <= 2:
+                if raise_on_error:
+                    raise RuntimeError('embedding service 503')
+                return False
+            prewarm_blocked.set()
+            prewarm_release.wait(timeout=10.0)
+            return True
+
+    class _DummyEmbedKnowledge:
+        embed = object()
+        store = None
+
+        def once(self):
+            return False
+
+        def notify_once(self):
+            return False
+
+    stop = Event()
+    from threading import Thread as _Thread
+    worker_thread = _Thread(
+        target=qa_worker.serve,
+        args=(stop,),
+        kwargs={'turns': _FailThenBlockTurns(), 'knowledge': _DummyEmbedKnowledge(), 'poll_seconds': 0.02},
+        daemon=True,
+    )
+    worker_thread.start()
+    try:
+        assert prewarm_blocked.wait(timeout=3.0)
+        assert len(prewarm_times) >= 3
+        # Verify backoff grew between attempt 1->2 (~0.05s) and attempt 2->3 (~0.10s).
+        assert (prewarm_times[2] - prewarm_times[1]) > (prewarm_times[1] - prewarm_times[0]) * 1.2
+        t_stop = monotonic()
+        stop.set()
+        worker_thread.join(timeout=4.0)
+        assert not worker_thread.is_alive()
+        # Even though prewarm is blocked for 10s, serve() exits within ~2s bounded join!
+        assert (monotonic() - t_stop) < 3.5
+    finally:
+        stop.set()
+        prewarm_release.set()
+        worker_thread.join(timeout=2.0)
+
+    # (b) IndexStore.sync_batch locks distinct document_ids in sorted order and preserves caller receipt order!
+    dsn = f'sqlite:///{(tmp_path / "p3_7_sync.db").as_posix()}'
+    idx_store = IndexStore(dsn, initialize=True)
+    try:
+        applied: list[tuple[str, str]] = []
+
+        def apply_doc(conn, item):
+            applied.append((item['document_id'], item['version']))
+            return idx_store.sync_item_in_tx(conn, item)
+
+        doc_batch = [
+            {'document_id': 'doc-z', 'version': 'v1', 'operation': 'create', 'file_name': 'z.txt', 'file_url': 'https://files.test/z.txt', 'category': '手册'},
+            {'document_id': 'doc-a', 'version': 'v1', 'operation': 'create', 'file_name': 'a.txt', 'file_url': 'https://files.test/a.txt', 'category': '手册'},
+            {'document_id': 'doc-z', 'version': 'v2', 'operation': 'enable'},
+            {'document_id': 'doc-m', 'version': 'v1', 'operation': 'create', 'file_name': 'm.txt', 'file_url': 'https://files.test/m.txt', 'category': '手册'},
+            {'document_id': 'doc-a', 'version': 'v2', 'operation': 'enable'},
+        ]
+        receipts = idx_store.sync_batch(doc_batch, apply_doc)
+        assert applied == [
+            ('doc-a', 'v1'), ('doc-a', 'v2'),
+            ('doc-m', 'v1'),
+            ('doc-z', 'v1'), ('doc-z', 'v2'),
+        ]
+        assert [(r['document_id'], r['version'], r['result']) for r in receipts] == [
+            ('doc-z', 'v1', 'ok'),
+            ('doc-a', 'v1', 'ok'),
+            ('doc-z', 'v2', 'ok'),
+            ('doc-m', 'v1', 'ok'),
+            ('doc-a', 'v2', 'ok'),
+        ]
+    finally:
+        idx_store.close()
+
+    # (c) qa_api.py fallback /readiness checks total_doc_count == 0 before reporting faq_only!
+    from types import SimpleNamespace as _NS
+    settings = Settings(
+        _env_file=None,
+        service_token='sop-tok',
+        qa_enabled=True,
+        qa_service_token='qa-tok',
+        qa_provider_token='prov-tok',
+        qa_file_origin='https://files.example',
+    )
+    stub_turns = _NS(store=_NS(faq_readiness=lambda: ('push:1', 2), engine=None))
+    stub_knowledge_disabled = _NS(readiness_stats=lambda: {'active_doc_count': 0, 'processing_doc_count': 0, 'failed_doc_count': 0, 'total_doc_count': 1})
+    app_disabled = create_qa_app(settings, stub_turns, stub_knowledge_disabled)
+    with TestClient(app_disabled) as client:
+        r = client.get('/readiness', headers={'Authorization': 'Bearer qa-tok'}).json()
+        assert r['ready'] is False and r['detail'] == 'no_active_documents'
+
+    stub_knowledge_zero = _NS(readiness_stats=lambda: {'active_doc_count': 0, 'processing_doc_count': 0, 'failed_doc_count': 0, 'total_doc_count': 0})
+    app_faq_only = create_qa_app(settings, stub_turns, stub_knowledge_zero)
+    with TestClient(app_faq_only) as client:
+        r2 = client.get('/readiness', headers={'Authorization': 'Bearer qa-tok'}).json()
+        assert r2['ready'] is True and r2['detail'] == 'faq_only'
+
+    # (d) Turns._process with claim['inputs'] = None raises _TurnFailure('KNOWLEDGE_NOT_READY') instead of TypeError!
+    turn_store = TurnStore(f'sqlite:///{(tmp_path / "p3_7_pin.db").as_posix()}', initialize=True)
+    try:
+        turn_store.complete_faq_sync()
+        t_svc = Turns(turn_store, knowledge=StubKnowledge(scope=None, evidence=[]), model=no_model)
+        claim_none_inputs = {
+            'session_id': SESSION,
+            'request_id': 'req-none-pin',
+            'question': '完全未命中的问题？',
+            'inputs': None,
+            'events': [['progress', {'stage': 'document_search'}]],
+            'faq_etag': turn_store.faq_head()[0],
+            'position': 1,
+        }
+        with pytest.raises(qa_turns._TurnFailure) as err:
+            t_svc._process(claim_none_inputs)
+        assert err.value.code == 'KNOWLEDGE_NOT_READY'
+    finally:
+        turn_store.close()

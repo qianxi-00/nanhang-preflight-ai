@@ -2,6 +2,7 @@ import atexit
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from contextvars import copy_context
+from functools import lru_cache
 from hashlib import sha256
 from heapq import nsmallest
 import inspect
@@ -479,20 +480,34 @@ def merge_qa_synonyms(custom: dict[str, list[str]] | None = None) -> dict[str, t
     return {k: tuple(v) for k, v in merged.items()}
 
 
+@lru_cache(maxsize=512)
+def _alnum_pattern(word: str) -> re.Pattern[str]:
+    has_dot = '.' in word
+    start_alnum = word[0].isascii() and word[0].isalnum()
+    end_alnum = word[-1].isascii() and word[-1].isalnum()
+    prefix = (r'(?<![a-z0-9.])' if has_dot else r'(?<![a-z0-9])') if start_alnum else ''
+    suffix = (r'(?![a-z0-9]|\.[0-9])' if has_dot else r'(?![a-z0-9])') if end_alnum else ''
+    return re.compile(prefix + re.escape(word) + suffix)
+
+
 def query_terms_with_weights(
     query: str,
     *,
     max_terms: int = _MAX_QUERY_TERMS,
     synonyms: dict[str, tuple[str, ...] | list[str]] | None = None,
+    include_synonyms: bool = True,
     include_bigrams: bool = True,
     include_headers: bool = True,
 ) -> tuple[list[str], dict[str, float], dict[str, str]]:
     """Extract primary query terms, synonym expansions, subwords, `hdr:` title terms, and `bg:` CJK bigrams."""
     normalized = normalize('NFKC', query).casefold()
     tokenizer = _tokenizer()
-    syn_map = DEFAULT_QA_SYNONYMS if synonyms is None else (
-        synonyms if all(isinstance(v, tuple) for v in synonyms.values()) else merge_qa_synonyms(synonyms)
-    )
+    if not include_synonyms:
+        syn_map = {}
+    elif not synonyms:
+        syn_map = DEFAULT_QA_SYNONYMS
+    else:
+        syn_map = synonyms if all(isinstance(v, tuple) for v in synonyms.values()) else merge_qa_synonyms(synonyms)
     primary: list[str] = []
     fallback_all: list[str] = []
     sub_candidates: list[tuple[str, str]] = []
@@ -539,9 +554,16 @@ def query_terms_with_weights(
         for syn in syn_map.get(w, ()):
             syn_candidates.append((syn, w))
     # Also detect multi-char synonym keys directly present in the normalized query (e.g. '酒测', '充电宝').
+    # ASCII/alnum keys require word-boundary matching so 'elt'/'um'/'ped' never trigger inside 'seatbelt'/'maximum'/'equipped'.
     for key, vals in syn_map.items():
-        if len(key) >= 2 and key in normalized:
-            parent = key if key in primary_set else (ordered_primary[0] if ordered_primary else key)
+        if len(key) < 2:
+            continue
+        if (key[0].isascii() and key[0].isalnum()) or (key[-1].isascii() and key[-1].isalnum()):
+            matched = key in primary_set or bool(_alnum_pattern(key).search(normalized))
+        else:
+            matched = key in normalized
+        if matched:
+            parent = key
             for syn in vals:
                 syn_candidates.append((syn, parent))
 

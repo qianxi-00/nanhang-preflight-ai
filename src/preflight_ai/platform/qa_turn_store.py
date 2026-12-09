@@ -179,19 +179,22 @@ def _apply_faq(
         conn.info['qa_faq_touched'] = True
     operation = item['operation']
     faq_id = item['faq_id']
+    needs_publish = False
     if operation in ('create', 'update'):
         content = {key: value for key, value in item.items() if key != 'operation'}
         if operation == 'create':
             conn.execute(faq_current.insert().values(faq_id=faq_id, content=content, enabled=False))
-            return
-        conn.execute(faq_current.update().where(faq_current.c.faq_id == faq_id).values(content=content))
-        enabled = conn.execute(select(faq_current.c.enabled).where(faq_current.c.faq_id == faq_id)).scalar_one()
-        if not enabled:
-            return
+        else:
+            conn.execute(faq_current.update().where(faq_current.c.faq_id == faq_id).values(content=content))
+            enabled = conn.execute(select(faq_current.c.enabled).where(faq_current.c.faq_id == faq_id)).scalar_one()
+            needs_publish = bool(enabled)
     else:
         enabled = operation == 'enable'
         conn.execute(faq_current.update().where(faq_current.c.faq_id == faq_id).values(enabled=enabled))
-    if publish and (etag is not None or not legacy_cutover):
+        needs_publish = True
+    if publish and etag is None and not legacy_cutover:
+        needs_publish = True
+    if publish and needs_publish and (etag is not None or not legacy_cutover):
         pub = _publish_faq(conn, etag, recent_etags=recent_etags, max_keep=max_keep)
         if published_out is not None:
             published_out.append(pub)
@@ -559,7 +562,11 @@ class TurnStore:
                 else:
                     active_etag = conn.scalar(_active_head(faq_head.c.etag))
                     if active_etag is not None:
-                        return False
+                        has_row = conn.scalar(
+                            select(faq_snapshots.c.etag).where(faq_snapshots.c.etag == active_etag)
+                        ) is not None
+                        if has_row:
+                            return False
                     published = complete_faq_sync(conn, recent_etags=recent, max_keep=self._faq_snapshot_keep)
         if published is not None:
             self._record_published_faq(*published)
@@ -657,6 +664,40 @@ class TurnStore:
     def recorded_question(self, session_id, request_id):
         with self._memory_lock, self.engine.connect() as conn:
             return conn.scalar(select(turns.c.question).where(self._key(session_id, request_id)))
+
+    def active_pinned_versions(self) -> set[tuple[str, int]]:
+        """Return all (document_id, version) pairs pinned by unfinished turns (status IS NULL)."""
+        pinned: set[tuple[str, int]] = set()
+        with self._memory_lock, self.engine.connect() as conn:
+            raw_inputs = conn.scalars(
+                select(turns.c.inputs).where(turns.c.status.is_(None))
+            ).all()
+            snapshot_ids: set[str] = set()
+            scopes: list = []
+            for inp in raw_inputs:
+                if not isinstance(inp, dict):
+                    continue
+                scope = inp.get('scope')
+                if isinstance(scope, list):
+                    scopes.append(scope)
+                elif isinstance(inp.get('snapshot_id'), str):
+                    snapshot_ids.add(inp['snapshot_id'])
+            if snapshot_ids and self._supports_index_snapshots(conn):
+                sorted_ids = sorted(snapshot_ids)
+                for offset in range(0, len(sorted_ids), _EVENTS_BATCH_CHUNK):
+                    batch = sorted_ids[offset:offset + _EVENTS_BATCH_CHUNK]
+                    for scope in conn.scalars(
+                        select(index_snapshots.c.scope).where(index_snapshots.c.snapshot_id.in_(batch))
+                    ).all():
+                        if isinstance(scope, list):
+                            scopes.append(scope)
+        for scope in scopes:
+            for entry in scope:
+                if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                    doc_id, ver = entry[0], entry[1]
+                    if isinstance(doc_id, str) and isinstance(ver, int):
+                        pinned.add((doc_id, ver))
+        return pinned
 
     def submit(self, session_id, request_id, question, inputs, timeout_seconds, timeout_frame, *, scope_query=None,
                created_out=None):

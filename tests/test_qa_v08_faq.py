@@ -72,10 +72,13 @@ def test_pushed_faq_visibility_and_answers_follow_content_versions(turns):
         item = dict(faq_id=FAQ['faq_id'], operation=operation, version=version, **fields)
         assert turns.sync_item(item) == {'faq_id': FAQ['faq_id'], 'version': version, 'result': 'ok'}
 
+    # Under explicit 003 cutover isolation, initial create holds back publishing until complete_faq_sync().
+    turns.store.legacy_cutover = True
     push(**{key: value for key, value in create.items() if key != 'faq_id'})
     with pytest.raises(TurnError):
         turns.suggest('手册')
     turns.store.complete_faq_sync()
+    turns.store.legacy_cutover = False
     assert turns.suggest('手册') == {'items': []}
 
     push('enable', 'v2')

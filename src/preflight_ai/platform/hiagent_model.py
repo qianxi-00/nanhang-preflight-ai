@@ -283,6 +283,7 @@ def _strip_trailing_commas(text: str) -> str:
     """Remove trailing commas immediately before '}' or ']' outside JSON string literals."""
     out: list[str] = []
     n = len(text)
+    depth = 0
     in_string = False
     escaped = False
     for i, ch in enumerate(text):
@@ -295,11 +296,20 @@ def _strip_trailing_commas(text: str) -> str:
             elif ch == '"':
                 in_string = False
             continue
-        if ch == '"':
+        if ch == '"' and depth > 0:
             in_string = True
             out.append(ch)
             continue
-        if ch == ',':
+        if ch in '{[':
+            depth += 1
+            out.append(ch)
+            continue
+        if ch in '}]':
+            if depth > 0:
+                depth -= 1
+            out.append(ch)
+            continue
+        if ch == ',' and depth > 0:
             j = i + 1
             while j < n and text[j] in ' \t\r\n':
                 j += 1
@@ -315,6 +325,27 @@ def _next_non_ws(text: str, start: int) -> str:
     while j < n and text[j] in ' \t\r\n':
         j += 1
     return text[j] if j < n else ''
+
+
+def _looks_like_json_array_start(text: str, bracket_idx: int) -> bool:
+    """Distinguish a truncated JSON array prefix from prose brackets like '[3\"管]' or '[2026年]'."""
+    n = len(text)
+    j = bracket_idx + 1
+    while j < n and text[j] in ' \t\r\n':
+        j += 1
+    if j >= n:
+        return True
+    ch = text[j]
+    if ch in (']', '{', '['):
+        return True
+    if not (ch in ('"', 't', 'f', 'n', '-') or ch.isdigit()):
+        return False
+    try:
+        _, end = _JSON_DECODER.raw_decode(text, j)
+    except (ValueError, RecursionError):
+        return ch == '"' and '"' not in text[j + 1:]
+    after = _next_non_ws(text, end)
+    return after in ('', ',', ']')
 
 
 def _scan_json_objects(text: str) -> tuple[dict | None, str]:
@@ -375,8 +406,7 @@ def _scan_json_objects(text: str) -> tuple[dict | None, str]:
             try:
                 _, end = _JSON_DECODER.raw_decode(text, i)
             except (ValueError, RecursionError):
-                nxt = _next_non_ws(text, i + 1)
-                if nxt == '' or nxt in ('{', '[', '"', ']', 't', 'f', 'n', '-') or nxt.isdigit():
+                if _looks_like_json_array_start(text, i):
                     stack.append('[')
                 i += 1
                 continue
@@ -439,15 +469,15 @@ def _parse_json_dict_with_reason(value, *, _depth: int = 0) -> tuple[dict | None
                     return _parse_json_dict_with_reason(parsed, _depth=1)
                 return None, 'not_json_object'
 
-    # Fallback: depth-0 C-backed raw_decode scan in prose, preferring trailing-comma-repaired text when changed.
+    # Fallback: depth-0 C-backed raw_decode scan in original prose first; try trailing-comma repair only on failure.
+    found, reason = _scan_json_objects(cleaned)
+    if found is not None or reason in ('multiple_objects', 'truncated_json'):
+        return found, reason
     stripped_tc = _strip_trailing_commas(cleaned)
     if stripped_tc != cleaned:
         found, reason = _scan_json_objects(stripped_tc)
         if found is not None or reason in ('multiple_objects', 'truncated_json'):
             return found, reason
-    found, reason = _scan_json_objects(cleaned)
-    if found is not None or reason in ('multiple_objects', 'truncated_json'):
-        return found, reason
     if '</think>' in cleaned:
         after_think = _ORPHAN_THINK_END.sub('', cleaned).strip()
         if after_think and after_think != cleaned:

@@ -24,7 +24,7 @@ _dot = getattr(math, 'sumprod', lambda a, b: sum(x * y for x, y in zip(a, b)))
 from sqlalchemy import (
     JSON, Boolean, Column, ForeignKey, ForeignKeyConstraint, Index, Integer, MetaData,
     String, Table, Text, bindparam, case, column, create_engine, event, false, func,
-    insert, inspect, or_, select, text, true, tuple_, update,
+    insert, inspect, literal_column, or_, select, text, true, tuple_, update,
 )
 from sqlalchemy.dialects.mysql import VARCHAR as MYSQL_VARCHAR
 from sqlalchemy.engine import make_url
@@ -707,8 +707,8 @@ def _bm25_rank(
 
 _MAX_OUTBOX_ATTEMPTS = 20
 _CHUNK_INSERT_BATCH = 256
-_STAGE_COMMIT_BATCH = 500
-_GC_DELETE_BATCH = 500
+_STAGE_COMMIT_BATCH = 100
+_GC_DELETE_BATCH = 100
 _POSTING_INSERT_BATCH = 1000
 _EMBED_UPDATE_BATCH = 128
 _EMBED_UPDATE_MAX_BYTES = 1_500_000
@@ -717,7 +717,8 @@ _MAX_POSTING_TERM_LEN = 64
 _POSTING_HIGH_DF_CORPUS_THRESHOLD = 1000
 _POSTING_HIGH_DF_CAP = 2000
 _VEC_CACHE_MAX_FLOATS = 64_000_000
-_LEX_CACHE_MAX_CHUNKS = 60_000
+_LEX_CACHE_MAX_CHUNKS = 12_000
+_LEX_CACHE_MAX_POSTINGS = 5_000_000
 _LOAD_LOCKS_PRUNE_THRESHOLD = 4096
 
 
@@ -899,6 +900,7 @@ def _build_lexical_version(raw_rows):
             postings_map.setdefault(token, []).append((idx, tf, in_sec))
     return {
         'count': len(entries),
+        'posting_count': sum(len(v) for v in postings_map.values()),
         'total_chars': total_chars,
         'rows': tuple(entries),
         'postings': {k: tuple(v) for k, v in postings_map.items()},
@@ -982,7 +984,10 @@ class IndexStore:
             self._vec_cache_floats = 0
             self._lex_cache = OrderedDict()
             self._lex_cache_chunks = 0
+            self._lex_cache_postings = 0
             self._lex_epoch: dict[tuple[str, int], int] = {}
+        if not hasattr(self, '_lex_cache_postings'):
+            self._lex_cache_postings = 0
         if not hasattr(self, '_lex_epoch'):
             self._lex_epoch = {}
         if not hasattr(self, '_load_locks_guard'):
@@ -1068,10 +1073,12 @@ class IndexStore:
                     'document_id, version',
                 )
                 ver_cols = {c['name'] for c in insp.get_columns(versions.name)}
+                float_type = 'DOUBLE' if self.mysql else 'DOUBLE PRECISION'
                 for col_name, col_type in (
                     ('chunk_count', 'INTEGER'),
                     ('total_chars', 'INTEGER'),
                     ('postings_ready', 'BOOLEAN'),
+                    ('updated_at', float_type),
                 ):
                     if col_name not in ver_cols:
                         try:
@@ -1135,32 +1142,67 @@ class IndexStore:
                             conn.execute(text('ALTER TABLE qa_index_chunks ADD COLUMN embedding_vec vector'))
                         has_pgvector = True
 
-        # Per-version idempotent backfill of persistent inverted-index postings outside schema_lock.
+        # Per-version idempotent batched backfill of persistent inverted-index postings outside schema_lock.
         with self._transaction() as conn:
             missing_postings = conn.execute(text(
                 'SELECT document_id, version FROM qa_index_versions '
                 "WHERE status = 'completed' AND (postings_ready IS NULL OR postings_ready = FALSE)"
             )).all()
+        backfill_batch = _STAGE_COMMIT_BATCH
         for doc_id, ver in missing_postings:
-            with self._transaction() as conn:
-                ver_row = conn.execute(
-                    select(versions.c.status, column('postings_ready'))
-                    .select_from(versions)
-                    .where(*_key(versions, doc_id, ver))
-                    .with_for_update()
-                ).first()
-                if ver_row is None or ver_row[0] != 'completed' or bool(ver_row[1]):
-                    continue
-                chunk_rows = conn.execute(
-                    select(chunks.c.position, chunks.c.quote, chunks.c.locator, chunks.c.terms)
-                    .where(*_key(chunks, doc_id, ver))
-                    .order_by(chunks.c.position)
-                ).mappings().all()
-                _replace_postings(conn, doc_id, ver, chunk_rows)
-                conn.execute(text(
-                    'UPDATE qa_index_versions SET postings_ready = TRUE '
-                    'WHERE document_id = :d AND version = :v'
-                ), {'d': doc_id, 'v': ver})
+            last_pos = -1
+            while True:
+                with self._transaction() as conn:
+                    ver_row = conn.execute(
+                        select(versions.c.status, column('postings_ready'))
+                        .select_from(versions)
+                        .where(*_key(versions, doc_id, ver))
+                        .with_for_update()
+                    ).first()
+                    if ver_row is None or ver_row[0] != 'completed' or bool(ver_row[1]):
+                        break
+                    chunk_stmt = (
+                        select(chunks.c.position, chunks.c.quote, chunks.c.locator, chunks.c.terms)
+                        .where(*_key(chunks, doc_id, ver))
+                        .order_by(chunks.c.position)
+                        .limit(backfill_batch + 1)
+                    )
+                    if last_pos >= 0:
+                        chunk_stmt = chunk_stmt.where(chunks.c.position > last_pos)
+                    fetched = conn.execute(chunk_stmt).mappings().all()
+                    has_more = len(fetched) > backfill_batch
+                    batch_chunks = fetched[:backfill_batch]
+                    if last_pos < 0 and not has_more:
+                        conn.execute(postings.delete().where(*_key(postings, doc_id, ver)))
+                    elif last_pos < 0 and has_more:
+                        hi_pos = int(batch_chunks[-1]['position'])
+                        conn.execute(postings.delete().where(
+                            *_key(postings, doc_id, ver), postings.c.position <= hi_pos,
+                        ))
+                    elif has_more:
+                        hi_pos = int(batch_chunks[-1]['position'])
+                        conn.execute(postings.delete().where(
+                            *_key(postings, doc_id, ver),
+                            postings.c.position > last_pos,
+                            postings.c.position <= hi_pos,
+                        ))
+                    else:
+                        conn.execute(postings.delete().where(
+                            *_key(postings, doc_id, ver), postings.c.position > last_pos,
+                        ))
+                    if batch_chunks:
+                        posting_rows = _build_posting_rows(doc_id, ver, batch_chunks)
+                        for offset in range(0, len(posting_rows), _POSTING_INSERT_BATCH):
+                            pbatch = posting_rows[offset:offset + _POSTING_INSERT_BATCH]
+                            if pbatch:
+                                conn.execute(insert_ignore(conn, postings, pbatch))
+                    if not has_more:
+                        conn.execute(text(
+                            'UPDATE qa_index_versions SET postings_ready = TRUE '
+                            'WHERE document_id = :d AND version = :v'
+                        ), {'d': doc_id, 'v': ver})
+                        break
+                    last_pos = int(batch_chunks[-1]['position'])
 
         if self.postgres and has_pgvector:
             while True:
@@ -1182,6 +1224,7 @@ class IndexStore:
                 'pgvector': has_pgvector,
                 'postings': True,
                 'embedding_blob': True,
+                'updated_at': True,
             }
 
     def _caps(self, conn) -> dict[str, bool]:
@@ -1197,6 +1240,7 @@ class IndexStore:
             'pgvector': self.postgres and 'embedding_vec' in chunk_cols,
             'postings': insp.has_table(postings.name) and 'postings_ready' in ver_cols,
             'embedding_blob': 'embedding_blob' in chunk_cols,
+            'updated_at': 'updated_at' in ver_cols,
         }
         with self._schema_caps_lock:
             self._schema_caps = caps
@@ -1226,6 +1270,7 @@ class IndexStore:
             self._vec_cache_floats = 0
             self._lex_cache.clear()
             self._lex_cache_chunks = 0
+            self._lex_cache_postings = 0
         self._prune_idle_load_locks()
 
     def _invalidate_version_cache(self, document_id, version, *, expected_pre_epoch: int | None = None):
@@ -1242,7 +1287,8 @@ class IndexStore:
                 self._vec_cache_floats -= num_floats
             lex = self._lex_cache.pop(key, None)
             if lex is not None:
-                self._lex_cache_chunks -= lex['count']
+                self._lex_cache_chunks = max(0, self._lex_cache_chunks - lex['count'])
+                self._lex_cache_postings = max(0, self._lex_cache_postings - int(lex.get('posting_count', 0)))
         self._prune_idle_load_locks(
             lambda k: len(k) >= 3 and k[1] == document_id and k[2] == version
         )
@@ -1259,7 +1305,8 @@ class IndexStore:
             self._lex_epoch[key] = self._lex_epoch.get(key, 0) + 1
             lex = self._lex_cache.pop(key, None)
             if lex is not None:
-                self._lex_cache_chunks -= lex['count']
+                self._lex_cache_chunks = max(0, self._lex_cache_chunks - lex['count'])
+                self._lex_cache_postings = max(0, self._lex_cache_postings - int(lex.get('posting_count', 0)))
         self._prune_idle_load_locks(
             lambda k: len(k) >= 3 and k[0] == 'lex' and k[1] == document_id and k[2] == version
         )
@@ -1385,19 +1432,30 @@ class IndexStore:
 
     def _put_lexical_cache(self, key, built, *, expected_epoch: int | None = None) -> bool:
         self._init_runtime_state()
-        if built['count'] > _LEX_CACHE_MAX_CHUNKS:
+        posting_count = int(built.get('posting_count', 0))
+        if built['count'] > _LEX_CACHE_MAX_CHUNKS or posting_count > _LEX_CACHE_MAX_POSTINGS:
             return False
         with self._cache_lock:
             if expected_epoch is not None and self._lex_epoch.get(key, 0) != expected_epoch:
                 return False
+            if not self._lex_cache:
+                self._lex_cache_chunks = 0
+                self._lex_cache_postings = 0
             if key in self._lex_cache:
-                self._lex_cache_chunks -= self._lex_cache[key]['count']
+                prev = self._lex_cache[key]
+                self._lex_cache_chunks = max(0, self._lex_cache_chunks - prev['count'])
+                self._lex_cache_postings = max(0, self._lex_cache_postings - int(prev.get('posting_count', 0)))
             self._lex_cache[key] = built
             self._lex_cache.move_to_end(key)
             self._lex_cache_chunks += built['count']
-            while self._lex_cache_chunks > _LEX_CACHE_MAX_CHUNKS and len(self._lex_cache) > 1:
+            self._lex_cache_postings += posting_count
+            while (
+                (self._lex_cache_chunks > _LEX_CACHE_MAX_CHUNKS or self._lex_cache_postings > _LEX_CACHE_MAX_POSTINGS)
+                and len(self._lex_cache) > 1
+            ):
                 _, evicted = self._lex_cache.popitem(last=False)
-                self._lex_cache_chunks -= evicted['count']
+                self._lex_cache_chunks = max(0, self._lex_cache_chunks - evicted['count'])
+                self._lex_cache_postings = max(0, self._lex_cache_postings - int(evicted.get('posting_count', 0)))
         return True
 
     def _now(self, conn):
@@ -1441,13 +1499,23 @@ class IndexStore:
         return res
 
     def sync_batch(self, items, apply_fn):
-        """Apply a whole document sync batch in a single transaction so mid-batch 503s roll back atomically."""
+        """Apply a whole document sync batch in sorted document_id lock order so concurrent batches cannot deadlock."""
+        ordered = sorted(
+            enumerate(items),
+            key=lambda pair: (
+                0,
+                pair[1]['document_id'],
+                pair[0],
+            ) if isinstance(pair[1], dict) and isinstance(pair[1].get('document_id'), str) else (1, '', pair[0]),
+        )
+        results = [None] * len(items)
         wake_needed = False
         stale_lex: list[tuple[str, int]] = []
         with self._transaction() as conn:
             conn.info['qa_wake_index'] = False
             conn.info['qa_invalidate_lex'] = []
-            results = [apply_fn(conn, item) for item in items]
+            for orig_idx, item in ordered:
+                results[orig_idx] = apply_fn(conn, item)
             wake_needed = bool(conn.info.pop('qa_wake_index', False))
             stale_lex = list(conn.info.pop('qa_invalidate_lex', ()))
         for doc_id, ver in stale_lex:
@@ -1495,6 +1563,11 @@ class IndexStore:
                 conn.execute(document.values(enabled=False, deleted=operation == 'delete', active_version=None))
                 if operation == 'delete':
                     self._supersede(conn, document_id, head['latest_version'])
+                if self._caps(conn).get('updated_at'):
+                    conn.execute(text(
+                        'UPDATE qa_index_versions SET updated_at = :u '
+                        'WHERE document_id = :d AND version = :v'
+                    ), {'u': self._now(conn), 'd': document_id, 'v': head['latest_version']})
                 return
             if item['file_url'] == latest['body']['file_url']:
                 original_format = latest['body']['file_name'].rsplit('.', 1)[-1].lower()
@@ -1524,7 +1597,13 @@ class IndexStore:
         res = conn.execute(update(versions).where(*key, versions.c.status.in_(('pending', 'processing')))
                            .values(status='superseded', lease=None, lease_until=None))
         if res.rowcount:
-            if self._caps(conn).get('postings'):
+            caps = self._caps(conn)
+            if caps.get('updated_at'):
+                conn.execute(text(
+                    'UPDATE qa_index_versions SET updated_at = :u '
+                    'WHERE document_id = :d AND version = :v'
+                ), {'u': self._now(conn), 'd': document_id, 'v': version})
+            if caps.get('postings'):
                 conn.execute(postings.delete().where(*_key(postings, document_id, version)))
             conn.execute(chunks.delete().where(*_key(chunks, document_id, version)))
 
@@ -1565,6 +1644,11 @@ class IndexStore:
                 versions.c.document_id == document_id, versions.c.version <= version,
                 versions.c.status == 'processing',
             ).values(status='disabled', lease=None, lease_until=None))
+            if self._caps(conn).get('updated_at'):
+                conn.execute(text(
+                    'UPDATE qa_index_versions SET updated_at = :u '
+                    'WHERE document_id = :d AND version = :v'
+                ), {'u': self._now(conn), 'd': document_id, 'v': head['latest_version']})
 
     def _claim(self, table, ready, order, lease_seconds):
         woke_callback = False
@@ -1646,25 +1730,29 @@ class IndexStore:
         ))
         pg_notify(conn, WORKER_WAKE_CHANNEL, 'callback')
 
+    def _renew_stage_lease_in_tx(self, conn, claim, lease_seconds: float) -> bool:
+        """Atomically fence and extend an active processing lease at the start of a batch transaction."""
+        now = self._now(conn)
+        res = conn.execute(
+            update(versions)
+            .where(
+                *_version_key(versions, claim),
+                versions.c.status == 'processing',
+                versions.c.lease == claim['lease'],
+                versions.c.lease_until > now,
+            )
+            .values(lease_until=now + lease_seconds)
+        )
+        return bool(res.rowcount)
+
     def _renew_stage_lease_cas(self, claim, lease_seconds: float) -> bool:
-        """Short CAS lease check & renewal without holding locks across chunk/posting writes."""
+        """Short CAS lease check & renewal without holding locks across external work."""
         with self._transaction() as conn:
             if self.postgres:
                 timeout = f'{max(1, int(min(5.0, lease_seconds / 3) * 1000))}ms'
                 conn.execute(select(func.set_config('lock_timeout', timeout, True),
                                     func.set_config('statement_timeout', timeout, True)))
-            now = self._now(conn)
-            res = conn.execute(
-                update(versions)
-                .where(
-                    *_version_key(versions, claim),
-                    versions.c.status == 'processing',
-                    versions.c.lease == claim['lease'],
-                    versions.c.lease_until > now,
-                )
-                .values(lease_until=now + lease_seconds)
-            )
-            return bool(res.rowcount)
+            return self._renew_stage_lease_in_tx(conn, claim, lease_seconds)
 
     def _delete_version_rows_batched(
         self,
@@ -1673,13 +1761,16 @@ class IndexStore:
         *,
         has_postings: bool,
         batch_size: int = _STAGE_COMMIT_BATCH,
-        on_batch=None,
+        claim=None,
+        lease_seconds: float | None = None,
     ) -> bool:
-        """Delete chunks and postings for a version in small committed batches to avoid long row locks."""
+        """Delete chunks and postings for a version in small committed batches with strict versions->postings->chunks lock order."""
+        eff_lease = max(1.0, float(lease_seconds if lease_seconds is not None else getattr(self, '_last_lease_seconds', 120.0)))
         while True:
-            if on_batch is not None and not on_batch():
-                return False
             with self._transaction() as conn:
+                if claim is not None and not self._renew_stage_lease_in_tx(conn, claim, eff_lease):
+                    conn.rollback()
+                    return False
                 pos_rows = conn.scalars(
                     select(chunks.c.position)
                     .where(*_key(chunks, document_id, version))
@@ -1703,9 +1794,10 @@ class IndexStore:
                 )
         if has_postings:
             while True:
-                if on_batch is not None and not on_batch():
-                    return False
                 with self._transaction() as conn:
+                    if claim is not None and not self._renew_stage_lease_in_tx(conn, claim, eff_lease):
+                        conn.rollback()
+                        return False
                     rem_positions = conn.scalars(
                         select(postings.c.position)
                         .where(*_key(postings, document_id, version))
@@ -1732,25 +1824,15 @@ class IndexStore:
         lease_seconds: float | None = None,
         batch_size: int = _STAGE_COMMIT_BATCH,
     ):
-        """Write chunk & posting batches in short committed windows without holding a FOR UPDATE lock on versions."""
+        """Write chunk & posting batches in short CAS-fenced transactions (lock order: versions -> postings -> chunks)."""
         eff_lease = float(lease_seconds) if lease_seconds is not None else float(getattr(self, '_last_lease_seconds', 120.0))
         eff_lease = max(1.0, eff_lease)
         commit_batch = max(1, min(int(batch_size), _STAGE_COMMIT_BATCH))
 
-        # 1. Verify ownership and renew lease via short CAS; inspect capabilities and stale partial rows.
+        # 1. Verify ownership and renew lease via CAS; inspect capabilities and stale partial rows.
         with self._transaction() as conn:
-            now = self._now(conn)
-            res = conn.execute(
-                update(versions)
-                .where(
-                    *_version_key(versions, claim),
-                    versions.c.status == 'processing',
-                    versions.c.lease == claim['lease'],
-                    versions.c.lease_until > now,
-                )
-                .values(lease_until=now + eff_lease)
-            )
-            if not res.rowcount:
+            if not self._renew_stage_lease_in_tx(conn, claim, eff_lease):
+                conn.rollback()
                 return False
             caps = self._caps(conn)
             has_postings = bool(caps.get('postings'))
@@ -1760,14 +1842,15 @@ class IndexStore:
             if not has_stale and has_postings:
                 has_stale = conn.scalar(select(postings.c.position).where(*_key(postings, document_id, version)).limit(1)) is not None
 
-        # 2. Clean any partial chunks/postings left by an aborted or superseded staging attempt in batches.
+        # 2. Clean any partial chunks/postings left by an aborted or superseded staging attempt in CAS-fenced batches.
         if has_stale:
             if not self._delete_version_rows_batched(
                 document_id,
                 version,
                 has_postings=has_postings,
                 batch_size=commit_batch,
-                on_batch=lambda: self._renew_stage_lease_cas(claim, eff_lease),
+                claim=claim,
+                lease_seconds=eff_lease,
             ):
                 return False
 
@@ -1779,19 +1862,13 @@ class IndexStore:
         else:
             insert_batch = _CHUNK_INSERT_BATCH
 
-        # 3. Stage chunks + postings in bounded committed batches without holding FOR UPDATE on qa_index_versions.
+        # 3. Stage chunks + postings in bounded CAS-fenced transactions (versions -> postings -> chunks).
         for batch_start in range(0, len(records), commit_batch):
             batch_records = records[batch_start:batch_start + commit_batch]
             batch_end = batch_start + len(batch_records)
             with self._transaction() as conn:
-                # Plain non-locking lease check so concurrent heartbeat renew() never blocks on this transaction.
-                owner = conn.execute(
-                    select(versions.c.status, versions.c.lease, versions.c.lease_until)
-                    .where(*_version_key(versions, claim))
-                ).mappings().one_or_none()
-                now = self._now(conn)
-                if (owner is None or owner['status'] != 'processing'
-                        or owner['lease'] != claim['lease'] or owner['lease_until'] <= now):
+                if not self._renew_stage_lease_in_tx(conn, claim, eff_lease):
+                    conn.rollback()
                     return False
                 # Idempotent range clear protects against residual partial rows from a racing worker retry.
                 if has_postings:
@@ -1837,9 +1914,6 @@ class IndexStore:
                         "AND (CASE WHEN embedding IS NOT NULL AND json_typeof(embedding::json) = 'array' "
                         '     THEN json_array_length(embedding::json) ELSE 0 END) > 0'
                     ), {'d': document_id, 'v': version, 'lo': batch_start, 'hi': batch_end})
-            # Renew lease via short CAS between batches and abort immediately if lease was lost.
-            if not self._renew_stage_lease_cas(claim, eff_lease):
-                return False
         return True
 
     def finish(
@@ -1877,6 +1951,11 @@ class IndexStore:
             if head['deleted'] or version != head['latest_version'] or legacy_disabled:
                 conn.execute(update(versions).where(*_version_key(versions, row)).values(
                     status='disabled' if legacy_disabled else 'superseded', lease=None, lease_until=None))
+                if caps.get('updated_at'):
+                    conn.execute(text(
+                        'UPDATE qa_index_versions SET updated_at = :u '
+                        'WHERE document_id = :d AND version = :v'
+                    ), {'u': now, 'd': document_id, 'v': version})
                 if has_postings:
                     conn.execute(postings.delete().where(*_key(postings, document_id, version)))
                 conn.execute(chunks.delete().where(*_key(chunks, document_id, version)))
@@ -1907,21 +1986,22 @@ class IndexStore:
                     status=status, error=error, lease=None, lease_until=None,
                     embedding_id=embedding_id, dimensions=dimensions, actual_format=actual_format,
                 ))
+                extra_sets: list[str] = []
+                extra_params: dict = {'d': document_id, 'v': version}
+                if caps.get('updated_at'):
+                    extra_sets.append('updated_at = :u')
+                    extra_params['u'] = now
                 if not error and caps.get('stats'):
-                    conn.execute(text(
-                        'UPDATE qa_index_versions SET chunk_count = :c, total_chars = :t '
-                        'WHERE document_id = :d AND version = :v'
-                    ), {
-                        'c': len(records),
-                        't': sum(len(r['quote']) for r in records),
-                        'd': document_id,
-                        'v': version,
-                    })
+                    extra_sets.append('chunk_count = :c, total_chars = :t')
+                    extra_params['c'] = len(records)
+                    extra_params['t'] = sum(len(r['quote']) for r in records)
                 if not error and has_postings:
+                    extra_sets.append('postings_ready = TRUE')
+                if extra_sets:
                     conn.execute(text(
-                        'UPDATE qa_index_versions SET postings_ready = TRUE '
+                        f"UPDATE qa_index_versions SET {', '.join(extra_sets)} "
                         'WHERE document_id = :d AND version = :v'
-                    ), {'d': document_id, 'v': version})
+                    ), extra_params)
                 self._queue_notice(conn, row, status, now, error)
                 woke_callback = True
                 version_body = row['body']
@@ -1969,69 +2049,192 @@ class IndexStore:
         min_age_seconds: float,
         batch_size: int = _GC_DELETE_BATCH,
         max_versions: int = 20,
+        exclude_versions=(),
     ) -> int:
-        """Reclaim old non-active, non-latest completed versions (postings, chunks, versions) in bounded batches."""
+        """Reclaim old non-active, non-latest completed versions via two-phase 'deleting' state in bounded batches."""
         age = max(0.0, float(min_age_seconds))
         limit_versions = max(1, int(max_versions))
         del_batch = max(1, int(batch_size))
+        excluded = {(str(doc_id), int(ver)) for doc_id, ver in (exclude_versions or ())}
+
         with self._connection_lock, self.engine.connect() as conn:
             caps = self._caps(conn)
             has_postings = bool(caps.get('postings'))
+            has_updated_at = bool(caps.get('updated_at'))
             now = self._now(conn)
             cutoff = now - age
-            latest_v = versions.alias('latest_v')
-            pending_outbox = select(outbox.c.version).where(
-                outbox.c.document_id == versions.c.document_id,
-                outbox.c.version == versions.c.version,
-                outbox.c.ready_at.is_not(None),
-            )
-            candidates = conn.execute(
-                select(versions.c.document_id, versions.c.version)
-                .select_from(
-                    versions.join(documents, versions.c.document_id == documents.c.document_id)
-                    .outerjoin(
-                        latest_v,
-                        (documents.c.document_id == latest_v.c.document_id)
-                        & (documents.c.latest_version == latest_v.c.version),
+
+            # Resume any versions already marked 'deleting' by a prior interrupted GC pass.
+            resumable = [
+                (row[0], int(row[1]))
+                for row in conn.execute(
+                    select(versions.c.document_id, versions.c.version)
+                    .where(versions.c.status == 'deleting')
+                    .order_by(versions.c.queued_at, versions.c.document_id, versions.c.version)
+                    .limit(limit_versions)
+                ).all()
+            ]
+            candidates: list[tuple[str, int]] = list(resumable)
+            remaining = limit_versions - len(candidates)
+            if remaining > 0:
+                latest_v = versions.alias('latest_v')
+                newer_v = versions.alias('newer_v')
+                pending_outbox = select(outbox.c.version).where(
+                    outbox.c.document_id == versions.c.document_id,
+                    outbox.c.version == versions.c.version,
+                    outbox.c.ready_at.is_not(None),
+                )
+                has_newer_completed = select(newer_v.c.version).where(
+                    newer_v.c.document_id == versions.c.document_id,
+                    newer_v.c.status == 'completed',
+                    newer_v.c.version > versions.c.version,
+                )
+                ver_ts = (
+                    func.coalesce(literal_column('qa_index_versions.updated_at'), versions.c.queued_at)
+                    if has_updated_at
+                    else versions.c.queued_at
+                )
+                latest_ts = (
+                    func.coalesce(literal_column('latest_v.updated_at'), latest_v.c.queued_at)
+                    if has_updated_at
+                    else latest_v.c.queued_at
+                )
+                fetch_limit = remaining + len(excluded)
+                completed_rows = conn.execute(
+                    select(versions.c.document_id, versions.c.version)
+                    .select_from(
+                        versions.join(documents, versions.c.document_id == documents.c.document_id)
+                        .outerjoin(
+                            latest_v,
+                            (documents.c.document_id == latest_v.c.document_id)
+                            & (documents.c.latest_version == latest_v.c.version),
+                        )
                     )
-                )
-                .where(
-                    versions.c.status == 'completed',
-                    versions.c.version != documents.c.latest_version,
-                    or_(documents.c.active_version.is_(None), versions.c.version != documents.c.active_version),
-                    versions.c.queued_at <= cutoff,
-                    or_(documents.c.deleted, latest_v.c.queued_at.is_(None), latest_v.c.queued_at <= cutoff),
-                    ~pending_outbox.exists(),
-                )
-                .order_by(versions.c.queued_at, versions.c.document_id, versions.c.version)
-                .limit(limit_versions)
-            ).all()
+                    .where(
+                        versions.c.status == 'completed',
+                        versions.c.version != documents.c.latest_version,
+                        or_(documents.c.active_version.is_(None), versions.c.version != documents.c.active_version),
+                        or_(documents.c.deleted, has_newer_completed.exists()),
+                        ver_ts <= cutoff,
+                        or_(latest_v.c.queued_at.is_(None), latest_ts <= cutoff),
+                        ~pending_outbox.exists(),
+                    )
+                    .order_by(versions.c.queued_at, versions.c.document_id, versions.c.version)
+                    .limit(fetch_limit)
+                ).all()
+                seen_candidates = set(candidates)
+                for doc_id, ver in completed_rows:
+                    pair = (doc_id, int(ver))
+                    if pair in excluded or pair in seen_candidates:
+                        continue
+                    candidates.append(pair)
+                    seen_candidates.add(pair)
+                    if len(candidates) >= limit_versions:
+                        break
 
         cleaned = 0
         for doc_id, ver in candidates:
+            # Phase 1: lock documents -> versions FOR UPDATE, re-verify all invariants, atomically mark 'deleting'.
+            ready_to_delete = False
+            marked_now = False
+            with self._transaction() as conn:
+                head = conn.execute(
+                    select(documents).where(documents.c.document_id == doc_id).with_for_update()
+                ).mappings().one_or_none()
+                if head is None:
+                    continue
+                ver_cols = [versions.c.status, versions.c.queued_at]
+                if has_updated_at:
+                    ver_cols.append(literal_column('qa_index_versions.updated_at').label('updated_at'))
+                ver_row = conn.execute(
+                    select(*ver_cols)
+                    .select_from(versions)
+                    .where(*_key(versions, doc_id, ver))
+                    .with_for_update()
+                ).mappings().one_or_none()
+                if ver_row is None:
+                    continue
+                if ver_row['status'] == 'deleting':
+                    ready_to_delete = True
+                elif ver_row['status'] == 'completed':
+                    if (doc_id, ver) in excluded or ver == head['active_version'] or ver == head['latest_version']:
+                        continue
+                    if not head['deleted']:
+                        max_completed = conn.scalar(
+                            select(func.max(versions.c.version)).where(
+                                versions.c.document_id == doc_id,
+                                versions.c.status == 'completed',
+                            )
+                        )
+                        if max_completed is None or ver >= max_completed:
+                            continue
+                    tx_now = self._now(conn)
+                    tx_cutoff = tx_now - age
+                    ver_eff_ts = (
+                        ver_row['updated_at']
+                        if (has_updated_at and ver_row.get('updated_at') is not None)
+                        else ver_row['queued_at']
+                    )
+                    if ver_eff_ts > tx_cutoff:
+                        continue
+                    latest_cols = [versions.c.queued_at]
+                    if has_updated_at:
+                        latest_cols.append(literal_column('qa_index_versions.updated_at').label('updated_at'))
+                    latest_row = conn.execute(
+                        select(*latest_cols)
+                        .select_from(versions)
+                        .where(*_key(versions, doc_id, head['latest_version']))
+                    ).mappings().one_or_none()
+                    if latest_row is not None:
+                        latest_eff_ts = (
+                            latest_row['updated_at']
+                            if (has_updated_at and latest_row.get('updated_at') is not None)
+                            else latest_row['queued_at']
+                        )
+                        if latest_eff_ts > tx_cutoff:
+                            continue
+                    still_pending = conn.scalar(
+                        select(outbox.c.version)
+                        .where(*_key(outbox, doc_id, ver), outbox.c.ready_at.is_not(None))
+                        .limit(1)
+                    )
+                    if still_pending is not None:
+                        continue
+                    conn.execute(
+                        update(versions)
+                        .where(*_key(versions, doc_id, ver), versions.c.status == 'completed')
+                        .values(status='deleting', lease=None, lease_until=None)
+                    )
+                    ready_to_delete = True
+                    marked_now = True
+            if not ready_to_delete:
+                continue
+            if marked_now:
+                self._invalidate_version_cache(doc_id, ver)
+
+            # Phase 2: version is now unreachable ('deleting'); batch-delete postings -> chunks safely.
             self._delete_version_rows_batched(doc_id, ver, has_postings=has_postings, batch_size=del_batch)
+
+            # Phase 3: finalize deletion of any residual rows, outbox, and version row.
             deleted_version = False
             with self._transaction() as conn:
                 head = conn.execute(
                     select(documents).where(documents.c.document_id == doc_id).with_for_update()
                 ).mappings().one_or_none()
-                if head is None or ver == head['active_version'] or ver == head['latest_version']:
+                if head is None:
                     continue
-                ver_status = conn.scalar(select(versions.c.status).where(*_key(versions, doc_id, ver)))
-                if ver_status != 'completed':
-                    continue
-                still_pending = conn.scalar(
-                    select(outbox.c.version)
-                    .where(*_key(outbox, doc_id, ver), outbox.c.ready_at.is_not(None))
-                    .limit(1)
+                ver_status = conn.scalar(
+                    select(versions.c.status).where(*_key(versions, doc_id, ver)).with_for_update()
                 )
-                if still_pending is not None:
+                if ver_status != 'deleting':
                     continue
                 if has_postings:
                     conn.execute(postings.delete().where(*_key(postings, doc_id, ver)))
                 conn.execute(chunks.delete().where(*_key(chunks, doc_id, ver)))
                 conn.execute(outbox.delete().where(*_key(outbox, doc_id, ver)))
-                res = conn.execute(versions.delete().where(*_key(versions, doc_id, ver)))
+                res = conn.execute(
+                    versions.delete().where(*_key(versions, doc_id, ver), versions.c.status == 'deleting')
+                )
                 deleted_version = bool(res.rowcount)
             if deleted_version:
                 self._invalidate_version_cache(doc_id, ver)

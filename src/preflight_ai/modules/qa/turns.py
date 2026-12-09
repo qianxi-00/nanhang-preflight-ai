@@ -1343,6 +1343,7 @@ class Turns:
         etag: str | None = None,
         faqs: list[dict] | None = None,
         block: bool = False,
+        raise_on_error: bool = False,
     ) -> bool:
         """Precompute FAQ embeddings on snapshot publish/change when embedding is enabled."""
         embed = getattr(self.knowledge, 'embed', None)
@@ -1366,6 +1367,8 @@ class Turns:
                 faqs = self.store.current_faq()
             except Exception as exc:
                 log.debug('qa_faq_precompute_read_error error=%s', type(exc).__name__)
+                if raise_on_error:
+                    raise
                 return False
         if not etag or not faqs:
             return False
@@ -1383,6 +1386,8 @@ class Turns:
                 return self._ensure_faq_vectors(etag, faqs) is not None
             except Exception as exc:
                 log.warning('qa_faq_precompute_failed etag=%s error=%s', etag, type(exc).__name__)
+                if raise_on_error:
+                    raise
                 return False
 
         if block:
@@ -1498,7 +1503,7 @@ class Turns:
                     if matched:
                         return _faq_answer(request_id, matched)
                 self.store.progress(claim, 'document_search')
-            if 'error' in pinned:
+            if isinstance(pinned, dict) and 'error' in pinned:
                 raise _TurnFailure(pinned['error'], 'pinned_scope_error')
             if not pinned or not pinned.get('scope'):
                 try:

@@ -17,9 +17,9 @@ _BEARER_RE = re.compile(r'(?i)\b(Bearer|Apikey)\s+([^\s,;\]}"\']+)')
 _KV_SECRET_RE = re.compile(
     r'(?i)(?<![a-z0-9_-])(["\']?)('
     r'(?!has[_-])[a-z0-9_-]*(?:api[_-]?key|password|passwd|secret(?:[_-]?key)?)'
-    r'|(?!(?:cost|input|output|prompt|completion|total|reasoning|max|context|qa_share|has(?:[_-][a-z0-9-]+)*)[_-]?token\b)[a-z0-9_-]*token'
+    r'|(?!has[_-])(?!(?:cost|input|output|prompt|completion|total|reasoning|max|context|qa_share)[_-]?token\b)[a-z0-9_-]*token'
     r'|authorization'
-    r')(\1\s*[:=]\s*)(?:(")([^"\r\n]+)"|(\')([^\'\r\n]+)\'|([^\s,;\'"}]+))'
+    r')(\1\s*[:=]\s*)(?:(")((?:\\.|[^"\\\r\n])+)"|(\')((?:\\.|[^\'\\\r\n])+)\'|([^\s,;\'"}]+))'
 )
 _DSN_CRED_RE = re.compile(r'(?i)\b((?:postgres(?:ql)?|mysql)(?:\+\w+)?://[^:/\s]+:)([^/\s]+)(@)')
 _CTRL_CHAR_RE = re.compile(r'[\x00-\x1f\x7f]')

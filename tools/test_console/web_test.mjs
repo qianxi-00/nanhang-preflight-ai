@@ -1264,3 +1264,78 @@ test('Q4 getQaReadiness and formatQaReadiness handle ready, faq_only, processing
   assert.equal(missingInfo.cls, 'badge-danger');
   assert.ok(missingInfo.label.includes('FAQ 快照缺失'));
 });
+
+test('QA-P3-2 proxy envelope 404/502/503 populates res.error and clears stale readiness pill', async (t) => {
+  const origFetch = globalThis.fetch;
+  const responses = [
+    {
+      status: 200,
+      body: {
+        status_code: 200,
+        latency_ms: 8,
+        response_body: {
+          ready: true,
+          faq_etag: 'push:ok',
+          enabled_faq_count: 2,
+          active_doc_count: 1,
+          processing_doc_count: 0,
+          failed_doc_count: 0,
+          detail: 'ready',
+        },
+      },
+    },
+    {
+      status: 200,
+      body: {
+        status_code: 503,
+        latency_ms: 12,
+        response_body: { code: 'SERVICE_UNAVAILABLE', message: '知识问答暂不可用' },
+      },
+    },
+    {
+      status: 200,
+      body: {
+        status_code: 502,
+        latency_ms: 9,
+        response_body: {},
+      },
+    },
+  ];
+  let idx = 0;
+  globalThis.fetch = async () => {
+    const item = responses[Math.min(idx++, responses.length - 1)];
+    return new Response(JSON.stringify(item.body), {
+      status: item.status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+  t.after(() => {
+    globalThis.fetch = origFetch;
+  });
+
+  const okRes = await getQaReadiness();
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.error, '');
+
+  const err503 = await getQaReadiness();
+  assert.equal(err503.ok, false);
+  assert.equal(err503.statusCode, 503);
+  assert.equal(err503.error, '知识问答暂不可用');
+
+  const err502 = await getQaReadiness();
+  assert.equal(err502.ok, false);
+  assert.equal(err502.statusCode, 502);
+  assert.equal(err502.error, 'HTTP 502');
+
+  // Verify null readiness clears green badge cleanly back to neutral state.
+  const clearedInfo = formatQaReadiness(null);
+  assert.equal(clearedInfo.cls, 'badge-muted');
+  assert.equal(clearedInfo.label, '状态未获取');
+
+  // Verify qa.mjs source clears state.readiness = null on failed refresh with message/HTTP fallback.
+  const fs = await import('node:fs');
+  const qaSrc = fs.readFileSync(new URL('./web/qa.mjs', import.meta.url), 'utf8');
+  assert.ok(qaSrc.includes('state.readiness = null;'));
+  assert.ok(qaSrc.includes('res.body?.message'));
+  assert.ok(qaSrc.includes('HTTP ${res.statusCode}'));
+});

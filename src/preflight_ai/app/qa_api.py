@@ -34,6 +34,12 @@ _HUB_MAX_CONSECUTIVE_ERRORS = 3
 _HUB_ERROR_BACKOFF_BASE = 0.08
 _HUB_ERROR_BACKOFF_MAX = 0.5
 _TRANSIENT_POLL_ERRORS = (SQLAlchemyError, TimeoutError, ConnectionError, OSError)
+
+
+def _is_transient_poll_error(exc: BaseException) -> bool:
+    return isinstance(exc, _TRANSIENT_POLL_ERRORS) or (
+        isinstance(exc, TurnError) and exc.status == 503 and exc.code == 'SERVICE_UNAVAILABLE'
+    )
 _MESSAGES = {
     'UNAUTHENTICATED': '服务凭证缺失或无效。',
     'FORBIDDEN': '服务凭证无权访问此接口。',
@@ -339,7 +345,7 @@ class TurnStreamHub:
                     try:
                         batch_data, key_errors = await run_in_threadpool(self._fetch_batch, keys)
                     except Exception as exc:
-                        is_transient = isinstance(exc, _TRANSIENT_POLL_ERRORS)
+                        is_transient = _is_transient_poll_error(exc)
                         consecutive_batch_errors = (
                             consecutive_batch_errors + 1 if is_transient else _HUB_MAX_CONSECUTIVE_ERRORS
                         )
@@ -370,7 +376,7 @@ class TurnStreamHub:
                     any_progress = False
                     max_transient_key_failures = 0
                     for key, exc in key_errors.items():
-                        is_transient = isinstance(exc, _TRANSIENT_POLL_ERRORS)
+                        is_transient = _is_transient_poll_error(exc)
                         for slot in list(self._subscribers.get(key, ())):
                             slot.consecutive_errors = (
                                 slot.consecutive_errors + 1 if is_transient else _HUB_MAX_CONSECUTIVE_ERRORS
@@ -420,7 +426,7 @@ class TurnStreamHub:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    is_transient = isinstance(exc, _TRANSIENT_POLL_ERRORS)
+                    is_transient = _is_transient_poll_error(exc)
                     consecutive_batch_errors = (
                         consecutive_batch_errors + 1 if is_transient else _HUB_MAX_CONSECUTIVE_ERRORS
                     )
@@ -568,7 +574,7 @@ def create_qa_app(settings, turns, knowledge):
         store = getattr(turns, 'store', None)
         if store is not None and callable(getattr(store, 'faq_readiness', None)):
             faq_etag, enabled_faq_count = store.faq_readiness()
-        stats = {'active_doc_count': 0, 'processing_doc_count': 0, 'failed_doc_count': 0}
+        stats = {'active_doc_count': 0, 'processing_doc_count': 0, 'failed_doc_count': 0, 'total_doc_count': None}
         stats_fn = (
             getattr(knowledge, 'readiness_stats', None)
             or getattr(getattr(knowledge, 'store', None), 'readiness_stats', None)
@@ -578,13 +584,14 @@ def create_qa_app(settings, turns, knowledge):
         active_docs = int(stats.get('active_doc_count', 0))
         processing_docs = int(stats.get('processing_doc_count', 0))
         failed_docs = int(stats.get('failed_doc_count', 0))
+        total_docs = stats.get('total_doc_count')
         if faq_etag is None:
             ready, detail = False, 'faq_snapshot_missing'
         elif active_docs > 0:
             ready, detail = True, 'ready'
         elif processing_docs > 0:
             ready, detail = False, 'documents_processing'
-        elif enabled_faq_count > 0:
+        elif enabled_faq_count > 0 and total_docs == 0:
             ready, detail = True, 'faq_only'
         else:
             ready, detail = False, 'no_active_documents'

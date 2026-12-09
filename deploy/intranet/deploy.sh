@@ -114,7 +114,7 @@ read_env_var() {
       sub(/\r$/, "", line)
       sub(/^[[:space:]]+/, "", line)
       if (line == "" || substr(line, 1, 1) == "#") next
-      if (substr(line, 1, 7) == "export ") {
+      if (line ~ /^export[[:space:]]+/) {
         sub(/^export[[:space:]]+/, "", line)
       }
       eq = index(line, "=")
@@ -122,7 +122,8 @@ read_env_var() {
       k = substr(line, 1, eq - 1)
       sub(/[[:space:]]+$/, "", k)
       if (k != target) next
-      v = substr(line, eq + 1)
+      raw_v = substr(line, eq + 1)
+      v = raw_v
       sub(/^[[:space:]]+/, "", v)
       if (substr(v, 1, 1) == "\047") {
         rest = substr(v, 2)
@@ -160,8 +161,12 @@ read_env_var() {
         }
         v = out
       } else {
-        sub(/[[:space:]]+#.*$/, "", v)
-        sub(/[[:space:]]+$/, "", v)
+        if (raw_v ~ /^[[:space:]]+#/) {
+          v = ""
+        } else {
+          sub(/[[:space:]]+#.*$/, "", v)
+          sub(/[[:space:]]+$/, "", v)
+        }
       }
       val = v
       found = 1
@@ -191,18 +196,63 @@ validate_safe_dir() {
     echo "[ERROR] ${label} 包含非法上级目录跳转 '..'（当前: ${raw}），拒绝操作。" >&2
     exit 1
   fi
+  if [[ "$raw" =~ (^|/)\.(/|$) ]]; then
+    echo "[ERROR] ${label} 包含非法当前目录段 '.'（当前: ${raw}），拒绝操作。" >&2
+    exit 1
+  fi
   local norm
   norm="$(printf '%s' "$raw" | sed -E 's|/+|/|g; s|/$||')"
   [[ -z "$norm" ]] && norm="/"
-  case "$norm" in
-    /|/var|/var/log|/var/lib|/etc|/etc/*|/usr|/usr/*|/root|/root/*|\
-    /bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib64|/lib64/*|\
-    /boot|/boot/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|\
-    /run|/home|/opt|/tmp|/srv|/mnt|/media)
-      echo "[ERROR] ${label} 指向系统关键目录或受保护路径（${norm}），严禁执行 mkdir/chown -R/chmod 操作！" >&2
+  if [[ -L "$norm" ]]; then
+    echo "[ERROR] ${label} 不能为符号链接（${norm}），拒绝执行目录与权限操作。" >&2
+    exit 1
+  fi
+  local probe="$norm"
+  local tail=""
+  while [[ "$probe" != "/" && ! -e "$probe" && ! -L "$probe" ]]; do
+    tail="/${probe##*/}${tail}"
+    probe="${probe%/*}"
+    [[ -z "$probe" ]] && probe="/"
+  done
+  if [[ -L "$probe" && ! -e "$probe" ]]; then
+    echo "[ERROR] ${label} 祖先路径包含悬空符号链接（${probe}），拒绝执行目录与权限操作。" >&2
+    exit 1
+  fi
+  local resolved="$norm"
+  if [[ "$probe" != "/" ]]; then
+    local real_base=""
+    if command -v readlink >/dev/null 2>&1; then
+      real_base="$(readlink -f "$probe" 2>/dev/null || true)"
+    fi
+    if [[ -z "$real_base" && -d "$probe" ]]; then
+      real_base="$(cd -P -- "$probe" 2>/dev/null && pwd -P || true)"
+    fi
+    if [[ -L "$probe" && -z "$real_base" ]]; then
+      echo "[ERROR] ${label} 无法解析符号链接目标（${probe}），拒绝执行目录与权限操作。" >&2
       exit 1
-      ;;
-  esac
+    fi
+    if [[ -n "$real_base" ]]; then
+      real_base="${real_base%/}"
+      [[ -z "$real_base" ]] && real_base="/"
+      if [[ "$real_base" == "/" ]]; then
+        resolved="${tail:-/}"
+      else
+        resolved="${real_base}${tail}"
+      fi
+    fi
+  fi
+  local candidate
+  for candidate in "$norm" "$resolved"; do
+    case "$candidate" in
+      /|/var|/var/log|/var/lib|/etc|/etc/*|/usr|/usr/*|/root|/root/*|\
+      /bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib64|/lib64/*|\
+      /boot|/boot/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|\
+      /run|/home|/opt|/tmp|/srv|/mnt|/media)
+        echo "[ERROR] ${label} 指向系统关键目录或受保护路径（${candidate}），严禁执行 mkdir/chown -R/chmod 操作！" >&2
+        exit 1
+        ;;
+    esac
+  done
 }
 
 load_env() {
@@ -430,6 +480,24 @@ cmd_up() {
   wait_healthy 120
 }
 
+SYNCED_CONFIG_DSTS=()
+SYNCED_CONFIG_BAKS=()
+
+restore_synced_configs() {
+  local i
+  for ((i = 0; i < ${#SYNCED_CONFIG_DSTS[@]}; i++)); do
+    local dst="${SYNCED_CONFIG_DSTS[$i]}"
+    local bak="${SYNCED_CONFIG_BAKS[$i]}"
+    if [[ -n "$bak" && -f "$bak" ]]; then
+      cp -p "$bak" "$dst"
+      echo "[INFO] 回滚已恢复原配置: $(basename "$dst") <- $(basename "$bak")" >&2
+    elif [[ -z "$bak" && -f "$dst" ]]; then
+      rm -f "$dst"
+      echo "[INFO] 回滚已移除新增配置: $(basename "$dst")" >&2
+    fi
+  done
+}
+
 sync_upgrade_configs() {
   local pkg_dir="$1"
   local sync_flag="$2"
@@ -437,6 +505,8 @@ sync_upgrade_configs() {
   ts="$(date +%Y%m%d-%H%M%S)"
   local synced_any=0
   local has_diff=0
+  SYNCED_CONFIG_DSTS=()
+  SYNCED_CONFIG_BAKS=()
 
   for fname in docker-compose.yaml config.prod.yaml; do
     local src="${pkg_dir}/${fname}"
@@ -446,8 +516,14 @@ sync_upgrade_configs() {
         has_diff=1
         if [[ "$sync_flag" -eq 1 ]]; then
           if [[ -f "$dst" ]]; then
-            cp -p "$dst" "${dst}.bak.${ts}"
+            local bak="${dst}.bak.${ts}"
+            cp -p "$dst" "$bak"
+            SYNCED_CONFIG_DSTS+=("$dst")
+            SYNCED_CONFIG_BAKS+=("$bak")
             echo "[INFO] 已备份原 ${fname} -> ${fname}.bak.${ts}"
+          else
+            SYNCED_CONFIG_DSTS+=("$dst")
+            SYNCED_CONFIG_BAKS+=("")
           fi
           cp "$src" "$dst"
           echo "[OK] 已同步更新 ${fname}（严格未修改 ${ENV_FILE}）"
@@ -477,7 +553,10 @@ set_env_app_version() {
     sed -i.bak "s|^APP_VERSION=.*|APP_VERSION=${ver}|" "$ENV_FILE"
     rm -f "${ENV_FILE}.bak"
   else
-    echo "APP_VERSION=${ver}" >> "$ENV_FILE"
+    if [[ -s "$ENV_FILE" ]] && [[ -n "$(tail -c 1 "$ENV_FILE" 2>/dev/null || true)" ]]; then
+      printf '\n' >> "$ENV_FILE"
+    fi
+    printf 'APP_VERSION=%s\n' "$ver" >> "$ENV_FILE"
   fi
   chmod 600 "$ENV_FILE" 2>/dev/null || true
   export APP_VERSION="$ver"
@@ -554,13 +633,25 @@ cmd_upgrade() {
   local upgrade_timeout="${UPGRADE_HEALTH_TIMEOUT:-120}"
   echo "=== 步骤 4/4: 验证服务健康（失败将自动回滚至 ${PREV_VERSION:-原版本}） ==="
   if ! dc up -d --no-deps --force-recreate app || ! wait_healthy "$upgrade_timeout"; then
+    local need_rollback=0
+    if [[ ${#SYNCED_CONFIG_DSTS[@]} -gt 0 ]]; then
+      need_rollback=1
+    fi
     if [[ "$env_updated" -eq 1 && -n "$PREV_VERSION" && "$PREV_VERSION" != "$new_version" ]]; then
-      echo "[WARN] 新版本 APP_VERSION=${new_version} 启动或健康检查失败，开始自动回滚至旧版本 APP_VERSION=${PREV_VERSION} ..." >&2
-      set_env_app_version "$PREV_VERSION"
+      need_rollback=1
+    fi
+    if [[ "$need_rollback" -eq 1 ]]; then
+      echo "[WARN] 新版本 APP_VERSION=${new_version:-${APP_VERSION}} 启动或健康检查失败，开始自动回滚至旧版本 APP_VERSION=${PREV_VERSION:-原版本} ..." >&2
+      if [[ ${#SYNCED_CONFIG_DSTS[@]} -gt 0 ]]; then
+        restore_synced_configs
+      fi
+      if [[ "$env_updated" -eq 1 && -n "$PREV_VERSION" && "$PREV_VERSION" != "$new_version" ]]; then
+        set_env_app_version "$PREV_VERSION"
+      fi
       if dc up -d --no-deps --force-recreate app && wait_healthy "$upgrade_timeout"; then
-        echo "[OK] 自动回滚成功：已恢复 ${ENV_FILE} 中 APP_VERSION=${PREV_VERSION} 并重建旧版本 app 容器（healthy）。" >&2
+        echo "[OK] 自动回滚成功：已恢复 ${ENV_FILE} 中 APP_VERSION=${PREV_VERSION:-${APP_VERSION}} 与原配置并重建旧版本 app 容器（healthy）。" >&2
       else
-        echo "[ERROR] 自动回滚至 APP_VERSION=${PREV_VERSION} 后仍未恢复健康，请立即人工排查外接数据库与日志！" >&2
+        echo "[ERROR] 自动回滚至 APP_VERSION=${PREV_VERSION:-${APP_VERSION}} 后仍未恢复健康，请立即人工排查外接数据库与日志！" >&2
       fi
     fi
     exit 1

@@ -71,6 +71,13 @@ _IDENT_RE = re.compile(r'^[A-Za-z0-9_]+$')
 def _compile_mysql_create_table_utf8mb4(element: CreateTable, compiler: Any, **kw: Any) -> str:
     """Ensure MySQL/OceanBase CREATE TABLE DDL always specifies DEFAULT CHARSET=utf8mb4."""
     ddl = compiler.visit_create_table(element, **kw)
+    table = getattr(element, 'element', None)
+    mysql_opts = getattr(table, 'dialect_options', {}).get('mysql', {}) if table is not None else {}
+    if any(
+        mysql_opts.get(opt)
+        for opt in ('charset', 'default_charset', 'character_set', 'default_character_set')
+    ):
+        return ddl
     tail_idx = ddl.rfind(')')
     tail_upper = ddl[tail_idx:].upper() if tail_idx != -1 else ddl.upper()
     if 'CHARSET' not in tail_upper and 'CHARACTER SET' not in tail_upper:

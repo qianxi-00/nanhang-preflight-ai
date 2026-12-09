@@ -371,7 +371,7 @@ def _evaluate_baseline_recall(tmp_path: Path, cases: list[dict]) -> float:
         matched = 0
         for case in cases:
             words, weights, parents = query_terms_with_weights(
-                case['query'], synonyms={}, include_bigrams=False, include_headers=False,
+                case['query'], include_synonyms=False, include_bigrams=False, include_headers=False,
             )
             # Simulate baseline without synonyms/bigrams by directly calling store.lexical.
             raw_hits = store.lexical(
