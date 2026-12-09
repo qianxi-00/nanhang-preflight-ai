@@ -14,6 +14,7 @@
 | 文件开始解析、成功或失败 | 算法 → 业务 | `POST /api/v1/qa-provider/document-status` | `204` 已接收 |
 | 在线输入时获取标准问题联想 | 业务 → 算法 | `POST /api/v1/qa/suggestions` | `200` 标准问题候选列表 |
 | 在线提交自由提问或接回中断的流 | 业务 → 算法 | `POST /api/v1/qa/ask` | `200` SSE |
+| 只读查询知识库就绪诊断状态 | 业务 / 运维 → 算法 | `GET /api/v1/qa/readiness` | `200` FAQ 与文档就绪统计 |
 
 联调内网使用 HTTP 与 UTF-8，问答和 SOP 入站默认使用独立的 Bearer 服务凭证；受控的单一凭证测试部署可设置 `QA_SHARE_SOP_INGRESS_TOKEN=true`，使问答 API 与 SOP API 均只接受 `SERVICE_TOKEN`，拒绝旧问答入站 token。此选项只影响算法入站。QA 状态回调仍由 `QA_PROVIDER_TOKEN` 鉴权，原件下载仍由 `QA_FILE_TOKEN` 鉴权，互不替代。业务环境若已配置 HTTPS，也可沿用。文档检索自动使用本轮开始时已启用且索引就绪的共享知识。iPad 断网时由业务侧处理已同步快捷问答及提示。在线问答与 SOP、录音、计时和纪要任务独立。
 
@@ -60,7 +61,7 @@
 | `done` | `answer` | 完整正文或固定提示。部分覆盖时正文包含未覆盖提示 |
 | `done` | `sources` | FAQ 来源或按正文首次引用顺序排列的实际文档来源 |
 | `done` | `uncovered` | 资料未覆盖的问题点。部分覆盖时至少一项，其余为空数组 |
-| `done` | `error` | 失败时必填，含 `code` 与 `message` |
+| `done` | `error` | 失败时必填，含 `code` 与 `message`；当 `code=KNOWLEDGE_NOT_READY` 时可附带诊断 `detail`（`faq_snapshot_missing` / `no_active_documents` / `documents_processing`） |
 
 **部分覆盖示例，按事件顺序展开**
 
@@ -148,7 +149,7 @@
 
 | 流内 `error.code` | 处理场景 |
 |---|---|
-| `KNOWLEDGE_NOT_READY` | 标准 QA 尚未完成初始化，或文档分支所需的共享索引尚未就绪 |
+| `KNOWLEDGE_NOT_READY` | 标准 QA 尚未完成初始化，或文档分支所需的共享索引尚未就绪。`error.detail` 区分：`faq_snapshot_missing`（FAQ 快照缺失）、`documents_processing`（尚无生效文档且存在解析中文档）、`no_active_documents`（无生效文档，如尚无启用 FAQ 或所有已导入文档已停用/失败）。当已发布且存在启用的 FAQ 且知识库中未配置任何未删除文档（纯 FAQ 模式）时，未命中 FAQ 将直接返回 `unsupported` 而非 `KNOWLEDGE_NOT_READY` |
 | `FAQ_MATCH_FAILED` | 标准 QA 匹配服务故障 |
 | `RETRIEVAL_FAILED` | 文档检索或查询改写失败。可选的向量召回和重排服务故障时自动降级，不单独报错 |
 | `GENERATION_FAILED` | 答案生成服务故障或结果格式无效 |
@@ -256,6 +257,32 @@
 ```
 
 业务用 `document_id` 和**内容版本**更新解析状态。改名、改分类和启停本身均不触发解析状态回调。已收到终态时忽略迟到的 `processing`，重复通知、旧内容或已删除记录的通知也返回 `204`。回调成功确认或忽略后返回空体，未收到 `204` 时算法重试同一通知。
+
+## 5. 只读知识就绪诊断
+
+`GET /api/v1/qa/readiness`（测试台 BFF 代理路径：`GET /api/qa/readiness`），使用与在线问答相同的 Bearer 服务凭证鉴权，不修改任何数据库状态。用于业务侧、运维脚本或测试台排查 `KNOWLEDGE_NOT_READY` 根因。
+
+| 响应字段 | 类型 | 中文说明 |
+|---|---|---|
+| `ready` | boolean | 问答服务当前是否具备可用知识（文档就绪或仅 FAQ 模式就绪时为 `true`） |
+| `faq_etag` | string \| null | 当前生效且快照行存在的 FAQ 快照 ETag；快照缺失时为 `null` |
+| `enabled_faq_count` | integer | 当前生效快照中的已启用标准问答条数 |
+| `active_doc_count` | integer | 已启用且存在已完成索引版本的生效文档数 |
+| `processing_doc_count` | integer | 最新版本处于 `pending` / `processing` 状态的未删除文档数 |
+| `failed_doc_count` | integer | 最新版本处于 `failed` 状态的未删除文档数 |
+| `detail` | string | 就绪诊断码：`ready`、`faq_only`、`faq_snapshot_missing`、`documents_processing`、`no_active_documents` |
+
+```json
+{
+  "ready": true,
+  "faq_etag": "push:demo",
+  "enabled_faq_count": 3,
+  "active_doc_count": 2,
+  "processing_doc_count": 0,
+  "failed_doc_count": 0,
+  "detail": "ready"
+}
+```
 
 ## HTTP 错误
 

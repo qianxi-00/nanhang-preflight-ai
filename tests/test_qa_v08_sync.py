@@ -138,13 +138,25 @@ def test_faq_batch_publishes_once_and_keeps_only_referenced_snapshots(tmp_path):
             turns.submit({'session_id': 'c2dabdf0-42fb-4e77-8edf-31100da5d800', 'request_id': 'pins-first',
                           'question': '合成问题？'})
             second = push(change(0, 'disable', 'v3'))
-            assert stored() == {first, second}
+            # Keeps unfinished-turn-pinned snapshot plus latest N=5 recent snapshots.
+            assert {first, second} <= stored() and len(stored()) <= 5
             assert [item['faq_id'] for item in turns.store.current_faq()] == ['faq-1', 'faq-2']
             third = push(change(1, 'disable', 'v3'))
-            assert stored() == {first, second, third}
-            # The emptied inventory has the original content again. The turn still pins the first snapshot.
-            assert push(change(2, 'disable', 'v3')) == empty
-            assert stored() == {first, third, empty}
+            assert {first, second, third} <= stored()
+            # Push 4 more distinct snapshots to verify GC trims beyond latest 5 while keeping unfinished-turn `first`.
+            v = 3
+            recent_etags = []
+            for _ in range(4):
+                recent_etags.append(push(change(2, 'update', f'v{v}', question=f'更新问题{v}？', answer=f'答{v}')))
+                v += 1
+            after_gc = stored()
+            assert first in after_gc  # Still pinned by unfinished turn!
+            assert empty not in after_gc  # Evicted once older than latest 5 and unreferenced!
+            assert second not in after_gc
+            assert set(recent_etags) <= after_gc
+            # Emptying inventory produces the original empty ETag again.
+            assert push(change(2, 'disable', f'v{v}')) == empty
+            assert first in stored() and empty in stored()
             assert turns.store.current_faq() == []
     finally:
         turns.store.close()

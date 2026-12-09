@@ -384,8 +384,16 @@ def _split_md_section_segments(section_lines: list[str]) -> list[tuple[int, int,
     return segments
 
 
+def decode_text_bytes(data: bytes) -> str:
+    """Decode TXT/MD bytes as UTF-8 (with optional BOM), falling back to GB18030 for legacy Chinese files."""
+    try:
+        return data.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return data.decode('gb18030')
+
+
 def _text_chunks(data, fmt, *, max_chars=_DEFAULT_CHUNK_MAX_CHARS, overlap=_DEFAULT_CHUNK_OVERLAP_CHARS):
-    text = data.decode('utf-8-sig')
+    text = decode_text_bytes(data)
     if '\0' in text:
         raise ParseError('原件包含无效文本。')
     lines = text.splitlines(keepends=True)

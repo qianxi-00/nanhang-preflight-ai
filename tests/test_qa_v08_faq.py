@@ -118,6 +118,8 @@ def test_failed_inventory_import_rolls_back_snapshot_and_receipts(turns):
         complete_faq_sync(conn)
         raise RuntimeError('abort import')
     assert turns.suggest('手册')['items'][0]['version'] == FAQ['version']
+    # Enable 003 cutover isolation explicitly to verify pre-confirmation holdback.
+    turns.store.legacy_cutover = True
     assert turns.sync_item(dict(create, answer='修正导入内容'))['result'] == 'ok'
     assert turns.sync_item(enable)['result'] == 'ok'
     with pytest.raises(TurnError):
@@ -172,18 +174,19 @@ def test_snapshot_collection_cannot_remove_a_snapshot_between_read_and_pin(datab
                     or 'qa_faq_head.etag' not in statement or 'qa_faq_snapshots' in statement):
                 return
             interleaved.append(True)
-            for version in ('v3', 'v4'):
+            # Publish 6 versions (> recent-5 GC retention) so the initial v2 snapshot is actually collected.
+            for version in ('v3', 'v4', 'v5', 'v6', 'v7', 'v8'):
                 result = sync_faq_item(conn, dict(FAQ, version=version, operation='update', answer=version))
                 assert result['result'] == 'ok'
 
         event.listen(turns.store.engine, 'after_cursor_execute', publish_twice)
         try:
             if operation == 'suggest':
-                assert turns.store.current_faq()[0]['answer'] == 'v4'
+                assert turns.store.current_faq()[0]['answer'] == 'v8'
             else:
                 turns.submit(ask())
                 assert turns.once()
-                assert turns.events(SESSION, 'ask-01')[-1][1]['answer'] == 'v4'
+                assert turns.events(SESSION, 'ask-01')[-1][1]['answer'] == 'v8'
             assert interleaved == [True]
         finally:
             event.remove(turns.store.engine, 'after_cursor_execute', publish_twice)

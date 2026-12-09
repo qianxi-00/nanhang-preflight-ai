@@ -421,19 +421,24 @@ def test_contextual_text_and_clean_tokenization_without_5x_subword_or_garbage_2g
     )
     assert rec['quote'].startswith('客舱乘务员')  # Pure quote untouched!
     indexed = set(rec['terms'].split())
-    assert {'客舱机组操作手册', '客舱乘务员', '锂电池', '100wh', '100', 'wh', 'ccar-121-r7', 'ccar121', 'ccar', '121', 'r7'} <= indexed
+    assert {'客舱乘务员', '锂电池', '100wh', '100', 'wh', 'ccar-121-r7', 'ccar121', 'ccar', '121', 'r7'} <= indexed
     assert {'3.2.1.4', '3.2.1', '3.2'} <= indexed
-    # Cross-word garbage 2-grams like '员应' / '应核' must NOT pollute inverted index!
+    # Filename/section tokens are separated into `hdr:` namespace (weight 0.3) instead of polluting body postings.
+    assert 'hdr:客舱机组操作手册' in indexed
+    assert '客舱机组操作手册' not in indexed
+    # CJK bigrams live strictly under `bg:` prefix; bare cross-word garbage 2-grams stay absent!
     assert '员应' not in indexed
     assert '应核' not in indexed
 
-    # Query tokenization: primary concept '客舱乘务员' gets weight 1.0; fallback subwords get 0.40 with parent link.
+    # Query tokenization: primary concept '客舱乘务员' gets weight 1.0; domain words like 规定/要求 are downweighted; hard stopwords stripped.
     words, weights, parents = query_terms_with_weights('客舱乘务员的具体规定和要求有哪些？')
     assert '客舱乘务员' in words
     assert weights['客舱乘务员'] == 1.0
     assert '客舱乘务员' not in parents
-    for stop in ('规定', '要求', '具体', '哪些'):
+    for stop in ('具体', '哪些'):
         assert stop not in words
+    for soft in ('规定', '要求'):
+        assert soft in words and weights[soft] <= 0.30
     for sub in ('客舱', '乘务员'):
         if sub in words:
             assert weights[sub] == 0.40

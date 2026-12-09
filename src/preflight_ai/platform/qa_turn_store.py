@@ -1,4 +1,5 @@
 import json
+import logging
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -30,6 +31,11 @@ from preflight_ai.platform.db_compat import (
 )
 from preflight_ai.platform.qa_sync_ledger import TURN_EVENTS_CHANNEL, WORKER_WAKE_CHANNEL, pg_notify
 from preflight_ai.platform.wakeup import TOPIC_QA_TURN_EVENT, TOPIC_QA_WORK, notify_wakeup
+
+
+log = logging.getLogger(__name__)
+_FAQ_SNAPSHOT_KEEP_RECENT = 5
+_FAQ_SNAPSHOT_WARN_BYTES = 8 * 1024 * 1024
 
 
 class LeaseLost(Exception):
@@ -76,38 +82,101 @@ def _lock_push_head(conn):
     return conn.execute(select(faq_head.c.etag).where(faq_head.c.id == _PUSH_HEAD).with_for_update()).scalar_one()
 
 
-def _publish_faq(conn, previous_etag):
+def _publish_faq(conn, previous_etag, *, recent_etags=(), max_keep: int = _FAQ_SNAPSHOT_KEEP_RECENT):
     items = conn.scalars(select(faq_current.c.content).where(faq_current.c.enabled).order_by(faq_current.c.faq_id)).all()
     data = json.dumps(items, sort_keys=True, separators=(',', ':')).encode('ascii')
+    if len(data) > _FAQ_SNAPSHOT_WARN_BYTES:
+        log.warning(
+            'qa_faq_snapshot_size_exceeded bytes=%d threshold_bytes=%d count=%d',
+            len(data), _FAQ_SNAPSHOT_WARN_BYTES, len(items),
+        )
     # Unquoted internal keys cannot collide with the provider's strong ETags.
     etag = 'push:' + sha256(data).hexdigest()
+    # Always ensure the snapshot row exists so manually deleted snapshot rows self-heal even when etag is unchanged.
+    conn.execute(insert_ignore(conn, faq_snapshots, {'etag': etag, 'items': items}))
     if etag != previous_etag:
-        conn.execute(insert_ignore(conn, faq_snapshots, {'etag': etag, 'items': items}))
         conn.execute(update(faq_head).where(faq_head.c.id == _PUSH_HEAD).values(etag=etag, revision=faq_head.c.revision + 1))
-        _collect_snapshots(conn, etag, previous_etag)
+        _collect_snapshots(conn, etag, previous_etag, recent_etags=recent_etags, max_keep=max_keep)
+    return etag, items
 
 
-def _collect_snapshots(conn, *keep):
-    """Delete pushed snapshots that no head or turn references. Legacy provider snapshots stay for the 003 audit.
+def _collect_snapshots(conn, *keep, recent_etags=(), max_keep: int = _FAQ_SNAPSHOT_KEEP_RECENT):
+    """Delete pushed snapshots not referenced by active head, unfinished turns, or the latest N snapshots.
 
-    The replaced snapshot stays as well: a turn being submitted right now may have read it as the head.
+    Legacy provider snapshots stay for the 003 audit. Finished turns referencing evicted snapshots have
+    their ``faq_etag`` cleared first so FK constraints never pin obsolete snapshots indefinitely.
     """
-    unused = faq_snapshots.delete().where(
-        faq_snapshots.c.etag.startswith('push:'), faq_snapshots.c.etag.not_in([etag for etag in keep if etag is not None]),
-        ~exists().where(faq_head.c.etag == faq_snapshots.c.etag),
-        ~exists().where(turns.c.faq_etag == faq_snapshots.c.etag),
-    )
+    keep_explicit = [etag for etag in dict.fromkeys(keep) if etag is not None]
+    limit = max(len(keep_explicit), int(max_keep))
+    protected = list(keep_explicit)
+    for etag in recent_etags:
+        if len(protected) >= limit:
+            break
+        if etag is not None and etag not in protected:
+            protected.append(etag)
     try:
         with conn.begin_nested():
-            conn.execute(unused)
+            cand_stmt = select(faq_snapshots.c.etag).where(
+                faq_snapshots.c.etag.startswith('push:'),
+                faq_snapshots.c.etag.not_in(protected) if protected else true(),
+                ~exists().where(faq_head.c.etag == faq_snapshots.c.etag),
+                ~exists().where((turns.c.faq_etag == faq_snapshots.c.etag) & turns.c.status.is_(None)),
+            )
+            cand_res = conn.execute(cand_stmt)
+            if cand_res is None or not hasattr(cand_res, 'scalars'):
+                return
+            candidates = list(cand_res.scalars().all())
+            if not candidates:
+                return
+            extra_keep = max(0, int(max_keep) - len(protected))
+            if extra_keep > 0 and len(candidates) > extra_keep:
+                usage_res = conn.execute(
+                    select(turns.c.faq_etag, func.max(turns.c.created_at))
+                    .where(turns.c.faq_etag.in_(candidates))
+                    .group_by(turns.c.faq_etag)
+                )
+                last_used = {row[0]: float(row[1] or 0.0) for row in usage_res.all()} if usage_res is not None else {}
+                ordered_cands = sorted(candidates, key=lambda tag: (last_used.get(tag, 0.0), tag), reverse=True)
+                evict = ordered_cands[extra_keep:]
+            elif extra_keep >= len(candidates):
+                evict = []
+            else:
+                evict = candidates
+            for offset in range(0, len(evict), 200):
+                batch = evict[offset:offset + 200]
+                conn.execute(
+                    update(turns)
+                    .where(turns.c.status.is_not(None), turns.c.faq_etag.in_(batch))
+                    .values(faq_etag=None)
+                )
+                conn.execute(
+                    faq_snapshots.delete().where(
+                        faq_snapshots.c.etag.in_(batch),
+                        ~exists().where(faq_head.c.etag == faq_snapshots.c.etag),
+                        ~exists().where(turns.c.faq_etag == faq_snapshots.c.etag),
+                    )
+                )
     except IntegrityError:
         pass  # A concurrent turn pinned one of them. A later publish collects the rest.
 
 
-def _apply_faq(conn, item, previous_item, *, publish=True):
+def _apply_faq(
+    conn,
+    item,
+    previous_item,
+    *,
+    publish=True,
+    legacy_cutover=False,
+    recent_etags=(),
+    max_keep: int = _FAQ_SNAPSHOT_KEEP_RECENT,
+    published_out=None,
+):
     # Different resource IDs can both change the single published snapshot.
-    # Lock its head before reading or modifying the enabled inventory.
-    etag = _lock_push_head(conn)
+    # When publishing immediately, lock the push head before mutating; for deferred batches (publish=False),
+    # sync_batch locks qa_sync_heads in sorted faq_id order first and locks push head once at batch end.
+    etag = _lock_push_head(conn) if publish else None
+    if hasattr(conn, 'info') and isinstance(conn.info, dict):
+        conn.info['qa_faq_touched'] = True
     operation = item['operation']
     faq_id = item['faq_id']
     if operation in ('create', 'update'):
@@ -122,21 +191,44 @@ def _apply_faq(conn, item, previous_item, *, publish=True):
     else:
         enabled = operation == 'enable'
         conn.execute(faq_current.update().where(faq_current.c.faq_id == faq_id).values(enabled=enabled))
-    if publish and etag is not None:
-        _publish_faq(conn, etag)
+    if publish and (etag is not None or not legacy_cutover):
+        pub = _publish_faq(conn, etag, recent_etags=recent_etags, max_keep=max_keep)
+        if published_out is not None:
+            published_out.append(pub)
 
 
-def sync_faq_item(conn, item, *, publish=True):
+def sync_faq_item(
+    conn,
+    item,
+    *,
+    publish=True,
+    legacy_cutover=False,
+    recent_etags=(),
+    max_keep: int = _FAQ_SNAPSHOT_KEEP_RECENT,
+    published_out=None,
+):
     """Apply a validated push in the caller's transaction, including its receipt.
 
     With publish=False the caller publishes once after its batch, see TurnStore.publish_faq.
     """
-    return qa_sync_ledger.apply_item(conn, item, 'faq', partial(_apply_faq, publish=publish))
+    return qa_sync_ledger.apply_item(
+        conn,
+        item,
+        'faq',
+        partial(
+            _apply_faq,
+            publish=publish,
+            legacy_cutover=legacy_cutover,
+            recent_etags=recent_etags,
+            max_keep=max_keep,
+            published_out=published_out,
+        ),
+    )
 
 
-def complete_faq_sync(conn):
+def complete_faq_sync(conn, *, recent_etags=(), max_keep: int = _FAQ_SNAPSHOT_KEEP_RECENT):
     """Publish the reconciled inventory, even when it contains zero enabled FAQs."""
-    _publish_faq(conn, _lock_push_head(conn))
+    return _publish_faq(conn, _lock_push_head(conn), recent_etags=recent_etags, max_keep=max_keep)
 
 
 sessions = Table(
@@ -173,9 +265,22 @@ def _set_sqlite_busy_timeout(dbapi_conn, _record):
 
 
 class TurnStore:
-    def __init__(self, database_url=None, *, initialize=False, role='default', engine=None):
+    def __init__(
+        self,
+        database_url=None,
+        *,
+        initialize=False,
+        role='default',
+        engine=None,
+        legacy_cutover: bool = False,
+        faq_snapshot_keep: int = _FAQ_SNAPSHOT_KEEP_RECENT,
+    ):
+        self.legacy_cutover = bool(legacy_cutover)
+        self._faq_snapshot_keep = max(2, int(faq_snapshot_keep))
         self._faq_cache = None
         self._faq_by_etag: OrderedDict[str, object] = OrderedDict()
+        self._recent_faq_etags: list[str] = []
+        self._on_faq_published: list = []
         self._faq_cache_lock = Lock()
         self._snapshot_cache: OrderedDict[str, object] = OrderedDict()
         self._snapshot_cache_lock = Lock()
@@ -326,54 +431,160 @@ class TurnStore:
                 conn.exec_driver_sql('BEGIN IMMEDIATE')
             yield conn
 
+    def register_faq_publish_hook(self, callback) -> None:
+        with self._faq_cache_lock:
+            if callback not in self._on_faq_published:
+                self._on_faq_published.append(callback)
+
+    def _recent_etags_snapshot(self) -> tuple[str, ...]:
+        with self._faq_cache_lock:
+            return tuple(self._recent_faq_etags)
+
+    def _record_published_faq(self, etag: str | None, items) -> None:
+        if etag is None or items is None:
+            return
+        with self._faq_cache_lock:
+            self._recent_faq_etags = [etag, *(e for e in self._recent_faq_etags if e != etag)][:self._faq_snapshot_keep]
+            hooks = list(self._on_faq_published)
+        for hook in hooks:
+            try:
+                hook(etag, items)
+            except Exception as exc:
+                log.warning('qa_faq_publish_hook_error error=%s', type(exc).__name__)
+
     def sync_item(self, item, *, publish=True):
+        recent = self._recent_etags_snapshot()
+        published: list[tuple[str, list]] = []
         with self._transaction() as conn:
-            return sync_faq_item(conn, item, publish=publish)
+            receipt = sync_faq_item(
+                conn,
+                item,
+                publish=publish,
+                legacy_cutover=self.legacy_cutover,
+                recent_etags=recent,
+                max_keep=self._faq_snapshot_keep,
+                published_out=published,
+            )
+        if published:
+            self._record_published_faq(*published[-1])
+        return receipt
 
     def sync_batch(self, items, apply_fn):
-        """Apply a whole FAQ sync batch and publish once in a single atomic transaction."""
+        """Apply a whole FAQ sync batch in sorted faq_id lock order and publish once atomically."""
+        ordered = sorted(
+            enumerate(items),
+            key=lambda pair: (
+                0,
+                pair[1]['faq_id'],
+                pair[0],
+            ) if isinstance(pair[1], dict) and isinstance(pair[1].get('faq_id'), str) else (1, '', pair[0]),
+        )
+        receipts = [None] * len(items)
+        recent = self._recent_etags_snapshot()
+        published = None
         with self._transaction() as conn:
-            receipts = [apply_fn(conn, item) for item in items]
-            etag = conn.execute(select(faq_head.c.etag).where(faq_head.c.id == _PUSH_HEAD)
-                                .with_for_update()).scalar_one_or_none()
-            if etag is not None:
-                _publish_faq(conn, etag)
-            return receipts
+            if hasattr(conn, 'info') and isinstance(conn.info, dict):
+                conn.info['qa_faq_touched'] = False
+            for orig_idx, item in ordered:
+                receipts[orig_idx] = apply_fn(conn, item)
+            touched = bool(conn.info.pop('qa_faq_touched', False)) if (
+                hasattr(conn, 'info') and isinstance(conn.info, dict)
+            ) else False
+            row = conn.execute(
+                select(faq_head.c.etag).where(faq_head.c.id == _PUSH_HEAD).with_for_update()
+            ).one_or_none()
+            if row is None and touched and not self.legacy_cutover:
+                etag = _lock_push_head(conn)
+                published = _publish_faq(conn, etag, recent_etags=recent, max_keep=self._faq_snapshot_keep)
+            elif row is not None and (row[0] is not None or not self.legacy_cutover):
+                published = _publish_faq(conn, row[0], recent_etags=recent, max_keep=self._faq_snapshot_keep)
+        if published is not None:
+            self._record_published_faq(*published)
+        return receipts
 
     def publish_faq(self):
-        """Publish the pushed inventory after a deferred batch. Nothing is published before the first confirmation."""
+        """Publish the pushed inventory after a deferred batch.
+
+        When ``legacy_cutover`` is False (default), a NULL push head is published immediately so FAQ sync
+        cannot remain stuck. When ``legacy_cutover`` is True, publishing waits for explicit ``complete_faq_sync()``.
+        """
+        recent = self._recent_etags_snapshot()
+        published = None
         with self._transaction() as conn:
-            etag = conn.execute(select(faq_head.c.etag).where(faq_head.c.id == _PUSH_HEAD)
-                                .with_for_update()).scalar_one_or_none()
-            if etag is not None:
-                _publish_faq(conn, etag)
+            row = conn.execute(
+                select(faq_head.c.etag).where(faq_head.c.id == _PUSH_HEAD).with_for_update()
+            ).one_or_none()
+            if row is None and not self.legacy_cutover:
+                etag = _lock_push_head(conn)
+                published = _publish_faq(conn, etag, recent_etags=recent, max_keep=self._faq_snapshot_keep)
+            elif row is not None and (row[0] is not None or not self.legacy_cutover):
+                published = _publish_faq(conn, row[0], recent_etags=recent, max_keep=self._faq_snapshot_keep)
+        if published is not None:
+            self._record_published_faq(*published)
 
     def begin_faq_sync(self):
         with self._transaction() as conn:
             begin_faq_sync(conn)
 
     def complete_faq_sync(self):
+        recent = self._recent_etags_snapshot()
         with self._transaction() as conn:
-            complete_faq_sync(conn)
+            published = complete_faq_sync(conn, recent_etags=recent, max_keep=self._faq_snapshot_keep)
+        if published is not None:
+            self._record_published_faq(*published)
+        return published
 
-    def ensure_fresh_faq_ready(self) -> bool:
-        """Bootstrap an initial pushed FAQ snapshot only on a fresh DB with zero snapshots and no non-NULL head ETag.
+    def ensure_fresh_faq_ready(self, *, legacy_cutover: bool | None = None) -> bool:
+        """Ensure an active FAQ snapshot exists.
 
-        Legacy databases undergoing 003 cutover already contain legacy snapshots or a non-NULL head ETag, so
-        ``begin_faq_sync()`` isolation semantics remain untouched.
+        When ``legacy_cutover`` is False (default), any NULL active head ETag publishes immediately
+        even if legacy head1/snapshots exist. When ``legacy_cutover`` is True, preserves 003 cutover
+        isolation by bootstrapping only when zero snapshots and no non-NULL head ETag exist.
         """
+        use_legacy = self.legacy_cutover if legacy_cutover is None else bool(legacy_cutover)
+        recent = self._recent_etags_snapshot()
+        published = None
         with self._transaction() as conn:
             with schema_lock(conn, 'preflight_qa_turn_schema', 1176505607):
                 if not inspect(conn).has_table(faq_current.name):
                     return False
-                has_snapshot = conn.scalar(select(faq_snapshots.c.etag).limit(1)) is not None
-                has_head_etag = conn.scalar(
-                    select(faq_head.c.etag).where(faq_head.c.etag.is_not(None)).limit(1)
-                ) is not None
-                if has_snapshot or has_head_etag:
-                    return False
-                complete_faq_sync(conn)
-                return True
+                if use_legacy:
+                    has_snapshot = conn.scalar(select(faq_snapshots.c.etag).limit(1)) is not None
+                    has_head_etag = conn.scalar(
+                        select(faq_head.c.etag).where(faq_head.c.etag.is_not(None)).limit(1)
+                    ) is not None
+                    if has_snapshot or has_head_etag:
+                        return False
+                    published = complete_faq_sync(conn, recent_etags=recent, max_keep=self._faq_snapshot_keep)
+                else:
+                    active_etag = conn.scalar(_active_head(faq_head.c.etag))
+                    if active_etag is not None:
+                        return False
+                    published = complete_faq_sync(conn, recent_etags=recent, max_keep=self._faq_snapshot_keep)
+        if published is not None:
+            self._record_published_faq(*published)
+        return True
+
+    def faq_readiness(self) -> tuple[str | None, int]:
+        """Read-only check returning (verified_faq_etag, enabled_faq_count)."""
+        with self._memory_lock, self.engine.connect() as conn:
+            etag = conn.scalar(_active_head(faq_head.c.etag))
+            if etag is None:
+                return None, 0
+            cached = self._get_cached_faq(etag)
+            if cached is not None:
+                exists_row = conn.scalar(select(faq_snapshots.c.etag).where(faq_snapshots.c.etag == etag))
+                if exists_row is None:
+                    return None, 0
+                return etag, len(cached)
+            row = conn.execute(
+                select(faq_snapshots.c.etag, faq_snapshots.c['items']).where(faq_snapshots.c.etag == etag)
+            ).one_or_none()
+            if row is None or row[1] is None:
+                return None, 0
+            etag, items = row
+        self._cache_faq(etag, items, set_head=True)
+        return etag, len(items)
 
     def faq_head(self):
         with self._memory_lock, self.engine.connect() as conn:
@@ -392,6 +603,7 @@ class TurnStore:
             if head['etag'] == etag:
                 return False
             conn.execute(update(faq_head).where(faq_head.c.id == 1).values(etag=etag, revision=revision + 1))
+        self._record_published_faq(etag, items)
         return True
 
     def _cache_faq(self, etag: str, items, *, set_head: bool = True) -> None:

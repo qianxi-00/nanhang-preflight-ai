@@ -34,6 +34,8 @@ log = logging.getLogger(__name__)
 _SCHEMA_RECHECK_SECONDS = 300.0
 _PG_FALLBACK_POLL_SECONDS = 30.0
 _EMBED_BACKFILL_INTERVAL_SECONDS = 30.0
+_FAQ_EMBED_PREWARM_INTERVAL_SECONDS = 10.0
+_INDEX_GC_INTERVAL_SECONDS = 300.0
 _TURN_POLL_MAX_SECONDS = 1.5
 _INDEX_POLL_MAX_SECONDS = 3.0
 _UDP_TURN_POLL_MAX_SECONDS = 5.0
@@ -45,7 +47,10 @@ _MAX_INDEX_THREADS = 4
 
 def _stores(settings, *, role='qa_worker', engine=None):
     url = settings.qa_database_url or settings.database_url
-    turn_store = TurnStore(url, role=role, engine=engine)
+    turn_kwargs = {'role': role, 'engine': engine}
+    if _supports_kwarg(TurnStore.__init__, 'legacy_cutover'):
+        turn_kwargs['legacy_cutover'] = bool(getattr(settings, 'qa_legacy_cutover', False))
+    turn_store = TurnStore(url, **turn_kwargs)
     index_kwargs = {}
     if _supports_kwarg(IndexStore.__init__, 'role'):
         index_kwargs['role'] = role
@@ -425,6 +430,13 @@ def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads
                     log.info('qa_startup_lex_warmup_done versions=%d', warmed)
             except Exception as exc:
                 log.debug('qa_startup_lex_warmup_error error=%s', type(exc).__name__)
+        if not stop.is_set() and getattr(knowledge, 'embed', None) is not None:
+            precompute_fn = getattr(turns, 'precompute_faq_embeddings', None)
+            if callable(precompute_fn):
+                try:
+                    precompute_fn(block=False)
+                except Exception as exc:
+                    log.debug('qa_startup_faq_embed_warmup_error error=%s', type(exc).__name__)
 
     def _index_step():
         started = monotonic()
@@ -490,6 +502,29 @@ def serve(stop, *, turns, knowledge, poll_seconds, turn_threads=1, index_threads
             'qa-embed-backfill',
             lambda: _loop(stop, _EMBED_BACKFILL_INTERVAL_SECONDS, _backfill_step, 'embed_backfill'),
         ))
+    faq_precompute_fn = getattr(turns, 'precompute_faq_embeddings', None)
+    if getattr(knowledge, 'embed', None) is not None and callable(faq_precompute_fn):
+        def _faq_prewarm_step():
+            faq_precompute_fn(block=True)
+            return False
+
+        dispatchers.append((
+            'qa-faq-embed-prewarm',
+            lambda: _loop(stop, _FAQ_EMBED_PREWARM_INTERVAL_SECONDS, _faq_prewarm_step, 'faq_embed_prewarm'),
+        ))
+    index_store = getattr(knowledge, 'store', None)
+    gc_fn = getattr(index_store, 'gc_old_versions', None)
+    if callable(gc_fn):
+        gc_min_age = max(float(getattr(turns, 'turn_timeout_seconds', 120)) * 2.0, 300.0)
+
+        def _gc_step():
+            cleaned = gc_fn(min_age_seconds=gc_min_age)
+            return bool(cleaned)
+
+        dispatchers.append((
+            'qa-index-gc',
+            lambda: _loop(stop, _INDEX_GC_INTERVAL_SECONDS, _gc_step, 'index_gc'),
+        ))
 
     threads: list[Thread] = []
     errors: list[BaseException] = []
@@ -534,6 +569,8 @@ def main():
                          help='为可检索但缺少当前向量的已完成版本补算向量后退出，不改切片、解析状态和回调。')
     actions.add_argument('--embedding-status', action='store_true',
                          help='只读统计缺少当前模型向量的已完成内容版本数量，不调用模型。')
+    actions.add_argument('--publish-faq', action='store_true',
+                         help='按当前已启用的 FAQ 重新发布快照并自愈缺失快照行，不启动常驻服务。')
     parser.add_argument('--bootstrap-empty-faq', action='store_true',
                         help='仅在全新空库从未发布过任何 FAQ 快照时自动发布首版快照，避免 KNOWLEDGE_NOT_READY。')
     args = parser.parse_args()
@@ -549,6 +586,12 @@ def main():
             index_store.initialize()
             if args.bootstrap_empty_faq and turn_store.ensure_fresh_faq_ready():
                 log.info('qa_fresh_faq_bootstrapped')
+            return
+        if args.publish_faq:
+            turn_store.ensure_schema()
+            etag, items = turn_store.complete_faq_sync()
+            log.info('qa_faq_published_manual etag=%s count=%d', etag, len(items))
+            print(json.dumps({'etag': etag, 'enabled_faq_count': len(items)}, ensure_ascii=False))
             return
         if args.embedding_status:
             print(json.dumps({'versions': index_store.embedding_backlog_count(_embedding_id(settings))}))
@@ -587,9 +630,18 @@ def main():
                                chunk_max_chars=settings.qa_chunk_max_chars,
                                chunk_overlap_chars=settings.qa_chunk_overlap_chars)
             try:
-                knowledge = Knowledge(index_store, provider=provider, parser=reader, embed=embed, rerank=reranker,
-                                      lease_seconds=settings.qa_lease_seconds, embedding_id=embedding_id,
-                                      retrieval_top_k=settings.qa_retrieval_top_k)
+                knowledge_kwargs = {
+                    'provider': provider,
+                    'parser': reader,
+                    'embed': embed,
+                    'rerank': reranker,
+                    'lease_seconds': settings.qa_lease_seconds,
+                    'embedding_id': embedding_id,
+                    'retrieval_top_k': settings.qa_retrieval_top_k,
+                }
+                if _supports_kwarg(Knowledge.__init__, 'synonyms'):
+                    knowledge_kwargs['synonyms'] = getattr(settings, 'qa_synonyms', None)
+                knowledge = Knowledge(index_store, **knowledge_kwargs)
                 turn_lease_seconds = min(
                     settings.qa_lease_seconds,
                     max(30, settings.qa_turn_timeout_seconds // 2),

@@ -48,6 +48,7 @@ def test_online_qa_operations_and_credentials():
     assert contract['openapi'] == '3.1.0'
     assert contract['info']['version'] == '0.8.0'
     expected = {path: {'post'} for path in (ASK, '/api/v1/qa/suggestions', FAQS, DOCUMENTS, CALLBACK)}
+    expected['/api/v1/qa/readiness'] = {'get'}
     assert set(paths) == expected.keys()
     for path, verbs in expected.items():
         assert set(paths[path]) & {'get', 'post', 'put', 'delete', 'patch'} == verbs

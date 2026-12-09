@@ -20,7 +20,8 @@ import jieba
 from sqlalchemy.exc import SQLAlchemyError
 
 from preflight_ai.platform.qa_docreader import (
-    ParseError, _DOCX_XML_MAX_BYTES, _DOCX_XML_MAX_RATIO, check_docx_archive, read_zip_member_bounded,
+    ParseError, _DOCX_XML_MAX_BYTES, _DOCX_XML_MAX_RATIO, check_docx_archive,
+    decode_text_bytes, read_zip_member_bounded,
 )
 from preflight_ai.platform.qa_provider import TemporaryError
 
@@ -62,9 +63,15 @@ _AVIATION_TERMS = (
     '机长', '飞行机组', '航前协作', '航前协作会', '航前准备', '航前准备会', '航前协同', '航后讲评',
     '安全演示', '安全检查', '客舱安全检查', '证照检查', '应急演练', '清舱',
     '执勤期', '值勤期', '飞行时间', '休息期', '排班', '备份', '复训', '差异训练', '转机型训练',
-    '最低设备清单', '最低数量配备', '运行规范', '手册修订', '有效版本', '飞行关键阶段',
+    '最小设备清单', '最低设备清单', '最低数量配备', '运行规范', '手册修订', '有效版本', '飞行关键阶段',
     '非法干扰', '扰乱行为', '机上安保', '安全带', '清点人数', '突发事件', '民航局', '局方',
+    '灭火器', '酒测', '酒精测试', '酒精检测', '饮酒检测', '氧气瓶', '手提式氧气瓶', '应急门',
+    '紧急出口', '滑梯', '充气滑梯', '逃生滑梯', '撤除预位', '航前会', '气流颠簸', '晴空颠簸',
+    '失压', '自动体外除颤器', '应急医疗箱', '防疫包',
 )
+_SOFT_DOMAIN_TERMS = frozenset({
+    '规定', '标准', '流程', '执行', '条件', '办法', '要求',
+})
 _STOPWORDS = frozenset({
     '的', '了', '和', '与', '及', '或', '在', '是', '有', '为', '于', '以', '对', '把', '被',
     '从', '由', '将', '向', '到', '之', '中', '上', '下', '内', '等', '这', '那', '其', '该',
@@ -73,13 +80,72 @@ _STOPWORDS = frozenset({
     '一个', '一种', '可以吗', '行吗', '能吗', '怎么处理', '怎么办', '是什么', '在哪里',
     '我们', '你们', '他们', '自己', '这里', '那里', '这个', '那个', '这些', '那些',
     '如果', '要是', '的话', '时候', '一般', '通常', '关于', '有关', '相关', '进行', '能',
-    # Civil-aviation generic query boilerplate stopwords.
-    '规定', '要求', '流程', '标准', '办法', '条件', '情形', '具体', '应该', '应当', '需要',
-    '必须', '包括', '方面', '情况', '属于', '按照', '根据', '依据', '执行', '以及', '或者',
+    # Generic query boilerplate stopwords (domain-meaningful words like 规定/标准/流程/执行 stay indexed and downweighted).
+    '情形', '具体', '应该', '应当', '需要',
+    '必须', '包括', '方面', '情况', '属于', '按照', '根据', '依据', '以及', '或者',
     '并且', '同时', '另外', '此外', '当', '时', '应按', '有哪些', '有什么', '可以', '应', '需',
     'a', 'an', 'the', 'is', 'are', 'was', 'were', 'be', 'to', 'of', 'in', 'on', 'at',
     'for', 'with', 'by', 'from', 'as', 'and', 'or', 'if', 'it', 'this', 'that',
 })
+_BIGRAM_PREFIX = 'bg:'
+_HEADER_PREFIX = 'hdr:'
+_BIGRAM_WEIGHT = 0.35
+_HEADER_WEIGHT = 0.30
+_SYNONYM_WEIGHT = 0.75
+_SOFT_DOMAIN_WEIGHT = 0.25
+_BIGRAM_GLUE_CHARS = frozenset('的了和与及或在是有为于以对把被从由将向到之中上下内等这那其该吗呢吧啊呀哦嘛么')
+DEFAULT_QA_SYNONYMS: dict[str, tuple[str, ...]] = {
+    '充电宝': ('移动电源', '备用锂电池', '锂电池'),
+    '移动电源': ('充电宝', '备用锂电池'),
+    '灭火瓶': ('灭火器', '手提式灭火瓶', '海伦灭火瓶'),
+    '灭火器': ('灭火瓶', '手提式灭火瓶', '海伦灭火瓶'),
+    '酒测': ('酒精测试', '酒精检测', '饮酒检测'),
+    '酒精测试': ('酒测', '酒精检测'),
+    '酒精检测': ('酒测', '酒精测试'),
+    '氧气瓶': ('手提式氧气瓶', '便携式氧气瓶'),
+    '手提式氧气瓶': ('氧气瓶', '便携式氧气瓶'),
+    '便携式氧气瓶': ('氧气瓶', '手提式氧气瓶'),
+    '应急门': ('应急出口', '紧急出口'),
+    '应急出口': ('应急门', '紧急出口'),
+    '滑梯': ('充气滑梯', '应急滑梯', '逃生滑梯'),
+    '充气滑梯': ('滑梯', '应急滑梯'),
+    '应急滑梯': ('滑梯', '充气滑梯'),
+    '防烟面罩': ('防烟呼吸器', 'pbe'),
+    '防烟呼吸器': ('防烟面罩', 'pbe'),
+    'pbe': ('防烟面罩', '防烟呼吸器'),
+    '除颤仪': ('aed', '自动体外除颤器'),
+    'aed': ('除颤仪', '自动体外除颤器'),
+    '无陪儿童': ('无人陪伴儿童', 'um'),
+    '无人陪伴儿童': ('无陪儿童', 'um'),
+    'um': ('无陪儿童', '无人陪伴儿童'),
+    '登机证': ('空勤登机证',),
+    '空勤登机证': ('登机证',),
+    '体检证': ('体检合格证',),
+    '体检合格证': ('体检证',),
+    '训练证': ('训练合格证',),
+    '训练合格证': ('训练证',),
+    '重度颠簸': ('严重颠簸', '颠簸'),
+    '严重颠簸': ('重度颠簸', '颠簸'),
+    '释压': ('客舱释压', '座舱释压', '失压'),
+    '失压': ('释压', '客舱释压', '座舱释压'),
+    'ped': ('便携式电子设备', '电子设备'),
+    '便携式电子设备': ('ped', '电子设备'),
+    'mel': ('最低设备清单',),
+    '最低设备清单': ('mel',),
+    'elt': ('应急定位发射机',),
+    '应急定位发射机': ('elt',),
+    '预位': ('滑梯预位', '舱门预位'),
+    '解除预位': ('滑梯解除预位', '撤除预位'),
+    '撤除预位': ('解除预位', '滑梯解除预位'),
+    '复诵': ('口述复诵', '交叉核对', '交叉检查'),
+    '航前会': ('航前协作会', '航前准备会', '航前协作'),
+    '急救箱': ('应急医疗箱', 'fak', 'emk'),
+    '应急医疗箱': ('急救箱', 'emk'),
+    'emk': ('应急医疗箱', '急救箱'),
+    '卫生防疫包': ('upk', '防疫包'),
+    '防疫包': ('卫生防疫包', 'upk'),
+    'upk': ('卫生防疫包', '防疫包'),
+}
 _TOKENIZER_LOCK = Lock()
 _TOKENIZER = None
 _ERROR_MESSAGES = {
@@ -90,7 +156,7 @@ _ERROR_MESSAGES = {
 _MAX_CHUNKS = 16384
 _MAX_QUOTE = 4000
 _MAX_RESULTS = 10
-_MAX_QUERY_TERMS = 96
+_MAX_QUERY_TERMS = 160
 _MAX_SUB_QUERIES = 3
 _RERANK_CANDIDATES = 36
 _RERANK_NOISE_FLOOR = 0.01
@@ -223,7 +289,7 @@ def _checked_format(name, data):
     else:
         actual = None
         if fmt in ('md', 'txt'):
-            text = data.decode('utf-8-sig')
+            text = decode_text_bytes(data)
             if text.strip() and not re.search(r'[\x00-\x08\x0e-\x1f\x7f]', text):
                 actual = fmt
     if actual != fmt:
@@ -364,13 +430,73 @@ def _terms(text, *, query=False):
     yield from (emitted if emitted else fallback)
 
 
-def query_terms_with_weights(query: str, *, max_terms: int = _MAX_QUERY_TERMS) -> tuple[list[str], dict[str, float], dict[str, str]]:
-    """Extract primary query concept terms (weight=1.0) plus deduplicated OOV/long-word fallback subwords (weight=0.40)."""
+def _is_cjk_token(token: str) -> bool:
+    return bool(token) and '\u3400' <= token[0] <= '\u9fff'
+
+
+def _cjk_bigrams(text: str) -> list[str]:
+    """Emit deduplicated `bg:` CJK character bigrams as an OOV/segmentation fallback channel."""
+    normalized = normalize('NFKC', text).casefold()
+    out: list[str] = []
+    seen: set[str] = set()
+    for match in re.finditer(r'[\u3400-\u9fff]+', normalized):
+        run = match.group(0)
+        if len(run) < 2:
+            continue
+        for i in range(len(run) - 1):
+            gram = run[i:i + 2]
+            if gram[0] in _BIGRAM_GLUE_CHARS and gram[1] in _BIGRAM_GLUE_CHARS:
+                continue
+            tok = _BIGRAM_PREFIX + gram
+            if tok not in seen:
+                seen.add(tok)
+                out.append(tok)
+    return out
+
+
+def merge_qa_synonyms(custom: dict[str, list[str]] | None = None) -> dict[str, tuple[str, ...]]:
+    """Merge built-in aviation synonyms with optional config-provided `qa.synonyms`."""
+    merged: dict[str, list[str]] = {k: list(v) for k, v in DEFAULT_QA_SYNONYMS.items()}
+    if isinstance(custom, dict):
+        for raw_key, raw_vals in custom.items():
+            if not isinstance(raw_key, str) or not raw_key.strip() or not isinstance(raw_vals, (list, tuple, set)):
+                continue
+            key = normalize('NFKC', raw_key).casefold().strip()
+            vals = [
+                normalize('NFKC', v).casefold().strip()
+                for v in raw_vals
+                if isinstance(v, str) and v.strip()
+            ]
+            if not key or not vals:
+                continue
+            bucket = merged.setdefault(key, [])
+            for v in vals:
+                if v != key and v not in bucket:
+                    bucket.append(v)
+                rev = merged.setdefault(v, [])
+                if key != v and key not in rev:
+                    rev.append(key)
+    return {k: tuple(v) for k, v in merged.items()}
+
+
+def query_terms_with_weights(
+    query: str,
+    *,
+    max_terms: int = _MAX_QUERY_TERMS,
+    synonyms: dict[str, tuple[str, ...] | list[str]] | None = None,
+    include_bigrams: bool = True,
+    include_headers: bool = True,
+) -> tuple[list[str], dict[str, float], dict[str, str]]:
+    """Extract primary query terms, synonym expansions, subwords, `hdr:` title terms, and `bg:` CJK bigrams."""
     normalized = normalize('NFKC', query).casefold()
     tokenizer = _tokenizer()
+    syn_map = DEFAULT_QA_SYNONYMS if synonyms is None else (
+        synonyms if all(isinstance(v, tuple) for v in synonyms.values()) else merge_qa_synonyms(synonyms)
+    )
     primary: list[str] = []
     fallback_all: list[str] = []
     sub_candidates: list[tuple[str, str]] = []
+    cjk_runs_for_bigrams: list[str] = []
 
     for span in _TERMS.findall(normalized):
         if not '\u3400' <= span[0] <= '\u9fff':
@@ -383,16 +509,65 @@ def query_terms_with_weights(query: str, *, max_terms: int = _MAX_QUERY_TERMS) -
         fallback_all.extend(fb)
         primary.extend(prim)
         sub_candidates.extend(long_subs)
+        # Collect contiguous non-stopword runs for OOV bigram fallback.
+        cur_run: list[str] = []
+        for word, _, _ in tokenizer.tokenize(span, mode='default', HMM=True):
+            if word in _STOPWORDS or word in _SOFT_DOMAIN_TERMS:
+                if cur_run:
+                    cjk_runs_for_bigrams.append(''.join(cur_run))
+                    cur_run = []
+            else:
+                cur_run.append(word)
+        if cur_run:
+            cjk_runs_for_bigrams.append(''.join(cur_run))
 
     if not primary:
         primary = fallback_all
 
     ordered_primary = list(dict.fromkeys(primary))[:max_terms]
     primary_set = set(ordered_primary)
-    term_weights: dict[str, float] = {w: 1.0 for w in ordered_primary}
+    term_weights: dict[str, float] = {
+        w: (_SOFT_DOMAIN_WEIGHT if w in _SOFT_DOMAIN_TERMS else 1.0)
+        for w in ordered_primary
+    }
     fallback_parents: dict[str, str] = {}
     words = list(ordered_primary)
 
+    # 1. Synonym / abbreviation expansions (linked to source concept so hits never double-stack).
+    syn_candidates: list[tuple[str, str]] = []
+    for w in ordered_primary:
+        for syn in syn_map.get(w, ()):
+            syn_candidates.append((syn, w))
+    # Also detect multi-char synonym keys directly present in the normalized query (e.g. '酒测', '充电宝').
+    for key, vals in syn_map.items():
+        if len(key) >= 2 and key in normalized:
+            parent = key if key in primary_set else (ordered_primary[0] if ordered_primary else key)
+            for syn in vals:
+                syn_candidates.append((syn, parent))
+
+    expanded_syns: list[str] = []
+    for syn, parent in syn_candidates:
+        if len(words) >= max_terms:
+            break
+        syn_norm = normalize('NFKC', syn).casefold().strip()
+        if not syn_norm or syn_norm in _STOPWORDS:
+            continue
+        if syn_norm not in primary_set and syn_norm not in fallback_parents:
+            words.append(syn_norm)
+            term_weights[syn_norm] = _SYNONYM_WEIGHT
+            fallback_parents[syn_norm] = parent
+            expanded_syns.append(syn_norm)
+        # Also include tokenized pieces for custom multi-word synonyms not in the built-in jieba dict.
+        if _is_cjk_token(syn_norm) and len(syn_norm) >= 4:
+            for piece in _terms(syn_norm, query=True):
+                if len(words) >= max_terms:
+                    break
+                if piece != syn_norm and piece not in primary_set and piece not in fallback_parents and piece not in _SOFT_DOMAIN_TERMS:
+                    words.append(piece)
+                    term_weights[piece] = 0.40
+                    fallback_parents[piece] = parent
+
+    # 2. Long-word fallback subwords (weight=0.40).
     for sub, parent in sub_candidates:
         if len(words) >= max_terms:
             break
@@ -401,6 +576,32 @@ def query_terms_with_weights(query: str, *, max_terms: int = _MAX_QUERY_TERMS) -
         words.append(sub)
         term_weights[sub] = 0.40
         fallback_parents[sub] = parent
+
+    # 3. Separate title/section header lookup terms (`hdr:` prefix, weight=0.30).
+    if include_headers:
+        seen_hdr: set[str] = set()
+        for src_term in (*ordered_primary, *expanded_syns):
+            if len(words) >= max_terms:
+                break
+            if src_term in _SOFT_DOMAIN_TERMS or (_is_cjk_token(src_term) and len(src_term) < 2) or len(src_term) < 2:
+                continue
+            htok = _HEADER_PREFIX + src_term
+            if htok not in seen_hdr and htok not in term_weights:
+                seen_hdr.add(htok)
+                words.append(htok)
+                term_weights[htok] = _HEADER_WEIGHT
+
+    # 4. CJK bigram fallback channel (`bg:` prefix, weight=0.35) for OOV / segmentation mismatch.
+    if include_bigrams:
+        seen_bg: set[str] = set()
+        for run in (*cjk_runs_for_bigrams, *(s for s in expanded_syns if _is_cjk_token(s))):
+            for bg in _cjk_bigrams(run):
+                if len(words) >= max_terms:
+                    break
+                if bg not in seen_bg and bg not in term_weights:
+                    seen_bg.add(bg)
+                    words.append(bg)
+                    term_weights[bg] = _BIGRAM_WEIGHT
 
     return words, term_weights, fallback_parents
 
@@ -463,13 +664,25 @@ def _record(parsed, fmt, *, file_name: str = ''):
             if not isinstance(value, str) or not value.strip() or '\0' in value:
                 raise ValueError('invalid section or clause')
             coordinates[field] = value
-    searchable = contextual_text(
-        quote,
-        file_name=_file_stem(file_name),
-        section=coordinates.get('section'),
-        clause=coordinates.get('clause'),
-    )
-    terms = ' '.join(dict.fromkeys(_terms(searchable)))
+    body_terms = list(dict.fromkeys(_terms(quote)))
+    clause_val = coordinates.get('clause')
+    if clause_val:
+        for tok in _terms(clause_val):
+            if tok not in body_terms:
+                body_terms.append(tok)
+    bg_terms = _cjk_bigrams(quote)
+    header_parts = [p for p in (_file_stem(file_name), coordinates.get('section')) if p]
+    hdr_terms: list[str] = []
+    if header_parts:
+        seen_hdr: set[str] = set()
+        for tok in _terms(' '.join(header_parts)):
+            if tok in _SOFT_DOMAIN_TERMS or (_is_cjk_token(tok) and len(tok) < 2) or len(tok) < 2:
+                continue
+            htok = _HEADER_PREFIX + tok
+            if htok not in seen_hdr:
+                seen_hdr.add(htok)
+                hdr_terms.append(htok)
+    terms = ' '.join((*body_terms, *bg_terms, *hdr_terms))
     return {'quote': quote, 'locator': coordinates, 'terms': f' {terms} ', 'embedding': None}
 
 
@@ -566,7 +779,7 @@ class Knowledge:
         return self.store.snapshot_query
 
     def __init__(self, store, *, provider, parser, embed=None, rerank=None, lease_seconds=120,
-                 embedding_id='default', retrieval_top_k=_MAX_RESULTS):
+                 embedding_id='default', retrieval_top_k=_MAX_RESULTS, synonyms=None):
         if not isfinite(lease_seconds) or lease_seconds <= 0:
             raise ValueError('lease_seconds must be positive and finite')
         if not _positive_int(retrieval_top_k):
@@ -581,7 +794,13 @@ class Knowledge:
         self.embedding_id = embedding_id
         self.lease_seconds = lease_seconds
         self.retrieval_top_k = retrieval_top_k
+        self.synonyms = merge_qa_synonyms(synonyms)
         self._embed_backfill_cooldowns: dict[tuple[str, int], float] = {}
+        self._finish_lost_lease_count = 0
+
+    @property
+    def finish_lost_lease_count(self) -> int:
+        return self._finish_lost_lease_count
 
     def _vectors(self, texts, keep=None, *, allow_partial: bool = False):
         """Unit vectors for one version or query, with contextvar propagation and resilient batch degradation."""
@@ -731,7 +950,13 @@ class Knowledge:
 
     def _fail(self, claim, code, fmt=None, message=None):
         text = message if message else _ERROR_MESSAGES[code]
-        self.store.finish(claim, error={'code': code, 'message': text}, actual_format=fmt)
+        finished = self.store.finish(claim, error={'code': code, 'message': text}, actual_format=fmt)
+        if finished is False:
+            self._finish_lost_lease_count += 1
+            log.warning(
+                'qa_index_finish_lost_lease document_id=%s version=v%s code=%s lost_lease_total=%d',
+                claim.get('document_id', '-'), claim.get('version', '-'), code, self._finish_lost_lease_count,
+            )
         return True
 
     def _failed(self, claim, code, exc, fmt=None):
@@ -763,13 +988,12 @@ class Knowledge:
     @contextmanager
     def _heartbeat(self, claim):
         done = Event()
-        max_consecutive_errors = 5
 
         def renew():
             interval = self.lease_seconds / 3
             failures = 0
             while True:
-                wait_s = interval if failures == 0 else min(interval, min(5.0, 0.5 * (2 ** (failures - 1))))
+                wait_s = interval if failures == 0 else min(interval, min(5.0, 0.5 * (2 ** min(failures - 1, 4))))
                 if done.wait(wait_s):
                     return
                 try:
@@ -781,8 +1005,6 @@ class Knowledge:
                         'qa_index heartbeat transient error=%s consecutive_failures=%d',
                         type(exc).__name__, failures,
                     )
-                    if failures >= max_consecutive_errors:
-                        return
                 else:
                     failures = 0
 
@@ -877,8 +1099,22 @@ class Knowledge:
                         doc_id, ver, embedded_cnt, len(records),
                     )
         try:
-            self.store.finish(claim, records=records, dimensions=dimensions, actual_format=fmt,
-                              embedding_id=self.embedding_id if all_embedded else None)
+            finish_kwargs = {
+                'records': records,
+                'dimensions': dimensions,
+                'actual_format': fmt,
+                'embedding_id': self.embedding_id if all_embedded else None,
+            }
+            if _supports_kwarg(self.store.finish, 'lease_seconds'):
+                finish_kwargs['lease_seconds'] = self.lease_seconds
+            finished = self.store.finish(claim, **finish_kwargs)
+            if finished is False:
+                self._finish_lost_lease_count += 1
+                log.warning(
+                    'qa_index_finish_lost_lease document_id=%s version=v%s chunks=%d lost_lease_total=%d duration_ms=%.1f',
+                    doc_id, ver, len(records), self._finish_lost_lease_count, (monotonic() - started) * 1000,
+                )
+                return False
             log.debug('qa_index_done document_id=%s version=v%s format=%s chunks=%d dims=%s duration_ms=%.1f',
                       doc_id, ver, fmt, len(records), dimensions if dimensions is not None else 'lexical',
                       (monotonic() - started) * 1000)
@@ -914,6 +1150,9 @@ class Knowledge:
     def snapshot(self):
         return self.store.snapshot()
 
+    def readiness_stats(self) -> dict[str, int]:
+        return self.store.readiness_stats()
+
     def _lexical_one(
         self,
         scope,
@@ -923,7 +1162,7 @@ class Knowledge:
         supports_weights: bool,
         include_scores: bool = False,
     ):
-        words, term_weights, fallback_parents = query_terms_with_weights(sub_query)
+        words, term_weights, fallback_parents = query_terms_with_weights(sub_query, synonyms=self.synonyms)
         clause_refs = _clause_refs(sub_query)
         extra = {}
         if include_scores and _supports_kwarg(self.store.lexical, 'include_scores'):
@@ -955,7 +1194,7 @@ class Knowledge:
         if supports_weights and callable(batch_fn):
             specs = []
             for sub_q in sub_queries:
-                words, term_weights, fallback_parents = query_terms_with_weights(sub_q)
+                words, term_weights, fallback_parents = query_terms_with_weights(sub_q, synonyms=self.synonyms)
                 specs.append({
                     'words': words,
                     'query_text': sub_q,

@@ -325,6 +325,113 @@
         }
       }
     },
+    "/api/v1/qa/readiness": {
+      "get": {
+        "security": [
+          {
+            "AlgorithmBearer": []
+          }
+        ],
+        "tags": [
+          "在线问答"
+        ],
+        "summary": "只读查询知识库就绪诊断状态",
+        "operationId": "getQaReadiness",
+        "description": "只读返回当前 FAQ 快照 ETag、已启用 FAQ 数以及生效/解析中/失败文档统计，辅助定位 KNOWLEDGE_NOT_READY 原因。",
+        "responses": {
+          "200": {
+            "description": "返回当前 FAQ 与文档索引就绪诊断信息。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadinessStatus"
+                },
+                "examples": {
+                  "ready": {
+                    "summary": "知识库就绪",
+                    "value": {
+                      "ready": true,
+                      "faq_etag": "push:demo",
+                      "enabled_faq_count": 3,
+                      "active_doc_count": 2,
+                      "processing_doc_count": 0,
+                      "failed_doc_count": 0,
+                      "detail": "ready"
+                    }
+                  },
+                  "faqOnly": {
+                    "summary": "仅 FAQ 模式就绪",
+                    "value": {
+                      "ready": true,
+                      "faq_etag": "push:demo",
+                      "enabled_faq_count": 3,
+                      "active_doc_count": 0,
+                      "processing_doc_count": 0,
+                      "failed_doc_count": 0,
+                      "detail": "faq_only"
+                    }
+                  },
+                  "notReady": {
+                    "summary": "文档解析中尚未就绪",
+                    "value": {
+                      "ready": false,
+                      "faq_etag": "push:demo",
+                      "enabled_faq_count": 0,
+                      "active_doc_count": 0,
+                      "processing_doc_count": 1,
+                      "failed_doc_count": 0,
+                      "detail": "documents_processing"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "服务凭证缺失或无效。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpError"
+                },
+                "example": {
+                  "code": "UNAUTHENTICATED",
+                  "message": "服务凭证缺失或无效。"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "调用方凭证缺少相应的服务权限。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpError"
+                },
+                "example": {
+                  "code": "FORBIDDEN",
+                  "message": "无权访问该资源。"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "服务依赖暂不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpError"
+                },
+                "example": {
+                  "code": "SERVICE_UNAVAILABLE",
+                  "message": "知识问答暂不可用，请稍后重试。"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/qa/sync/faqs": {
       "post": {
         "security": [
@@ -1042,6 +1149,73 @@
             "type": "string",
             "description": "面向业务端的失败说明，供业务端映射提示。",
             "minLength": 1
+          },
+          "detail": {
+            "type": "string",
+            "description": "当 code 为 KNOWLEDGE_NOT_READY 时的诊断细项。",
+            "enum": [
+              "faq_snapshot_missing",
+              "no_active_documents",
+              "documents_processing"
+            ]
+          }
+        }
+      },
+      "ReadinessStatus": {
+        "type": "object",
+        "description": "问答知识库只读就绪诊断结果。",
+        "additionalProperties": false,
+        "required": [
+          "ready",
+          "faq_etag",
+          "enabled_faq_count",
+          "active_doc_count",
+          "processing_doc_count",
+          "failed_doc_count",
+          "detail"
+        ],
+        "properties": {
+          "ready": {
+            "type": "boolean",
+            "description": "问答服务是否就绪。"
+          },
+          "faq_etag": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "当前已生效且存在的 FAQ 快照 ETag。"
+          },
+          "enabled_faq_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "当前生效 FAQ 快照中的启用条数。"
+          },
+          "active_doc_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "已启用且索引完成的生效文档数。"
+          },
+          "processing_doc_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "最新版本处于待解析或解析中的文档数。"
+          },
+          "failed_doc_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "最新版本解析失败的文档数。"
+          },
+          "detail": {
+            "type": "string",
+            "description": "就绪状态诊断码。",
+            "enum": [
+              "ready",
+              "faq_only",
+              "faq_snapshot_missing",
+              "documents_processing",
+              "no_active_documents"
+            ]
           }
         }
       },

@@ -1,0 +1,46 @@
+{"id": "q01", "category": "synonym", "query": "旅客随身携带充电宝的额定能量限制是多少？", "expected_doc": "ccom", "expected_keywords": ["移动电源", "100Wh", "160Wh"]}
+{"id": "q02", "category": "synonym", "query": "移动电源额定能量超过160Wh可以托运吗？", "expected_doc": "ccom", "expected_keywords": ["严禁", "160Wh", "备用锂电池"]}
+{"id": "q03", "category": "synonym", "query": "客舱发生火情时海伦灭火器应该怎么使用？", "expected_doc": "ccom", "expected_keywords": ["手提式灭火瓶", "根部", "铅封"]}
+{"id": "q04", "category": "synonym", "query": "航前酒测超标或者拒绝检测会怎么处理？", "expected_doc": "safety", "expected_keywords": ["酒精测试", "0.02", "暂停执勤"]}
+{"id": "q05", "category": "synonym", "query": "执勤前酒精测试的合格阈值是多少？", "expected_doc": "safety", "expected_keywords": ["酒精测试", "0.02"]}
+{"id": "q06", "category": "synonym", "query": "手提式氧气瓶航前检查的压力表标准是什么？", "expected_doc": "equip", "expected_keywords": ["便携式氧气瓶", "1500PSI"]}
+{"id": "q07", "category": "synonym", "query": "氧气瓶使用完毕后还剩多少压力必须停止供氧？", "expected_doc": "equip", "expected_keywords": ["便携式氧气瓶", "500PSI"]}
+{"id": "q08", "category": "synonym", "query": "应急门座位旅客的筛选条件有哪些？", "expected_doc": "ccom", "expected_keywords": ["应急出口", "15周岁", "协助撤离"]}
+{"id": "q09", "category": "synonym", "query": "充气滑梯预位和撤除预位如何防止误放？", "expected_doc": "door", "expected_keywords": ["应急滑梯", "双人制", "交叉核对"]}
+{"id": "q10", "category": "synonym", "query": "滑梯误放后第一步应该采取什么应急措施？", "expected_doc": "door", "expected_keywords": ["应急滑梯", "切断", "报告机长"]}
+{"id": "q11", "category": "synonym", "query": "PBE防烟呼吸器的供氧持续时间和有效佩戴检查？", "expected_doc": "equip", "expected_keywords": ["防烟面罩", "15分钟", "湿度指示"]}
+{"id": "q12", "category": "synonym", "query": "机上旅客心脏骤停如何使用AED除颤仪？", "expected_doc": "equip", "expected_keywords": ["自动体外除颤器", "电极片", "语音提示"]}
+{"id": "q13", "category": "synonym", "query": "UM无陪儿童交接单证和机上照料要求？", "expected_doc": "ccom", "expected_keywords": ["无人陪伴儿童", "交接单", "餐食"]}
+{"id": "q14", "category": "synonym", "query": "客舱乘务员执勤必须随身携带体检证和训练证吗？", "expected_doc": "ccom", "expected_keywords": ["体检合格证", "训练合格证", "空勤登机证"]}
+{"id": "q15", "category": "synonym", "query": "遭遇重度颠簸时乘务员应如何立即自我保护？", "expected_doc": "safety", "expected_keywords": ["严重颠簸", "就近入座", "固定餐车"]}
+{"id": "q16", "category": "synonym", "query": "飞机发生快速失压时氧气面罩使用顺序？", "expected_doc": "safety", "expected_keywords": ["客舱释压", "14000英尺", "先戴好"]}
+{"id": "q17", "category": "synonym", "query": "PED便携式电子设备在滑行起飞阶段的使用规定？", "expected_doc": "ccom", "expected_keywords": ["便携式电子设备", "飞行模式", "蜂窝移动"]}
+{"id": "q18", "category": "synonym", "query": "MEL最低设备清单涉及客舱应急灯故障如何处理？", "expected_doc": "safety", "expected_keywords": ["最低设备清单", "放行标准", "保留故障"]}
+{"id": "q19", "category": "synonym", "query": "ELT应急定位发射机水上迫降后如何激活？", "expected_doc": "equip", "expected_keywords": ["应急定位发射机", "406MHz", "遇水自动"]}
+{"id": "q20", "category": "synonym", "query": "机上应急医疗箱EMK开启权限与记录流程？", "expected_doc": "equip", "expected_keywords": ["应急医疗箱", "医师执照", "机长批准"]}
+{"id": "q21", "category": "synonym", "query": "传染病疑似症状旅客处置如何使用UPK防疫包？", "expected_doc": "equip", "expected_keywords": ["卫生防疫包", "防护服", "医疗废物袋"]}
+{"id": "q22", "category": "synonym", "query": "航前会主持流程和签到时间要求是什么？", "expected_doc": "ccom", "expected_keywords": ["航前协作会", "起飞前90分钟", "主任乘务长"]}
+{"id": "q23", "category": "bigram_oov", "query": "客舱内话机按键失灵时如何与驾驶舱联系？", "expected_doc": "equip", "expected_keywords": ["内话机", "内话系统", "敲门暗语"]}
+{"id": "q24", "category": "bigram_oov", "query": "洗手间烟雾探测器报警后的三步核查动作？", "expected_doc": "safety", "expected_keywords": ["烟雾探测器", "手背测温", "洗手间门"]}
+{"id": "q25", "category": "bigram_oov", "query": "客舱应急撤离灯导引条断电后能亮多久？", "expected_doc": "equip", "expected_keywords": ["应急撤离灯", "地板光带", "10分钟"]}
+{"id": "q26", "category": "bigram_oov", "query": "滑梯预位杆卡滞无法到位时应该怎么处置？", "expected_doc": "door", "expected_keywords": ["滑梯预位杆", "停止操作", "机务确认"]}
+{"id": "q27", "category": "bigram_oov", "query": "化学氧气发生器拉动面罩后发热烫手正常吗？", "expected_doc": "equip", "expected_keywords": ["氧气发生器", "化学反应", "高温"]}
+{"id": "q28", "category": "bigram_oov", "query": "热失控锂电池浸水降温容器怎么选用？", "expected_doc": "safety", "expected_keywords": ["热失控", "不可燃液体", "金属容器"]}
+{"id": "q29", "category": "bigram_oov", "query": "轮椅旅客担架固定锁扣由哪个岗位复核？", "expected_doc": "ccom", "expected_keywords": ["担架固定", "锁扣", "安全员"]}
+{"id": "q30", "category": "bigram_oov", "query": "舱门观察窗起雾结霜影响确认机外廊桥怎么办？", "expected_doc": "door", "expected_keywords": ["观察窗", "廊桥", "地面人员"]}
+{"id": "q31", "category": "clause", "query": "3.2.1.4条款关于双人交叉核对的具体操作要求？", "expected_doc": "door", "expected_keywords": ["3.2.1.4", "交叉核对", "口述复诵"]}
+{"id": "q32", "category": "clause", "query": "4.5.2条款规定的水上迫降救生船登船顺序？", "expected_doc": "safety", "expected_keywords": ["4.5.2", "救生船", "先老弱病残"]}
+{"id": "q33", "category": "clause", "query": "5.1.3条款对孕妇旅客乘机孕周限制规定？", "expected_doc": "ccom", "expected_keywords": ["5.1.3", "32周", "36周"]}
+{"id": "q34", "category": "clause", "query": "6.2.1条款关于强制报告事件上报时限是多少小时？", "expected_doc": "safety", "expected_keywords": ["6.2.1", "强制报告", "24小时"]}
+{"id": "q35", "category": "phrase_soft", "query": "手册冲突时的从严原则执行标准是什么？", "expected_doc": "ccom", "expected_keywords": ["从严原则", "更高安全标准", "执行标准"]}
+{"id": "q36", "category": "phrase_soft", "query": "航班延误超过两小时的客舱服务流程和信息通报规定？", "expected_doc": "ccom", "expected_keywords": ["延误", "每30分钟", "饮用水"]}
+{"id": "q37", "category": "phrase_soft", "query": "驾驶舱门正常进入与紧急进入的密码执行流程？", "expected_doc": "door", "expected_keywords": ["驾驶舱门", "监控画面", "紧急密码"]}
+{"id": "q38", "category": "phrase_soft", "query": "航后清舱检查的重点区域和标准有哪些？", "expected_doc": "ccom", "expected_keywords": ["清舱", "行李架", "救生衣袋"]}
+{"id": "q39", "category": "title_bias", "query": "婴儿摇篮承重上限和安装排数限制？", "expected_doc": "ccom", "expected_keywords": ["婴儿摇篮", "11公斤", "颠簸时抱出"]}
+{"id": "q40", "category": "title_bias", "query": "导盲犬客舱运输的座位安排和牵引要求？", "expected_doc": "ccom", "expected_keywords": ["导盲犬", "工作犬证", "防咬嘴套"]}
+{"id": "q41", "category": "title_bias", "query": "扰乱行为旅客三级处置与约束带使用授权？", "expected_doc": "safety", "expected_keywords": ["扰乱行为", "塑料手铐", "机长指令"]}
+{"id": "q42", "category": "title_bias", "query": "陆地迫降90秒黄金撤离口令和防冲击姿势？", "expected_doc": "safety", "expected_keywords": ["90秒", "防冲击姿势", "低头弯腰"]}
+{"id": "q43", "category": "multi_part", "query": "舱门开关前的核心双人核对步骤是什么？另外当机型手册与乘务员手册冲突时按什么原则执行？", "expected_doc": "door", "expected_keywords": ["双人制", "从严原则"]}
+{"id": "q44", "category": "multi_part", "query": "备用锂电池失火如何扑灭降温？以及锂电池额定能量超过160Wh是否允许携带？", "expected_doc": "safety", "expected_keywords": ["不可燃液体", "160Wh"]}
+{"id": "q45", "category": "exact", "query": "飞行关键阶段无打扰原则的适用高度和时间段？", "expected_doc": "safety", "expected_keywords": ["10000英尺", "无打扰", "非安全相关"]}
+{"id": "q46", "category": "exact", "query": "客舱乘务员执勤期和连续休息时间的最低要求？", "expected_doc": "ccom", "expected_keywords": ["执勤期", "14小时", "连续10小时"]}

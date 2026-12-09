@@ -1621,6 +1621,16 @@ def create_app(
     async def api_qa_presets() -> dict[str, Any]:
         return get_qa_presets()
 
+    @app.get('/api/qa/readiness')
+    async def api_qa_readiness(request: Request) -> Response:
+        return await _proxy_json(
+            request,
+            'GET',
+            '/api/v1/qa/readiness',
+            token_kind='qa',
+            include_request_body=False,
+        )
+
     @app.post('/api/qa/ask')
     async def api_qa_ask(request: Request) -> Response:
         try:

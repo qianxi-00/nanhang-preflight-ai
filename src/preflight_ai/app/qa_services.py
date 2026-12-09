@@ -88,6 +88,9 @@ class SyncService:
     def snapshot(self):
         return self.store.snapshot()
 
+    def readiness_stats(self) -> dict[str, int]:
+        return self.store.readiness_stats()
+
     def sync_item(self, item: dict[str, Any], *, validate_new: Callable[[], Any] | None = None):
         return self.store.sync_item(item, validate_new=validate_new)
 
@@ -115,7 +118,10 @@ def create_api_services(
 ) -> tuple[Turns, SyncService, Callable[[], None]]:
     """Create lightweight QA API services sharing the process ``api`` engine plus a closer callback."""
     url = settings.qa_database_url or settings.database_url
-    turn_store = TurnStore(url, role='api', engine=engine)
+    turn_kwargs: dict[str, Any] = {'role': 'api', 'engine': engine}
+    if _supports_kwarg(TurnStore.__init__, 'legacy_cutover'):
+        turn_kwargs['legacy_cutover'] = bool(getattr(settings, 'qa_legacy_cutover', False))
+    turn_store = TurnStore(url, **turn_kwargs)
     index_store = _create_index_store(url, role='api', engine=engine)
     sync_service = SyncService(index_store, retrieval_top_k=settings.qa_retrieval_top_k)
 

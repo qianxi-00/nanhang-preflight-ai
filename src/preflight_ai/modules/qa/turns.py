@@ -61,6 +61,7 @@ _ERROR_MESSAGES = {
     'SOURCE_VALIDATION_FAILED': '答案出处校验失败，请稍后重试。',
     'TURN_TIMEOUT': '问答处理超时，请稍后重试。',
 }
+_READINESS_ERROR_DETAILS = frozenset({'faq_snapshot_missing', 'no_active_documents', 'documents_processing'})
 _CONFLICT_MESSAGES = {
     'REQUEST_ID_CONFLICT': '发送 ID 已与另一条问题绑定。',
     'CONVERSATION_BUSY': '当前会话已有问题正在处理。',
@@ -410,9 +411,12 @@ def _done(request_id, status, answer, sources=(), uncovered=()):
     }
 
 
-def _failure(request_id, code):
+def _failure(request_id, code, detail=None):
     event, data = _done(request_id, 'failed', '知识问答暂不可用，请稍后重试。')
-    data['error'] = {'code': code, 'message': _ERROR_MESSAGES[code]}
+    error = {'code': code, 'message': _ERROR_MESSAGES[code]}
+    if code == 'KNOWLEDGE_NOT_READY' and detail in _READINESS_ERROR_DETAILS:
+        error['detail'] = detail
+    data['error'] = error
     return event, data
 
 
@@ -956,6 +960,13 @@ class Turns:
         self._faq_vec_cache: tuple[str, str, bool, object, tuple[str, ...]] | None = None
         self._spec_pool_lock = Lock()
         self._spec_pool: ThreadPoolExecutor | None = None
+        register_hook = getattr(self.store, 'register_faq_publish_hook', None)
+        if callable(register_hook):
+            register_hook(self._on_faq_published)
+
+    def _on_faq_published(self, etag: str, items: list[dict]) -> None:
+        if getattr(self.knowledge, 'embed', None) is not None:
+            self.precompute_faq_embeddings(etag=etag, faqs=items, block=False)
 
     def _get_spec_pool(self) -> ThreadPoolExecutor:
         pool = self._spec_pool
@@ -1012,6 +1023,66 @@ class Turns:
                 self.check_new_work()
             except ValueError:
                 raise _unavailable() from None
+
+    def _readiness_stats(self) -> dict[str, int]:
+        stats_fn = (
+            getattr(self.knowledge, 'readiness_stats', None)
+            or getattr(getattr(self.knowledge, 'store', None), 'readiness_stats', None)
+        )
+        if callable(stats_fn):
+            return stats_fn()
+        if self.knowledge is not None and callable(getattr(self.knowledge, 'snapshot', None)):
+            snap = self.knowledge.snapshot()
+            return {
+                'active_doc_count': len(snap) if snap else 0,
+                'processing_doc_count': 0,
+                'failed_doc_count': 0,
+                'total_doc_count': None,
+            }
+        return {'active_doc_count': 0, 'processing_doc_count': 0, 'failed_doc_count': 0, 'total_doc_count': None}
+
+    def readiness(self) -> dict:
+        """Return read-only FAQ + document readiness diagnostics for /api/v1/qa/readiness."""
+        faq_etag = None
+        enabled_faq_count = 0
+        faq_readiness_fn = getattr(self.store, 'faq_readiness', None)
+        if callable(faq_readiness_fn):
+            faq_etag, enabled_faq_count = faq_readiness_fn()
+        elif hasattr(self.store, 'current_faq'):
+            items = self.store.current_faq()
+            if items is not None:
+                head = self.store.faq_head() if hasattr(self.store, 'faq_head') else (None, 0)
+                faq_etag = head[0] if head else None
+                enabled_faq_count = len(items)
+        stats = self._readiness_stats()
+        active_docs = int(stats.get('active_doc_count', 0))
+        processing_docs = int(stats.get('processing_doc_count', 0))
+        failed_docs = int(stats.get('failed_doc_count', 0))
+        total_docs = stats.get('total_doc_count')
+        if faq_etag is None:
+            ready = False
+            detail = 'faq_snapshot_missing'
+        elif active_docs > 0:
+            ready = True
+            detail = 'ready'
+        elif processing_docs > 0:
+            ready = False
+            detail = 'documents_processing'
+        elif enabled_faq_count > 0 and total_docs == 0:
+            ready = True
+            detail = 'faq_only'
+        else:
+            ready = False
+            detail = 'no_active_documents'
+        return {
+            'ready': ready,
+            'faq_etag': faq_etag,
+            'enabled_faq_count': int(enabled_faq_count),
+            'active_doc_count': active_docs,
+            'processing_doc_count': processing_docs,
+            'failed_doc_count': failed_docs,
+            'detail': detail,
+        }
 
     def suggest(self, keyword):
         if not _text(keyword) or len(keyword) > 200:
@@ -1102,7 +1173,7 @@ class Turns:
                         'qa_turn_failed session_id=%s request_id=%s code=%s detail=%s duration_ms=%.1f',
                         session_id, request_id, failure.code, failure.detail or '-', (monotonic() - started) * 1000,
                     )
-                    frames = [_failure(claim['request_id'], failure.code)]
+                    frames = [_failure(claim['request_id'], failure.code, detail=failure.detail)]
                 self.store.finish(claim, frames)
                 done_payload = next((data for name, data in reversed(frames) if name == 'done' and isinstance(data, dict)), {})
                 log.info('qa_turn_done session_id=%s request_id=%s status=%s sources=%d duration_ms=%.1f',
@@ -1208,7 +1279,7 @@ class Turns:
         vec, = vectors_fn([question])
         return vec
 
-    def _faq_cosine_scores(self, faq_etag, question, faqs) -> list[tuple[float, dict]] | None:
+    def _ensure_faq_vectors(self, faq_etag: str, faqs: list[dict]):
         embed = getattr(self.knowledge, 'embed', None)
         vectors_fn = getattr(self.knowledge, '_vectors', None)
         embedding_id = getattr(self.knowledge, 'embedding_id', '')
@@ -1216,56 +1287,118 @@ class Turns:
             return None
         use_np = np is not None
         cache_key = (faq_etag, embedding_id, use_np)
-        try:
-            mat = None
-            ids: tuple[str, ...] = ()
-            attempts = 0
-            while mat is None:
-                attempts += 1
-                if attempts > 3:
+        mat = None
+        ids: tuple[str, ...] = ()
+        attempts = 0
+        while mat is None:
+            attempts += 1
+            if attempts > 3:
+                return None
+            wait_ev = None
+            owner_ev = None
+            with self._faq_vec_lock:
+                cached = self._faq_vec_cache
+                if cached is not None and cached[:3] == cache_key:
+                    mat, ids = cached[3], cached[4]
+                    break
+                wait_ev = self._faq_vec_inflight.get(cache_key)
+                if wait_ev is None:
+                    owner_ev = Event()
+                    self._faq_vec_inflight[cache_key] = owner_ev
+            if wait_ev is not None:
+                left = remaining_seconds()
+                if left is not None and left <= 0.0:
                     return None
-                wait_ev = None
-                owner_ev = None
+                signaled = wait_ev.wait(timeout=min(15.0, left) if left is not None else 15.0)
                 with self._faq_vec_lock:
                     cached = self._faq_vec_cache
                     if cached is not None and cached[:3] == cache_key:
                         mat, ids = cached[3], cached[4]
                         break
-                    wait_ev = self._faq_vec_inflight.get(cache_key)
-                    if wait_ev is None:
-                        owner_ev = Event()
-                        self._faq_vec_inflight[cache_key] = owner_ev
-                if wait_ev is not None:
-                    left = remaining_seconds()
-                    if left is not None and left <= 0.0:
-                        return None
-                    signaled = wait_ev.wait(timeout=min(15.0, left) if left is not None else 15.0)
-                    with self._faq_vec_lock:
-                        cached = self._faq_vec_cache
-                        if cached is not None and cached[:3] == cache_key:
-                            mat, ids = cached[3], cached[4]
-                            break
-                    if not signaled:
-                        return None
-                    left_after = remaining_seconds()
-                    if left_after is not None and left_after <= 0.0:
-                        return None
-                    # Leader finished without populating cache (failed); loop once more to retry or become leader.
-                    continue
-                try:
-                    faq_texts = [item['question'] for item in faqs]
-                    faq_vecs = vectors_fn(faq_texts)
-                    mat = np.asarray(faq_vecs, dtype=np.float32) if use_np else tuple(array('f', v) for v in faq_vecs)
-                    ids = tuple(item['faq_id'] for item in faqs)
-                    with self._faq_vec_lock:
-                        self._faq_vec_cache = (faq_etag, embedding_id, use_np, mat, ids)
-                finally:
-                    with self._faq_vec_lock:
-                        if self._faq_vec_inflight.get(cache_key) is owner_ev:
-                            self._faq_vec_inflight.pop(cache_key, None)
-                    if owner_ev is not None:
-                        owner_ev.set()
+                if not signaled:
+                    return None
+                left_after = remaining_seconds()
+                if left_after is not None and left_after <= 0.0:
+                    return None
+                # Leader finished without populating cache (failed); loop once more to retry or become leader.
+                continue
+            try:
+                faq_texts = [item['question'] for item in faqs]
+                faq_vecs = vectors_fn(faq_texts)
+                mat = np.asarray(faq_vecs, dtype=np.float32) if use_np else tuple(array('f', v) for v in faq_vecs)
+                ids = tuple(item['faq_id'] for item in faqs)
+                with self._faq_vec_lock:
+                    self._faq_vec_cache = (faq_etag, embedding_id, use_np, mat, ids)
+            finally:
+                with self._faq_vec_lock:
+                    if self._faq_vec_inflight.get(cache_key) is owner_ev:
+                        self._faq_vec_inflight.pop(cache_key, None)
+                if owner_ev is not None:
+                    owner_ev.set()
+        return mat, ids, use_np, vectors_fn
 
+    def precompute_faq_embeddings(
+        self,
+        *,
+        etag: str | None = None,
+        faqs: list[dict] | None = None,
+        block: bool = False,
+    ) -> bool:
+        """Precompute FAQ embeddings on snapshot publish/change when embedding is enabled."""
+        embed = getattr(self.knowledge, 'embed', None)
+        vectors_fn = getattr(self.knowledge, '_vectors', None)
+        if embed is None or vectors_fn is None:
+            return False
+        if etag is None or faqs is None:
+            if not hasattr(self.store, 'faq_head') or not hasattr(self.store, 'current_faq'):
+                return False
+            try:
+                head = self.store.faq_head()
+                etag = head[0] if head else None
+                if not etag:
+                    return False
+                embedding_id = getattr(self.knowledge, 'embedding_id', '')
+                cache_key = (etag, embedding_id, np is not None)
+                with self._faq_vec_lock:
+                    cached = self._faq_vec_cache
+                    if cached is not None and cached[:3] == cache_key:
+                        return True
+                faqs = self.store.current_faq()
+            except Exception as exc:
+                log.debug('qa_faq_precompute_read_error error=%s', type(exc).__name__)
+                return False
+        if not etag or not faqs:
+            return False
+        embedding_id = getattr(self.knowledge, 'embedding_id', '')
+        cache_key = (etag, embedding_id, np is not None)
+        with self._faq_vec_lock:
+            cached = self._faq_vec_cache
+            if cached is not None and cached[:3] == cache_key:
+                return True
+            if not block and cache_key in self._faq_vec_inflight:
+                return True
+
+        def _run() -> bool:
+            try:
+                return self._ensure_faq_vectors(etag, faqs) is not None
+            except Exception as exc:
+                log.warning('qa_faq_precompute_failed etag=%s error=%s', etag, type(exc).__name__)
+                return False
+
+        if block:
+            return _run()
+        try:
+            self._get_spec_pool().submit(_run)
+            return True
+        except RuntimeError:
+            return False
+
+    def _faq_cosine_scores(self, faq_etag, question, faqs) -> list[tuple[float, dict]] | None:
+        try:
+            ready = self._ensure_faq_vectors(faq_etag, faqs)
+            if ready is None:
+                return None
+            mat, ids, use_np, vectors_fn = ready
             q_vec = self._embed_faq_query(question, vectors_fn)
             if use_np:
                 raw_scores = (mat @ np.asarray(q_vec, dtype=np.float32)).tolist()
@@ -1367,8 +1500,20 @@ class Turns:
                 self.store.progress(claim, 'document_search')
             if 'error' in pinned:
                 raise _TurnFailure(pinned['error'], 'pinned_scope_error')
-            if pinned['scope'] is None:
-                raise _TurnFailure('KNOWLEDGE_NOT_READY', 'pinned_scope_missing')
+            if not pinned or not pinned.get('scope'):
+                try:
+                    stats = self._readiness_stats()
+                except SQLAlchemyError:
+                    raise _TurnFailure('KNOWLEDGE_NOT_READY', 'no_active_documents') from None
+                if stats.get('processing_doc_count', 0) > 0:
+                    raise _TurnFailure('KNOWLEDGE_NOT_READY', 'documents_processing')
+                if faqs and stats.get('total_doc_count') == 0:
+                    log.info(
+                        'qa_turn_faq_only_unsupported session_id=%s request_id=%s enabled_faqs=%d',
+                        claim.get('session_id', '-'), request_id, len(faqs),
+                    )
+                    return [_done(request_id, 'unsupported', '不好意思，无法回复您的问题')]
+                raise _TurnFailure('KNOWLEDGE_NOT_READY', 'no_active_documents')
             return self._answer(claim, pinned['scope'], context, fused_query=fused_query, prefetched=prefetched)
         finally:
             if prefetched is not None:
@@ -1500,7 +1645,14 @@ class Turns:
         evidence = self._search(claim, scope, query, prefetched=prefetched)
         supplemented = False
         if not evidence and not rewritten:
-            other_query = fused_query if (fused_query and fused_query != query) else self._rewrite(context)
+            try:
+                other_query = fused_query if (fused_query and fused_query != query) else self._rewrite(context)
+            except _TurnFailure as exc:
+                log.warning(
+                    'qa_empty_search_rewrite_failed request_id=%s detail=%s',
+                    claim.get('request_id', '-'), exc.detail or '-',
+                )
+                other_query = query
             if other_query != query:
                 query = other_query
                 evidence = self._search(claim, scope, query)

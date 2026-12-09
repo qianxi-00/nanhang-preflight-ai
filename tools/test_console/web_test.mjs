@@ -25,6 +25,7 @@ import {
   deleteSopHistory,
   getHistoryCounts,
   getQaHistoryDetail,
+  getQaReadiness,
   getRiskHistoryDetail,
   getRiskPresets,
   getSopHistoryDetail,
@@ -47,6 +48,9 @@ import {
   pickDefaultCoverageStage,
   renderMinutesBlock,
 } from './web/meeting.mjs';
+import {
+  formatQaReadiness,
+} from './web/qa.mjs';
 import {
   applyFormPatchToPayload,
   buildHistoricalRiskRun,
@@ -1188,4 +1192,75 @@ test('renderMinutesBlock handles segment_id pill fallback, 3-turn case, edge tim
   });
   assert.ok(malformedKindHtml.includes('<div class="minutes-block kind-paragraph">'));
   assert.ok(!malformedKindHtml.includes('kind-paragraph hidden'));
+});
+
+test('Q4 getQaReadiness and formatQaReadiness handle ready, faq_only, processing, and missing states', async (t) => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, method: init?.method || 'GET' });
+    return new Response(
+      JSON.stringify({
+        ready: true,
+        faq_etag: 'push:abc',
+        enabled_faq_count: 4,
+        active_doc_count: 2,
+        processing_doc_count: 0,
+        failed_doc_count: 0,
+        detail: 'ready',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+  t.after(() => {
+    globalThis.fetch = origFetch;
+  });
+
+  const res = await getQaReadiness();
+  assert.equal(res.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/api/qa/readiness');
+  assert.equal(calls[0].method, 'GET');
+
+  const readyInfo = formatQaReadiness(res.body);
+  assert.equal(readyInfo.cls, 'badge-success');
+  assert.equal(readyInfo.label, '知识就绪');
+  assert.ok(readyInfo.summary.includes('FAQ 4'));
+  assert.ok(readyInfo.summary.includes('生效文档 2'));
+
+  const faqOnlyInfo = formatQaReadiness({
+    ready: true,
+    faq_etag: 'push:x',
+    enabled_faq_count: 3,
+    active_doc_count: 0,
+    processing_doc_count: 0,
+    failed_doc_count: 0,
+    detail: 'faq_only',
+  });
+  assert.equal(faqOnlyInfo.cls, 'badge-warning');
+  assert.equal(faqOnlyInfo.label, '仅 FAQ 就绪');
+
+  const procInfo = formatQaReadiness({
+    ready: false,
+    faq_etag: 'push:x',
+    enabled_faq_count: 0,
+    active_doc_count: 0,
+    processing_doc_count: 2,
+    failed_doc_count: 0,
+    detail: 'documents_processing',
+  });
+  assert.equal(procInfo.cls, 'badge-warning');
+  assert.ok(procInfo.label.includes('文档解析中 (2)'));
+
+  const missingInfo = formatQaReadiness({
+    ready: false,
+    faq_etag: null,
+    enabled_faq_count: 0,
+    active_doc_count: 0,
+    processing_doc_count: 0,
+    failed_doc_count: 1,
+    detail: 'faq_snapshot_missing',
+  });
+  assert.equal(missingInfo.cls, 'badge-danger');
+  assert.ok(missingInfo.label.includes('FAQ 快照缺失'));
 });

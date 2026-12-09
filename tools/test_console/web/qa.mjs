@@ -54,6 +54,37 @@ function formatSourceShort(src, idx) {
   return `[${idx + 1}] ${parts.join(' · ')}`;
 }
 
+export function formatQaReadiness(data) {
+  if (!data || typeof data !== 'object') {
+    return { label: '状态未获取', cls: 'badge-muted', summary: '', detail: '' };
+  }
+  const faqCount = Number(data.enabled_faq_count ?? 0);
+  const activeDocs = Number(data.active_doc_count ?? 0);
+  const processingDocs = Number(data.processing_doc_count ?? 0);
+  const failedDocs = Number(data.failed_doc_count ?? 0);
+  const detail = String(data.detail || '');
+  const parts = [`FAQ ${faqCount}`, `生效文档 ${activeDocs}`];
+  if (processingDocs > 0) parts.push(`解析中 ${processingDocs}`);
+  if (failedDocs > 0) parts.push(`失败 ${failedDocs}`);
+  const summary = parts.join(' · ');
+  if (data.ready) {
+    if (detail === 'faq_only') {
+      return { label: '仅 FAQ 就绪', cls: 'badge-warning', summary, detail };
+    }
+    return { label: '知识就绪', cls: 'badge-success', summary, detail };
+  }
+  if (detail === 'faq_snapshot_missing') {
+    return { label: '未就绪 · FAQ 快照缺失', cls: 'badge-danger', summary, detail };
+  }
+  if (detail === 'documents_processing') {
+    return { label: `未就绪 · 文档解析中 (${processingDocs})`, cls: 'badge-warning', summary, detail };
+  }
+  if (detail === 'no_active_documents') {
+    return { label: '未就绪 · 无生效文档', cls: 'badge-danger', summary, detail };
+  }
+  return { label: detail ? `未就绪 · ${detail}` : '知识未就绪', cls: 'badge-danger', summary, detail };
+}
+
 export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars = 600 } = {}) {
   const firstSession = createSession('默认会话 1');
 
@@ -61,6 +92,8 @@ export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars 
     activeTab: 'chat', // 'chat' | 'library' | 'faqs'
     chunkMaxChars: Math.max(1, Number(chunkMaxChars) || 600),
     presets: { questions: [], faqs: [] },
+    readiness: null,
+    loadingReadiness: false,
 
     // Tab 1: Chat
     sessions: [firstSession],
@@ -145,7 +178,10 @@ export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars 
   // ==================== Data Loaders ====================
 
   async function loadInitialData() {
-    const res = await api.getQaPresets();
+    const [res] = await Promise.all([
+      api.getQaPresets(),
+      refreshReadiness({ silent: true }),
+    ]);
     if (res.ok && res.body) {
       state.presets = {
         questions: Array.isArray(res.body.questions) ? res.body.questions : [],
@@ -155,7 +191,26 @@ export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars 
     render();
   }
 
+  async function refreshReadiness({ silent = true } = {}) {
+    state.loadingReadiness = true;
+    const slot = root.querySelector('#qa-readiness-slot');
+    if (!silent && slot) slot.innerHTML = renderReadinessPillHtml();
+    try {
+      const res = await api.getQaReadiness();
+      if (res.ok && res.body && typeof res.body === 'object') {
+        state.readiness = res.body;
+      } else if (!silent) {
+        showToast(res.error || '刷新知识就绪状态失败', 'warning');
+      }
+    } finally {
+      state.loadingReadiness = false;
+      const targetSlot = root.querySelector('#qa-readiness-slot');
+      if (targetSlot) targetSlot.innerHTML = renderReadinessPillHtml();
+    }
+  }
+
   function onActivate() {
+    refreshReadiness({ silent: true });
     if (state.activeTab === 'library' && state.documents.length === 0) {
       refreshDocuments();
     } else if (state.activeTab === 'faqs' && state.dbFaqs.length === 0) {
@@ -935,9 +990,22 @@ export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars 
 
   // ==================== Rendering ====================
 
+  function renderReadinessPillHtml() {
+    const info = formatQaReadiness(state.readiness);
+    const title = [info.summary, state.readiness?.faq_etag ? `etag: ${state.readiness.faq_etag}` : '']
+      .filter(Boolean)
+      .join(' | ');
+    return `
+      <button type="button" class="btn btn-ghost btn-sm" data-qa-action="refresh-readiness" title="${escapeHtml(title || '点击刷新知识库就绪状态')}" style="gap:6px;padding:4px 8px;">
+        <span class="badge ${info.cls}">${escapeHtml(state.loadingReadiness ? '检测中...' : info.label)}</span>
+        ${info.summary ? `<span class="text-xs muted-text">${escapeHtml(info.summary)}</span>` : ''}
+      </button>
+    `;
+  }
+
   function renderSubtabs() {
     return `
-      <div class="subtabs">
+      <div class="subtabs" style="align-items:center;">
         <button type="button" class="subtab-btn ${state.activeTab === 'chat' ? 'active' : ''}" data-qa-tab="chat">
           问答调试与溯源
         </button>
@@ -947,6 +1015,9 @@ export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars 
         <button type="button" class="subtab-btn ${state.activeTab === 'faqs' ? 'active' : ''}" data-qa-tab="faqs">
           FAQ 管理
         </button>
+        <span id="qa-readiness-slot" style="margin-left:auto;display:inline-flex;align-items:center;">
+          ${renderReadinessPillHtml()}
+        </span>
       </div>
     `;
   }
@@ -1866,8 +1937,12 @@ export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars 
       case 'submit-url-sync':
         await handleUrlSyncSubmit();
         break;
+      case 'refresh-readiness':
+        await refreshReadiness({ silent: false });
+        break;
       case 'refresh-docs':
         await refreshDocuments();
+        refreshReadiness({ silent: true });
         break;
       case 'search-chunks': {
         const qVal = root.querySelector('#qa-chunk-search-input')?.value?.trim() || '';
@@ -1879,6 +1954,7 @@ export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars 
         break;
       case 'refresh-faqs':
         await refreshFaqs();
+        refreshReadiness({ silent: true });
         break;
       case 'load-sample-faqs':
         await handleLoadSampleFaqs();

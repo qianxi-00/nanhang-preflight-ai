@@ -132,6 +132,15 @@ _BM25_K1 = 1.5
 _BM25_B = 0.75
 _BM25_DELTA = 0.5
 _PROXIMITY_MAX_GAP = 20
+_TARGET_CHUNK_CHARS = 600
+_BIGRAM_PREFIX = 'bg:'
+_HEADER_PREFIX = 'hdr:'
+_OVERLONG_NGRAM_PREFIX = 'ng:'
+_BIGRAM_WEIGHT = 0.35
+_HEADER_WEIGHT = 0.30
+_OVERLONG_NGRAM_LEN = 32
+_OVERLONG_NGRAM_STEP = 16
+_OVERLONG_NGRAM_MAX = 8
 _CLAUSE_REF = re.compile(r'(?<![a-z0-9.])\d+(?:\.\d+)+(?![a-z0-9]|\.[0-9])')
 _CJK_RUN_RE = re.compile(r'[\u3400-\u9fff]+')
 _FILE_EXT_RE = re.compile(r'\.(?:pdf|docx|doc|md|txt)$', re.IGNORECASE)
@@ -238,6 +247,135 @@ def _min_span_gap(
     return best_gap, best_ordered
 
 
+def _split_overlong_token(token: str) -> list[str]:
+    """Split a >64-char token into bounded <=64-char n-grams so indexing and querying stay on the inverted index."""
+    cleaned = token.strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= _MAX_POSTING_TERM_LEN:
+        return [cleaned]
+    out: list[str] = []
+    seen: set[str] = set()
+    n = len(cleaned)
+    for start in range(0, max(1, n - _OVERLONG_NGRAM_LEN + 1), _OVERLONG_NGRAM_STEP):
+        gram = _OVERLONG_NGRAM_PREFIX + cleaned[start:start + _OVERLONG_NGRAM_LEN]
+        if gram not in seen:
+            seen.add(gram)
+            out.append(gram)
+            if len(out) >= _OVERLONG_NGRAM_MAX - 1:
+                break
+    tail = _OVERLONG_NGRAM_PREFIX + cleaned[-_OVERLONG_NGRAM_LEN:]
+    if tail not in seen:
+        out.append(tail)
+    return out
+
+
+def _normalize_query_terms(
+    words,
+    clause_refs=(),
+    term_weights=None,
+    fallback_parents=None,
+) -> tuple[list[str], dict[str, float], dict[str, str]]:
+    """Expand whitespace-containing or >64-char query words into posting-compatible terms."""
+    weights_in = term_weights or {}
+    parents_in = fallback_parents or {}
+    out_words: list[str] = []
+    seen: set[str] = set()
+    out_weights: dict[str, float] = {}
+    out_parents: dict[str, str] = {}
+
+    for raw in (*words, *clause_refs):
+        if not raw or not isinstance(raw, str):
+            continue
+        w_val = float(weights_in.get(raw, 1.0))
+        p_val = parents_in.get(raw)
+        pieces = raw.split() if ' ' in raw else [raw]
+        for piece in pieces:
+            expanded = _split_overlong_token(piece) if len(piece) > _MAX_POSTING_TERM_LEN else [piece]
+            for tok in expanded:
+                if not tok:
+                    continue
+                if tok not in seen:
+                    seen.add(tok)
+                    out_words.append(tok)
+                    out_weights[tok] = w_val
+                    if p_val:
+                        out_parents[tok] = p_val
+                elif w_val > out_weights.get(tok, 0.0):
+                    out_weights[tok] = w_val
+    return out_words, out_weights, out_parents
+
+
+def _rank_sort_key(item):
+    score, row = item[0], item[1]
+    quality_dist = abs(len(row['quote']) - _TARGET_CHUNK_CHARS)
+    return (-round(score, 9), quality_dist, row['document_id'], row['version'], row['position'])
+
+
+def _select_bm25_candidates(
+    active_terms: list[tuple[str, int]],
+    postings_by_term: dict[str, list[tuple[object, int, bool]]],
+    doc_count: int,
+    *,
+    clause_ref_set: set[str],
+    term_weights: dict[str, float] | None,
+    limit: int,
+    tie_key_fn,
+) -> tuple[list[object], dict[object, dict[str, int]]]:
+    """Unified L1/L2 BM25 candidate selection function so cold postings and warm cache choose identical candidates."""
+    weights_map = term_weights or {}
+    has_header_terms = any(word.startswith(_HEADER_PREFIX) for word, _ in active_terms)
+    candidate_scores: dict[object, float] = {}
+    forced_keys: set[object] = set()
+
+    for word, df in active_terms:
+        idf = log((doc_count - df + 0.5) / (df + 0.5) + 1.0)
+        if word.startswith(_HEADER_PREFIX):
+            weight = float(weights_map.get(word, _HEADER_WEIGHT))
+            for key, _tf, _in_sec in postings_by_term[word]:
+                candidate_scores[key] = candidate_scores.get(key, 0.0) + weight * idf
+            continue
+        if word.startswith(_BIGRAM_PREFIX):
+            weight = float(weights_map.get(word, _BIGRAM_WEIGHT))
+            for key, tf, _in_sec in postings_by_term[word]:
+                tf_val = max(int(tf), 1)
+                term_score = weight * idf * (((tf_val * (_BM25_K1 + 1.0)) / (tf_val + _BM25_K1)) + _BM25_DELTA)
+                candidate_scores[key] = candidate_scores.get(key, 0.0) + term_score
+            continue
+        is_cjk = _is_cjk(word)
+        base_weight = (0.5 if len(word) == 1 else 1.0 + 0.1 * min(len(word) - 2, 4)) if is_cjk else 1.0
+        weight = base_weight * float(weights_map.get(word, 1.0))
+        is_clause = word in clause_ref_set
+        for key, tf, in_sec in postings_by_term[word]:
+            tf_val = max(int(tf), 1)
+            term_score = weight * idf * (((tf_val * (_BM25_K1 + 1.0)) / (tf_val + _BM25_K1)) + _BM25_DELTA)
+            if not has_header_terms and in_sec and (not is_cjk or len(word) >= 2):
+                term_score += _HEADER_WEIGHT * idf
+            if is_clause:
+                term_score += 12.0
+                forced_keys.add(key)
+            candidate_scores[key] = candidate_scores.get(key, 0.0) + term_score
+
+    candidate_limit = max(limit * 15, 150)
+    if len(candidate_scores) > candidate_limit:
+        top_items = nsmallest(
+            candidate_limit,
+            candidate_scores.items(),
+            key=lambda item: (-round(item[1], 9), tie_key_fn(item[0])),
+        )
+        top_keys = list(dict.fromkeys([key for key, _ in top_items] + sorted(forced_keys, key=tie_key_fn)))
+    else:
+        top_keys = list(candidate_scores.keys())
+
+    top_key_set = set(top_keys)
+    tf_by_key: dict[object, dict[str, int]] = {}
+    for word, _ in active_terms:
+        for key, tf, _ in postings_by_term[word]:
+            if key in top_key_set:
+                tf_by_key.setdefault(key, {})[word] = int(tf)
+    return top_keys, tf_by_key
+
+
 def _bm25_rank(
     rows,
     doc_count,
@@ -260,24 +398,32 @@ def _bm25_rank(
 
     primary_specs = []
     fallback_specs = []
+    bigram_specs = []
+    header_specs = []
     idf_by_word: dict[str, float] = {}
     spec_by_word: dict[str, tuple[bool, object]] = {}
 
     for word, df in active_terms:
         idf = log((doc_count - df + 0.5) / (df + 0.5) + 1.0)
         idf_by_word[word] = idf
-        is_cjk = _is_cjk(word)
+        padded = f' {word} '
+        if word.startswith(_HEADER_PREFIX):
+            weight = float(weights_map.get(word, _HEADER_WEIGHT))
+            header_specs.append((word, idf, weight, padded))
+            continue
+        if word.startswith(_BIGRAM_PREFIX):
+            weight = float(weights_map.get(word, _BIGRAM_WEIGHT))
+            bigram_specs.append((word, word[len(_BIGRAM_PREFIX):], idf, weight, padded))
+            continue
+        is_ngram = word.startswith(_OVERLONG_NGRAM_PREFIX)
+        is_cjk = False if is_ngram else _is_cjk(word)
         base_weight = (0.5 if len(word) == 1 else 1.0 + 0.1 * min(len(word) - 2, 4)) if is_cjk else 1.0
         mult = float(weights_map.get(word, 1.0))
         weight = base_weight * mult
-        pattern = None if is_cjk else _alnum_pattern(word)
-        padded = f' {word} '
+        pattern = None if (is_cjk or is_ngram) else _alnum_pattern(word)
         spec_by_word[word] = (is_cjk, pattern)
         parent = parents_map.get(word)
-        if parent and parent in active_word_set:
-            fallback_specs.append((word, is_cjk, pattern, idf, weight, parent, padded))
-        elif parent:
-            # Parent not present anywhere in corpus -> fallback carries reduced credit under parent concept.
+        if parent:
             fallback_specs.append((word, is_cjk, pattern, idf, weight, parent, padded))
         else:
             primary_specs.append((word, is_cjk, pattern, idf, weight, padded))
@@ -290,8 +436,11 @@ def _bm25_rank(
             clause_refs = tuple(word for word, _ in active_terms if _CLAUSE_REF.fullmatch(word))
 
     # Build adjacent primary concept pairs for exact phrase & proximity (<= 20 chars) boosting.
-    primary_words = [spec[0] for spec in primary_specs]
-    concept_words = [w for w in primary_words if (not _is_cjk(w) or len(w) >= 2)]
+    primary_words = [spec[0] for spec in primary_specs if not spec[0].startswith(_OVERLONG_NGRAM_PREFIX)]
+    concept_words = [
+        w for w in primary_words
+        if (not _is_cjk(w) or len(w) >= 2) and float(weights_map.get(w, 1.0)) >= 0.5
+    ]
     concept_total = len(concept_words) + len({p for *_, p, _ in fallback_specs if p not in active_word_set})
     if concept_total <= 0:
         concept_total = len(primary_specs)
@@ -301,10 +450,13 @@ def _bm25_rank(
         w1, w2 = primary_words[i], primary_words[i + 1]
         if len(w1) < 2 or len(w2) < 2 or w1 in w2 or w2 in w1:
             continue
+        if float(weights_map.get(w1, 1.0)) < 0.5 or float(weights_map.get(w2, 1.0)) < 0.5:
+            continue
         is_cjk1, pat1 = spec_by_word[w1]
         is_cjk2, pat2 = spec_by_word[w2]
         phrase_pairs.append((w1, is_cjk1, pat1, w2, is_cjk2, pat2, min(idf_by_word[w1], idf_by_word[w2])))
 
+    has_header_specs = bool(header_specs)
     scored: list[tuple[float, dict, str, set[str]]] = []
     for row in rows:
         quote = row['quote']
@@ -340,18 +492,24 @@ def _bm25_rank(
         matched_concepts = 0.0
 
         for word, is_cjk, pattern, idf, weight, padded in primary_specs:
+            is_ngram = word.startswith(_OVERLONG_NGRAM_PREFIX)
             if posting_tf is not None:
                 raw_tf = posting_tf.get(word)
                 if raw_tf is None:
                     if not capped_terms_set or word not in capped_terms_set or padded not in terms_str:
                         continue
-                    tf = norm_quote.count(word) if is_cjk else len(pattern.findall(norm_quote))
+                    if is_ngram:
+                        tf = norm_quote.count(word[len(_OVERLONG_NGRAM_PREFIX):])
+                    else:
+                        tf = norm_quote.count(word) if is_cjk else len(pattern.findall(norm_quote))
                     in_quote = tf > 0
                     eff_tf = tf if in_quote else 1
                 else:
                     eff_tf = raw_tf if raw_tf > 1 else 1
                     if raw_tf > 1:
                         in_quote = True
+                    elif is_ngram:
+                        in_quote = word[len(_OVERLONG_NGRAM_PREFIX):] in norm_quote
                     elif (is_cjk and len(word) >= 3) or (not is_cjk and len(word) >= 4):
                         in_quote = (word in norm_quote) if is_cjk else bool(pattern.search(norm_quote))
                     else:
@@ -362,7 +520,9 @@ def _bm25_rank(
                         continue
                 elif padded not in terms_str:
                     continue
-                if is_cjk:
+                if is_ngram:
+                    tf = norm_quote.count(word[len(_OVERLONG_NGRAM_PREFIX):])
+                elif is_cjk:
                     tf = cjk_counts.get(word, 0)
                     if tf == 0:
                         tf = cjk_sub_counts.get(word, 0)
@@ -372,22 +532,20 @@ def _bm25_rank(
                 eff_tf = tf if in_quote else 1
             bm25_core += weight * idf * (((eff_tf * (_BM25_K1 + 1.0)) / (eff_tf + dl_norm)) + _BM25_DELTA)
             matched_primaries.add(word)
-            if not is_cjk or len(word) >= 2:
+            if not is_ngram and (not is_cjk or len(word) >= 2) and float(weights_map.get(word, 1.0)) >= 0.5:
                 matched_concepts += 1.0
-            if in_quote and ((is_cjk and len(word) >= 3) or (not is_cjk and len(word) >= 4)):
+            if not is_ngram and in_quote and ((is_cjk and len(word) >= 3) or (not is_cjk and len(word) >= 4)):
                 field_boost += 0.4 * idf * min(len(word) / 4.0, 2.0)
-            if not is_cjk or len(word) >= 2:
+            if not has_header_specs and not is_ngram and (not is_cjk or len(word) >= 2):
+                matched_hdr = False
                 if norm_section:
-                    in_section = (word in norm_section) if is_cjk else bool(pattern.search(norm_section))
-                    if in_section:
-                        field_boost += 1.5 * idf
-                if norm_title:
-                    in_title = (word in norm_title) if is_cjk else bool(pattern.search(norm_title))
-                    if in_title:
-                        field_boost += 1.0 * idf
+                    matched_hdr = (word in norm_section) if is_cjk else bool(pattern.search(norm_section))
+                if not matched_hdr and norm_title:
+                    matched_hdr = (word in norm_title) if is_cjk else bool(pattern.search(norm_title))
+                if matched_hdr:
+                    field_boost += _HEADER_WEIGHT * idf
 
-        # Evaluate fallback subwords ONLY when their parent concept did not match (prevents 5x span stacking).
-        # Take the highest-scoring matching subword per parent so a low-IDF subword never shadows a high-IDF one.
+        # Evaluate fallback subwords & synonyms ONLY when their parent concept did not match (prevents double stacking).
         best_fallback_by_parent: dict[str, tuple[float, float]] = {}
         for word, is_cjk, pattern, idf, weight, parent, padded in fallback_specs:
             if parent in matched_primaries:
@@ -414,25 +572,66 @@ def _bm25_rank(
                 eff_tf = tf if tf > 0 else 1
             sub_score = weight * idf * (((eff_tf * (_BM25_K1 + 1.0)) / (eff_tf + dl_norm)) + _BM25_DELTA)
             sub_field = 0.0
-            if (not is_cjk or len(word) >= 2) and norm_section:
+            if not has_header_specs and (not is_cjk or len(word) >= 2) and norm_section:
                 in_section = (word in norm_section) if is_cjk else bool(pattern.search(norm_section))
                 if in_section:
-                    sub_field = 0.75 * idf
+                    sub_field = _HEADER_WEIGHT * 0.5 * idf
             prev_best = best_fallback_by_parent.get(parent)
             if prev_best is None or (sub_score + sub_field) > (prev_best[0] + prev_best[1]):
                 best_fallback_by_parent[parent] = (sub_score, sub_field)
         for sub_score, sub_field in best_fallback_by_parent.values():
             bm25_core += sub_score
             field_boost += sub_field
-            matched_concepts += 0.5
+            matched_concepts += 0.75
+
+        # Separate title/section heading matches (`hdr:` tokens, weight 0.30).
+        for word, idf, weight, padded in header_specs:
+            if posting_tf is not None:
+                if word not in posting_tf:
+                    if not capped_terms_set or word not in capped_terms_set or padded not in terms_str:
+                        continue
+            elif terms_set is not None:
+                if word not in terms_set:
+                    continue
+            elif padded not in terms_str:
+                continue
+            field_boost += weight * idf
+        # Exact section-title match (never filename) prioritizes the exact chapter/section requested by the user.
+        if norm_section and norm_query and len(norm_query) >= 4 and norm_query in norm_section:
+            field_boost += 2.5 * sum(idf_by_word.get(w, 0.0) for w in primary_words)
+
+        # CJK bigram fallback channel (`bg:` tokens, weight 0.35) for OOV / segmentation recall.
+        # Skip bigrams already covered inside an exact matched primary word so bigrams never double-stack exact hits.
+        bg_score = 0.0
+        if bigram_specs:
+            matched_cjk_primaries = [w for w in matched_primaries if _is_cjk(w) and len(w) >= 2]
+            for word, gram, idf, weight, padded in bigram_specs:
+                if matched_cjk_primaries and any(gram in pw for pw in matched_cjk_primaries):
+                    continue
+                if posting_tf is not None:
+                    raw_tf = posting_tf.get(word)
+                    if raw_tf is None:
+                        if not capped_terms_set or word not in capped_terms_set or padded not in terms_str:
+                            continue
+                        eff_tf = max(norm_quote.count(gram), 1)
+                    else:
+                        eff_tf = raw_tf if raw_tf > 1 else 1
+                else:
+                    if terms_set is not None:
+                        if word not in terms_set:
+                            continue
+                    elif padded not in terms_str:
+                        continue
+                    eff_tf = max(norm_quote.count(gram), 1)
+                bg_score += weight * idf * (((eff_tf * (_BM25_K1 + 1.0)) / (eff_tf + dl_norm)) + _BM25_DELTA)
 
         # Query Coordination Factor: reward chunks covering more distinct query concepts over single-term spam.
         if concept_total >= 2 and bm25_core > 0.0:
             coord = min(1.0, matched_concepts / concept_total)
             coord_mult = 0.50 + 0.50 * (coord ** 0.75)
-            score = bm25_core * coord_mult + field_boost
+            score = bm25_core * coord_mult + bg_score + field_boost
         else:
-            score = bm25_core + field_boost
+            score = bm25_core + bg_score + field_boost
 
         if clause_refs and norm_clause:
             clause_nums = set(_CLAUSE_REF.findall(norm_clause))
@@ -446,7 +645,7 @@ def _bm25_rank(
 
         scored.append((score, row, norm_quote, matched_primaries))
 
-    scored.sort(key=lambda item: (-item[0], item[1]['document_id'], item[1]['version'], item[1]['position']))
+    scored.sort(key=_rank_sort_key)
 
     # Proximity & adjacent phrase boost: pure-C span lookup (zero jieba!) with exact upper-bound pruning.
     if phrase_pairs and scored:
@@ -499,7 +698,7 @@ def _bm25_rank(
                 scored[i] = (score + prox_bonus, row, norm_quote, matched_primaries)
                 boosted = True
         if boosted:
-            scored.sort(key=lambda item: (-item[0], item[1]['document_id'], item[1]['version'], item[1]['position']))
+            scored.sort(key=_rank_sort_key)
 
     if return_scores:
         return [(item[0], item[1]) for item in scored]
@@ -508,6 +707,8 @@ def _bm25_rank(
 
 _MAX_OUTBOX_ATTEMPTS = 20
 _CHUNK_INSERT_BATCH = 256
+_STAGE_COMMIT_BATCH = 500
+_GC_DELETE_BATCH = 500
 _POSTING_INSERT_BATCH = 1000
 _EMBED_UPDATE_BATCH = 128
 _EMBED_UPDATE_MAX_BYTES = 1_500_000
@@ -559,21 +760,47 @@ def _prepare_chunk_row(document_id, version, position, record, *, has_blob: bool
     return row
 
 
-def _build_posting_rows(document_id: str, version: int, records) -> list[dict]:
-    """Extract deduplicated inverted-index posting rows with accurate token TF and section-hit flags."""
-    rows: list[dict] = []
-    for idx, record in enumerate(records):
-        position = record['position'] if 'position' in record else idx
-        terms_text = record.get('terms') or ''
-        tokens = {tok for tok in terms_text.split() if tok and len(tok) <= _MAX_POSTING_TERM_LEN}
-        if not tokens:
+def _extract_chunk_posting_tuples(
+    record: dict,
+    *,
+    norm_quote: str | None = None,
+    cjk_counts: dict[str, int] | None = None,
+    cjk_sub_counts: dict[str, int] | None = None,
+    norm_section: str | None = None,
+) -> list[tuple[str, int, bool]]:
+    """Shared posting-tuple builder used identically by L2 DB postings and L1 in-memory lexical cache."""
+    terms_text = record.get('terms') or ''
+    tokens: set[str] = set()
+    for raw_tok in terms_text.split():
+        if not raw_tok:
             continue
-        quote = record.get('quote') or ''
-        norm_quote = normalize('NFKC', quote).casefold()
+        if len(raw_tok) <= _MAX_POSTING_TERM_LEN:
+            tokens.add(raw_tok)
+        else:
+            tokens.update(_split_overlong_token(raw_tok))
+    if not tokens:
+        return []
+    if norm_quote is None:
+        norm_quote = normalize('NFKC', record.get('quote') or '').casefold()
+    if cjk_counts is None or cjk_sub_counts is None:
         cjk_counts, cjk_sub_counts = _quote_cjk_token_stats(norm_quote)
+    if norm_section is None:
         locator = record.get('locator') or {}
         norm_section = normalize('NFKC', str(locator.get('section') or '')).casefold()
-        for token in sorted(tokens):
+    out: list[tuple[str, int, bool]] = []
+    for token in sorted(tokens):
+        if token.startswith(_HEADER_PREFIX):
+            out.append((token, 1, True))
+        elif token.startswith(_BIGRAM_PREFIX):
+            gram = token[len(_BIGRAM_PREFIX):]
+            tf = norm_quote.count(gram)
+            out.append((token, max(int(tf), 1), False))
+        elif token.startswith(_OVERLONG_NGRAM_PREFIX):
+            seg = token[len(_OVERLONG_NGRAM_PREFIX):]
+            tf = norm_quote.count(seg)
+            in_sec = bool(norm_section and seg in norm_section)
+            out.append((token, max(int(tf), 1), in_sec))
+        else:
             is_cjk = _is_cjk(token)
             if is_cjk:
                 tf = cjk_counts.get(token, 0) or cjk_sub_counts.get(token, 0)
@@ -582,12 +809,22 @@ def _build_posting_rows(document_id: str, version: int, records) -> list[dict]:
                 pattern = _alnum_pattern(token)
                 tf = len(pattern.findall(norm_quote))
                 in_sec = bool(norm_section and pattern.search(norm_section))
+            out.append((token, max(int(tf), 1), in_sec))
+    return out
+
+
+def _build_posting_rows(document_id: str, version: int, records) -> list[dict]:
+    """Extract deduplicated inverted-index posting rows with accurate token TF and section-hit flags."""
+    rows: list[dict] = []
+    for idx, record in enumerate(records):
+        position = record['position'] if 'position' in record else idx
+        for token, tf, in_sec in _extract_chunk_posting_tuples(record):
             rows.append({
                 'term': token,
                 'document_id': document_id,
                 'version': version,
                 'position': position,
-                'tf': max(int(tf), 1),
+                'tf': tf,
                 'in_section': in_sec,
             })
     return rows
@@ -623,7 +860,7 @@ def _public_row(row):
 
 def _build_lexical_version(raw_rows):
     entries = []
-    postings_map: dict[str, list[int]] = {}
+    postings_map: dict[str, list[tuple[int, int, bool]]] = {}
     total_chars = 0
     for idx, row in enumerate(raw_rows):
         quote = row['quote']
@@ -631,8 +868,16 @@ def _build_lexical_version(raw_rows):
         locator = row['locator'] or {}
         body = row['body'] or {}
         norm_quote = normalize('NFKC', quote).casefold()
+        norm_section = normalize('NFKC', str(locator.get('section') or '')).casefold()
         cjk_counts, cjk_sub_counts = _quote_cjk_token_stats(norm_quote)
-        terms_set = frozenset(row['terms'].split())
+        posting_tuples = _extract_chunk_posting_tuples(
+            row,
+            norm_quote=norm_quote,
+            cjk_counts=cjk_counts,
+            cjk_sub_counts=cjk_sub_counts,
+            norm_section=norm_section,
+        )
+        terms_set = frozenset(tok for tok, _, _ in posting_tuples)
         entry = {
             'document_id': row['document_id'],
             'version': row['version'],
@@ -643,15 +888,15 @@ def _build_lexical_version(raw_rows):
             'terms': row['terms'],
             '_terms_set': terms_set,
             '_norm_quote': norm_quote,
-            '_norm_section': normalize('NFKC', str(locator.get('section') or '')).casefold(),
+            '_norm_section': norm_section,
             '_norm_clause': normalize('NFKC', str(locator.get('clause') or '')).strip().casefold(),
             '_norm_file_name': _normalize_file_stem(row.get('display_name') or body.get('file_name')),
             '_cjk_counts': cjk_counts,
             '_cjk_sub_counts': cjk_sub_counts,
         }
         entries.append(entry)
-        for token in terms_set:
-            postings_map.setdefault(token, []).append(idx)
+        for token, tf, in_sec in posting_tuples:
+            postings_map.setdefault(token, []).append((idx, tf, in_sec))
     return {
         'count': len(entries),
         'total_chars': total_chars,
@@ -1358,6 +1603,7 @@ class IndexStore:
         return claimed
 
     def claim(self, lease_seconds):
+        self._last_lease_seconds = max(1.0, float(lease_seconds))
         return self._claim(
             versions,
             lambda _: versions.c.status.in_(('pending', 'processing')),
@@ -1400,55 +1646,217 @@ class IndexStore:
         ))
         pg_notify(conn, WORKER_WAKE_CHANNEL, 'callback')
 
-    def _stage_chunks(self, claim, document_id, version, records):
-        """Write chunk & posting batches without holding the qa_index_documents row lock."""
+    def _renew_stage_lease_cas(self, claim, lease_seconds: float) -> bool:
+        """Short CAS lease check & renewal without holding locks across chunk/posting writes."""
         with self._transaction() as conn:
-            row, _ = self._leased_row(conn, versions, claim)
-            if row is None or row['status'] != 'processing':
+            if self.postgres:
+                timeout = f'{max(1, int(min(5.0, lease_seconds / 3) * 1000))}ms'
+                conn.execute(select(func.set_config('lock_timeout', timeout, True),
+                                    func.set_config('statement_timeout', timeout, True)))
+            now = self._now(conn)
+            res = conn.execute(
+                update(versions)
+                .where(
+                    *_version_key(versions, claim),
+                    versions.c.status == 'processing',
+                    versions.c.lease == claim['lease'],
+                    versions.c.lease_until > now,
+                )
+                .values(lease_until=now + lease_seconds)
+            )
+            return bool(res.rowcount)
+
+    def _delete_version_rows_batched(
+        self,
+        document_id: str,
+        version: int,
+        *,
+        has_postings: bool,
+        batch_size: int = _STAGE_COMMIT_BATCH,
+        on_batch=None,
+    ) -> bool:
+        """Delete chunks and postings for a version in small committed batches to avoid long row locks."""
+        while True:
+            if on_batch is not None and not on_batch():
+                return False
+            with self._transaction() as conn:
+                pos_rows = conn.scalars(
+                    select(chunks.c.position)
+                    .where(*_key(chunks, document_id, version))
+                    .order_by(chunks.c.position)
+                    .limit(batch_size)
+                ).all()
+                if not pos_rows:
+                    break
+                if has_postings:
+                    conn.execute(
+                        postings.delete().where(
+                            *_key(postings, document_id, version),
+                            postings.c.position.in_(pos_rows),
+                        )
+                    )
+                conn.execute(
+                    chunks.delete().where(
+                        *_key(chunks, document_id, version),
+                        chunks.c.position.in_(pos_rows),
+                    )
+                )
+        if has_postings:
+            while True:
+                if on_batch is not None and not on_batch():
+                    return False
+                with self._transaction() as conn:
+                    rem_positions = conn.scalars(
+                        select(postings.c.position)
+                        .where(*_key(postings, document_id, version))
+                        .distinct()
+                        .limit(batch_size)
+                    ).all()
+                    if not rem_positions:
+                        break
+                    conn.execute(
+                        postings.delete().where(
+                            *_key(postings, document_id, version),
+                            postings.c.position.in_(rem_positions),
+                        )
+                    )
+        return True
+
+    def _stage_chunks(
+        self,
+        claim,
+        document_id,
+        version,
+        records,
+        *,
+        lease_seconds: float | None = None,
+        batch_size: int = _STAGE_COMMIT_BATCH,
+    ):
+        """Write chunk & posting batches in short committed windows without holding a FOR UPDATE lock on versions."""
+        eff_lease = float(lease_seconds) if lease_seconds is not None else float(getattr(self, '_last_lease_seconds', 120.0))
+        eff_lease = max(1.0, eff_lease)
+        commit_batch = max(1, min(int(batch_size), _STAGE_COMMIT_BATCH))
+
+        # 1. Verify ownership and renew lease via short CAS; inspect capabilities and stale partial rows.
+        with self._transaction() as conn:
+            now = self._now(conn)
+            res = conn.execute(
+                update(versions)
+                .where(
+                    *_version_key(versions, claim),
+                    versions.c.status == 'processing',
+                    versions.c.lease == claim['lease'],
+                    versions.c.lease_until > now,
+                )
+                .values(lease_until=now + eff_lease)
+            )
+            if not res.rowcount:
                 return False
             caps = self._caps(conn)
             has_postings = bool(caps.get('postings'))
             has_blob = bool(caps.get('embedding_blob'))
             keep_json = (not has_blob) or (self.postgres and bool(caps.get('pgvector')))
-            if has_postings:
-                conn.execute(postings.delete().where(*_key(postings, document_id, version)))
-            conn.execute(chunks.delete().where(*_key(chunks, document_id, version)))
-            first_emb = next((r.get('embedding') for r in records if r.get('embedding') is not None), None)
-            if first_emb is not None and len(first_emb) > 0:
-                dims_est = len(first_emb)
-                per_row = (dims_est * 4 if has_blob else 0) + (dims_est * 12 if keep_json else 0) + 1024
-                insert_batch = max(1, min(_CHUNK_INSERT_BATCH, _EMBED_UPDATE_MAX_BYTES // max(per_row, 1)))
-            else:
-                insert_batch = _CHUNK_INSERT_BATCH
-            for offset in range(0, len(records), insert_batch):
-                batch = [
-                    _prepare_chunk_row(
-                        document_id, version, offset + idx, record,
-                        has_blob=has_blob, keep_json=keep_json,
-                    )
-                    for idx, record in enumerate(records[offset:offset + insert_batch])
-                ]
-                conn.execute(insert(chunks), batch)
-            if has_postings:
-                posting_rows = _build_posting_rows(document_id, version, records)
-                for offset in range(0, len(posting_rows), _POSTING_INSERT_BATCH):
-                    batch = posting_rows[offset:offset + _POSTING_INSERT_BATCH]
-                    if batch:
-                        conn.execute(insert_ignore(conn, postings, batch))
-            if self.postgres and caps.get('pgvector'):
-                conn.execute(text(
-                    'UPDATE qa_index_chunks SET embedding_vec = (embedding::text)::vector '
-                    'WHERE document_id = :d AND version = :v '
-                    "AND (CASE WHEN embedding IS NOT NULL AND json_typeof(embedding::json) = 'array' "
-                    '     THEN json_array_length(embedding::json) ELSE 0 END) > 0'
-                ), {'d': document_id, 'v': version})
-            return True
+            has_stale = conn.scalar(select(chunks.c.position).where(*_key(chunks, document_id, version)).limit(1)) is not None
+            if not has_stale and has_postings:
+                has_stale = conn.scalar(select(postings.c.position).where(*_key(postings, document_id, version)).limit(1)) is not None
 
-    def finish(self, claim, *, records=(), error=None, embedding_id=None, dimensions=None, actual_format=None):
+        # 2. Clean any partial chunks/postings left by an aborted or superseded staging attempt in batches.
+        if has_stale:
+            if not self._delete_version_rows_batched(
+                document_id,
+                version,
+                has_postings=has_postings,
+                batch_size=commit_batch,
+                on_batch=lambda: self._renew_stage_lease_cas(claim, eff_lease),
+            ):
+                return False
+
+        first_emb = next((r.get('embedding') for r in records if r.get('embedding') is not None), None)
+        if first_emb is not None and len(first_emb) > 0:
+            dims_est = len(first_emb)
+            per_row = (dims_est * 4 if has_blob else 0) + (dims_est * 12 if keep_json else 0) + 1024
+            insert_batch = max(1, min(_CHUNK_INSERT_BATCH, _EMBED_UPDATE_MAX_BYTES // max(per_row, 1)))
+        else:
+            insert_batch = _CHUNK_INSERT_BATCH
+
+        # 3. Stage chunks + postings in bounded committed batches without holding FOR UPDATE on qa_index_versions.
+        for batch_start in range(0, len(records), commit_batch):
+            batch_records = records[batch_start:batch_start + commit_batch]
+            batch_end = batch_start + len(batch_records)
+            with self._transaction() as conn:
+                # Plain non-locking lease check so concurrent heartbeat renew() never blocks on this transaction.
+                owner = conn.execute(
+                    select(versions.c.status, versions.c.lease, versions.c.lease_until)
+                    .where(*_version_key(versions, claim))
+                ).mappings().one_or_none()
+                now = self._now(conn)
+                if (owner is None or owner['status'] != 'processing'
+                        or owner['lease'] != claim['lease'] or owner['lease_until'] <= now):
+                    return False
+                # Idempotent range clear protects against residual partial rows from a racing worker retry.
+                if has_postings:
+                    conn.execute(
+                        postings.delete().where(
+                            *_key(postings, document_id, version),
+                            postings.c.position >= batch_start,
+                            postings.c.position < batch_end,
+                        )
+                    )
+                conn.execute(
+                    chunks.delete().where(
+                        *_key(chunks, document_id, version),
+                        chunks.c.position >= batch_start,
+                        chunks.c.position < batch_end,
+                    )
+                )
+                for offset in range(0, len(batch_records), insert_batch):
+                    sub = batch_records[offset:offset + insert_batch]
+                    batch_rows = [
+                        _prepare_chunk_row(
+                            document_id, version, batch_start + offset + idx, record,
+                            has_blob=has_blob, keep_json=keep_json,
+                        )
+                        for idx, record in enumerate(sub)
+                    ]
+                    conn.execute(insert(chunks), batch_rows)
+                if has_postings:
+                    positioned = [
+                        dict(rec, position=batch_start + idx)
+                        for idx, rec in enumerate(batch_records)
+                    ]
+                    posting_rows = _build_posting_rows(document_id, version, positioned)
+                    for offset in range(0, len(posting_rows), _POSTING_INSERT_BATCH):
+                        pbatch = posting_rows[offset:offset + _POSTING_INSERT_BATCH]
+                        if pbatch:
+                            conn.execute(insert_ignore(conn, postings, pbatch))
+                if self.postgres and caps.get('pgvector'):
+                    conn.execute(text(
+                        'UPDATE qa_index_chunks SET embedding_vec = (embedding::text)::vector '
+                        'WHERE document_id = :d AND version = :v '
+                        'AND position >= :lo AND position < :hi '
+                        "AND (CASE WHEN embedding IS NOT NULL AND json_typeof(embedding::json) = 'array' "
+                        '     THEN json_array_length(embedding::json) ELSE 0 END) > 0'
+                    ), {'d': document_id, 'v': version, 'lo': batch_start, 'hi': batch_end})
+            # Renew lease via short CAS between batches and abort immediately if lease was lost.
+            if not self._renew_stage_lease_cas(claim, eff_lease):
+                return False
+        return True
+
+    def finish(
+        self,
+        claim,
+        *,
+        records=(),
+        error=None,
+        embedding_id=None,
+        dimensions=None,
+        actual_format=None,
+        lease_seconds: float | None = None,
+    ):
         document_id, version = claim['document_id'], claim['version']
         staged = False
         if not error and records:
-            if not self._stage_chunks(claim, document_id, version, records):
+            if not self._stage_chunks(claim, document_id, version, records, lease_seconds=lease_seconds):
                 return False
             staged = True
         version_body = None
@@ -1552,17 +1960,133 @@ class IndexStore:
             return True
 
     def renew(self, claim, lease_seconds):
-        """Extend a running version's lease. False once another worker or a newer change took the job."""
-        with self._transaction() as conn:
-            if self.postgres:
-                timeout = f'{max(1, int(min(5.0, lease_seconds / 3) * 1000))}ms'
-                conn.execute(select(func.set_config('lock_timeout', timeout, True),
-                                    func.set_config('statement_timeout', timeout, True)))
-            row, now = self._leased_row(conn, versions, claim)
-            if row is None or row['status'] != 'processing':
-                return False
-            conn.execute(update(versions).where(*_version_key(versions, row)).values(lease_until=now + lease_seconds))
-            return True
+        """Extend a running version's lease via short CAS. False once another worker or newer change took the job."""
+        return self._renew_stage_lease_cas(claim, float(lease_seconds))
+
+    def gc_old_versions(
+        self,
+        *,
+        min_age_seconds: float,
+        batch_size: int = _GC_DELETE_BATCH,
+        max_versions: int = 20,
+    ) -> int:
+        """Reclaim old non-active, non-latest completed versions (postings, chunks, versions) in bounded batches."""
+        age = max(0.0, float(min_age_seconds))
+        limit_versions = max(1, int(max_versions))
+        del_batch = max(1, int(batch_size))
+        with self._connection_lock, self.engine.connect() as conn:
+            caps = self._caps(conn)
+            has_postings = bool(caps.get('postings'))
+            now = self._now(conn)
+            cutoff = now - age
+            latest_v = versions.alias('latest_v')
+            pending_outbox = select(outbox.c.version).where(
+                outbox.c.document_id == versions.c.document_id,
+                outbox.c.version == versions.c.version,
+                outbox.c.ready_at.is_not(None),
+            )
+            candidates = conn.execute(
+                select(versions.c.document_id, versions.c.version)
+                .select_from(
+                    versions.join(documents, versions.c.document_id == documents.c.document_id)
+                    .outerjoin(
+                        latest_v,
+                        (documents.c.document_id == latest_v.c.document_id)
+                        & (documents.c.latest_version == latest_v.c.version),
+                    )
+                )
+                .where(
+                    versions.c.status == 'completed',
+                    versions.c.version != documents.c.latest_version,
+                    or_(documents.c.active_version.is_(None), versions.c.version != documents.c.active_version),
+                    versions.c.queued_at <= cutoff,
+                    or_(documents.c.deleted, latest_v.c.queued_at.is_(None), latest_v.c.queued_at <= cutoff),
+                    ~pending_outbox.exists(),
+                )
+                .order_by(versions.c.queued_at, versions.c.document_id, versions.c.version)
+                .limit(limit_versions)
+            ).all()
+
+        cleaned = 0
+        for doc_id, ver in candidates:
+            self._delete_version_rows_batched(doc_id, ver, has_postings=has_postings, batch_size=del_batch)
+            deleted_version = False
+            with self._transaction() as conn:
+                head = conn.execute(
+                    select(documents).where(documents.c.document_id == doc_id).with_for_update()
+                ).mappings().one_or_none()
+                if head is None or ver == head['active_version'] or ver == head['latest_version']:
+                    continue
+                ver_status = conn.scalar(select(versions.c.status).where(*_key(versions, doc_id, ver)))
+                if ver_status != 'completed':
+                    continue
+                still_pending = conn.scalar(
+                    select(outbox.c.version)
+                    .where(*_key(outbox, doc_id, ver), outbox.c.ready_at.is_not(None))
+                    .limit(1)
+                )
+                if still_pending is not None:
+                    continue
+                if has_postings:
+                    conn.execute(postings.delete().where(*_key(postings, doc_id, ver)))
+                conn.execute(chunks.delete().where(*_key(chunks, doc_id, ver)))
+                conn.execute(outbox.delete().where(*_key(outbox, doc_id, ver)))
+                res = conn.execute(versions.delete().where(*_key(versions, doc_id, ver)))
+                deleted_version = bool(res.rowcount)
+            if deleted_version:
+                self._invalidate_version_cache(doc_id, ver)
+                cleaned += 1
+        if cleaned:
+            _log.info('qa_index_gc_done cleaned_versions=%d min_age_s=%.1f', cleaned, age)
+        return cleaned
+
+    def readiness_stats(self) -> dict[str, int]:
+        """Read-only document readiness counters for /api/v1/qa/readiness and diagnostics."""
+        with self._connection_lock, self.engine.connect() as conn:
+            active_docs = int(conn.scalar(
+                select(func.count())
+                .select_from(
+                    documents.join(
+                        versions,
+                        (documents.c.document_id == versions.c.document_id)
+                        & (documents.c.active_version == versions.c.version),
+                    )
+                )
+                .where(documents.c.enabled, ~documents.c.deleted, versions.c.status == 'completed')
+            ) or 0)
+            processing_docs = int(conn.scalar(
+                select(func.count())
+                .select_from(
+                    documents.join(
+                        versions,
+                        (documents.c.document_id == versions.c.document_id)
+                        & (documents.c.latest_version == versions.c.version),
+                    )
+                )
+                .where(~documents.c.deleted, versions.c.status.in_(('pending', 'processing')))
+            ) or 0)
+            failed_docs = int(conn.scalar(
+                select(func.count())
+                .select_from(
+                    documents.join(
+                        versions,
+                        (documents.c.document_id == versions.c.document_id)
+                        & (documents.c.latest_version == versions.c.version),
+                    )
+                )
+                .where(~documents.c.deleted, versions.c.status == 'failed')
+            ) or 0)
+            total_docs = int(conn.scalar(
+                select(func.count())
+                .select_from(documents)
+                .where(~documents.c.deleted)
+            ) or 0)
+        return {
+            'active_doc_count': active_docs,
+            'processing_doc_count': processing_docs,
+            'failed_doc_count': failed_docs,
+            'total_doc_count': total_docs,
+        }
 
     def finish_notice(self, claim, *, delivered, max_attempts=None):
         limit = self.max_outbox_attempts if max_attempts is None else max_attempts
@@ -1680,44 +2204,43 @@ class IndexStore:
         if doc_count <= 0:
             return []
         total_chars = sum(block['total_chars'] for block in version_blocks)
-        all_words = list(dict.fromkeys([*words, *clause_refs]))
+        all_words, norm_weights, norm_parents = _normalize_query_terms(
+            words, clause_refs, term_weights, fallback_parents,
+        )
+        if not all_words:
+            return []
         active_terms = []
+        postings_by_term: dict[str, list[tuple[tuple[int, int], int, bool]]] = {}
         for word in all_words:
-            df = sum(len(block['postings'].get(word, ())) for block in version_blocks)
-            if df > 0:
-                active_terms.append((word, df))
+            term_hits: list[tuple[tuple[int, int], int, bool]] = []
+            for b_idx, block in enumerate(version_blocks):
+                for r_idx, tf, in_sec in block['postings'].get(word, ()):
+                    term_hits.append(((b_idx, r_idx), tf, in_sec))
+            if term_hits:
+                active_terms.append((word, len(term_hits)))
+                postings_by_term[word] = term_hits
         if not active_terms:
             return []
         clause_ref_set = set(clause_refs)
-        candidate_scores: dict[tuple[int, int], float] = {}
-        forced_pairs: set[tuple[int, int]] = set()
-        weights_map = term_weights or {}
-        for word, df in active_terms:
-            idf = log((doc_count - df + 0.5) / (df + 0.5) + 1.0)
-            w_mult = float(weights_map.get(word, 1.0))
-            is_clause = word in clause_ref_set
-            for b_idx, block in enumerate(version_blocks):
-                for r_idx in block['postings'].get(word, ()):
-                    pair = (b_idx, r_idx)
-                    candidate_scores[pair] = candidate_scores.get(pair, 0.0) + idf * w_mult
-                    if is_clause:
-                        forced_pairs.add(pair)
-        candidate_limit = max(limit * 15, 150)
-        if len(candidate_scores) > candidate_limit:
-            top_pairs = nsmallest(
-                candidate_limit,
-                candidate_scores.items(),
-                key=lambda item: (
-                    -item[1],
-                    version_blocks[item[0][0]]['rows'][item[0][1]]['document_id'],
-                    version_blocks[item[0][0]]['rows'][item[0][1]]['version'],
-                    version_blocks[item[0][0]]['rows'][item[0][1]]['position'],
-                ),
-            )
-            chosen = {pair for pair, _ in top_pairs} | forced_pairs
-            rows = [version_blocks[b_idx]['rows'][r_idx] for (b_idx, r_idx) in chosen]
-        else:
-            rows = [version_blocks[b_idx]['rows'][r_idx] for (b_idx, r_idx) in candidate_scores]
+        top_pairs, tf_by_pair = _select_bm25_candidates(
+            active_terms,
+            postings_by_term,
+            doc_count,
+            clause_ref_set=clause_ref_set,
+            term_weights=norm_weights,
+            limit=limit,
+            tie_key_fn=lambda pair: (
+                version_blocks[pair[0]]['rows'][pair[1]]['document_id'],
+                version_blocks[pair[0]]['rows'][pair[1]]['version'],
+                version_blocks[pair[0]]['rows'][pair[1]]['position'],
+            ),
+        )
+        rows = []
+        for pair in top_pairs:
+            base = version_blocks[pair[0]]['rows'][pair[1]]
+            row = dict(base)
+            row['_posting_tf'] = tf_by_pair.get(pair, {})
+            rows.append(row)
         ranked = _bm25_rank(
             rows,
             doc_count,
@@ -1725,8 +2248,8 @@ class IndexStore:
             active_terms,
             query_text=query_text,
             clause_refs=clause_refs,
-            term_weights=term_weights,
-            fallback_parents=fallback_parents,
+            term_weights=norm_weights,
+            fallback_parents=norm_parents,
             limit=limit,
             return_scores=include_scores,
         )
@@ -1811,11 +2334,11 @@ class IndexStore:
             version_meta = self._postings_version_meta(conn, eligible)
             if version_meta is None:
                 return None
-        all_query_words = list(dict.fromkeys([w for w in words if w] + [c for c in clause_refs if c]))
+        all_query_words, norm_weights, norm_parents = _normalize_query_terms(
+            words, clause_refs, term_weights, fallback_parents,
+        )
         if not all_query_words:
             return []
-        if any(' ' in w or len(w) > _MAX_POSTING_TERM_LEN for w in all_query_words):
-            return None
 
         doc_count, total_chars, ver_chunk_counts = version_meta
         if doc_count <= 0:
@@ -1906,44 +2429,19 @@ class IndexStore:
         if not active_terms:
             return []
 
-        weights_map = term_weights or {}
-        candidate_scores: dict[tuple[str, int, int], float] = {}
-        forced_keys: set[tuple[str, int, int]] = set()
-        for word, df in active_terms:
-            idf = log((doc_count - df + 0.5) / (df + 0.5) + 1.0)
-            is_cjk = _is_cjk(word)
-            base_weight = (0.5 if len(word) == 1 else 1.0 + 0.1 * min(len(word) - 2, 4)) if is_cjk else 1.0
-            weight = base_weight * float(weights_map.get(word, 1.0))
-            is_clause = word in clause_ref_set
-            for doc_id, ver, pos, tf, in_sec in by_term[word]:
-                key = (doc_id, ver, pos)
-                tf_val = max(tf, 1)
-                term_score = weight * idf * (((tf_val * (_BM25_K1 + 1.0)) / (tf_val + _BM25_K1)) + _BM25_DELTA)
-                if in_sec and (not is_cjk or len(word) >= 2):
-                    term_score += 1.5 * idf
-                if is_clause:
-                    term_score += 12.0
-                    forced_keys.add(key)
-                candidate_scores[key] = candidate_scores.get(key, 0.0) + term_score
-
-        candidate_limit = max(limit * 10, 120)
-        if len(candidate_scores) > candidate_limit:
-            top_items = nsmallest(
-                candidate_limit,
-                candidate_scores.items(),
-                key=lambda item: (-item[1], item[0][0], item[0][1], item[0][2]),
-            )
-            top_keys = list(dict.fromkeys([key for key, _ in top_items] + sorted(forced_keys)))
-        else:
-            top_keys = list(candidate_scores.keys())
-
-        top_key_set = set(top_keys)
-        tf_by_chunk: dict[tuple[str, int, int], dict[str, int]] = {}
-        for word, _ in active_terms:
-            for doc_id, ver, pos, tf, _ in by_term[word]:
-                key = (doc_id, ver, pos)
-                if key in top_key_set:
-                    tf_by_chunk.setdefault(key, {})[word] = tf
+        postings_by_term: dict[str, list[tuple[tuple[str, int, int], int, bool]]] = {
+            word: [((doc_id, ver, pos), tf, in_sec) for doc_id, ver, pos, tf, in_sec in by_term[word]]
+            for word, _ in active_terms
+        }
+        top_keys, tf_by_chunk = _select_bm25_candidates(
+            active_terms,
+            postings_by_term,
+            doc_count,
+            clause_ref_set=clause_ref_set,
+            term_weights=norm_weights,
+            limit=limit,
+            tie_key_fn=lambda key: key,
+        )
 
         rows = []
         for offset in range(0, len(top_keys), _PK_FETCH_BATCH):
@@ -1969,8 +2467,8 @@ class IndexStore:
             active_terms,
             query_text=query_text,
             clause_refs=clause_refs,
-            term_weights=term_weights,
-            fallback_parents=fallback_parents,
+            term_weights=norm_weights,
+            fallback_parents=norm_parents,
             limit=limit,
             return_scores=include_scores,
             capped_terms=high_df_terms,

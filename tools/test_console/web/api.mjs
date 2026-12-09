@@ -459,6 +459,10 @@ export function getQaPresets() {
   return requestJson('GET', '/api/qa/presets', { record: false });
 }
 
+export function getQaReadiness() {
+  return requestJson('GET', '/api/qa/readiness', { module: 'qa', record: false });
+}
+
 export function getQaSuggestions(query) {
   return requestJson('POST', '/api/qa/suggestions', {
     body: { query },

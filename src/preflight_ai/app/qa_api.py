@@ -30,6 +30,10 @@ _SSE_HEARTBEAT_SECONDS = 10.0
 _SSE_FALLBACK_POLL_SECONDS = 30.0
 _HUB_MAX_POLL_SECONDS = 1.0
 _HUB_BACKOFF_FACTOR = 1.5
+_HUB_MAX_CONSECUTIVE_ERRORS = 3
+_HUB_ERROR_BACKOFF_BASE = 0.08
+_HUB_ERROR_BACKOFF_MAX = 0.5
+_TRANSIENT_POLL_ERRORS = (SQLAlchemyError, TimeoutError, ConnectionError, OSError)
 _MESSAGES = {
     'UNAUTHENTICATED': '服务凭证缺失或无效。',
     'FORBIDDEN': '服务凭证无权访问此接口。',
@@ -71,7 +75,7 @@ def _sse(name, data):
 
 
 class _StreamSlot:
-    __slots__ = ('key', 'loop', 'event', 'events', 'error', 'done', 'closed')
+    __slots__ = ('key', 'loop', 'event', 'events', 'error', 'done', 'closed', 'consecutive_errors')
 
     def __init__(self, key: tuple[str, str], loop: asyncio.AbstractEventLoop) -> None:
         self.key = key
@@ -81,6 +85,7 @@ class _StreamSlot:
         self.error: BaseException | None = None
         self.done = False
         self.closed = False
+        self.consecutive_errors = 0
 
 
 class _PgWakeProxy:
@@ -299,6 +304,7 @@ class TurnStreamHub:
     async def _run_loop(self, my_loop: asyncio.AbstractEventLoop, wake_event: asyncio.Event) -> None:
         seen_seq = self._wake_seq
         self._current_delay = self._poll_cfg.initial
+        consecutive_batch_errors = 0
         try:
             while not self._closed and self._loop is my_loop:
                 try:
@@ -307,6 +313,7 @@ class TurnStreamHub:
                         if not self._subscribers and not self._closed and self._loop is my_loop:
                             await wake_event.wait()
                         self._current_delay = self._poll_cfg.initial
+                        consecutive_batch_errors = 0
                         continue
 
                     if self._force_poll or self._wake_seq != seen_seq:
@@ -332,23 +339,52 @@ class TurnStreamHub:
                     try:
                         batch_data, key_errors = await run_in_threadpool(self._fetch_batch, keys)
                     except Exception as exc:
-                        log.warning('qa_turn_hub_fetch_error error=%s active=%d', type(exc).__name__, len(keys))
-                        for key in keys:
-                            for slot in list(self._subscribers.get(key, ())):
-                                slot.error = exc
-                                _wake_slot(slot, my_loop)
-                        self._current_delay = min(
-                            self._poll_cfg.max_interval,
-                            max(self._poll_cfg.initial, self._current_delay * self._poll_cfg.factor),
+                        is_transient = isinstance(exc, _TRANSIENT_POLL_ERRORS)
+                        consecutive_batch_errors = (
+                            consecutive_batch_errors + 1 if is_transient else _HUB_MAX_CONSECUTIVE_ERRORS
                         )
+                        log.warning(
+                            'qa_turn_hub_fetch_error error=%s active=%d consecutive_failures=%d transient=%s',
+                            type(exc).__name__, len(keys), consecutive_batch_errors, is_transient,
+                        )
+                        if consecutive_batch_errors >= _HUB_MAX_CONSECUTIVE_ERRORS:
+                            for key in keys:
+                                for slot in list(self._subscribers.get(key, ())):
+                                    slot.error = exc
+                                    _wake_slot(slot, my_loop)
+                            consecutive_batch_errors = 0
+                            self._current_delay = min(
+                                self._poll_cfg.max_interval,
+                                max(self._poll_cfg.initial, self._current_delay * self._poll_cfg.factor),
+                            )
+                        else:
+                            backoff = min(
+                                _HUB_ERROR_BACKOFF_MAX,
+                                _HUB_ERROR_BACKOFF_BASE * (2 ** (consecutive_batch_errors - 1)),
+                            )
+                            self._force_poll = True
+                            await asyncio.sleep(backoff)
                         continue
 
+                    consecutive_batch_errors = 0
                     any_progress = False
+                    max_transient_key_failures = 0
                     for key, exc in key_errors.items():
+                        is_transient = isinstance(exc, _TRANSIENT_POLL_ERRORS)
                         for slot in list(self._subscribers.get(key, ())):
-                            slot.error = exc
-                            _wake_slot(slot, my_loop)
-                            any_progress = True
+                            slot.consecutive_errors = (
+                                slot.consecutive_errors + 1 if is_transient else _HUB_MAX_CONSECUTIVE_ERRORS
+                            )
+                            log.warning(
+                                'qa_turn_hub_key_fetch_error error=%s consecutive_failures=%d transient=%s',
+                                type(exc).__name__, slot.consecutive_errors, is_transient,
+                            )
+                            if slot.consecutive_errors >= _HUB_MAX_CONSECUTIVE_ERRORS:
+                                slot.error = exc
+                                _wake_slot(slot, my_loop)
+                                any_progress = True
+                            else:
+                                max_transient_key_failures = max(max_transient_key_failures, slot.consecutive_errors)
 
                     for key in keys:
                         if key in key_errors:
@@ -358,6 +394,7 @@ class TurnStreamHub:
                             continue
                         status, events = entry
                         for slot in list(self._subscribers.get(key, ())):
+                            slot.consecutive_errors = 0
                             prev_len = -1 if slot.events is None else len(slot.events)
                             if len(events) > prev_len or (status is not None and not slot.done):
                                 slot.events = events
@@ -366,7 +403,14 @@ class TurnStreamHub:
                                 _wake_slot(slot, my_loop)
                                 any_progress = True
 
-                    if any_progress:
+                    if max_transient_key_failures > 0:
+                        backoff = min(
+                            _HUB_ERROR_BACKOFF_MAX,
+                            _HUB_ERROR_BACKOFF_BASE * (2 ** (max_transient_key_failures - 1)),
+                        )
+                        self._force_poll = True
+                        await asyncio.sleep(backoff)
+                    elif any_progress:
                         self._current_delay = self._poll_cfg.initial
                     else:
                         self._current_delay = min(
@@ -376,16 +420,32 @@ class TurnStreamHub:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    log.warning('qa_turn_hub_loop_error error=%s active=%d', type(exc).__name__, self.active_streams)
-                    for bucket in list(self._subscribers.values()):
-                        for slot in list(bucket):
-                            slot.error = exc
-                            _wake_slot(slot, my_loop)
-                    self._current_delay = min(
-                        self._poll_cfg.max_interval,
-                        max(self._poll_cfg.initial, self._current_delay * self._poll_cfg.factor),
+                    is_transient = isinstance(exc, _TRANSIENT_POLL_ERRORS)
+                    consecutive_batch_errors = (
+                        consecutive_batch_errors + 1 if is_transient else _HUB_MAX_CONSECUTIVE_ERRORS
                     )
-                    await asyncio.sleep(self._current_delay)
+                    log.warning(
+                        'qa_turn_hub_loop_error error=%s active=%d consecutive_failures=%d transient=%s',
+                        type(exc).__name__, self.active_streams, consecutive_batch_errors, is_transient,
+                    )
+                    if consecutive_batch_errors >= _HUB_MAX_CONSECUTIVE_ERRORS:
+                        for bucket in list(self._subscribers.values()):
+                            for slot in list(bucket):
+                                slot.error = exc
+                                _wake_slot(slot, my_loop)
+                        consecutive_batch_errors = 0
+                        self._current_delay = min(
+                            self._poll_cfg.max_interval,
+                            max(self._poll_cfg.initial, self._current_delay * self._poll_cfg.factor),
+                        )
+                        await asyncio.sleep(self._current_delay)
+                    else:
+                        backoff = min(
+                            _HUB_ERROR_BACKOFF_MAX,
+                            _HUB_ERROR_BACKOFF_BASE * (2 ** (consecutive_batch_errors - 1)),
+                        )
+                        self._force_poll = True
+                        await asyncio.sleep(backoff)
         except asyncio.CancelledError:
             return
 
@@ -498,6 +558,45 @@ def create_qa_app(settings, turns, knowledge):
         if not isinstance(decoded, dict):
             raise _error(422, 'INVALID_REQUEST')
         return decoded
+
+    @app.get('/readiness')
+    def readiness():
+        if callable(getattr(turns, 'readiness', None)):
+            return turns.readiness()
+        faq_etag = None
+        enabled_faq_count = 0
+        store = getattr(turns, 'store', None)
+        if store is not None and callable(getattr(store, 'faq_readiness', None)):
+            faq_etag, enabled_faq_count = store.faq_readiness()
+        stats = {'active_doc_count': 0, 'processing_doc_count': 0, 'failed_doc_count': 0}
+        stats_fn = (
+            getattr(knowledge, 'readiness_stats', None)
+            or getattr(getattr(knowledge, 'store', None), 'readiness_stats', None)
+        )
+        if callable(stats_fn):
+            stats = stats_fn()
+        active_docs = int(stats.get('active_doc_count', 0))
+        processing_docs = int(stats.get('processing_doc_count', 0))
+        failed_docs = int(stats.get('failed_doc_count', 0))
+        if faq_etag is None:
+            ready, detail = False, 'faq_snapshot_missing'
+        elif active_docs > 0:
+            ready, detail = True, 'ready'
+        elif processing_docs > 0:
+            ready, detail = False, 'documents_processing'
+        elif enabled_faq_count > 0:
+            ready, detail = True, 'faq_only'
+        else:
+            ready, detail = False, 'no_active_documents'
+        return {
+            'ready': ready,
+            'faq_etag': faq_etag,
+            'enabled_faq_count': int(enabled_faq_count),
+            'active_doc_count': active_docs,
+            'processing_doc_count': processing_docs,
+            'failed_doc_count': failed_docs,
+            'detail': detail,
+        }
 
     @app.post('/ask')
     def ask(request: Request, body=Depends(json_body)):
