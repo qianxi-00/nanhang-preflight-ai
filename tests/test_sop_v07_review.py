@@ -480,7 +480,7 @@ def test_replay_reuses_only_validated_work_and_does_not_call_the_model_again():
 def test_missing_window_artifact_stops_review_even_if_siblings_succeed():
     from preflight_ai.modules.sop_review.v07_review import ReviewError, review
 
-    segments = [segment(i, f'装备信息{i}') for i in range(1, 5)]
+    segments = [segment(i, f'装备信息{i}已确认。') for i in range(1, 5)]
     runtime = ModelDouble(lambda payload: literal_match(payload) if payload['segments'][0]['seq'] == 1
                           else {'points': []}, budget=lambda payload: len(payload['segments']) == 3)
     with pytest.raises(ReviewError) as failure:
@@ -727,6 +727,7 @@ def test_split_keeps_every_point_and_shares_one_repair_budget():
     assert sent == [
         [('r', '装备'), ('r', '清单')],
         [('r', '装备')],
+        [('r', '清单')],
         [('r', '清单')],
         [('r', '清单')],
         [('r', '清单')],

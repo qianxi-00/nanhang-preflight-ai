@@ -5,6 +5,8 @@ from uuid import uuid4
 from sqlalchemy import insert, select, update
 from sqlalchemy.exc import IntegrityError
 
+from preflight_ai.modules.sop_review.v07_review import _Findings, _scan_request
+from preflight_ai.platform.sop_v07_model import fit_input
 from preflight_ai.platform.sop_v07_store import attempts, batches, meetings, outbox, segments, tasks, utc_time
 
 
@@ -89,9 +91,26 @@ class SopService:
             raise Problem(404, 'MEETING_NOT_FOUND', meeting_id)
         return row
 
+    def _validate_rule_context_bounds(self, meeting_id: str, rules: list[dict]) -> None:
+        context_limit = int(self.settings.v07_model_context_tokens)
+        asr_glossary = getattr(self.settings, 'asr_glossary', None)
+        probe_segments = [{
+            'phase': 'main', 'segment_id': 'probe-1', 'seq': 1, 'text': '核对确认。', 'speaker_id': None,
+        }]
+        for rule in rules:
+            longest_point = max(
+                rule['recognitionPoints'],
+                key=lambda pt: len(pt['description'].encode('utf-8')) + len(pt['name'].encode('utf-8')),
+            )
+            single_rule = {**rule, 'recognitionPoints': [longest_point]}
+            prompt, payload = _scan_request('main', [single_rule], probe_segments, asr_glossary=asr_glossary)
+            if fit_input(prompt, payload, _Findings) > context_limit:
+                raise Problem(422, 'INVALID_RULE', meeting_id)
+
     def start(self, request):
         meeting_id = request.meeting_id
         rules = [rule.model_dump(mode='json') for rule in request.rules]
+        self._validate_rule_context_bounds(meeting_id, rules)
         state = initial_state()
         state.update(protocol='0.8.0', meeting_info=request.meeting_info.model_dump(exclude_unset=True))
         snapshot = 'snap-' + uuid4().hex
@@ -136,82 +155,161 @@ class SopService:
             return pending['id']
         return new_task(conn, meeting_id, state, now, kind, phase, target, ready_at=ready)['id']
 
+    def _can_recover_main_final(self, conn, meeting_id: str, state: dict) -> bool:
+        if state['main']['sealed'] is None or state['main_baseline'] is not None or MINUTES in state['operations']:
+            return False
+        if any(task['phase'] == 'main' for task in active_tasks(conn, meeting_id)):
+            return False
+        latest = conn.execute(
+            select(tasks).where(
+                tasks.c.meeting_id == meeting_id,
+                tasks.c.kind == MAIN_FINAL,
+            ).order_by(tasks.c.position.desc()).limit(1)
+        ).mappings().one_or_none()
+        return latest is not None and latest['status'] == 'failed' and bool(latest['retryable'])
+
     def ingest(self, request):
         meeting_id, phase = request.meeting_id, request.phase
         payload = request.model_dump(mode='json', exclude_unset=True)
         signature = digest(payload)
+        scheduled_notify = False
+        absorbed_notify = False
         with self.store.transaction() as conn:
             meeting = self._meeting(conn, meeting_id)
+            state = meeting['state']
             old = conn.execute(select(batches).where(
                 batches.c.meeting_id == meeting_id, batches.c.phase == phase, batches.c.batch_id == request.batch_id,
             )).mappings().one_or_none()
             if old:
                 if old['digest'] != signature:
                     raise Problem(409, 'BATCH_ID_CONFLICT', meeting_id)
-                return {**old['receipt'], 'ack': 'duplicate'}
-            state = meeting['state']
-            cursor = state[phase]
-            if cursor['sealed'] is not None or MINUTES in state['operations']:
-                raise Problem(409, 'PHASE_FINALIZED', meeting_id)
-            if phase == 'supplement':
-                if not state['main_baseline']:
-                    raise Problem(409, 'MAIN_RESULT_NOT_READY', meeting_id)
-                has_omissions = state.get('main_has_omissions')
-                if has_omissions is None:
-                    baseline = self.store.task(conn, state['main_baseline'])['result']
-                    has_omissions = bool(baseline['omitted_rule_ids'])
-                if not has_omissions:
-                    raise Problem(409, 'SUPPLEMENT_NOT_ALLOWED', meeting_id)
-            bodies = payload['segments']
-            expected = cursor['received'] + 1
-            for seq, body in enumerate(bodies, expected):
-                if body['seq'] != seq:
-                    reason = 'SEGMENT_OVERLAP' if body['seq'] < seq else 'SEGMENT_GAP'
-                    raise Problem(409, reason, meeting_id, expected)
-            ids = {body['segment_id'] for body in bodies}
-            repeated = ids and conn.scalar(select(segments.c.segment_id).where(
-                segments.c.meeting_id == meeting_id, segments.c.segment_id.in_(ids),
-            ).limit(1))
-            if len(ids) != len(bodies) or repeated:
-                raise Problem(409, 'SEGMENT_OVERLAP', meeting_id, expected)
-            through = cursor['received'] + len(bodies)
-            if not through:
-                code = 'EMPTY_MAIN_TRANSCRIPT' if phase == 'main' else 'EMPTY_SUPPLEMENT_TRANSCRIPT'
-                raise Problem(422, code, meeting_id)
-            now = self.store.now(conn)
-            if bodies:
-                conn.execute(insert(segments), [{
-                    'meeting_id': meeting_id, 'phase': phase, 'seq': body['seq'], 'segment_id': body['segment_id'],
-                    'received_at': now, 'body': {**body, 'phase': phase},
-                } for body in bodies])
-            cursor['received'] = through
-            task_id = None
-            if request.is_final:
-                cursor['sealed'] = through
-                for task in active_tasks(conn, meeting_id):
-                    if task['phase'] == phase:
-                        self.store.save_task(conn, task['id'], status='absorbed', ended_at=now, lease=None, lease_until=None)
-                        conn.execute(update(attempts).where(
-                            attempts.c.task_id == task['id'], attempts.c.ended_at.is_(None),
-                        ).values(ended_at=now, outcome='ABSORBED'))
-                kind = MAIN_FINAL if phase == 'main' else SUPPLEMENT
-                task_id = new_task(conn, meeting_id, state, now, kind, phase, through, final=True)['id']
-                scheduled_notify = True
+                if phase == 'main' and request.is_final and self._can_recover_main_final(conn, meeting_id, state):
+                    now = self.store.now(conn)
+                    through = state['main']['sealed']
+                    fresh = new_task(conn, meeting_id, state, now, MAIN_FINAL, 'main', through, final=True)
+                    receipt = {
+                        **old['receipt'],
+                        'ack': 'accepted',
+                        'accepted_at': utc_time(now),
+                        'review_task_id': fresh['id'],
+                        'review_state': 'queued',
+                    }
+                    conn.execute(update(batches).where(
+                        batches.c.meeting_id == meeting_id,
+                        batches.c.phase == phase,
+                        batches.c.batch_id == request.batch_id,
+                    ).values(receipt=receipt))
+                    self.store.save_state(conn, meeting_id, state)
+                    scheduled_notify = True
+                else:
+                    return {**old['receipt'], 'ack': 'duplicate'}
             else:
-                scheduled = self.schedule_live(conn, meeting_id, state, phase, now, received_new=True)
-                scheduled_notify = scheduled is not None
-                if phase == 'supplement':
-                    task_id = scheduled
-            receipt = {
-                'meeting_id': meeting_id, 'phase': phase, 'batch_id': request.batch_id, 'ack': 'accepted',
-                'received_count': len(bodies), 'through_seq': through, 'next_expected_seq': through + 1,
-                'accepted_at': utc_time(now), 'review_task_id': task_id,
-                'review_state': 'queued' if task_id else 'not_scheduled',
-                'is_final': request.is_final,
-            }
-            conn.execute(insert(batches).values(meeting_id=meeting_id, phase=phase, batch_id=request.batch_id,
-                                                digest=signature, receipt=receipt))
-            self.store.save_state(conn, meeting_id, state)
+                cursor = state[phase]
+                if cursor['sealed'] is not None or MINUTES in state['operations']:
+                    if (
+                        phase == 'main'
+                        and request.is_final
+                        and not payload['segments']
+                        and self._can_recover_main_final(conn, meeting_id, state)
+                    ):
+                        now = self.store.now(conn)
+                        through = state['main']['sealed']
+                        fresh = new_task(conn, meeting_id, state, now, MAIN_FINAL, 'main', through, final=True)
+                        receipt = {
+                            'meeting_id': meeting_id, 'phase': phase, 'batch_id': request.batch_id,
+                            'ack': 'accepted', 'received_count': 0, 'through_seq': through,
+                            'next_expected_seq': through + 1, 'accepted_at': utc_time(now),
+                            'review_task_id': fresh['id'], 'review_state': 'queued', 'is_final': True,
+                        }
+                        conn.execute(insert(batches).values(
+                            meeting_id=meeting_id, phase=phase, batch_id=request.batch_id,
+                            digest=signature, receipt=receipt,
+                        ))
+                        self.store.save_state(conn, meeting_id, state)
+                        scheduled_notify = True
+                    else:
+                        raise Problem(409, 'PHASE_FINALIZED', meeting_id)
+                else:
+                    if phase == 'supplement':
+                        if not state['main_baseline']:
+                            raise Problem(409, 'MAIN_RESULT_NOT_READY', meeting_id)
+                        has_omissions = state.get('main_has_omissions')
+                        if has_omissions is None:
+                            baseline = self.store.task(conn, state['main_baseline'])['result']
+                            has_omissions = bool(baseline['omitted_rule_ids'])
+                        if not has_omissions:
+                            raise Problem(409, 'SUPPLEMENT_NOT_ALLOWED', meeting_id)
+                    bodies = payload['segments']
+                    expected = cursor['received'] + 1
+                    for seq, body in enumerate(bodies, expected):
+                        if body['seq'] != seq:
+                            reason = 'SEGMENT_OVERLAP' if body['seq'] < seq else 'SEGMENT_GAP'
+                            raise Problem(409, reason, meeting_id, expected)
+                    ids = {body['segment_id'] for body in bodies}
+                    repeated = ids and conn.scalar(select(segments.c.segment_id).where(
+                        segments.c.meeting_id == meeting_id, segments.c.segment_id.in_(ids),
+                    ).limit(1))
+                    if len(ids) != len(bodies) or repeated:
+                        raise Problem(409, 'SEGMENT_OVERLAP', meeting_id, expected)
+                    through = cursor['received'] + len(bodies)
+                    if not through:
+                        code = 'EMPTY_MAIN_TRANSCRIPT' if phase == 'main' else 'EMPTY_SUPPLEMENT_TRANSCRIPT'
+                        raise Problem(422, code, meeting_id)
+                    now = self.store.now(conn)
+                    if bodies:
+                        conn.execute(insert(segments), [{
+                            'meeting_id': meeting_id, 'phase': phase, 'seq': body['seq'], 'segment_id': body['segment_id'],
+                            'received_at': now, 'body': {**body, 'phase': phase},
+                        } for body in bodies])
+                    cursor['received'] = through
+                    task_id = None
+                    if request.is_final:
+                        cursor['sealed'] = through
+                        for task in active_tasks(conn, meeting_id):
+                            if task['phase'] == phase:
+                                self.store.save_task(conn, task['id'], status='absorbed', ended_at=now, lease=None, lease_until=None)
+                                conn.execute(update(attempts).where(
+                                    attempts.c.task_id == task['id'], attempts.c.ended_at.is_(None),
+                                ).values(ended_at=now, outcome='ABSORBED'))
+                                if task['kind'] != MAIN_LIVE:
+                                    absorbed_task = {
+                                        **task, 'status': 'absorbed', 'ended_at': now,
+                                        'error_code': None, 'retryable': 0,
+                                    }
+                                    body = self.serialize_task(absorbed_task)
+                                    event_type = f"{phase}.{'final' if task['phase_final'] else 'live'}"
+                                    seq = state.get('event_seq', 0) + 1
+                                    state['event_seq'] = seq
+                                    event_id = 'evt-' + uuid4().hex
+                                    envelope = dict(
+                                        schema_version='1', event_id=event_id, event_seq=seq,
+                                        event_type=event_type, task=body,
+                                    )
+                                    conn.execute(insert(outbox).values(
+                                        id=event_id, task_id=task['id'], meeting_id=meeting_id,
+                                        event_seq=seq, body=envelope, status='pending', ready_at=now,
+                                    ))
+                                    absorbed_notify = True
+                        kind = MAIN_FINAL if phase == 'main' else SUPPLEMENT
+                        task_id = new_task(conn, meeting_id, state, now, kind, phase, through, final=True)['id']
+                        scheduled_notify = True
+                    else:
+                        scheduled = self.schedule_live(conn, meeting_id, state, phase, now, received_new=True)
+                        scheduled_notify = scheduled is not None
+                        if phase == 'supplement':
+                            task_id = scheduled
+                    receipt = {
+                        'meeting_id': meeting_id, 'phase': phase, 'batch_id': request.batch_id, 'ack': 'accepted',
+                        'received_count': len(bodies), 'through_seq': through, 'next_expected_seq': through + 1,
+                        'accepted_at': utc_time(now), 'review_task_id': task_id,
+                        'review_state': 'queued' if task_id else 'not_scheduled',
+                        'is_final': request.is_final,
+                    }
+                    conn.execute(insert(batches).values(meeting_id=meeting_id, phase=phase, batch_id=request.batch_id,
+                                                        digest=signature, receipt=receipt))
+                    self.store.save_state(conn, meeting_id, state)
+        if absorbed_notify:
+            self.store.notify('sop_v08_result')
         if scheduled_notify:
             self.store.notify('sop_v07_task')
         return receipt

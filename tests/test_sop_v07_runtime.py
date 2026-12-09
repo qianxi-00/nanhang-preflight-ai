@@ -156,6 +156,9 @@ def test_schedule_wait_lease_takeover_and_manual_retry(tmp_path):
         queue.fail(claimed, 'MODEL_TIMEOUT', True)
         failed = client.get(f'{BASE}/tasks/{final_tid}').json()
         assert failed['error_code'] == 'MODEL_TIMEOUT' and failed['retryable']
+        # Q-A (S13): replaying final main batch after retryable failure enqueues a fresh MAIN_FINAL task.
+        recovered = end(client, 'clock', batch='seal').json()
+        assert recovered['ack'] == 'accepted' and recovered['review_task_id'] != final_tid
         assert end(client, 'clock', batch='seal').json()['ack'] == 'duplicate'
         assert client.get(f'{BASE}/tasks/{final_tid}').json() == failed
 
@@ -165,7 +168,7 @@ def test_model_request_limits_and_optional_task_budget(tmp_path, optional_cap):
     from preflight_ai.modules.sop_review.v07_queue import Queue
 
     settings = Settings(_env_file=None, database_url=f'sqlite:///{tmp_path / "budget.db"}',
-                        service_token='integration-token', v07_model_max_calls=22)
+                        service_token='integration-token', v07_model_max_calls=50)
     app = create_app(settings)
     queue = Queue(app.state.service)
     with TestClient(app, headers=TOKEN) as client:
@@ -174,7 +177,7 @@ def test_model_request_limits_and_optional_task_budget(tmp_path, optional_cap):
     claim = queue.claim('budget')
     limits = claim['plan']['limits']
     assert (limits['context'], limits['output'], limits['tokens']) == (112_000, 16_384, None)
-    accepted = 15 if optional_cap is not None else 22
+    accepted = 15 if optional_cap is not None else 50
     for _ in range(accepted):
         assert queue.store.reserve_call(claim, 80_000, limits['calls'], optional_cap) is None
     assert queue.store.reserve_call(claim, 80_000, limits['calls'], optional_cap) == 'TASK_BUDGET_EXHAUSTED'

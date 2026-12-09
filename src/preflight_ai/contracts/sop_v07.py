@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 NonBlank = Annotated[str, StringConstraints(min_length=1, pattern=r'\S')]
 Identifier = Annotated[NonBlank, StringConstraints(max_length=256)]
 Phase = Literal['main', 'supplement']
+MAX_RECOGNITION_PROMPT_CHARS = 16_000
+MAX_POINT_DESCRIPTION_CHARS = 8_000
 
 
 class Payload(BaseModel):
@@ -15,7 +17,7 @@ class Payload(BaseModel):
 
 class RecognitionPoint(Payload):
     name: NonBlank
-    description: str
+    description: str = Field(max_length=MAX_POINT_DESCRIPTION_CHARS)
 
 
 class SopRule(Payload):
@@ -29,7 +31,7 @@ class SopRule(Payload):
     riskLevel: str
     coverageMode: Literal['any', 'all']
     recognitionPoints: list[RecognitionPoint] = Field(min_length=1)
-    recognitionPrompt: str
+    recognitionPrompt: str = Field(max_length=MAX_RECOGNITION_PROMPT_CHARS)
     source: str
     schemaVersion: str
     enabled: bool

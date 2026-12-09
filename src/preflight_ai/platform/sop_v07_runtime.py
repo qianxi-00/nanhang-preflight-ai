@@ -76,12 +76,13 @@ def _accepted_kwargs(model):
 
 
 class TaskRuntime:
-    def __init__(self, store, claim, slots, model, *, cancel_event=None):
+    def __init__(self, store, claim, slots, model, *, cancel_event=None, minutes_soft_budget: int = 40):
         self.store = store
         self.claim = claim
         self.slots = slots
         self.model = model
         self.cancel_event = cancel_event
+        self.minutes_soft_budget = minutes_soft_budget
         self._model_kwargs = _accepted_kwargs(model)
         self.limits = claim['plan']['limits']
         self.deadline = (claim['clock_monotonic'] + claim['started_at'] + claim['plan']['deadline_seconds']
@@ -114,7 +115,7 @@ class TaskRuntime:
             return value
         return self.store.save_artifact(self.claim, key, value)
 
-    def call(self, key, prompt, payload, schema, *, capability=None, retry_invalid_output: bool = False):
+    def call(self, key, prompt, payload, schema, *, capability=None):
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise LeaseLost
         input_cost = fit_input(prompt, payload, schema)
@@ -147,7 +148,7 @@ class TaskRuntime:
                 if self.cancel_event is not None and self.cancel_event.is_set():
                     raise LeaseLost from None
                 retryable = (
-                    is_retryable_model_error(exc, include_invalid_output=retry_invalid_output)
+                    is_retryable_model_error(exc, include_invalid_output=False)
                     and exc.code != 'MODEL_CONFIGURATION_CHANGED'
                 )
                 if not retryable or attempt >= max_retries:

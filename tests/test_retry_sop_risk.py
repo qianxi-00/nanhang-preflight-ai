@@ -15,7 +15,7 @@ from sqlalchemy import select
 
 from preflight_ai.app.v07_worker import Worker
 from preflight_ai.contracts.risk_interpretation import RiskInterpretRequest, RiskModelOutput
-from preflight_ai.modules.meeting_minutes.v07 import MinutesError, generate
+from preflight_ai.modules.meeting_minutes.v07 import MinutesError, _PREFIX as MINUTES_PREFIX, generate
 from preflight_ai.modules.risk_interpretation import RiskInterpretationService, RiskServiceError
 from preflight_ai.modules.sop_review.v07_review import ReviewError, review
 from preflight_ai.modules.sop_review.v08_final_evidence import reconcile_final
@@ -284,7 +284,7 @@ def test_task_runtime_call_retries_hiagent_workflow_error_and_respects_flags_and
         assert calls[0] == 1
         assert slept == []
 
-    # 3) MODEL_INVALID_OUTPUT: default retry_invalid_output=False does NOT retry; opt-in True retries
+    # 3) MODEL_INVALID_OUTPUT is never retried in TaskRuntime.call() (handled by module repair loops; P9)
     slept.clear()
     inv_calls = [0]
 
@@ -298,13 +298,7 @@ def test_task_runtime_call_retries_hiagent_workflow_error_and_respects_flags_and
         _task_runtime(invalid_twice, retries=3).call('k-inv', 'p', {}, ProbeResult)
     assert err_default.value.code == 'MODEL_INVALID_OUTPUT'
     assert inv_calls[0] == 1
-
-    inv_calls[0] = 0
-    assert _task_runtime(invalid_twice, retries=3).call(
-        'k-inv-optin', 'p', {}, ProbeResult, retry_invalid_output=True,
-    ) == ProbeResult(items=[])
-    assert inv_calls[0] == 3
-    assert len(slept) == 2
+    assert slept == []
 
     # 4) Cancel event aborts backoff sleep immediately with LeaseLost
     cancel_ev = Event()
@@ -584,14 +578,14 @@ def test_minutes_route_and_draft_recover_on_third_attempt_and_respect_budget(mon
     assert draft_attempts[0] == 3
     assert len(sleeps) == 4  # 2 route retries + 2 draft retries
     assert [k for k, _ in replay.calls if '/route/' in k] == [
-        'minutes/v11/route/0/0',
-        'minutes/v11/route/0/0/retry',
-        'minutes/v11/route/0/0/retry:2',
+        f'{MINUTES_PREFIX}/route/0/0',
+        f'{MINUTES_PREFIX}/route/0/0/retry',
+        f'{MINUTES_PREFIX}/route/0/0/retry:2',
     ]
     assert [k for k, _ in replay.calls if '/draft' in k] == [
-        'minutes/v11/draft/0',
-        'minutes/v11/draft-retry/0',
-        'minutes/v11/draft-retry/0:2',
+        f'{MINUTES_PREFIX}/draft/0',
+        f'{MINUTES_PREFIX}/draft-retry/0',
+        f'{MINUTES_PREFIX}/draft-retry/0:2',
     ]
 
     # Budget < 2.0s aborts route retry immediately without sleeping

@@ -104,8 +104,11 @@ def test_callbacks_drive_minutes_and_match_get(tmp_path, route):
         assert not worker.run_one()
         with service.store.engine.connect() as conn:
             events = list(conn.scalars(select(outbox.c.body).order_by(outbox.c.event_seq)))
-        kinds = ['main.final'] + (['supplement.final'] if route == 'supplement' else []) + ['minutes.final']
+        kinds = ['main.final'] + (['supplement.live', 'supplement.final'] if route == 'supplement' else []) + ['minutes.final']
         assert [event['event_type'] for event in events] == kinds
+        if route == 'supplement':
+            assert events[1]['task']['task_id'] == live['review_task_id']
+            assert events[1]['task']['status'] == 'absorbed'
         for seq, event in enumerate(events, 1):
             assert event['event_seq'] == seq and event['schema_version'] == '1'
             assert event['task'] == get(event['task']['task_id'])
@@ -133,10 +136,12 @@ def test_failed_v08_operation_replay_keeps_original_terminal_task(tmp_path, targ
             task_id = reply.json()['task_id']
         claim = worker.queue.claim('failed')
         assert claim['id'] == task_id
-        worker.queue.fail(claim, 'MODEL_TIMEOUT', True)
+        # Non-retryable main failure stays duplicate on replay (retryable main failures auto-recover per Q-A).
+        err_code, is_retryable = ('MODEL_CONTEXT_LIMIT', False) if target == 'main' else ('MODEL_TIMEOUT', True)
+        worker.queue.fail(claim, err_code, is_retryable)
         lookup = f'{BASE}/tasks/{task_id}'
         terminal = client.get(lookup).json()
-        assert (terminal['status'], terminal['error_code'], terminal['retryable']) == ('failed', 'MODEL_TIMEOUT', True)
+        assert (terminal['status'], terminal['error_code'], terminal['retryable']) == ('failed', err_code, is_retryable)
         if target == 'main':
             assert ingest(client, 'failed', **seal).json() == {**receipt, 'ack': 'duplicate'}
         else:

@@ -3,8 +3,8 @@ import inspect
 import logging
 import signal
 import traceback
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
@@ -75,6 +75,10 @@ def _safe_failure_detail(exc: Exception) -> str:
         return f'{base}(status={status})' if status is not None else base
     if isinstance(exc, MinutesError):
         return f'MinutesError:{exc.code}'
+    if isinstance(exc, ReviewError):
+        return f'ReviewError:{exc.code}'
+    if isinstance(exc, WindowBudgetError):
+        return f'WindowBudgetError:{exc.code}'
     raw = ' '.join(str(exc).split())
     if len(raw) > 120:
         raw = raw[:117] + '...'
@@ -141,6 +145,7 @@ def _derive_runtime(runtime, cancel_event):
     derived.slots = runtime.slots
     derived.model = runtime.model
     derived.cancel_event = cancel_event
+    derived.minutes_soft_budget = getattr(runtime, 'minutes_soft_budget', 40)
     derived._model_kwargs = runtime._model_kwargs
     derived.limits = runtime.limits
     derived.deadline = runtime.deadline
@@ -174,12 +179,14 @@ def _same_non_thinking_final_route(settings) -> bool:
 
 
 def _deep_verify_uncovered(runtime, key: str, group: list[dict], segments: list[dict],
-                           index: dict, asr_glossary: dict[str, str] | None) -> dict[tuple[str, str], dict]:
+                           index: dict, asr_glossary: dict[str, str] | None,
+                           *, retry_generation: int = 0) -> dict[tuple[str, str], dict]:
     """Deep verification for points judged uncovered by both prior and fast-scan."""
     marked = [dict(segment, source_start=0, source_end=len(segment['text'])) for segment in segments]
 
     def fits_group(sub_group: list[dict], window: list[dict]) -> bool:
-        prompt, payload = _scan_request('final', sub_group, window, asr_glossary=asr_glossary)
+        prompt, payload = _scan_request('final', sub_group, window, asr_glossary=asr_glossary,
+                                        retry_generation=retry_generation)
         return runtime.fits(prompt, payload, _Findings)
 
     def verify_sub(sub_key: str, sub_group: list[dict]) -> list[dict]:
@@ -201,23 +208,28 @@ def _deep_verify_uncovered(runtime, key: str, group: list[dict], segments: list[
                     )
                 return []
         if len(windows) == 1:
-            prompt, payload = _scan_request('final', sub_group, windows[0], asr_glossary=asr_glossary)
+            prompt, payload = _scan_request('final', sub_group, windows[0], asr_glossary=asr_glossary,
+                                            retry_generation=retry_generation)
             scan = _findings(
                 runtime, sub_key, prompt, payload, index, full_segments=windows[0],
                 capability='sop_final_review', asr_glossary=asr_glossary,
+                retry_generation=retry_generation,
             )
             eligible = {r['id'] for r in sub_group}
             return _combine_scans(
                 runtime, sub_key, 'final', sub_group, [scan], marked, index, eligible, {},
                 capability='sop_final_review', asr_glossary=asr_glossary,
+                retry_generation=retry_generation,
             )
 
         def scan_win(item):
             wi, win = item
-            prompt, payload = _scan_request('final', sub_group, win, asr_glossary=asr_glossary)
+            prompt, payload = _scan_request('final', sub_group, win, asr_glossary=asr_glossary,
+                                            retry_generation=retry_generation)
             return _findings(
                 runtime, f'{sub_key}:w{wi}', prompt, payload, index, full_segments=win,
                 capability='sop_final_review', asr_glossary=asr_glossary,
+                retry_generation=retry_generation,
             )
 
         scans = _ordered_parallel(list(enumerate(windows)), scan_win, limit=_parallel_limit(runtime))
@@ -225,6 +237,7 @@ def _deep_verify_uncovered(runtime, key: str, group: list[dict], segments: list[
         return _combine_scans(
             runtime, sub_key, 'final', sub_group, scans, marked, index, eligible, {},
             capability='sop_final_review', asr_glossary=asr_glossary,
+            retry_generation=retry_generation,
         )
 
     resolved = {}
@@ -241,6 +254,57 @@ def _deep_verify_uncovered(runtime, key: str, group: list[dict], segments: list[
     return resolved
 
 
+class _BoundedPool:
+    """Per-task concurrency gate over a shared ThreadPoolExecutor so one large meeting cannot starve others."""
+
+    def __init__(self, pool: ThreadPoolExecutor, limit: int):
+        self._pool = pool
+        self._limit = max(1, int(limit))
+        self._lock = Lock()
+        self._inflight = 0
+        self._pending: deque[tuple[Future, object, tuple, dict]] = deque()
+
+    def _run_entry(self, outer: Future, fn, args, kwargs):
+        try:
+            if not outer.set_running_or_notify_cancel():
+                return
+            try:
+                value = fn(*args, **kwargs)
+            except BaseException as exc:
+                outer.set_exception(exc)
+            else:
+                outer.set_result(value)
+        finally:
+            self._release_and_pump()
+
+    def _dispatch_locked(self, outer: Future, fn, args, kwargs) -> None:
+        try:
+            self._pool.submit(self._run_entry, outer, fn, args, kwargs)
+        except BaseException as exc:
+            self._inflight -= 1
+            outer.set_exception(exc)
+
+    def _release_and_pump(self) -> None:
+        with self._lock:
+            self._inflight -= 1
+            while self._inflight < self._limit and self._pending:
+                outer, fn, args, kwargs = self._pending.popleft()
+                if outer.cancelled():
+                    continue
+                self._inflight += 1
+                self._dispatch_locked(outer, fn, args, kwargs)
+
+    def submit(self, fn, *args, **kwargs) -> Future:
+        outer: Future = Future()
+        with self._lock:
+            if self._inflight < self._limit:
+                self._inflight += 1
+                self._dispatch_locked(outer, fn, args, kwargs)
+            else:
+                self._pending.append((outer, fn, args, kwargs))
+        return outer
+
+
 @contextmanager
 def _use_pool(pool: ThreadPoolExecutor | None, *, max_workers: int, prefix: str):
     if pool is not None:
@@ -253,7 +317,8 @@ def _use_pool(pool: ThreadPoolExecutor | None, *, max_workers: int, prefix: str)
 def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_seq=0, previous=None,
                     main_baseline=None, supplement_baseline=None, phase_final=True, phase_seal=True,
                     group_max_points=None, overlap_segments=None, asr_glossary=None,
-                    on_rule_confirmed=None, settings=None, recheck_pool=None):
+                    on_rule_confirmed=None, settings=None, recheck_pool=None,
+                    retry_generation: int = 0, per_meeting_concurrency: int | None = None):
     """Resolve the sealed V0.8 evidence before either the audit or the minutes consume it."""
     adjudicate = phase == 'final'
     prior = supplement_baseline if supplement_baseline is not None else main_baseline
@@ -265,7 +330,7 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
             reviewed_seq=reviewed_seq, previous=previous, main_baseline=main_baseline,
             phase_final=phase_final, phase_seal=True,
             group_max_points=group_max_points, overlap_segments=overlap_segments,
-            asr_glossary=asr_glossary,
+            asr_glossary=asr_glossary, retry_generation=retry_generation,
         )
 
     # Independent full scan + streaming conflict rechecks + cross-group re-packed deep verification:
@@ -294,12 +359,18 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
     prelaunched_rechecks: dict = {}
     prelaunched_uncovered: dict = {}
     accumulated_uncovered_names: set[tuple[str, str]] = set()
+    degraded_points: list[dict] = []
     stream_lock = Lock()
-    limit = max(2, _parallel_limit(runtime))
+    task_concurrency = max(
+        1,
+        int(per_meeting_concurrency if per_meeting_concurrency is not None else _parallel_limit(runtime)),
+    )
+    limit = max(2, task_concurrency)
     recheck_cancel = _ScopedCancelEvent(getattr(runtime, 'cancel_event', None))
     recheck_runtime = _derive_runtime(runtime, recheck_cancel)
 
-    with _use_pool(recheck_pool, max_workers=limit, prefix='sop-recheck') as pool:
+    with _use_pool(recheck_pool, max_workers=limit, prefix='sop-recheck') as raw_pool:
+        pool = _BoundedPool(raw_pool, task_concurrency)
         def on_group_complete(group, group_scans, group_points):
             scans_by_point = defaultdict(list)
             for row in group_scans:
@@ -353,7 +424,7 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
                             def _run_recheck(pk=point_key, cf=conflict):
                                 return recheck_runtime.memo(pk, lambda: _recheck_point(
                                     recheck_runtime, pk, **cf, segments=segments, index=index,
-                                    asr_glossary=asr_glossary,
+                                    asr_glossary=asr_glossary, retry_generation=retry_generation,
                                 ))
 
                             prelaunched_rechecks[name] = pool.submit(_run_recheck)
@@ -366,6 +437,7 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
                                 return recheck_runtime.memo(bk, lambda: _recheck_rule_batch(
                                     recheck_runtime, bk, rule=rl, point_conflicts=cfs,
                                     segments=segments, index=index, asr_glossary=asr_glossary,
+                                    retry_generation=retry_generation,
                                 ))
 
                             batch_fut = pool.submit(_run_rule_batch)
@@ -436,6 +508,7 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
                 reread_capability='sop_final_review',
                 on_group_complete=on_group_complete,
                 final_candidates=evidence,
+                retry_generation=retry_generation,
             )
             with stream_lock:
                 pending_uncovered = set(accumulated_uncovered_names) - set(prelaunched_rechecks)
@@ -452,12 +525,25 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
 
                     def _run_uncovered(uk=uncovered_key, ur=batch_rules):
                         try:
-                            return _deep_verify_uncovered(recheck_runtime, uk, ur, segments, index, asr_glossary)
+                            return _deep_verify_uncovered(
+                                recheck_runtime, uk, ur, segments, index, asr_glossary,
+                                retry_generation=retry_generation,
+                            )
                         except (ReviewError, WindowBudgetError, ExecutionError) as exc:
                             code = getattr(exc, 'code', None)
                             if code in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT', 'INVALID_EVIDENCE',
                                         'INPUT_BUDGET_EXCEEDED', 'MODEL_CONTEXT_LIMIT'):
-                                log.warning('final_deep_verify_degraded key=%s code=%s', uk[:24], code)
+                                batch_degraded = [
+                                    {'rule_id': r['id'], 'point_name': pt['name'], 'error_code': code}
+                                    for r in ur for pt in r['recognitionPoints']
+                                ]
+                                with stream_lock:
+                                    degraded_points.extend(batch_degraded)
+                                log.warning(
+                                    'final_deep_verify_degraded key=%s code=%s degraded_count=%d points=%s',
+                                    uk[:24], code, len(batch_degraded),
+                                    [f"{item['rule_id']}:{item['point_name']}" for item in batch_degraded],
+                                )
                                 return {}
                             raise
 
@@ -471,7 +557,15 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
                 asr_glossary=asr_glossary,
                 prelaunched_rechecks=prelaunched_rechecks,
                 prelaunched_uncovered=prelaunched_uncovered,
+                retry_generation=retry_generation,
             )
+            with stream_lock:
+                degraded_snapshot = list(degraded_points)
+            summary = {
+                **summary,
+                'degraded_points': degraded_snapshot,
+                'degraded_point_count': len(degraded_snapshot),
+            }
         finally:
             recheck_cancel.set()
             with stream_lock:
@@ -530,7 +624,7 @@ class Worker:
             return self._recheck_pool
         with self._pool_lock:
             if self._recheck_pool is None:
-                pool_size = max(2, self.slots.per_meeting)
+                pool_size = max(2, self.slots.total, self.slots.per_meeting)
                 self._recheck_pool = ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix='sop-recheck')
             return self._recheck_pool
 
@@ -593,9 +687,14 @@ class Worker:
         plan = claim['plan']
         if not self.queue.model_matches(plan):
             raise ExecutionError('MODEL_CONFIGURATION_CHANGED', retryable=True)
-        runtime = TaskRuntime(self.store, claim, self.slots, self.model, cancel_event=cancel_event)
+        minutes_soft_budget = getattr(self.settings, 'minutes_max_calls', 40)
+        runtime = TaskRuntime(
+            self.store, claim, self.slots, self.model,
+            cancel_event=cancel_event, minutes_soft_budget=minutes_soft_budget,
+        )
         rules, sources, main, previous, supplement = self.store.execution_inputs(claim)
         phase = claim['phase']
+        retry_generation = len(plan.get('reruns') or ())
         overlap_segments = (
             self.settings.main_review_overlap_segments if phase == 'main'
             else self.settings.supplement_review_overlap_segments if phase == 'supplement'
@@ -614,6 +713,8 @@ class Worker:
                 group_max_points=group_max_points, overlap_segments=overlap_segments,
                 asr_glossary=self.settings.asr_glossary,
                 settings=self.settings, recheck_pool=recheck_pool,
+                retry_generation=retry_generation,
+                per_meeting_concurrency=self.slots.per_meeting,
             )
 
         # Complete independent final SOP coverage review first so Stage 1 minutes_route receives
@@ -626,10 +727,11 @@ class Worker:
             group_max_points=group_max_points, overlap_segments=overlap_segments,
             asr_glossary=effective_glossary,
             settings=self.settings, recheck_pool=recheck_pool,
+            retry_generation=retry_generation,
+            per_meeting_concurrency=self.slots.per_meeting,
         )
 
         meeting_info = plan['meeting_info']
-        retry_generation = len(plan.get('reruns', []))
         minutes_sig = inspect.signature(generate).parameters
         minutes_extra = {}
         if 'asr_glossary' in minutes_sig:
@@ -681,7 +783,7 @@ class Worker:
                         result = self.build_result(claim, cancel_event=cancel_event)
                     else:
                         result = self.build_result(claim)
-                except (ReviewError, MinutesError, ExecutionError) as exc:
+                except (ReviewError, MinutesError, ExecutionError, WindowBudgetError) as exc:
                     log.warning('task_failure task_id=%s meeting_id=%r kind=%s code=%s retryable=%s duration_ms=%.1f detail=%r',
                                 task_id, meeting_id, kind, exc.code, exc.retryable, (monotonic() - started) * 1000,
                                 _safe_failure_detail(exc))
@@ -691,7 +793,7 @@ class Worker:
                 except Exception as exc:
                     log.error('task_failure task_id=%s meeting_id=%r kind=%s code=INTERNAL_ERROR duration_ms=%.1f error=%s',
                               task_id, meeting_id, kind, (monotonic() - started) * 1000, stack(exc))
-                    self._settle_with_retry(self.queue.fail, claim, 'INTERNAL_ERROR', True, cancel_event=cancel_event)
+                    self._settle_with_retry(self.queue.fail, claim, 'INTERNAL_ERROR', False, cancel_event=cancel_event)
                 else:
                     self._settle_with_retry(self.queue.complete, claim, result, cancel_event=cancel_event)
                     log.info('task_done task_id=%s meeting_id=%r kind=%s duration_ms=%.1f',

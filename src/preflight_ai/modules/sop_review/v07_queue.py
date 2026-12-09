@@ -63,6 +63,9 @@ class Queue:
                 deadline = settings.v07_review_deadline_seconds
             meeting_info = None
         main_scope = task['target'] if phase == 'main' else state['main']['sealed']
+        total_points = sum(len(rule.get('recognitionPoints') or ()) for rule in (meeting.get('rules') or ()))
+        calls_cap = max(1, int(getattr(settings, 'sop_max_task_calls_cap', 400)))
+        calls_budget = min(calls_cap, max(int(settings.v07_model_max_calls), 4 * total_points + 40))
         return {
             'protocol': '0.8.0',
             'snapshot_id': meeting['snapshot_id'], 'previous': state[phase]['latest'] if phase != 'final' else None,
@@ -76,7 +79,7 @@ class Queue:
             'model': settings.model_name, 'model_binding': model_binding(settings), 'output_version': 'v08-2.0',
             'limits': {
                 'context': settings.v07_model_context_tokens, 'output': settings.v07_model_output_tokens,
-                'calls': settings.v07_model_max_calls, 'tokens': None,
+                'calls': calls_budget, 'tokens': None,
                 'retries': settings.v07_model_retries, 'timeout': settings.model_timeout_seconds,
             },
         }
@@ -269,7 +272,10 @@ class Queue:
                 else:
                     published, notify_task = self._finish(conn, meeting, task, now, error_code='TASK_DEADLINE', retryable=True)
             elif not self.model_matches(task['plan']):
-                published, notify_task = self._finish(conn, meeting, task, now, error_code='MODEL_CONFIGURATION_CHANGED', retryable=True)
+                if self._rerun(conn, task, now, 'MODEL_CONFIGURATION_CHANGED', True):
+                    reran = True
+                else:
+                    published, notify_task = self._finish(conn, meeting, task, now, error_code='MODEL_CONFIGURATION_CHANGED', retryable=True)
             else:
                 published, notify_task = self._finish(conn, meeting, task, now, result=result)
         if reran:
@@ -279,9 +285,9 @@ class Queue:
         if notify_task:
             self.store.notify('sop_v07_task')
 
-    def fail(self, claim, code, retryable):
+    def fail(self, claim, code, retryable, *, allow_deadline: bool = True):
         reran = False
-        with self.store.fenced_meeting(claim) as (conn, meeting, task, now):
+        with self.store.fenced_meeting(claim, allow_deadline=allow_deadline) as (conn, meeting, task, now):
             if self._rerun(conn, task, now, code, retryable):
                 reran = True
             else:

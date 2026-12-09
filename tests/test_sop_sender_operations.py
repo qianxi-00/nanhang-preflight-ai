@@ -45,7 +45,6 @@ def test_quarantine_alert_and_meeting_replay_preserve_delivery_order(tmp_path, c
     with httpx.Client(transport=httpx.MockTransport(receive)) as http:
         sender = Sender(store, http, 'https://receiver.test/results', echoed['token'])
         assert sender.once()
-        assert not sender.once()
         delivery_logs = [row for row in caplog.records if row.getMessage().startswith('delivery_')]
         assert len(delivery_logs) == 1
         assert delivery_logs[0].levelno == logging.ERROR
@@ -64,11 +63,17 @@ def test_quarantine_alert_and_meeting_replay_preserve_delivery_order(tmp_path, c
         assert 'delivery_backlog' in caplog.text
         sender.report_backlog()
         assert sum('delivery_backlog' in row.getMessage() for row in caplog.records) == 1
+        # S11: quarantined event #1 does NOT block subsequent event #2 from delivering.
+        status[0] = 204
+        assert sender.once()
+        assert sent[-1]['event_seq'] == 2
+        assert any('sender_skipping_quarantined_predecessor' in row.getMessage() for row in caplog.records)
+        assert sender.status()['confirmed'] == 1 and sender.status()['quarantined'] == 1
+        # Replaying quarantined event #1 still works cleanly.
         assert sender.replay_meeting('delivery') == 1
         assert sender.replay_meeting('missing') == 0
-        status[0] = 204
-        assert sender.once() and sender.once() and not sender.once()
-        assert [event['event_seq'] for event in sent] == [1, 1, 2]
+        assert sender.once() and not sender.once()
+        assert [event['event_seq'] for event in sent] == [1, 2, 1]
         assert sender.status()['confirmed'] == 2
 
 

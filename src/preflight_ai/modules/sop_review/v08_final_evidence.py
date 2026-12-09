@@ -15,6 +15,7 @@ from .v07_review import (
     _Quote,
     _address,
     _append_asr_glossary,
+    _apply_rerun_reminder,
     _assemble,
     _assign_codes,
     _clean_public_explanation,
@@ -22,6 +23,7 @@ from .v07_review import (
     _evidence,
     _invalid_input,
     _invalid_output,
+    _is_pure_transition_quote,
     _llm_segments,
     _locked_segments,
     _model_result,
@@ -160,7 +162,7 @@ def _validate_decision(result: _ConflictRecheckDecision, parts: list[dict], inde
 
 def _recheck_point(runtime, key: str, *, rule: dict, conflict_kind: str, old_point: dict, final_point: dict,
                    scan_evidence: list[dict], counters: list[dict], segments: list[dict], index: dict,
-                   asr_glossary: dict[str, str] | None = None) -> dict:
+                   asr_glossary: dict[str, str] | None = None, retry_generation: int = 0) -> dict:
     point = rule['recognitionPoints'][0]
     rule_id, point_name = rule['id'], point['name']
     anchors = old_point['evidence'] + final_point['evidence'] + scan_evidence + counters
@@ -184,16 +186,30 @@ def _recheck_point(runtime, key: str, *, rule: dict, conflict_kind: str, old_poi
             },
         }
 
-    base_prompt = _append_asr_glossary(_RECHECK_PROMPT, asr_glossary)
+    base_prompt = _apply_rerun_reminder(_append_asr_glossary(_RECHECK_PROMPT, asr_glossary), retry_generation)
     parts = _recheck_context(runtime, segments, anchors, build_payload, prompt=base_prompt)
     payload = build_payload(parts)
     prompt = base_prompt
     attempt_suffixes = ('model', 'repair', 'repair:2', 'repair:3')
     for attempt_idx, suffix in enumerate(attempt_suffixes):
+        call_key = f'{key}:gen{retry_generation}:{suffix}' if retry_generation > 0 else f'{key}:{suffix}'
         try:
-            result = _model_result(runtime, f'{key}:{suffix}', prompt, payload,
+            result = _model_result(runtime, call_key, prompt, payload,
                                    _ConflictRecheckDecision, capability='sop_final_review')
             evidence, counter = _validate_decision(result, parts, index)
+            if result.status == 'covered' and all(_is_pure_transition_quote(ref['quote']) for ref in evidence):
+                if attempt_idx == 0:
+                    raise _invalid_output('Covered conflict recheck cited only transition phrases')
+                return {
+                    'rule_id': rule_id,
+                    'point_name': point_name,
+                    'status': 'uncovered',
+                    'explanation': '仅见过渡句或话题引子，未找到充分实质证据。',
+                    'evidence': [],
+                    'counterevidence': counter,
+                    'conflict_kind': conflict_kind,
+                    'repair_used': attempt_idx > 0,
+                }
             return {
                 'rule_id': rule_id,
                 'point_name': point_name,
@@ -233,13 +249,15 @@ def _recheck_rule_batch(
     segments: list[dict],
     index: dict,
     asr_glossary: dict[str, str] | None = None,
+    retry_generation: int = 0,
 ) -> dict[str, dict]:
     """Batch-recheck multiple conflicting points of the same rule in 1 call; degrade cleanly to per-point on failure."""
     if len(point_conflicts) == 1:
         item = point_conflicts[0]
         pt_name = item['rule']['recognitionPoints'][0]['name']
         res = _recheck_point(
-            runtime, key, **item, segments=segments, index=index, asr_glossary=asr_glossary,
+            runtime, key, **item, segments=segments, index=index,
+            asr_glossary=asr_glossary, retry_generation=retry_generation,
         )
         return {pt_name: res}
 
@@ -287,7 +305,7 @@ def _recheck_rule_batch(
             ],
         }
 
-    base_prompt = _append_asr_glossary(_BATCH_RECHECK_PROMPT, asr_glossary)
+    base_prompt = _apply_rerun_reminder(_append_asr_glossary(_BATCH_RECHECK_PROMPT, asr_glossary), retry_generation)
     resolved: dict[str, dict] = {}
     failed_items: list[dict] = []
     try:
@@ -296,8 +314,9 @@ def _recheck_rule_batch(
             prompt=base_prompt, schema=_BatchConflictRecheckDecision,
         )
         payload = build_payload(parts)
+        batch_call_key = f'{key}:gen{retry_generation}:batch' if retry_generation > 0 else f'{key}:batch'
         raw = _model_result(
-            runtime, f'{key}:batch', base_prompt, payload,
+            runtime, batch_call_key, base_prompt, payload,
             _BatchConflictRecheckDecision, capability='sop_final_review',
         )
         by_code: dict[str, list[_BatchPointDecision]] = defaultdict(list)
@@ -313,6 +332,9 @@ def _recheck_rule_batch(
                 continue
             try:
                 evidence, counter = _validate_decision(matched[0], parts, index)
+                if matched[0].status == 'covered' and all(_is_pure_transition_quote(ref['quote']) for ref in evidence):
+                    failed_items.append(item)
+                    continue
             except (ReviewError, ExecutionError):
                 failed_items.append(item)
                 continue
@@ -353,7 +375,8 @@ def _recheck_rule_batch(
             pt_name = item['rule']['recognitionPoints'][0]['name']
             pt_key = f'{key}:fallback:{_digest(pt_name)}'
             return pt_name, _recheck_point(
-                runtime, pt_key, **item, segments=segments, index=index, asr_glossary=asr_glossary,
+                runtime, pt_key, **item, segments=segments, index=index,
+                asr_glossary=asr_glossary, retry_generation=retry_generation,
             )
 
         for pt_name, res in _ordered_parallel(failed_items, _run_single, limit=min(_parallel_limit(runtime), len(failed_items))):
@@ -375,7 +398,8 @@ def validate_stage_prior(rules, segments, prior, *, supplement):
 def reconcile_final(*, runtime, rules, segments, prior, final, candidates=(), findings=(),
                     asr_glossary: dict[str, str] | None = None,
                     prelaunched_rechecks: dict | None = None,
-                    prelaunched_uncovered: dict | None = None) -> tuple[dict, dict]:
+                    prelaunched_uncovered: dict | None = None,
+                    retry_generation: int = 0) -> tuple[dict, dict]:
     """Compare sealed baseline vs independent final review; recheck only disagreeing points (batched per rule)."""
     rules = _snapshot(rules)
     index, last = _locked_segments(segments)
@@ -472,7 +496,8 @@ def reconcile_final(*, runtime, rules, segments, prior, final, candidates=(), fi
             name, conflict = arg
             key = f'final-conflict:{seed}:point:{_digest(name)}'
             res = runtime.memo(key, lambda: _recheck_point(
-                runtime, key, **conflict, segments=segments, index=index, asr_glossary=asr_glossary,
+                runtime, key, **conflict, segments=segments, index=index,
+                asr_glossary=asr_glossary, retry_generation=retry_generation,
             ))
             return [(name, res)]
         rule_id, rule_items = arg
@@ -482,6 +507,7 @@ def reconcile_final(*, runtime, rules, segments, prior, final, candidates=(), fi
         mapping = runtime.memo(key, lambda: _recheck_rule_batch(
             runtime, key, rule=rules_by_id[rule_id], point_conflicts=point_conflicts,
             segments=segments, index=index, asr_glossary=asr_glossary,
+            retry_generation=retry_generation,
         ))
         return [(name, mapping[name[1]]) for name, _ in rule_items]
 

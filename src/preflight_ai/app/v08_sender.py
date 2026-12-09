@@ -110,7 +110,7 @@ class Sender:
                     outbox.c.status.in_(('pending', 'sending')), outbox.c.ready_at <= now_expr,
                     ~exists(select(earlier.c.id).where(earlier.c.meeting_id == outbox.c.meeting_id,
                                                        earlier.c.event_seq < outbox.c.event_seq,
-                                                       earlier.c.status != 'confirmed')),
+                                                       earlier.c.status.in_(('pending', 'sending')))),
                 ).order_by(outbox.c.ready_at, outbox.c.id).limit(1)
                 if self.store.server_db:
                     stmt = stmt.with_for_update(skip_locked=supports_skip_locked(conn))
@@ -124,13 +124,23 @@ class Sender:
                     outbox.c.status.in_(('pending', 'sending')), outbox.c.ready_at <= now,
                     ~exists(select(earlier.c.id).where(earlier.c.meeting_id == outbox.c.meeting_id,
                                                        earlier.c.event_seq < outbox.c.event_seq,
-                                                       earlier.c.status != 'confirmed')),
+                                                       earlier.c.status.in_(('pending', 'sending')))),
                 ).order_by(outbox.c.ready_at, outbox.c.id).limit(1)
                 if self.store.server_db:
                     stmt = stmt.with_for_update(skip_locked=supports_skip_locked(conn))
                 row = conn.execute(stmt).mappings().first()
                 if row is None:
                     return None
+            skipped_quarantined = conn.scalar(select(earlier.c.id).where(
+                earlier.c.meeting_id == row['meeting_id'],
+                earlier.c.event_seq < row['event_seq'],
+                earlier.c.status == 'quarantined',
+            ).limit(1))
+            if skipped_quarantined is not None:
+                log.warning(
+                    'sender_skipping_quarantined_predecessor event=%s meeting_id=%r event_seq=%s quarantined_event=%s',
+                    row['id'], row['meeting_id'], row['event_seq'], skipped_quarantined,
+                )
             lease = uuid4().hex
             attempt = row['attempt_count'] + 1
             conn.execute(update(outbox).where(outbox.c.id == row['id']).values(
@@ -161,7 +171,7 @@ class Sender:
         except Exception as exc:
             log.warning('delivery_client_error event=%s error=%s', event.get('event_id'), type(exc).__name__)
             code = 0
-        if code in self.success_codes:
+        if code in self.success_codes or code == 409:
             status = 'confirmed'
         elif code in (0, 408, 425, 429) or 500 <= code < 600:
             status = 'pending'
@@ -173,8 +183,12 @@ class Sender:
                 status=status, ready_at=self.store.now(conn) + delay, lease=None,
                 last_error=None if status == 'confirmed' else (f'HTTP_{code}' if code else 'NETWORK_ERROR')))
         if status == 'confirmed':
-            log.info('sender_delivered event=%s meeting_id=%r code=%s attempt=%d',
-                     event['event_id'], event['task']['meeting_id'], code, attempt)
+            if code == 409:
+                log.info('sender_delivered_duplicate event=%s meeting_id=%r code=%s attempt=%d',
+                         event['event_id'], event['task']['meeting_id'], code, attempt)
+            else:
+                log.info('sender_delivered event=%s meeting_id=%r code=%s attempt=%d',
+                         event['event_id'], event['task']['meeting_id'], code, attempt)
         else:
             level = logging.ERROR if status == 'quarantined' else logging.WARNING
             log.log(level, 'delivery_%s event=%s meeting_id=%r code=%s',
@@ -194,7 +208,7 @@ class Sender:
             ~exists(select(earlier.c.id).where(
                 earlier.c.meeting_id == outbox.c.meeting_id,
                 earlier.c.event_seq < outbox.c.event_seq,
-                earlier.c.status != 'confirmed',
+                earlier.c.status.in_(('pending', 'sending')),
             )),
         )
         with self.store.engine.connect() as conn:
