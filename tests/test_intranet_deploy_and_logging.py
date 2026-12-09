@@ -513,7 +513,7 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
     assert 'REPLACE_WITH_DB_PASSWORD' in env_text
     assert '%40' in env_text and '%23' in env_text
     assert 'SERVICE_TOKEN=NH-Preflight-AI-2026' in env_text
-    assert 'APP_VERSION=v2.0.0' in env_text
+    assert 'APP_VERSION=v2.0.2' in env_text
     assert 'HIAGENT_BASE_URL=https://test-agent.csair.com/api/proxy/api/v1' in env_text
     assert 'HIAGENT_USER_ID=nanhang-preflight-ai' in env_text
 
