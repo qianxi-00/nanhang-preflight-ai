@@ -59,6 +59,7 @@ PG_LISTEN_FALLBACK_SECONDS = 30.0
 NON_PG_IDLE_POLL_SECONDS = 1.5
 UDP_IDLE_POLL_SECONDS = 5.0
 _REAL_SLEEP = sleep
+_DEEP_VERIFY_KEY_POINT_KEYWORDS = ('威胁', '差错', '抽查', '督导', '案例', '风险')
 
 
 def stack(exc):
@@ -272,9 +273,11 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
     # - Accumulate both_uncovered points across all scan groups and re-pack via _pack_groups (8 pts/batch)
     #   after review() finishes, running packed deep-verify calls in parallel with in-flight conflict rechecks.
     # - When sop_final_review == sop_review (same non-thinking route), skip redundant deep verify for
-    #   already-covered low/medium rules AND already-covered rules whose initial scan group had <=4 points;
+    #   already-covered low/medium rules, already-covered rules whose initial scan group had <=4 points,
+    #   AND already-covered high-risk rules with only a single non-key uncovered point (e.g. lone "补充与确认");
     #   keep deep verify for all completely uncovered rules and already-covered riskLevel=='高' /
-    #   sopStage in ('号位职责', '安全必讲') rules from >4-point scan groups.
+    #   sopStage in ('号位职责', '安全必讲') rules from >4-point scan groups when >=2 points or a key point
+    #   ('威胁'/'差错'/'抽查'/'督导'/'案例'/'风险') remains uncovered.
     effective_settings = (
         settings
         or getattr(runtime, 'settings', None)
@@ -384,10 +387,22 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
                     or rule.get('sopStage') in ('号位职责', '安全必讲')
                 )
                 if both_uncovered_pts:
+                    has_substantive_uncovered = (
+                        len(both_uncovered_pts) >= 2
+                        or any(
+                            kw in (pt.get('name') or '')
+                            for pt in both_uncovered_pts
+                            for kw in _DEEP_VERIFY_KEY_POINT_KEYWORDS
+                        )
+                    )
                     skip_deep_verify = (
                         skip_covered_rule_deep_verify
                         and rule_already_covered
-                        and (not high_priority_deep_verify or group_total_points <= 4)
+                        and (
+                            not high_priority_deep_verify
+                            or group_total_points <= 4
+                            or not has_substantive_uncovered
+                        )
                     )
                     if skip_deep_verify:
                         log.debug(

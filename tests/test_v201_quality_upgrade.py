@@ -39,6 +39,7 @@ from preflight_ai.modules.meeting_minutes._v07_content import (
     _select_best_excerpt,
     public_block,
 )
+from preflight_ai.modules.meeting_minutes._v07_coverage import locked_sources, review_anchors
 from preflight_ai.modules.meeting_minutes.v07 import (
     _PREFIX,
     _SHORT_ANCHOR_QUOTE_CHARS,
@@ -59,6 +60,7 @@ from preflight_ai.platform.config import Settings
 from test_sop_v07_minutes import (
     Replay,
     case_block,
+    coverage,
     data,
     paragraph,
     qa,
@@ -491,21 +493,23 @@ def test_m4_sop_defaults_8_point_packing_and_high_risk_deep_verify():
     # Under same non-thinking route (skip_covered_rule_deep_verify=True):
     # - Medium/low covered 协作确认 rule skips both_uncovered deep verify;
     # - Covered solo <=4-pt high-risk rule (like sop-base-08 4-pt solo) skips redundant deep verify;
+    # - Covered >4-pt high-risk rule with only a lone non-key point (e.g. "补充与确认") skips deep verify;
     # - Completely uncovered rule STILL runs deep verify;
-    # - Covered high-risk / 号位职责 / 安全必讲 rules in >4-pt scan groups STILL run deep verify on missing points!
+    # - Covered high-risk / 号位职责 / 安全必讲 rules in >4-pt scan groups STILL run deep verify when >=2 points
+    #   or any key point ('威胁'/'差错'/'抽查'/'督导'/'案例'/'风险') remains uncovered!
     r_low_cov = {**sop_rule('r_low', ['低A', '低B'], mode='any', stage='协作确认'), 'riskLevel': '中'}
     r_uncov = {**sop_rule('r_uncov', ['漏C', '漏D'], mode='all', stage='协作确认'), 'riskLevel': '中'}
-    r_high_cov = {**sop_rule('r_high', ['高A', '高B'], mode='any', stage='航班信息'), 'riskLevel': '高'}
-    r_duty_cov = {**sop_rule('r_duty', ['号A', '号B'], mode='any', stage='号位职责'), 'riskLevel': '中'}
+    r_high_cov = {**sop_rule('r_high', ['高A', '高风险B'], mode='any', stage='航班信息'), 'riskLevel': '高'}
+    r_duty_cov = {**sop_rule('r_duty', ['号A', '号抽查B'], mode='any', stage='号位职责'), 'riskLevel': '中'}
     r_safe_cov = {**sop_rule('r_safe', ['安A', '安B', '安C'], mode='any', stage='安全必讲'), 'riskLevel': '中'}
-    r_safe_pair = {**sop_rule('r_safe2', ['安D', '安E'], mode='any', stage='安全必讲'), 'riskLevel': '中'}
+    r_safe_pair = {**sop_rule('r_safe2', ['安D', '补充与确认'], mode='any', stage='安全必讲'), 'riskLevel': '中'}
     r_solo_high = {**sop_rule('r_solo', ['独A', '独B', '独C', '独D'], mode='any', stage='专项抽查'), 'riskLevel': '高'}
     all_rules = [r_low_cov, r_uncov, r_high_cov, r_duty_cov, r_safe_cov, r_safe_pair, r_solo_high]
     assert [sum(len(r['recognitionPoints']) for r in g) for g in _pack_groups(all_rules, max_points=8)] == [8, 5, 4]
 
     segs = [
         sop_segment(1, '低A高A号A安A安D独A均已覆盖。'),
-        sop_segment(2, '高B号B安B安C安E漏C漏D在深入复核中发现已覆盖。'),
+        sop_segment(2, '高风险B号抽查B安B安C补充与确认漏C漏D在深入复核中发现已覆盖。'),
     ]
     covered_a = {'低A', '高A', '号A', '安A', '安D', '独A'}
     prior = review(
@@ -538,11 +542,13 @@ def test_m4_sop_defaults_8_point_packing_and_high_risk_deep_verify():
     )
     assert '低B' not in deep_points  # skipped for medium-risk covered 协作确认 rule
     assert '独B' not in deep_points  # skipped for solo 4-pt (<=4) already-covered high-risk rule
-    assert set(deep_points) == {'高B', '号B', '安B', '安C', '安E', '漏C', '漏D'}
+    assert '补充与确认' not in deep_points  # skipped for lone non-key uncovered point on already-covered rule
+    assert set(deep_points) == {'高风险B', '号抽查B', '安B', '安C', '漏C', '漏D'}
     assert res['covered_rule_count'] == len(all_rules)
     by_id = {r['rule_id']: r for r in res['rules']}
     assert by_id['r_low']['missing_points'] == ['低B']
     assert by_id['r_solo']['missing_points'] == ['独B', '独C', '独D']
+    assert by_id['r_safe2']['missing_points'] == ['补充与确认']
     assert by_id['r_high']['missing_points'] == []
     assert by_id['r_duty']['missing_points'] == []
     assert by_id['r_safe']['missing_points'] == []
@@ -820,3 +826,186 @@ def test_r1_p2_7_and_p2_8_tail_smuggling_blocked_and_retry_drops_neighbor_promot
     doc = generate(runtime=DropContextOnRetryReplay(respond), align_final_evidence=True, **work)
     assert retry_neighbor_rejected and any('seq=2' in msg for msg in retry_neighbor_rejected)
     assert len(topic(doc['sections'], 'equip')['blocks']) == 1
+
+
+# ===========================================================================
+# Round 2 Benchmark Gap Fixes (Gaps 1-3)
+# ===========================================================================
+
+
+def test_r2_gap1_main_covered_rule_with_supplement_only_final_anchors_falls_back_to_main_baseline(caplog):
+    """Reproduces 02 sop-base-13: covered in main_baseline, supplement-only anchors in final_coverage.
+
+    MUST fall back to main_baseline's verified main-phase anchors, strip disallowed supplement anchors,
+    produce non-empty main blocks in sections, and NEVER leak into supplement_sections.
+    """
+    r_gate = rule('sop-base-13', '目标关门时间与特情报告', stage='运行必讲', points=('目标关门时间', '特情报告'))
+    r_macro = rule('sop-base-07', '航班信息与重点风险识别', stage='航班信息', points=('人的因素', '重点风险判断'))
+    r_supp_only = rule('sop-base-01', '职业形象与飞行装具检查', stage='协作确认', points=('职业形象检查',))
+    rules = [r_supp_only, r_macro, r_gate]
+
+    m1 = source('main', 1, '今天航班客座率九成，关注雷雨天气和老年旅客。')
+    m2 = source('main', 2, '目标关门时间为起飞前十五分钟，特情第一时间汇报。')
+    s1 = source('supplement', 1, '补录核对职业形象和手表装具，组员确认无异常。')
+    s2 = source('supplement', 2, '补录再次重申天气变化和重点风险提示。')
+    s3 = source('supplement', 3, '补录再次确认目标关门时间及特情联动要求。')
+    segments = [m1, m2, s1, s2, s3]
+
+    # main_baseline covered sop-base-07 (m1) and sop-base-13 (m2), omitted sop-base-01.
+    main_baseline = coverage(
+        rules, 2, scope='main',
+        claims={('sop-base-07', '人的因素'): [m1], ('sop-base-13', '目标关门时间'): [m2]},
+        origins={'sop-base-07': 'main', 'sop-base-13': 'main'},
+    )
+    # Independent final_coverage anchored sop-base-07 and sop-base-13 SOLELY on supplement segments!
+    final_coverage = coverage(
+        rules, 3, scope='final',
+        claims={
+            ('sop-base-01', '职业形象检查'): [s1],
+            ('sop-base-07', '重点风险判断'): [s2],
+            ('sop-base-13', '目标关门时间'): [s3],
+        },
+        origins={'sop-base-01': 'supplement', 'sop-base-07': 'supplement', 'sop-base-13': 'supplement'},
+    )
+
+    # 1) Direct review_anchors check: fallback to verified main_baseline anchors + strip disallowed supplement refs.
+    sources, through = locked_sources(segments, supplement_used=True)
+    caplog.clear()
+    with caplog.at_level('INFO'):
+        anchors = review_anchors(
+            rules, sources, through,
+            main_baseline=main_baseline, final_coverage=final_coverage, supplement_used=True,
+        )
+    assert [(r['phase'], r['seq']) for r in anchors['sop-base-13']] == [('main', 2)]
+    assert [(r['phase'], r['seq']) for r in anchors['sop-base-07']] == [('main', 1)]
+    assert [(r['phase'], r['seq']) for r in anchors['sop-base-01']] == [('supplement', 1)]
+    assert any(
+        'minutes_coverage_anchor_fallback_main_baseline' in rec.getMessage() and 'sop-base-13' in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # 2) Full generate() check: even if Stage 1 routes ONLY supplement seqs for sop-base-13 and sop-base-07!
+    work = {
+        'rules': rules,
+        'segments': segments,
+        'meeting_info': {
+            'flight_no': 'CZ3002', 'flight_date': '2026-12-09', 'supplement_used': True,
+        },
+        'main_baseline': main_baseline,
+        'final_coverage': final_coverage,
+    }
+    seen_route_anchors = []
+    seen_drafts: dict[str, dict] = {}
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            seen_route_anchors.extend(payload['coverage_anchors'])
+            # Worst case: route returns ONLY supplement seqs for sop-base-13 and sop-base-07!
+            return {'routes': [
+                route_item('sop-base-01', supplement_seqs=[1]),
+                route_item('sop-base-07', supplement_seqs=[2]),
+                route_item('sop-base-13', supplement_seqs=[3]),
+            ]}
+        ident = payload['rule']['id']
+        seen_drafts[ident] = payload
+        if ident == 'sop-base-01':
+            assert payload['supplement_required'] is True
+            assert [(s['phase'], s['seq']) for s in payload['segments']] == [('supplement', 1)]
+            return {'blocks': [paragraph(s1, '补录完成职业形象与飞行装具确认。')]}
+        if ident == 'sop-base-07':
+            assert payload['supplement_required'] is False
+            assert [(s['phase'], s['seq']) for s in payload['segments']] == [('main', 1)]
+            assert [(c['phase'], c['seq']) for c in payload['coverage_evidence']] == [('main', 1)]
+            return {'blocks': [paragraph(m1, '本班客座率九成，重点关注雷雨天气与老年旅客风险。')]}
+        if ident == 'sop-base-13':
+            assert payload['supplement_required'] is False
+            assert [(s['phase'], s['seq']) for s in payload['segments']] == [('main', 2)]
+            assert [(c['phase'], c['seq']) for c in payload['coverage_evidence']] == [('main', 2)]
+            return {'blocks': [paragraph(m2, '明确目标关门时间为起飞前十五分钟，特情第一时间汇报。')]}
+        raise AssertionError(f'unexpected topic {ident}')
+
+    doc = generate(runtime=Replay(respond), align_final_evidence=True, **work)
+    # coverage_anchors sent to Stage 1 had main anchors and ZERO disallowed supplement anchors for 07 & 13!
+    anchor_by_id = {row['rule_id']: row for row in seen_route_anchors}
+    assert anchor_by_id['sop-base-13'] == {'rule_id': 'sop-base-13', 'main_seqs': [2], 'supplement_seqs': []}
+    assert anchor_by_id['sop-base-07'] == {'rule_id': 'sop-base-07', 'main_seqs': [1], 'supplement_seqs': []}
+    assert anchor_by_id['sop-base-01'] == {'rule_id': 'sop-base-01', 'main_seqs': [], 'supplement_seqs': [1]}
+
+    # sop-base-13 and sop-base-07 MUST produce non-empty main blocks in sections and NEVER leak into supplement_sections!
+    main_ids = [t['rule_id'] for sec in doc['sections'] for t in sec['topics']]
+    supp_ids = [t['rule_id'] for sec in doc['supplement_sections'] for t in sec['topics']]
+    assert main_ids == ['sop-base-07', 'sop-base-13']
+    assert supp_ids == ['sop-base-01']
+    assert topic(doc['sections'], 'sop-base-13')['blocks'][0]['evidence'] == [ref(m2)]
+    assert topic(doc['sections'], 'sop-base-07')['blocks'][0]['evidence'] == [ref(m1)]
+    assert topic(doc['supplement_sections'], 'sop-base-01')['blocks'][0]['evidence'] == [ref(s1)]
+
+
+def test_r2_gap2_and_gap3_prompts_and_substantive_deep_verify_filter():
+    # Gap 2: Specialized safety case routing + macro overview paragraph-only guard
+    assert '二次开门' in ROUTE_PROMPT and '舱门风险防控' in ROUTE_PROMPT and 'sop-base-09' in ROUTE_PROMPT
+    assert '锂电池风险管控' in ROUTE_PROMPT and 'sop-base-11' in ROUTE_PROMPT
+    assert '宏观总览议题护栏' in DRAFT_PROMPT
+    assert '严禁在宏观总览议题中展开专职安全规则的完整 kind="case" 案例块或 kind="qa" 抽查块' in DRAFT_PROMPT
+
+    # Gap 3: Concise 1-2 segment supplement/confirmation Q&A + sop-base-11 2-subtopic Q&A split
+    assert '仅 1–2 段的简短主持-组员核查确认问答' in DRAFT_PROMPT
+    assert '通信员报告要素' in DRAFT_PROMPT and '火情可控性判断' in DRAFT_PROMPT and '拆分为 2 个独立的 qa 块' in DRAFT_PROMPT
+
+    # Gap 3: High-risk >4-pt covered rule skips lone non-key point ("补充与确认"),
+    # retains lone key point ("威胁与差错识别"), retains >=2 non-key points, and NEVER skips uncovered rule!
+    r_lone_confirm = {
+        **sop_rule('r_lone_confirm', ['舱门责任确认', '补充与确认'], mode='any', stage='安全必讲'),
+        'riskLevel': '高',
+    }
+    r_lone_threat = {
+        **sop_rule('r_lone_threat', ['基础应急要求', '威胁与差错识别'], mode='any', stage='安全必讲'),
+        'riskLevel': '高',
+    }
+    r_two_nonkey = {
+        **sop_rule('r_two_nonkey', ['颠簸信息与服务决策', 'TEM防控措施', '补充与确认'], mode='any', stage='安全必讲'),
+        'riskLevel': '高',
+    }
+    r_uncov_confirm = {
+        **sop_rule('r_uncov_confirm', ['补充与确认'], mode='any', stage='安全必讲'),
+        'riskLevel': '高',
+    }
+    test_rules = [r_lone_confirm, r_lone_threat, r_two_nonkey, r_uncov_confirm]
+    # All 4 pack into a single 8-point (>4) group!
+    assert [sum(len(r['recognitionPoints']) for r in g) for g in _pack_groups(test_rules, max_points=8)] == [8]
+
+    segs = [
+        sop_segment(1, '舱门责任确认、基础应急要求、颠簸信息与服务决策已覆盖。'),
+        sop_segment(2, '威胁与差错识别、TEM防控措施、补充与确认均在深度复核中补回。'),
+    ]
+    covered_init = {'舱门责任确认', '基础应急要求', '颠簸信息与服务决策'}
+    prior = review(
+        runtime=ModelDouble(lambda p: answer_each(p, lambda n: judgment([sop_ref(segs[0], n)]) if n in covered_init else judgment())),
+        rules=test_rules, segments=segs, phase='main', through_seq=2, phase_final=True, phase_seal=True,
+    )
+
+    s_same = Settings(_env_file=None, model_backend='hiagent_workflow', v07_model_thinking='disabled')
+    deep_items: list[tuple[str, str]] = []
+
+    class FilterTrackingRuntime(ModelDouble):
+        settings = s_same
+
+        def call(self, key, prompt, payload, schema, **kwargs):
+            if kwargs.get('capability') == 'sop_final_review' and payload.get('operation') == 'scan':
+                deep_items.extend((r['id'], pt['name']) for r in payload['rules'] for pt in r['recognitionPoints'])
+                return schema.model_validate(answer_each(payload, lambda n: judgment([sop_ref(segs[1], n)])))
+            return super().call(key, prompt, payload, schema, **kwargs)
+
+    res = review_coverage(
+        runtime=FilterTrackingRuntime(
+            lambda p: answer_each(p, lambda n: judgment([sop_ref(segs[0], n)]) if n in covered_init else judgment())
+        ),
+        rules=test_rules, segments=segs, phase='final', through_seq=2,
+        main_baseline=prior, phase_final=True, phase_seal=True, group_max_points=8,
+    )
+    assert ('r_lone_confirm', '补充与确认') not in deep_items
+    assert ('r_lone_threat', '威胁与差错识别') in deep_items
+    assert ('r_two_nonkey', 'TEM防控措施') in deep_items
+    assert ('r_two_nonkey', '补充与确认') in deep_items
+    assert ('r_uncov_confirm', '补充与确认') in deep_items
+    assert res['covered_rule_count'] == len(test_rules)
