@@ -1338,3 +1338,307 @@ def test_r3_p3_3_indefinite_singular_negation_blocks_modified_negated_roles_with
         sources,
     ) == []
 
+
+# ===========================================================================
+# Live OceanBase E2E Hotfix Regressions (Fixes 1-4)
+# ===========================================================================
+
+
+def test_live_hotfix_1a_m3_cross_segment_topic_grounding_and_paired_case_counts():
+    # 01-04 pattern: S8 mentions 3号, S9 is 3号's reply (without repeating "3号").
+    s8 = source('supplement', 1, '今天资料箱还是3号你来负责保管，单据和计数器再查一遍。', speaker='purser')
+    s9 = source('supplement', 2, '好的，资料箱我拎着呢，单子和计数器都点过了，齐全正常。', speaker='crew-3')
+    # 01-11 pattern: M63 enumerates two single cases ("有1个...另外还有1个..."), summarized as 两起/两例/两种/两者/第二起.
+    m63 = source('main', 1, '新的案例是有1个321电子设备冒烟及时控制，另外还有1个公务舱座椅移动手机冒烟。', speaker='purser')
+    m64 = source('main', 2, '小桌板小物品提前提醒，掉落不要盲目移动座椅，看到充电宝充电立即干预。', speaker='purser')
+    m_single = source('main', 3, '近期发生1起充电宝冒烟事件，全员做好巡视防控。', speaker='purser')
+
+    all_segs = [s8, s9, m63, m64, m_single]
+    sources = {(s['phase'], s['segment_id'], s['seq']): s for s in all_segs}
+
+    # Same-phase topic citable augmentation grounds 3号 from S8 when citing S9.
+    blk_s9 = {'kind': 'paragraph', 'text': '3号确认资料箱内单据和计数器均齐全正常。', 'evidence': [ref(s9)]}
+    assert find_ungrounded_facts(blk_s9, sources, extra_evidence=[ref(s8), ref(s9)]) == []
+
+    # Enumerated pair ("有1个...另外还有1个...") grounds 两起 / 两例 / 两种 / 两类 / 两者 / 第一起、第二起!
+    blk_pair = {
+        'kind': 'case',
+        'title': '电子设备冒烟案例',
+        'turns': [
+            {'role': 'question', 'text': '近期发生两起电子设备冒烟案例：第一起为321机型电子设备冒烟，第二起为公务舱手机冒烟，两者均须引以为戒。', 'evidence': [ref(m63)]},
+            {'role': 'answer', 'text': '针对两种情况加强小桌板物品提醒并干预充电宝充电。', 'evidence': [ref(m64)]},
+        ],
+        'evidence': [ref(m63), ref(m64)],
+    }
+    assert find_ungrounded_facts(blk_pair, sources, extra_evidence=[ref(m63), ref(m64)]) == []
+
+    # Real hallucinations MUST STILL be caught even with topic extra_evidence!
+    assert '3' in find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '近期发生三起电子设备冒烟案例。', 'evidence': [ref(m63)]},
+        sources, extra_evidence=[ref(m63), ref(m64)],
+    )
+    assert '2' in find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '近期发生两起充电宝冒烟事件。', 'evidence': [ref(m_single)]},
+        sources, extra_evidence=[ref(m_single)],
+    )
+    assert {'3人', '远机位', '2声'} <= set(find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '成立三人灭火小组，停靠远机位，颠簸按两声呼唤铃。', 'evidence': [ref(m63)]},
+        sources, extra_evidence=[ref(m63), ref(m64)],
+    ))
+
+    # End-to-end in generate(): 01-04 cross-segment S9 block citing S8's 3号 succeeds with 0 retries & no degradation!
+    r04 = rule('sop-base-04', '资料箱和个人准备确认', stage='准备环节')
+    main_dummy = source('main', 1, '现在开始航前协作会。', speaker='purser')
+    r05 = rule('sop-base-05', '身心健康确认', stage='准备环节')
+    rules_04 = [r04, r05]
+    work = {
+        'rules': rules_04,
+        'segments': [main_dummy, s8, s9],
+        'meeting_info': {'flight_no': 'CZ3004', 'flight_date': '2026-12-09', 'supplement_used': True},
+        'main_baseline': coverage(
+            rules_04, 1, scope='main',
+            claims={('sop-base-05', '确认'): [main_dummy]},
+            origins={'sop-base-05': 'main'},
+        ),
+        'final_coverage': coverage(
+            rules_04, 2, scope='final',
+            claims={('sop-base-05', '确认'): [main_dummy], ('sop-base-04', '确认'): [s8, s9]},
+            origins={'sop-base-05': 'main', 'sop-base-04': 'supplement'},
+        ),
+    }
+    draft_calls = [0]
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [
+                route_item('sop-base-05', main_seqs=[1]),
+                route_item('sop-base-04', supplement_seqs=[1, 2]),
+            ]}
+        if payload['rule']['id'] == 'sop-base-04':
+            draft_calls[0] += 1
+            return {'blocks': [
+                paragraph(s8, '明确由3号负责保管资料箱并检查单据与计数器。'),
+                paragraph(s9, '3号确认资料箱内单据和计数器均齐全正常。'),
+            ]}
+        return {'blocks': [paragraph(main_dummy, '航前协作会开始。')]}
+
+    doc = generate(runtime=Replay(respond), align_final_evidence=True, **work)
+    assert draft_calls[0] == 1
+    assert 'summary' not in doc
+
+
+def test_live_hotfix_1b_degraded_fallback_never_leaks_rule_explanation():
+    s_fire = source('main', 1, '新的案例是有1个321电子设备冒烟及时控制，做好信息传递与客舱秩序维持。', speaker='purser')
+    sources = {('main', s_fire['segment_id'], 1): s_fire}
+    leaked_expl = '未讲三人灭火小组、动态角色等基础应急要求；结合321电子设备冒烟案例识别威胁。'
+
+    fb_blocks = minutes_mod._build_degraded_fallback_blocks(
+        [ref(s_fire)],
+        supplement_required=False,
+        sources=sources,
+        explanation=leaked_expl,
+        topic_label='锂电池风险管控',
+    )
+    assert len(fb_blocks) == 1
+    assert fb_blocks[0]['kind'] == 'paragraph'
+    assert '三人灭火小组' not in fb_blocks[0]['text']
+    assert '未讲' not in fb_blocks[0]['text']
+    assert '321电子设备冒烟' in fb_blocks[0]['text']
+    assert fb_blocks[0]['evidence'] == [ref(s_fire)]
+
+
+def test_live_hotfix_2_qa_host_followup_answer_and_asr_digit_transposition():
+    # 2A: Host clarification/wrap-up answer after crew answer MUST preserve QA (not degrade to paragraph)!
+    m11 = source('main', 11, '请4号复习无准备陆撤和水撤口令。', speaker='purser')
+    m12 = source('main', 12, '检查安全带，不要带行李，脱掉高跟鞋。', speaker='crew-4')
+    m14 = source('main', 14, '你再回顾一下，先说陆撤口令。', speaker='purser')
+    m17 = source('main', 17, '陆撤是解开安全带、不要带行李、脱掉高跟鞋到这边来跳坐；水撤加上穿上救生衣、脱掉所有鞋。', speaker='crew-4')
+    m21 = source('main', 21, '无准备情况下要第一时间脱口而出指引旅客，大家记牢。', speaker='purser')
+    m22 = source('main', 22, '请5号复习今天氧气瓶的规格以及最低的爆破压力。', speaker='purser')
+    m23 = source('main', 23, '氧气瓶是十一立方英尺，最低放行标准750，最低使用标准150。', speaker='crew-5')
+    m24 = source('main', 24, '充满气的氧气瓶在高低流量下大概使用多长时间会达到705？', speaker='purser')
+    m27 = source('main', 27, '高流量大概使用45分钟到达705，低流量使用88分钟到达余量，坚持生命第一原则。', speaker='purser')
+    m_mono_q = source('main', 1, '中度以上颠簸怎么处理？', speaker='purser')
+    m_mono_a = source('main', 2, '中度以上颠簸及时报告机长并暂停热饮。', speaker='purser')
+
+    all_segs = [m11, m12, m14, m17, m21, m22, m23, m24, m27, m_mono_q, m_mono_a]
+    sources = {('main', s['segment_id'], s['seq']): s for s in all_segs}
+    shown = Presented(all_segs, sources)
+
+    # Case 1: Single-round Q(Host) -> A(Crew) -> A(Host wrap-up on distinct seq) -> stays QA!
+    single_wrap = public_block(Block.model_validate(qa(
+        '撤离口令抽查',
+        [
+            turn('question', m11, '请4号复习无准备陆撤和水撤口令。'),
+            turn('answer', m17, '4号回答陆撤与水撤口令。'),
+            turn('answer', m21, '乘务长补充强调无准备情况下须第一时间脱口而出指引旅客。'),
+        ],
+        mode='dialogue', include_top_evidence=False,
+    )), shown)
+    res_single = _validate_qa_turns(single_wrap, sources)
+    assert res_single['kind'] == 'qa' and len(res_single['turns']) == 3
+
+    # Case 2: Multi-round 02-08 撤离口令 with host wrap-up A3(m21) -> stays 5-turn QA!
+    multi_wrap = public_block(Block.model_validate(qa(
+        '无准备撤离陆撤与水撤口令抽查',
+        [
+            turn('question', m11, '请4号复习无准备陆撤和水撤口令。'),
+            turn('answer', m12, '4号首次作答。'),
+            turn('question', m14, '乘务长提示重新回顾陆撤口令。'),
+            turn('answer', m17, '4号更正回答完整陆撤与水撤口令。'),
+            turn('answer', m21, '乘务长收口强调无准备情况须第一时间脱口而出。'),
+        ],
+        mode='dialogue', include_top_evidence=False,
+    )), shown)
+    res_multi = _validate_qa_turns(multi_wrap, sources)
+    assert res_multi['kind'] == 'qa' and len(res_multi['turns']) == 5
+
+    # Case 3: Multi-round 02-08 氧气瓶 Q1(Host)->A1(Crew)->Q2(Host)->A2(Host distinct seq) -> stays 4-turn QA!
+    oxy_qa = public_block(Block.model_validate(qa(
+        '氧气瓶规格、压力标准及使用时间抽查',
+        [
+            turn('question', m22, '请5号复习氧气瓶规格及最低压力标准。'),
+            turn('answer', m23, '5号答复11立方英尺，最低放行750、最低使用150。'),
+            turn('question', m24, '乘务长追问高低流量下使用多长时间会达到余量？'),
+            turn('answer', m27, '乘务长补充高流量45分钟、低流量88分钟，坚持生命第一。'),
+        ],
+        mode='dialogue', include_top_evidence=False,
+    )), shown)
+    res_oxy = _validate_qa_turns(oxy_qa, sources)
+    assert res_oxy['kind'] == 'qa' and len(res_oxy['turns']) == 4
+
+    # Case 4: Host answer citing ONLY same seq as Q is dropped cleanly while keeping Q+Crew A!
+    same_seq_wrap = public_block(Block.model_validate(qa(
+        '同段收口去重',
+        [
+            turn('question', m11, '请4号复习无准备陆撤和水撤口令。'),
+            turn('answer', m12, '4号作答。'),
+            turn('answer', m11, '乘务长重复提问段。'),
+        ],
+        mode='dialogue', include_top_evidence=False,
+    )), shown)
+    res_same = _validate_qa_turns(same_seq_wrap, sources)
+    assert res_same['kind'] == 'qa' and len(res_same['turns']) == 2
+
+    # Case 5: Zero-different-speaker monologue QA MUST STILL degrade to paragraph!
+    mono_qa = public_block(Block.model_validate(qa(
+        '独白假问答',
+        [
+            turn('question', m_mono_q, '中度以上颠簸怎么处理？'),
+            turn('answer', m_mono_a, '及时报告机长并暂停热饮。'),
+        ],
+        mode='dialogue', include_top_evidence=False,
+    )), shown)
+    assert _validate_qa_turns(mono_qa, sources)['kind'] == 'paragraph'
+
+    # Case 6: Monologue Round 1 before Round 2 crew answer MUST STILL degrade!
+    mono_r1 = public_block(Block.model_validate(qa(
+        '首轮独白假问答',
+        [
+            turn('question', m_mono_q, '中度以上颠簸怎么处理？'),
+            turn('answer', m_mono_a, '乘务长自答暂停热饮。'),
+            turn('question', m11, '请4号复习无准备陆撤和水撤口令。'),
+            turn('answer', m12, '4号作答。'),
+        ],
+        mode='dialogue', include_top_evidence=False,
+    )), shown)
+    assert _validate_qa_turns(mono_r1, sources)['kind'] == 'paragraph'
+
+    # 2B: Fuzzy declared-segment match tolerates 3+ digit ASR transposition ("750" <-> "705") at >=0.90 containment,
+    # while still returning exact verbatim transcript quote and rejecting non-transposition mismatches ("150")!
+    ev_m24 = shown.evidence([SourceRef(phase='main', seq=24, quote='高低流量下大概使用多长时间会达到750')], 'main')
+    assert len(ev_m24) == 1 and ev_m24[0]['seq'] == 24 and '705' in ev_m24[0]['quote']
+    with pytest.raises(MinutesError) as err_mismatch:
+        shown.evidence([SourceRef(phase='main', seq=24, quote='高低流量下大概使用多长时间会达到150')], 'main')
+    assert err_mismatch.value.code == 'INVALID_EVIDENCE'
+
+
+def test_live_hotfix_3_route_prompt_and_per_phase_macro_arbitration_and_dedup():
+    # 3A: ROUTE_PROMPT explicitly warns to put specialized case seqs into main_seqs (not only notes).
+    assert '漏写 `main_seqs`' in content_mod.ROUTE_PROMPT
+    assert 'coverage_anchors' in content_mod.ROUTE_PROMPT and '参考下限' in content_mod.ROUTE_PROMPT
+
+    # 3B: Per-phase macro arbitration keeps earliest non-sole supplement anchor (02 sop-base-07 pattern: S2,S6,S7 vs 12 & 13),
+    # while still demoting a sole colliding supplement anchor (test_p1_2 pattern)!
+    macro = rule('sop-base-07', '航班信息与重点风险识别', stage='航班信息', points=('航班基础信息', '重点风险'))
+    svc = rule('sop-base-12', '服务地图与近期高频投诉风险', stage='服务必讲', points=('服务地图',))
+    close_r = rule('sop-base-13', '目标关门时间与特情报告', stage='运行必讲', points=('关门时间',))
+    m5 = source('main', 5, '今天执飞广州至北京，客座率九成。')
+    s2 = source('supplement', 2, '本周服务地图关注航延合规，另外今天有两名无陪儿童和一位轮椅旅客。')
+    s3 = source('supplement', 3, '上次别的组因呼叫铃慢被投诉。')
+    s6 = source('supplement', 6, '今天系统目标关门时间是十一点四十。')
+    s7 = source('supplement', 7, '发现影响准点关门的特情第一时间报告。')
+
+    eff_req, opt = _arbitrate_required_anchors(
+        [macro, svc, close_r],
+        {
+            'sop-base-07': [ref(m5), ref(s2), ref(s6), ref(s7)],
+            'sop-base-12': [ref(s2), ref(s3)],
+            'sop-base-13': [ref(s6), ref(s7)],
+        },
+        routed_main={'sop-base-07': {5}, 'sop-base-12': set(), 'sop-base-13': set()},
+        routed_supp={'sop-base-07': {2, 6, 7}, 'sop-base-12': {2, 3}, 'sop-base-13': {6, 7}},
+    )
+    assert [(r['phase'], r['seq']) for r in eff_req['sop-base-07']] == [('main', 5), ('supplement', 2)]
+    assert [(r['phase'], r['seq']) for r in opt['sop-base-07']] == [('supplement', 6), ('supplement', 7)]
+
+    # _dedup_macro_blocks deduplicates per phase: sole supplement block of macro rule MUST NOT be wiped to 0!
+    macro_res = {
+        'blocks': [
+            {'kind': 'paragraph', 'text': '本班执飞广州至北京，客座率九成。', 'evidence': [ref(m5)]},
+            {'kind': 'paragraph', 'text': '今日系统目标关门时间是十一点四十，发现影响准点关门的特情第一时间报告。', 'evidence': [ref(s6), ref(s7)]},
+        ],
+    }
+    close_res = {
+        'blocks': [
+            {'kind': 'paragraph', 'text': '今日系统目标关门时间是十一点四十，发现影响准点关门的特情第一时间报告。', 'evidence': [ref(s6), ref(s7)]},
+        ],
+    }
+    sop_results = [macro_res, {'blocks': []}, close_res]
+    minutes_mod._dedup_macro_blocks(
+        [macro, svc, close_r],
+        {'sop-base-07': [ref(m5)], 'sop-base-12': [ref(s2), ref(s3)], 'sop-base-13': [ref(s6), ref(s7)]},
+        sop_results,
+    )
+    # Main block kept AND sole supplement block kept (never wiped to 0)!
+    assert len(sop_results[0]['blocks']) == 2
+    assert any(b['evidence'][0]['phase'] == 'supplement' for b in sop_results[0]['blocks'])
+
+
+def test_live_hotfix_4_other_backfill_clears_sibling_topics_and_names_unreferenced_seqs():
+    r_door = rule('sop-base-09', '舱门风险防控', stage='安全必讲')
+    s1 = source('main', 1, '开关舱门必须双人交叉核对滑梯预位。')
+    s_missed = source('main', 2, '直接准备阶段由二号和一号负责餐车签封号核对，四号和五号负责储物柜签封核对，职责不可替代。')
+    s_orig_other = source('main', 3, '提醒旅客将小件行李放于前方座椅下方。')
+    work = data(
+        [r_door], [s1, s_missed, s_orig_other],
+        claims={('sop-base-09', '确认'): [s1]}, origins={'sop-base-09': 'main'},
+    )
+    other_payloads = []
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [
+                route_item('sop-base-09', main_seqs=[1, 2]),
+                route_item(None, main_seqs=[3], notes='小件行李提醒'),
+            ]}
+        if payload['rule'] is not None:
+            # sop-base-09 only cites seq=1, leaving seq=2 unreferenced!
+            return {'blocks': [paragraph(s1, '强调开关舱门须双人交叉核对滑梯预位。')]}
+        other_payloads.append(payload)
+        return {'blocks': [
+            paragraph(s_missed, '明确餐车与储物柜签封号核对分工，职责不可替代。'),
+            paragraph(s_orig_other, '提醒旅客将小件行李放置于前方座椅下方。'),
+        ]}
+
+    doc = generate(runtime=Replay(respond), align_final_evidence=True, **work)
+    assert schema_accepts(doc, SCHEMAS['MinutesDocument'])
+    assert len(other_payloads) == 1
+    assert other_payloads[0]['sibling_covered_topics'] == []
+    assert other_payloads[0]['routed_seqs']['main'] == [2, 3]
+    assert '[2]' in other_payloads[0]['route_notes']
+    assert '均未被任何已覆盖SOP议题引用' in other_payloads[0]['route_notes']
+    other_seqs = sorted(c['seq'] for b in topic(doc['sections'], None)['blocks'] for c in b['evidence'])
+    assert other_seqs == [2, 3]
+
+

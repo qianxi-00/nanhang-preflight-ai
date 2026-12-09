@@ -241,10 +241,17 @@ def _arbitrate_required_anchors(
     """Demote cross-rule macro anchors owned by specialized covered rules from mandatory to optional."""
     specialized_ids = {rule['id'] for rule in covered_rules if not _is_macro_overview_rule(rule)}
     specialized_positions: set[tuple[str, int]] = set()
+    specialized_sole_supp_positions: set[tuple[str, int]] = set()
     for sid in specialized_ids:
         # Only trust authoritative final_coverage anchors of specialized rules (never unvalidated Stage 1 routes).
+        sid_supp_pos: set[tuple[str, int]] = set()
         for ref in required.get(sid, ()):
-            specialized_positions.add((ref['phase'], ref['seq']))
+            pos = (ref['phase'], ref['seq'])
+            specialized_positions.add(pos)
+            if ref['phase'] == 'supplement':
+                sid_supp_pos.add(pos)
+        if len(sid_supp_pos) == 1:
+            specialized_sole_supp_positions.update(sid_supp_pos)
 
     effective_required: dict[str, list[dict]] = {}
     optional_anchors: dict[str, list[dict]] = {}
@@ -255,8 +262,21 @@ def _arbitrate_required_anchors(
             effective_required[ident] = refs
             optional_anchors[ident] = []
             continue
-        kept = [ref for ref in refs if (ref['phase'], ref['seq']) not in specialized_positions]
-        demoted = [ref for ref in refs if (ref['phase'], ref['seq']) in specialized_positions]
+        main_refs = [ref for ref in refs if ref['phase'] == 'main']
+        supp_refs = [ref for ref in refs if ref['phase'] == 'supplement']
+        kept_main = [ref for ref in main_refs if (ref['phase'], ref['seq']) not in specialized_positions]
+        demoted_main = [ref for ref in main_refs if (ref['phase'], ref['seq']) in specialized_positions]
+        kept_supp = [ref for ref in supp_refs if (ref['phase'], ref['seq']) not in specialized_positions]
+        demoted_supp = [ref for ref in supp_refs if (ref['phase'], ref['seq']) in specialized_positions]
+        if not kept_supp and supp_refs:
+            # Per-phase retention: keep earliest supplement anchor unless it duplicates a specialized rule's sole supplement point.
+            non_sole = [ref for ref in supp_refs if (ref['phase'], ref['seq']) not in specialized_sole_supp_positions]
+            if non_sole:
+                chosen = non_sole[0]
+                kept_supp = [chosen]
+                demoted_supp = [ref for ref in supp_refs if ref is not chosen]
+        kept = [*kept_main, *kept_supp]
+        demoted = [*demoted_main, *demoted_supp]
         if not kept and refs:
             # Always keep at least one authoritative anchor so a covered macro rule never collapses to blocks=[].
             kept = [refs[0]]
@@ -661,6 +681,11 @@ def _validate_draft_output(output: DraftOutput, presented: Presented, *,
         try:
             public = public_block(block, presented)
         except MinutesError as exc:
+            if salvage:
+                log.warning(
+                    'minutes_draft_block_rejected topic=%s block_idx=%d code=%s detail=%s',
+                    topic_label, idx + 1, exc.code, str(exc)[:120],
+                )
             errors.append((exc.code, f'第 {idx + 1} 个块校验失败：{exc}'))
             continue
 
@@ -681,14 +706,21 @@ def _validate_draft_output(output: DraftOutput, presented: Presented, *,
                 shared_positions=presented.shared_positions,
             )
 
-        # M3: Deterministic factual-anchoring check against cited evidence & full source segment.
+        # M3: Deterministic factual-anchoring check against cited evidence augmented with same-phase topic citable segments.
+        same_phase_citable = [
+            {'phase': p, 'segment_id': ident, 'seq': seq, 'quote': text}
+            for p, ident, seq, text in presented.citable_entries
+            if p == block.phase
+        ]
         ungrounded = find_ungrounded_facts(
-            public, presented.sources, asr_glossary=asr_glossary, meeting_info=meeting_info,
+            public, presented.sources,
+            asr_glossary=asr_glossary, meeting_info=meeting_info, extra_evidence=same_phase_citable,
         )
         if ungrounded:
             if salvage:
                 cleaned = strip_ungrounded_sentences(
-                    public, presented.sources, asr_glossary=asr_glossary, meeting_info=meeting_info,
+                    public, presented.sources,
+                    asr_glossary=asr_glossary, meeting_info=meeting_info, extra_evidence=same_phase_citable,
                 )
                 if cleaned is not None:
                     log.warning(
@@ -756,7 +788,8 @@ def _build_degraded_fallback_blocks(
     topic_label: str = '',
     shared_positions: set[tuple[str, int]] | None = None,
 ) -> list[dict]:
-    """M7 deterministic paragraph fallback built from verified required anchor excerpts + final_review explanation."""
+    """M7 deterministic paragraph fallback built ONLY from verified required anchor excerpts (never copies rule explanation)."""
+    _ = explanation  # Intentionally unused: explanation can quote rule-description examples absent from transcript.
     by_phase: dict[str, list[dict]] = {'main': [], 'supplement': []}
     seen_addr: set[tuple[str, str, int]] = set()
     shared = shared_positions or set()
@@ -788,7 +821,6 @@ def _build_degraded_fallback_blocks(
         )
         by_phase[phase].append(norm_ref)
 
-    clean_expl = ' '.join((explanation or '').split()).strip()
     blocks: list[dict] = []
     for phase in ('main', 'supplement'):
         refs = sorted(by_phase[phase], key=order)
@@ -798,13 +830,8 @@ def _build_degraded_fallback_blocks(
         joined_snippets = '；'.join(snippets)
         if len(joined_snippets) > 260:
             joined_snippets = joined_snippets[:257] + '…'
-        if clean_expl and joined_snippets:
-            sep = '' if clean_expl[-1] in '。！？；' else '。'
-            text = f'{clean_expl}{sep}{joined_snippets}'
-        elif clean_expl:
-            text = clean_expl
-        elif joined_snippets:
-            text = joined_snippets
+        if joined_snippets:
+            text = f'围绕{topic_label}，会上要点如下：{joined_snippets}' if topic_label else joined_snippets
         else:
             text = f'会上已涉及{topic_label or "本议题"}相关要求。'
         blocks.append({
@@ -1091,20 +1118,33 @@ def _dedup_macro_blocks(
         blocks = list(res.get('blocks') or ())
         if len(blocks) <= 1:
             continue
+        # Deduplicate per phase so a macro rule's sole supplement (or main) block is never wiped to 0.
         kept: list[dict] = []
         dropped = 0
-        for blk in blocks:
-            blk_pos = {(c['phase'], c['seq']) for c in blk.get('evidence') or ()}
-            if blk_pos & macro_req_pos:
-                kept.append(blk)
+        for phase in ('main', 'supplement'):
+            phase_blocks = [b for b in blocks if b.get('evidence') and b['evidence'][0].get('phase') == phase]
+            if len(phase_blocks) <= 1:
+                kept.extend(phase_blocks)
                 continue
-            if blk_pos and blk_pos <= specialized_required_pos:
-                blk_text = (blk.get('text') or '') + ' ' + ' '.join(t.get('text', '') for t in blk.get('turns') or ())
-                peer_texts = [t for pos in blk_pos for t in specialized_texts_by_pos.get(pos, ())]
-                if any(text_bigram_overlap(blk_text, pt) >= _MACRO_DEDUP_MIN_OVERLAP for pt in peer_texts):
-                    dropped += 1
+            kept_phase: list[dict] = []
+            dropped_phase = 0
+            for blk in phase_blocks:
+                blk_pos = {(c['phase'], c['seq']) for c in blk.get('evidence') or ()}
+                if blk_pos & macro_req_pos:
+                    kept_phase.append(blk)
                     continue
-            kept.append(blk)
+                if blk_pos and blk_pos <= specialized_required_pos:
+                    blk_text = (blk.get('text') or '') + ' ' + ' '.join(t.get('text', '') for t in blk.get('turns') or ())
+                    peer_texts = [t for pos in blk_pos for t in specialized_texts_by_pos.get(pos, ())]
+                    if any(text_bigram_overlap(blk_text, pt) >= _MACRO_DEDUP_MIN_OVERLAP for pt in peer_texts):
+                        dropped_phase += 1
+                        continue
+                kept_phase.append(blk)
+            if kept_phase:
+                kept.extend(kept_phase)
+                dropped += dropped_phase
+            else:
+                kept.extend(phase_blocks)
         if dropped and kept:
             log.info('minutes_macro_cross_topic_deduped rule_id=%s dropped=%d kept=%d', ident, dropped, len(kept))
             sop_results[idx] = {**res, 'blocks': kept}
@@ -1283,7 +1323,9 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         return explanations.get(rule['id'], '')
 
     def sibling_topics_for(rule: dict | None) -> list[str]:
-        return [r['name'] for r in covered_compact_rules if rule is None or r['id'] != rule['id']]
+        if rule is None:
+            return []
+        return [r['name'] for r in covered_compact_rules if r['id'] != rule['id']]
 
     inputs, by_position = _prepare_inputs(segments)
 
@@ -1523,10 +1565,15 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
         if unreferenced_main:
             if budget.can_backfill():
                 other_entry['main_seqs'] = sorted(orig_other_set | set(unreferenced_main))
-                backfill_note = '包含未归属SOP议题的候选主会段，有实质会议事项请整理输出，纯寒暄可留空'
+                backfill_seqs_str = ','.join(str(s) for s in unreferenced_main)
+                backfill_note = (
+                    f'以下候选主会段[{backfill_seqs_str}]均未被任何已覆盖SOP议题引用，'
+                    '凡含实质工作安排、安全/安保/运行/服务要求或职责分工的内容必须提炼成块输出，'
+                    '切勿假定已由其他议题覆盖而跳过；仅忽略纯寒暄或无实质过渡句'
+                )
                 other_entry['notes'] = (
-                    f'{other_entry["notes"]}；{backfill_note}'[:200]
-                    if other_entry.get('notes') else backfill_note
+                    f'{backfill_note}；原路由提示：{other_entry["notes"]}'[:320]
+                    if other_entry.get('notes') else backfill_note[:320]
                 )
                 backfill_added = True
                 backfill_only = not orig_other_main

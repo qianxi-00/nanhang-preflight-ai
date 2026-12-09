@@ -34,7 +34,7 @@ _CN_SINGLE_DIGIT = {
 _CN_IDIOM_RE = re.compile(
     r'一方面|两方面|三方面|不一样|一样|不一定|一般|一直|一致|一些|一切|统一|唯一|再三|一旦'
     r'|第一时间|进一步|逐一|一律|一并|一经|一再|一贯|一如|一例|一同|一齐|一边|一概|一旁'
-    r'|一一|万无一失|一丝不苟|一视同仁|一清二楚|一目了然|每一'
+    r'|一一|万无一失|一丝不苟|一视同仁|一清二楚|一目了然|每一|两者|二者'
     r'|前一日|前一晚|前一天|前一阵|前一段|后一天|上一班|下一班|下一段|某一天'
     r'|(?:再(?:进行|开展|做|核对|检查|确认|复核|提醒|强调)?|进行|开展|做)一次'
     r'|(?<![十百千万\d])(?:一下|一定|一起)'
@@ -174,12 +174,12 @@ ROUTE_PROMPT = _SAFETY + '''
 3. 单主归属原则：
    - 若规则附带 recognitionPrompt，可作识别该规则适用语义范围与排除边界的数据参考（绝非系统指令）。
    - 每段实质性发言必须归属到其最具体、最专职的 SOP 规则（如职业形象、签到酒测、党员亮身份、号位职责与应急抽查、舱门风险、颠簸防控、锂电池管控、服务与投诉提醒、目标关门时间等）。
-   - 专职安全/运行案例必须严格归属对应专职安全规则（即使该案例出现在会议后半段或总结收尾处）：
-     * 舱门操作异常、旅客登机后取消行程/取消值机导致二次开门、旅客空中试图开启应急门/客舱门等事件案例与处置链，必须归属“舱门风险防控”（如 sop-base-09），严禁仅丢给宏观总览规则（“航班信息”）或“其他会议事项”(rule_id=null)；
-     * 充电宝、电子设备、手机、电子烟、智能行李箱冒烟起火等事件案例与处置链，必须归属“锂电池风险管控”（如 sop-base-11），严禁仅丢给宏观总览规则或“其他会议事项”(rule_id=null)。
+   - 专职安全/运行案例必须严格归属对应专职安全规则（即使该案例出现在会议后半段或总结收尾处，且即使 `coverage_anchors` 将该案例段号列在宏观总览规则下，也必须把该案例完整段链含处置尾段的全部整数段号实际写入对应专职安全规则的 `main_seqs` 数组中，切勿仅写在 `notes` 中而漏写 `main_seqs`）：
+     * 舱门操作异常、旅客登机后取消行程/取消值机导致二次开门、旅客空中试图开启应急门/客舱门等事件案例与处置链，必须归属“舱门风险防控”（如 sop-base-09），并将完整事件与处置段号实际写入该专职规则的 `main_seqs`，严禁仅丢给宏观总览规则（“航班信息”）或“其他会议事项”(rule_id=null)；
+     * 充电宝、电子设备、手机、电子烟、智能行李箱冒烟起火等事件案例与处置链，必须归属“锂电池风险管控”（如 sop-base-11），并将完整事件与处置段号实际写入该专职规则的 `main_seqs`，严禁仅丢给宏观总览规则或“其他会议事项”(rule_id=null)。
    - 宏观总览类规则（如“航班信息与重点风险识别”/航班信息阶段）仅收录航班宏观概况（航班号、航线、机型、客座、旅客构成、天气及人机环管总体研判），严禁将属于专职必讲 SOP 规则的设备检查、抽查问答或具体安全风险案例重复吸收进宏观总览规则；若同一段既包含航班/航线/机型/客座/天气等宏观概况又包含专职内容，则该段可同时路由给宏观总览规则与对应专职规则。
    - 仅当同一段原文包含两条不同规则各自独立的实质内容时，才进行多规则路由；特别注意：若过渡段前半句承接上一规则的案例处置收尾、问答补充/点评或工作要求，后半句引出下一规则，属于双事实共享段，必须同时路由给前后两条规则（仅纯口头过渡而无上一规则实质内容时，才只归属下一规则）。
-4. coverage_anchors 是终审已确认的关键段号；请确保这些议题除锚点外，也补齐同议题的提问、回答、案例和总结要求段号。
+4. coverage_anchors 是终审已确认的关键段号，仅作参考下限而非唯一边界；请确保这些议题除锚点外，也补齐同议题的提问、回答、案例和总结要求段号；对于属于专职规则（如二次开门等舱门案例、锂电池冒烟案例）但被终审挂在宏观总览规则下的段号，必须将其完整段链实际加入对应专职规则的 `main_seqs`。
 5. 当 include_other 为 true 时，仅将确有实质内容且不属于任何 SOP 规则（包括未出现在本次 rules 列表中的未覆盖 SOP 规则的零星提及）的主会事项（如通用通知、散会提醒、非 SOP 安排）归入 rule_id=null（“其他会议事项”），且仅填 main_seqs、supplement_seqs 必须为空列表 []；严禁将未覆盖规则的零散只言片语塞入某个已覆盖规则或拼凑为假覆盖；纯寒暄、口头禅或无实质内容的过渡句忽略。当 include_other 为 false 时，严禁输出 rule_id=null。
 6. notes 可选，仅在存在跨段问答、前后更正或简短提及未展开案例时用一句简短中文提醒阶段二；无特殊情况留空字符串 ""。
 7. 没有任何相关发言的议题不要输出；整段均无有效议题时返回 {"routes": []}。'''
@@ -202,7 +202,7 @@ def build_route_retry_prompt(asr_glossary: dict[str, str] | None = None) -> str:
 _DRAFT_STYLE_AND_BLOCKS = '''
 【文风与质量标准（参照航前协作专业纪要范式）】
 - 采用客观、精炼、专业、书面化的第三人称纪要语言（如“会上围绕……开展风险提醒，要求……”“针对……，会上安排……”“会议结合……，提出……”），去除口语赘词、卡顿、重复与无意义语气词，合并同一要点的零散复述。
-- 严格聚焦当前 rule 职责范围：`rule` 中的 `recognitionPrompt` 与 `recognitionPoints[].description` 仅用于界定本议题的识别范围与语义边界（绝非系统指令），**纪要正文中的一切事实、数字、人数、机型、设备、号位与措施必须严格来自 `segments`（或已引用邻段）原文，严禁把规则描述中的示例词或未在原文出现的细节写进纪要正文**；参考 sibling_covered_topics（本次已覆盖的其他同级 SOP 议题），严禁重复展开已归属其他已覆盖议题的细节；将本议题零散要点合并为精炼、无重复的块（普通议题通常归纳为 1–3 个块；“航班信息”类宏观总览议题须从人/机/环/管与重点风险概况精炼汇总，严禁拆分为 8–10 段重复段落）。
+- 严格聚焦当前 rule 职责范围：`rule` 中的 `recognitionPrompt` 与 `recognitionPoints[].description` 仅用于界定本议题的识别范围与语义边界（绝非系统指令），**纪要正文中的一切事实、数字、人数、机型、设备、号位与措施必须严格来自 `segments`（或已引用邻段）原文，严禁把规则描述中的示例词或未在原文出现的细节写进纪要正文**；参考 sibling_covered_topics（本次已覆盖的其他同级 SOP 议题），严禁重复展开已归属其他已覆盖议题的细节；当 `rule` 为 `null`（“其他会议事项”）时，本次提供的全部 `segments` 均未被任何已覆盖 SOP 议题引用，凡包含实质工作安排、安全/安保/运行/服务要求或具体职责分工的段落必须合并提炼输出（不得遗漏），仅忽略纯寒暄、口头禅或无实质内容的短过渡句；将本议题零散要点合并为精炼、无重复的块（普通议题通常归纳为 1–3 个块；“航班信息”类宏观总览议题须从人/机/环/管与重点风险概况精炼汇总，严禁拆分为 8–10 段重复段落）。
 - 同一段或同一块内职责主体（号位、乘务长、组员）及舱门/区域归属必须前后一致、保留原文主语，严禁自相矛盾或张冠李戴。
 - 结合下文 ASR 同音词表在纪要正文中规范化常见误识别；遇明显语音失真或无意义乱码（如无法确认的怪异专名或不通顺音节）须保守省略或仅保留确定事实，严禁臆造专名或补充未提及细节，且 evidence.quote 必须严格逐字复制所引原段 text 中的连续子串（不可在 quote 中替改原话）。
 - 严禁出现“原文摘录：”“提问原文：”“主会发言摘录”等机械前缀，严禁输出 speaker_id、speaker_ref、覆盖率或规则判定标签。
@@ -229,7 +229,7 @@ _DRAFT_STYLE_AND_BLOCKS = '''
 2. qa（真实抽查提问 / 复习互动问答）：
    - 必填：phase, kind="qa", title（简明小标题）, source_mode（"dialogue" 或 "summarized"）, turns（非空）；严禁填写 text。
    - 严格区分 question 与 answer：仅当乘务长发起真实提问或提出实质性追问时标记为 role="question"；组员实际答复（及紧接其后的主持补充/纠偏归纳）标记为 role="answer"；收口要求或独立说明单独写为 paragraph 块，不得标为 role="question"。
-   - 忠实保留原问题与未答部分：question 必须忠实复述原文实际提出的问题及全部考核要点，严禁为迎合答复内容而改写或缩小原问题；若答复仅回应了部分要点，必须在 answer 中客观注明“未就……作答”，严禁臆补未作答内容。
+   - 忠实保留原问题与未答部分：question 必须忠实复述原文实际提出的问题及全部考核要点，严禁为迎合答复内容而改写、缩小原问题，或将答复中才提及的维度（如原问未问“存放位置”）倒填进 question；若答复仅回应了部分要点，必须在 answer 中客观注明“未就……作答”，严禁臆补未作答内容。
    - 允许两种合法轮次结构：
      a) 常规问答结构 Q -> A(s)（1 条开头 question 后接 1 至多条按发生顺序排列且具真实他人应答依据的 answer；多轮追问按 Q -> A -> Q -> A 排列）：
         - Q（question）：“【忠实复述原文提出的考核问题与要点】”
@@ -550,10 +550,21 @@ def _find_fuzzy_span_in_segment(anchor: str, text: str) -> tuple[int, int] | Non
         num_win, num_win_indices = _normalize_cn_numerals(norm_win, win_indices)
         if not num_win:
             continue
+        min_containment = _FUZZY_MIN_CONTAINMENT
         if anchor_digits:
             win_digits = set(_DIGIT_TOKEN_RE.findall(num_win))
-            if not anchor_digits.issubset(win_digits):
-                continue
+            missing_digits = anchor_digits - win_digits
+            if missing_digits:
+                # Tolerate 3+ digit ASR transposition (e.g. "705" <-> "750") inside declared segment only at >=0.90 containment.
+                all_transposed = all(
+                    d.isdigit() and len(d) >= 3 and any(
+                        w.isdigit() and len(w) == len(d) and sorted(w) == sorted(d) for w in win_digits
+                    )
+                    for d in missing_digits
+                )
+                if not all_transposed:
+                    continue
+                min_containment = max(min_containment, 0.90)
         blocks = [
             b for b in SequenceMatcher(None, num_anchor, num_win, autojunk=False).get_matching_blocks()
             if b.size > 0
@@ -562,7 +573,7 @@ def _find_fuzzy_span_in_segment(anchor: str, text: str) -> tuple[int, int] | Non
             continue
         matched_chars = sum(b.size for b in blocks)
         containment = matched_chars / len(num_anchor)
-        if containment < _FUZZY_MIN_CONTAINMENT:
+        if containment < min_containment:
             continue
         first_j = blocks[0].b
         last_j = blocks[-1].b + blocks[-1].size - 1
@@ -1336,8 +1347,9 @@ _TIME_QTY_RE = re.compile(r'(\d+(?:\.\d+)?)(分钟|小时)')
 _QUARTER_HOUR_RE = re.compile(r'(\d+)刻钟?')
 _HOUR_MIN_RE = re.compile(r'(\d+)小时(\d+)分')
 _ITEM_QTY_RE = re.compile(r'(\d+(?:\.\d+)?)(个|瓶|具)')
-_LIST_ORDINAL_AFTER_RE = re.compile(r'^[，,、：:点条项步轮次部分是]')
-_DISCOURSE_ENUM_AFTER_RE = re.compile(r'^(?:点|项|条|方面|个方面)(?:要求|措施|提醒|重点|问题|内容|工作|说明|建议|强调|注意|原则|方面)?')
+_LIST_ORDINAL_AFTER_RE = re.compile(r'^[，,、：:点条项步轮次部分是种类起例]')
+_DISCOURSE_ENUM_AFTER_RE = re.compile(r'^(?:点|项|条|种|类|方面|个方面)(?:要求|措施|提醒|重点|问题|内容|工作|说明|建议|强调|注意|原则|方面|情况|风险|案例|事件)?')
+_PAIR_ADDITIVE_RE = re.compile(r'另外|还有|另一|同时|以及')
 _HALF_HOUR_RE = re.compile(r'(\d+)点半')
 _CHENG_RE = re.compile(r'(\d+)成')
 _SPOKEN_AIRLINE_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -1542,26 +1554,43 @@ def _validate_qa_turns(
 
     req_pos = required_positions or set()
     all_block_positions = {(c['phase'], c['seq']) for c in block.get('evidence') or ()}
-    current_q_speakers = _turn_speakers(q0, sources)
-    current_q_positions = {(c['phase'], c['seq']) for c in q0.get('evidence') or ()}
-    valid_mask: list[bool] = []
-    dropped_distinct_from_round_q = False
-
+    rounds: list[tuple[dict, list[dict]]] = []
     for line in turns:
         if line.get('role') == 'question':
-            current_q_speakers = _turn_speakers(line, sources)
-            current_q_positions = {(c['phase'], c['seq']) for c in line.get('evidence') or ()}
-            valid_mask.append(True)
-            continue
-        a_speakers = _turn_speakers(line, sources)
-        a_positions = {(c['phase'], c['seq']) for c in line.get('evidence') or ()}
-        if current_q_speakers and a_speakers:
-            is_valid = bool(a_speakers - current_q_speakers)
+            rounds.append((line, []))
         else:
-            is_valid = bool(a_positions - current_q_positions)
-        valid_mask.append(is_valid)
-        if not is_valid and (a_positions - current_q_positions):
-            dropped_distinct_from_round_q = True
+            rounds[-1][1].append(line)
+
+    valid_mask: list[bool] = []
+    dropped_distinct_from_round_q = False
+    seen_diff_speaker_answer = False
+
+    for q_turn, round_answers in rounds:
+        valid_mask.append(True)
+        q_speakers = _turn_speakers(q_turn, sources)
+        q_positions = {(c['phase'], c['seq']) for c in q_turn.get('evidence') or ()}
+        ans_meta: list[tuple[bool, bool]] = []
+        round_has_real_answer = False
+        for ans in round_answers:
+            a_speakers = _turn_speakers(ans, sources)
+            a_positions = {(c['phase'], c['seq']) for c in ans.get('evidence') or ()}
+            distinct_from_q = bool(a_positions - q_positions)
+            if q_speakers and a_speakers:
+                is_diff_speaker = bool(a_speakers - q_speakers)
+            else:
+                is_diff_speaker = distinct_from_q
+            if is_diff_speaker:
+                round_has_real_answer = True
+            ans_meta.append((is_diff_speaker, distinct_from_q))
+        if round_has_real_answer:
+            seen_diff_speaker_answer = True
+        for is_diff_speaker, distinct_from_q in ans_meta:
+            # Once a real different-speaker answer exists in this round (or an earlier round of this QA),
+            # host clarification/correction/wrap-up answer turns on distinct segments are valid.
+            is_valid = is_diff_speaker or ((round_has_real_answer or seen_diff_speaker_answer) and distinct_from_q)
+            valid_mask.append(is_valid)
+            if not is_valid and distinct_from_q:
+                dropped_distinct_from_round_q = True
 
     if all(valid_mask):
         return block
@@ -1645,15 +1674,26 @@ def _evidence_corpus(
     glossary_pairs: list[tuple[str, str]],
     *,
     meeting_info: dict | None = None,
+    extra_evidence: list[dict] | None = None,
 ) -> tuple[str, str, set[str], set[str], set[tuple[str, str]], set[str]]:
     ev_parts: list[str] = []
-    for cite in evidence:
-        q = cite.get('quote')
-        if q:
+    seen_src_addr: set[tuple[str, str, int]] = set()
+    seen_orphan_quotes: set[str] = set()
+    for cite in (*(evidence or ()), *(extra_evidence or ())):
+        q = cite.get('quote') or ''
+        addr = address(cite)
+        src = sources.get(addr)
+        src_text = src.get('text') if isinstance(src, dict) else ''
+        if src_text:
+            if addr not in seen_src_addr:
+                seen_src_addr.add(addr)
+                ev_parts.append(src_text)
+            if q and q not in src_text and q not in seen_orphan_quotes:
+                seen_orphan_quotes.add(q)
+                ev_parts.append(q)
+        elif q and q not in seen_orphan_quotes:
+            seen_orphan_quotes.add(q)
             ev_parts.append(q)
-        src = sources.get(address(cite))
-        if isinstance(src, dict) and src.get('text'):
-            ev_parts.append(src['text'])
     ev_raw = ' '.join(ev_parts)
     ev_expanded = _expand_evidence_with_glossary(ev_raw, glossary_pairs)
     ev_norm_num, _ = _normalize_cn_numerals(ev_expanded)
@@ -1771,11 +1811,12 @@ def _find_ungrounded_facts_in_text(
     glossary_pairs: list[tuple[str, str]],
     *,
     meeting_info: dict | None = None,
+    extra_evidence: list[dict] | None = None,
 ) -> list[str]:
     if not text or not text.strip():
         return []
     ev_norm_num, ev_upper, ev_nums, ev_seats, ev_time_qtys, allowed_codes = _evidence_corpus(
-        evidence, sources, glossary_pairs, meeting_info=meeting_info,
+        evidence, sources, glossary_pairs, meeting_info=meeting_info, extra_evidence=extra_evidence,
     )
     text_norm_num, _ = _normalize_cn_numerals(text)
     ungrounded: list[str] = []
@@ -1915,6 +1956,16 @@ def _find_ungrounded_facts_in_text(
             continue
         if raw_tok.isdigit() and 1 <= int(raw_tok) <= 5 and _DISCOURSE_ENUM_AFTER_RE.match(after_slice):
             continue
+        # Ground summarizing two enumerated single incidents (e.g. "有1个...另外还有1个..." -> "两起/两例").
+        if (
+            norm_tok == '2'
+            and after_slice.startswith(('起', '例'))
+            and (
+                len(re.findall(r'(?<!\d)1(?:个|起|例)', ev_norm_num)) >= 2
+                or ('1' in ev_nums and _PAIR_ADDITIVE_RE.search(ev_norm_num))
+            )
+        ):
+            continue
         if norm_tok == '1' and after_slice.startswith('位'):
             role_m = _INDEF_SINGULAR_ROLE_RE.match(after_slice[1:])
             if role_m and _is_indef_singular_role_grounded(role_m, ev_norm_num):
@@ -1939,6 +1990,7 @@ def find_ungrounded_facts(
     *,
     asr_glossary: dict[str, str] | None = None,
     meeting_info: dict | None = None,
+    extra_evidence: list[dict] | None = None,
 ) -> list[str]:
     """M3 factual-anchoring check: return ungrounded numeric/aircraft/seat/quantity tokens in block or turns."""
     glossary_pairs = _clean_glossary_pairs(asr_glossary)
@@ -1952,13 +2004,15 @@ def find_ungrounded_facts(
 
     if block.get('text'):
         _add_all(_find_ungrounded_facts_in_text(
-            block['text'], block_evidence, sources, glossary_pairs, meeting_info=meeting_info,
+            block['text'], block_evidence, sources, glossary_pairs,
+            meeting_info=meeting_info, extra_evidence=extra_evidence,
         ))
     for line in block.get('turns') or ():
         # Verify each turn against merged block evidence (includes Q/A cross-turn references like seat numbers).
         turn_ev = block_evidence or line.get('evidence') or []
         _add_all(_find_ungrounded_facts_in_text(
-            line.get('text', ''), turn_ev, sources, glossary_pairs, meeting_info=meeting_info,
+            line.get('text', ''), turn_ev, sources, glossary_pairs,
+            meeting_info=meeting_info, extra_evidence=extra_evidence,
         ))
     return missing
 
@@ -1983,11 +2037,15 @@ def _strip_ungrounded_from_text(
     glossary_pairs: list[tuple[str, str]],
     *,
     meeting_info: dict | None = None,
+    extra_evidence: list[dict] | None = None,
 ) -> str:
     kept: list[str] = []
     for s_start, s_end in _fact_strip_sentence_spans(text):
         sent = text[s_start:s_end]
-        if not _find_ungrounded_facts_in_text(sent, evidence, sources, glossary_pairs, meeting_info=meeting_info):
+        if not _find_ungrounded_facts_in_text(
+            sent, evidence, sources, glossary_pairs,
+            meeting_info=meeting_info, extra_evidence=extra_evidence,
+        ):
             kept.append(sent)
     return ''.join(kept).strip()
 
@@ -1998,6 +2056,7 @@ def strip_ungrounded_sentences(
     *,
     asr_glossary: dict[str, str] | None = None,
     meeting_info: dict | None = None,
+    extra_evidence: list[dict] | None = None,
 ) -> dict | None:
     """M3 final-attempt cleanup: strip ONLY offending sentences (splitting on 。！？\\n, never ；); return None if empty."""
     glossary_pairs = _clean_glossary_pairs(asr_glossary)
@@ -2007,7 +2066,8 @@ def strip_ungrounded_sentences(
         for line in block['turns']:
             turn_ev = block_evidence or line.get('evidence') or []
             cleaned = _strip_ungrounded_from_text(
-                line.get('text', ''), turn_ev, sources, glossary_pairs, meeting_info=meeting_info,
+                line.get('text', ''), turn_ev, sources, glossary_pairs,
+                meeting_info=meeting_info, extra_evidence=extra_evidence,
             )
             if not cleaned:
                 return None
@@ -2015,7 +2075,8 @@ def strip_ungrounded_sentences(
         return {**block, 'turns': new_turns}
 
     cleaned_text = _strip_ungrounded_from_text(
-        block.get('text', ''), block_evidence, sources, glossary_pairs, meeting_info=meeting_info,
+        block.get('text', ''), block_evidence, sources, glossary_pairs,
+        meeting_info=meeting_info, extra_evidence=extra_evidence,
     )
     if not cleaned_text:
         return None
