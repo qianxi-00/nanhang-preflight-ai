@@ -740,7 +740,9 @@ def test_dynamic_budget_packing_combines_multiple_stages_into_fewer_batches():
     segments = [segment(1, '全部规则均已简要提及。')]
     rt_main_default = ModelDouble(literal_match)
     review(runtime=rt_main_default, rules=rules, segments=segments, phase='main', through_seq=1)
-    assert len([p for _, p in rt_main_default.calls if p['operation'] == 'scan']) == 1
+    assert len([p for _, p in rt_main_default.calls if p['operation'] == 'scan']) == 2
+    assert all(sum(len(r['recognitionPoints']) for r in p['rules']) <= 8
+               for _, p in rt_main_default.calls if p['operation'] == 'scan')
 
     rt_main_6 = ModelDouble(literal_match)
     review(runtime=rt_main_6, rules=rules, segments=segments, phase='main', through_seq=1, group_max_points=6)
@@ -751,8 +753,8 @@ def test_dynamic_budget_packing_combines_multiple_stages_into_fewer_batches():
     rt_final = ModelDouble(literal_match)
     review(runtime=rt_final, rules=rules, segments=segments, phase='final', through_seq=1)
     final_scans = [p for _, p in rt_final.calls if p['operation'] == 'scan']
-    assert len(final_scans) == 1
-    assert all(sum(len(r['recognitionPoints']) for r in p['rules']) <= 16 for p in final_scans)
+    assert len(final_scans) == 2
+    assert all(sum(len(r['recognitionPoints']) for r in p['rules']) <= 8 for p in final_scans)
 
 
 def test_dynamic_item_category_grouping_packs_small_keeps_fitting_and_splits_oversized():

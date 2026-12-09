@@ -112,32 +112,45 @@ def test_source_ref_requires_nonempty_quote_and_preserves_it():
 
 
 def test_presented_three_stage_excerpt_autocorrect_and_strict_rejection(caplog):
-    long_vad = (
+    regular_vad = (
         '开场先核对一下今天的航班时刻和登机口变更情况，预计十点十分准时登机，请前舱做好迎客准备。'
-        '接下来重点强调舱门安全，开关舱门前必须由双人交叉核对滑梯预位状态，确认无误后再拉动操作手柄。'
-        '另外关于午间热食配餐，今天经济舱增加了素食和儿童餐，发餐前注意按座位号逐一核对特殊餐食清单。'
+        '接下来重点强调舱门安全，开关舱门前必须由双人交叉核对滑梯预位状态，确认无误后再拉动操作手柄，严禁单人盲目操作。'
     )
-    assert len(long_vad) > 130
-    s1 = source('main', 1, long_vad, audio_start_ms=1000, audio_end_ms=9000)
+    assert 95 < len(regular_vad) <= 260
+    ultra_long_vad = (
+        '开场先核对一下今天的航班时刻、登机口变更、预计上客时间以及地面放行动态，预计十点十分准时开始组织旅客登机，'
+        '请前舱各号位提前做好迎客引导、舱门口秩序维持与行李架巡视准备，重点留意超大随身行李安放并确保登机阶段秩序平稳顺畅。'
+        '接下来重点强调舱门安全，开关舱门前必须由双人交叉核对滑梯预位状态，确认无误后再拉动操作手柄。'
+        '另外关于午间热食配餐与特餐发放安排，今天经济舱增加了素食、儿童餐、无麸质餐和低脂餐，发餐前注意按座位号逐一核对特殊餐食清单，'
+        '并与后舱及两舱及时同步剩余热食数量，避免用餐高峰期遗漏特殊旅客需求并做好餐车固定检查。'
+    )
+    assert len(ultra_long_vad) > 260
+    s1 = source('main', 1, ultra_long_vad, audio_start_ms=1000, audio_end_ms=9000)
     s2 = source('main', 2, '本班重点关注前舱灭火瓶压力表与海伦灭火瓶铅封是否完好。')
     s3 = source('supplement', 1, '补录确认目标关门时间为起飞前十分钟，请乘务组协同推进。')
     s_dup_a = source('main', 4, '请各号位按分工落实检查。')
     s_dup_b = source('main', 5, '请各号位按分工落实检查。')
+    s_regular = source('main', 7, regular_vad, audio_start_ms=2000, audio_end_ms=5000)
     neighbor_ctx = source('main', 6, '这是只读邻段上下文，绝对禁止被纪要引用。')
 
-    citable = [s1, s2, s3, s_dup_a, s_dup_b]
-    all_sources = {('main', s['segment_id'], s['seq']): s for s in [s1, s2, s_dup_a, s_dup_b, neighbor_ctx]}
+    citable = [s1, s2, s3, s_dup_a, s_dup_b, s_regular]
+    all_sources = {('main', s['segment_id'], s['seq']): s for s in [s1, s2, s_dup_a, s_dup_b, s_regular, neighbor_ctx]}
     all_sources[('supplement', s3['segment_id'], s3['seq'])] = s3
     shown = Presented(citable, all_sources)
 
-    # Stage 1: Exact/compact anchor inside long 200+ char multi-topic VAD extracts focused natural sentence,
+    # Stage 1A: <=260 char segment returns COMPLETE verbatim segment (never truncated at 95 chars!)
+    ev_reg = shown.evidence([SourceRef(phase='main', seq=7, quote='双人交叉核对滑梯预位状态')], 'main')
+    assert len(ev_reg) == 1
+    assert ev_reg[0]['quote'] == regular_vad
+
+    # Stage 1B: Exact/compact anchor inside >260 char multi-topic VAD extracts focused natural sentence,
     # NOT unrelated boarding-gate or catering topics!
     ev1 = shown.evidence([SourceRef(phase='main', seq=1, quote='双人交叉核对滑梯预位状态')], 'main')
     assert len(ev1) == 1
     assert ev1[0]['phase'] == 'main' and ev1[0]['seq'] == 1
     assert '双人交叉核对滑梯预位状态' in ev1[0]['quote']
-    assert ev1[0]['quote'] in long_vad
-    assert len(ev1[0]['quote']) <= 95
+    assert ev1[0]['quote'] in ultra_long_vad
+    assert len(ev1[0]['quote']) <= 260
     assert '经济舱增加了素食' not in ev1[0]['quote']
     assert '登机口变更' not in ev1[0]['quote']
     assert ev1[0]['audio_start_ms'] == 1000 and ev1[0]['audio_end_ms'] == 9000
@@ -174,9 +187,9 @@ def test_presented_three_stage_excerpt_autocorrect_and_strict_rejection(caplog):
     assert err_neighbor.value.code == 'INVALID_EVIDENCE'
 
 
-def test_neighbor_context_segments_isolated_and_rejected_if_cited_during_generate():
+def test_neighbor_context_segments_isolated_and_rejected_if_cited_during_generate(caplog):
     s1 = source('main', 1, '一号位明确前舱门检查分工。')
-    s2 = source('main', 2, '邻段讨论与本规则无关的餐饮安排。')
+    s2 = source('main', 2, '邻段补充舱门双人交叉核对处置收尾。')
     s3 = source('main', 3, '三号位负责后舱应急设备巡检。')
     by_pos = {('main', s['seq']): s for s in (s1, s2, s3)}
     citable, ctx = _collect_citable_and_context([1], [], [], by_pos)
@@ -193,32 +206,42 @@ def test_neighbor_context_segments_isolated_and_rejected_if_cited_during_generat
         assert [s['seq'] for s in payload['segments']] == [1]
         assert [s['seq'] for s in payload.get('context_segments', [])] == [2]
         if attempts[0] == 1:
-            # Attempt 0 illegally cites ±1 neighbor s2 -> must be rejected and trigger retry!
+            # Attempt 0 cites ±1 neighbor s2 with generic <6-char anchor -> MUST be rejected and trigger retry!
             return {'blocks': [
                 paragraph(s1, '一号位明确前舱门检查分工。'),
-                paragraph(s2, '邻段讨论餐饮安排。'),
+                {'phase': 'main', 'kind': 'paragraph', 'text': '模糊邻段引用。',
+                 'evidence': [{'phase': 'main', 'seq': 2, 'quote': '邻段补充'}]},
             ]}
+        # Attempt 1 cites ±1 neighbor s2 with >=6-char verbatim exact anchor -> promoted cleanly!
         assert payload['operation'] == 'minutes_draft_retry'
-        return {'blocks': [paragraph(s1, '一号位明确前舱门检查分工。')]}
+        return {'blocks': [
+            paragraph(s1, '一号位明确前舱门检查分工。'),
+            paragraph(s2, '邻段补充舱门双人交叉核对处置收尾。'),
+        ]}
 
-    result = generate(runtime=Replay(respond), **work)
+    caplog.clear()
+    with caplog.at_level('INFO'):
+        result = generate(runtime=Replay(respond), **work)
     blocks = topic(result['sections'], 'door')['blocks']
-    assert len(blocks) == 1 and blocks[0]['evidence'] == [ref(s1)]
+    assert len(blocks) == 2
+    assert blocks[0]['evidence'] == [ref(s1)]
+    assert blocks[1]['evidence'] == [ref(s2)]
     assert attempts[0] == 2
+    assert any('minutes_evidence_neighbor_promoted' in rec.getMessage() for rec in caplog.records)
 
 
-def test_public_block_qa_interval_blocks_tail_smuggling_and_case_enforces_xor():
-    segs = [source('main', i, f'第{i}段发言内容。') for i in range(1, 5)]
-    s_tail = source('main', 40, '后段第40句跨议题内容。')
+def test_public_block_qa_interval_blocks_tail_smuggling_and_case_enforces_xor(caplog):
+    segs = [source('main', i, f'第{i}段发言内容。') for i in range(1, 6)]
+    s_tail = source('main', 40, '后段第40句跨议题回补点评内容。')
     all_segs = [*segs, s_tail]
     shown = Presented(all_segs, {('main', s['segment_id'], s['seq']): s for s in all_segs})
 
-    # Tail-segment smuggling: Q1 cites [1, 40], then A1 cites [2] -> end of Q1 (40) > start of A1 (2) -> rejected!
+    # Pre-question smuggling: Q1 cites [4], A1 cites [2, 5] -> ans_start (2) < q_start (4) -> rejected!
     smuggled = Block.model_validate(qa(
-        '防尾段偷渡问答',
+        '防问前偷渡问答',
         [
-            {'role': 'question', 'text': '提问一。', 'evidence': [source_ref(segs[0]), source_ref(s_tail)]},
-            turn('answer', segs[1], '答复一。'),
+            turn('question', segs[3], '提问一。'),
+            {'role': 'answer', 'text': '答复一。', 'evidence': [source_ref(segs[1]), source_ref(segs[4])]},
         ],
         mode='dialogue',
         include_top_evidence=False,
@@ -242,16 +265,19 @@ def test_public_block_qa_interval_blocks_tail_smuggling_and_case_enforces_xor():
     assert [c['seq'] for c in rendered_qa['turns'][1]['evidence']] == [3, 4]
     assert [c['seq'] for c in rendered_qa['evidence']] == [1, 2, 3, 4]
 
-    # Case with BOTH text and turns is strictly forbidden (text XOR turns)
+    # Case with BOTH text and turns normalizes to structured turns and drops redundant text + unrendered top evidence!
     mixed_case = Block.model_validate(case_block(
         '混并案例',
         text='顶层叙述。',
-        turns=[turn('question', segs[0], '轮次叙述。')],
+        turns=[turn('question', segs[0], '轮次背景。'), turn('answer', segs[1], '轮次处置。')],
         evidence=[source_ref(s_tail)],
     ))
-    with pytest.raises(MinutesError) as err_case:
-        public_block(mixed_case, shown)
-    assert err_case.value.code == 'MODEL_INVALID_OUTPUT'
+    caplog.clear()
+    with caplog.at_level('INFO'):
+        norm_case = public_block(mixed_case, shown)
+    assert 'text' not in norm_case
+    assert [c['seq'] for c in norm_case['evidence']] == [1, 2]
+    assert any('minutes_case_normalized_both_text_and_turns' in rec.getMessage() for rec in caplog.records)
 
 
 def test_pre_route_reclaims_uncovered_rule_segments_to_other_and_deducts_claimed_from_other():
@@ -380,21 +406,17 @@ def test_stage_batch_drafting_degrades_failed_topic_and_keeps_stable_vkey_and_me
                 route_item('c2', main_seqs=[2]),
                 route_item('c3', main_seqs=[3]),
             ]}
-        if op == 'minutes_draft_batch':
-            # Batch returns valid c1 and c3, but intentionally corrupts c2 with a hallucinated quote!
-            return {'topics': [
-                {'topic_id': 'c1', 'blocks': [paragraph(s1, '已确认飞行装具完好。')]},
-                {'topic_id': 'c2', 'blocks': [{'phase': 'main', 'kind': 'paragraph', 'text': '坏块',
-                                               'evidence': [{'phase': 'main', 'seq': 2, 'quote': '不存在的批内幻觉引文'}]}]},
-                {'topic_id': 'c3', 'blocks': [paragraph(s3, '全员酒测正常。')]},
-            ]}
-        # Single-topic fallback MUST run ONLY for failed topic c2 (c1 and c3 preserved from batch)!
-        assert payload['rule']['id'] == 'c2'
-        return {'blocks': [paragraph(s2, '已核对全员证照有效期。')]}
+        assert op == 'minutes_draft'  # v2.0.1: every covered topic drafts independently (no multi-topic batching)
+        tid = payload['rule']['id']
+        if tid == 'c1':
+            return {'blocks': [paragraph(s1, '已确认飞行装具完好。')]}
+        if tid == 'c2':
+            return {'blocks': [paragraph(s2, '已核对全员证照有效期。')]}
+        return {'blocks': [paragraph(s3, '全员酒测正常。')]}
 
     replay = Replay(respond)
     doc = generate(runtime=replay, align_final_evidence=True, **work)
-    assert ops == ['minutes_route', 'minutes_draft_batch', 'minutes_draft']
+    assert ops == ['minutes_route', 'minutes_draft', 'minutes_draft', 'minutes_draft']
     assert [t['rule_id'] for t in doc['sections'][0]['topics']] == ['c1', 'c2', 'c3']
     assert topic(doc['sections'], 'c2')['blocks'][0]['text'] == '已核对全员证照有效期。'
 
@@ -439,7 +461,11 @@ def test_sop_stage_cohesive_macro_grouping_short_backfill_empty_segment_id_and_e
     assert 3 <= len(groups) <= 4
     assert all(sum(len(r['recognitionPoints']) for r in g) <= 16 for g in groups)
 
-    assert _SHORT_SEGMENT_BACKFILL_MAX_CHARS == 80
+    groups_v201 = _pack_groups(base_rules)
+    assert len(groups_v201) == 7
+    assert all(sum(len(r['recognitionPoints']) for r in g) <= 8 for g in groups_v201)
+
+    assert _SHORT_SEGMENT_BACKFILL_MAX_CHARS == 240
 
     # Empty string segment_id="" is treated as omitted and populated from authoritative segment
     seg = sop_segment(1, '已完成前舱门双人确认。')

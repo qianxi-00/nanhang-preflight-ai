@@ -249,12 +249,14 @@ def test_windows_overlap_preserves_quote_spanning_midpoint_of_long_segment():
 
 def test_b2_kv_prefix_cache_order_and_b4_short_segment_quote_backfill():
     short_seg = segment(1, '已确认核对岗位。')
-    medium_seg = segment(2, '这是一段超过八十字符的中文转写内容，' * 6 + '核心要点核对完成。')
+    medium_seg = segment(2, '这是一段超过八十字符但不足两百四十字符的中文转写内容，' * 5 + '核心要点核对完成。')
+    long_seg = segment(3, '这是一段明显超过两百四十字符的极长中文转写内容，' * 12 + '长段核心要点核对完成。')
     assert len(short_seg['text']) <= 80
-    assert len(medium_seg['text']) > 80
-    rules = [rule('r1', ['核对岗位']), rule('r2', ['核心要点'])]
+    assert 80 < len(medium_seg['text']) <= 240
+    assert len(long_seg['text']) > 240
+    rules = [rule('r1', ['核对岗位']), rule('r2', ['核心要点']), rule('r3', ['未提及要点'])]
 
-    # Presented segments <=80 chars may omit quote (backfilled verbatim from locked segment);
+    # Presented segments <=240 chars may omit quote (backfilled verbatim from locked segment);
     # uncovered may omit evidence/counterevidence.
     def slim_model(payload):
         assert list(payload.keys()).index('segments') < list(payload.keys()).index('rules')
@@ -267,28 +269,35 @@ def test_b2_kv_prefix_cache_order_and_b4_short_segment_quote_backfill():
                         'point_code': code, 'status': 'covered', 'explanation': '短段省略quote',
                         'evidence': [{'phase': 'main', 'seq': 1}],
                     })
+                elif pt['name'] == '核心要点':
+                    points.append({
+                        'point_code': code, 'status': 'covered', 'explanation': '常规段省略quote回填',
+                        'evidence': [{'phase': 'main', 'seq': 2}],
+                    })
                 else:
                     points.append({'point_code': code, 'status': 'uncovered', 'explanation': '未提及'})
         return {'points': points}
 
     rt = ModelDouble(slim_model)
-    res = review(runtime=rt, rules=rules, segments=[short_seg, medium_seg],
-                 phase='main', through_seq=2, phase_seal=True)
+    res = review(runtime=rt, rules=rules, segments=[short_seg, medium_seg, long_seg],
+                 phase='main', through_seq=3, phase_seal=True)
     assert res['rules'][0]['status'] == 'covered'
     assert res['rules'][0]['evidence'][0]['quote'] == short_seg['text']
-    assert res['rules'][1]['status'] == 'uncovered'
+    assert res['rules'][1]['status'] == 'covered'
+    assert res['rules'][1]['evidence'][0]['quote'] == medium_seg['text']
+    assert res['rules'][2]['status'] == 'uncovered'
 
-    # Segments >80 chars MUST reject omitted quote (closes 240-char loophole).
+    # Segments >240 chars MUST still reject omitted quote.
     def bad_long_omit(payload):
         code = payload['rules'][0]['recognitionPoints'][0]['point_code']
         return {'points': [{
-            'point_code': code, 'status': 'covered', 'explanation': '超过80字省略quote非法',
-            'evidence': [{'phase': 'main', 'seq': 2}],
+            'point_code': code, 'status': 'covered', 'explanation': '超过240字省略quote非法',
+            'evidence': [{'phase': 'main', 'seq': 3}],
         }]}
 
     with pytest.raises(ReviewError) as exc:
-        review(runtime=ModelDouble(bad_long_omit), rules=[rule('r2', ['核心要点'])],
-               segments=[short_seg, medium_seg], phase='main', through_seq=2, phase_seal=True)
+        review(runtime=ModelDouble(bad_long_omit), rules=[rule('r3', ['长段核心要点'])],
+               segments=[short_seg, medium_seg, long_seg], phase='main', through_seq=3, phase_seal=True)
     assert exc.value.code == 'INVALID_EVIDENCE'
 
 

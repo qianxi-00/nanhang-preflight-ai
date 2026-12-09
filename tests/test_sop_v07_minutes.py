@@ -259,10 +259,10 @@ def test_two_stage_map_reduce_reconciles_main_supplement_and_other_matters():
     assert topic(result['supplement_sections'], 'equipment')['blocks'][0]['evidence'] == [ref(handover)]
     assert 'speaker_id' not in json.dumps(result) and 'anonymous-replay-id' not in json.dumps(result)
     assert work['final_coverage']['omitted_rule_ids'] == ['record', 'extra']
-    # Single Stage 1 route call + 1 batched Stage 2 draft call (duty+equipment) + 1 single draft call (other).
+    # Single Stage 1 route call + dedicated single-topic Stage 2 draft calls (duty, equipment, other).
     assert [key for key, _ in replay.calls if '/route/' in key] == ['minutes/v10/route/0/0']
-    assert len([key for key, _ in replay.calls if '/draft' in key]) == 2
-    assert replay.capabilities == ['minutes_route', 'minutes_compose', 'minutes_compose']
+    assert len([key for key, _ in replay.calls if '/draft' in key]) == 3
+    assert replay.capabilities == ['minutes_route', 'minutes_compose', 'minutes_compose', 'minutes_compose']
 
 
 def test_stage1_windows_only_when_exceeding_context_budget_and_merges_routes():
@@ -356,12 +356,19 @@ def test_three_turn_qa_and_case_card_contracts():
     assert brief['evidence'] == [ref(brief_case)]
     assert 'text' not in brief and 'source_mode' not in brief
 
-    # Case with BOTH prose text and turns is strictly forbidden (text XOR turns).
-    with pytest.raises(MinutesError) as both_err:
-        public_block(Block.model_validate(case_block(
-            '综合案例', text='会上提及相关事件。', turns=[turn('question', brief_case)], evidence=[source_ref(brief_case)],
-        )), shown)
-    assert both_err.value.code == 'MODEL_INVALID_OUTPUT'
+    # Case with BOTH prose text and turns normalizes to structured turns (dropping redundant text),
+    # and accidental source_mode on case is ignored instead of forcing paragraph retreat.
+    normalized_case = public_block(Block.model_validate(case_block(
+        '综合案例', text='会上提及相关事件。', turns=[turn('question', brief_case)], evidence=[source_ref(brief_case)],
+    )), shown)
+    assert 'text' not in normalized_case and 'source_mode' not in normalized_case
+    assert len(normalized_case['turns']) == 1 and normalized_case['evidence'] == [ref(brief_case)]
+
+    ignored_mode_case = public_block(Block.model_validate(
+        {'phase': 'main', 'kind': 'case', 'title': '忽略误填source_mode', 'text': brief_case['text'],
+         'source_mode': 'dialogue', 'evidence': [source_ref(brief_case)]}
+    ), shown)
+    assert ignored_mode_case['kind'] == 'case' and 'source_mode' not in ignored_mode_case
 
     # Multi-round Q -> A -> Q -> A and Q -> A -> Q -> A -> Q (valid in OpenAPI!)
     qa_multi = public_block(Block.model_validate(qa(
@@ -397,10 +404,10 @@ def test_three_turn_qa_and_case_card_contracts():
         qa('无效连续两问', [turn('question', q_open), turn('question', q_close)], mode='dialogue'),
         qa('无效末尾连续两问', [turn('question', q_open), turn('answer', a_mid), turn('question', q_close), turn('question', unanswered)], mode='dialogue'),
         qa('无效倒序回答', [turn('question', q_close), turn('answer', a_mid)], mode='dialogue'),
-        qa('无效跨轮倒序', [turn('question', q_open), turn('answer', q_close), turn('question', a_mid), turn('answer', unanswered)], mode='dialogue'),
+        qa('无效跨轮倒序', [turn('question', a_mid2), turn('answer', q_close), turn('question', a_mid), turn('answer', unanswered)], mode='dialogue'),
         {**qa('禁止带text', [turn('question', q_open), turn('answer', a_mid)]), 'text': '非法正文'},
         {'phase': 'main', 'kind': 'paragraph', 'text': q_open['text'], 'title': '禁止标题', 'evidence': [source_ref(q_open)]},
-        {'phase': 'main', 'kind': 'case', 'title': '禁止source_mode', 'text': brief_case['text'], 'source_mode': 'dialogue', 'evidence': [source_ref(brief_case)]},
+        {'phase': 'main', 'kind': 'case', 'title': '空案例', 'text': '', 'turns': []},
     ]
     for bad in invalid_blocks:
         with pytest.raises(MinutesError) as exc:

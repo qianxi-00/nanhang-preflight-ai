@@ -6,26 +6,12 @@ import traceback
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from hashlib import sha256
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
 
-from preflight_ai.modules.meeting_minutes._v07_content import (
-    DRAFT_PROMPT,
-    DRAFT_RETRY_PROMPT,
-    build_draft_prompt,
-    build_draft_retry_prompt,
-)
 from preflight_ai.modules.meeting_minutes.v07 import (
     MinutesError,
-    _COMPLEX_QA_STAGE,
-    _PREFIX as _MINUTES_PREFIX,
-    _compact_rule,
-    _draft_topic,
-    _is_macro_overview_rule,
     generate,
-    pre_route_meeting,
-    verified_topic_key_for,
 )
 from preflight_ai.modules.sop_review.v07_queue import Queue
 from preflight_ai.modules.sop_review.v07_review import (
@@ -281,8 +267,9 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
 
     # Independent full scan + streaming group-level escalation:
     # - Always recheck prior/final conflicts (batched per rule to avoid 1-point-1-call fragmentation).
-    # - When sop_final_review == sop_review (same non-thinking route), skip zero-gain deep rescan of
-    #   both_uncovered points inside ALREADY-covered rules; keep deep verify for entire uncovered rules.
+    # - When sop_final_review == sop_review (same non-thinking route), skip deep rescan of
+    #   both_uncovered points inside low/medium already-covered rules; keep group-batched deep verify
+    #   for completely uncovered rules AND high-risk / case / QA rules (riskLevel=='高' or sopStage in ('号位职责', '安全必讲')).
     effective_settings = (
         settings
         or getattr(runtime, 'settings', None)
@@ -385,8 +372,12 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
                     ))
                 )
 
+                high_priority_deep_verify = (
+                    rule.get('riskLevel') == '高'
+                    or rule.get('sopStage') in ('号位职责', '安全必讲')
+                )
                 if both_uncovered_pts:
-                    if skip_covered_rule_deep_verify and rule_already_covered:
+                    if skip_covered_rule_deep_verify and rule_already_covered and not high_priority_deep_verify:
                         log.debug(
                             'skip_non_thinking_deep_verify_covered_rule rule_id=%s skipped_points=%d',
                             rule_id, len(both_uncovered_pts),
@@ -500,22 +491,19 @@ class Worker:
             active_interval=0.05,
             stop_event=self.stop_event,
         )
-        # Persistent pools lazily created on first use and reused across tasks.
+        # Persistent pool lazily created on first use and reused across tasks.
         self._pool_lock = Lock()
         self._recheck_pool: ThreadPoolExecutor | None = None
-        self._pipe_pool: ThreadPoolExecutor | None = None
         self._closed = False
 
-    def _get_pools(self) -> tuple[ThreadPoolExecutor, ThreadPoolExecutor]:
-        if self._recheck_pool is not None and self._pipe_pool is not None:
-            return self._recheck_pool, self._pipe_pool
+    def _get_recheck_pool(self) -> ThreadPoolExecutor:
+        if self._recheck_pool is not None:
+            return self._recheck_pool
         with self._pool_lock:
-            pool_size = max(2, self.slots.per_meeting)
             if self._recheck_pool is None:
+                pool_size = max(2, self.slots.per_meeting)
                 self._recheck_pool = ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix='sop-recheck')
-            if self._pipe_pool is None:
-                self._pipe_pool = ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix='minutes-pipe')
-            return self._recheck_pool, self._pipe_pool
+            return self._recheck_pool
 
     def request_stop(self) -> None:
         self.stop_event.set()
@@ -531,11 +519,8 @@ class Worker:
         self.request_stop()
         with self._pool_lock:
             recheck_pool, self._recheck_pool = self._recheck_pool, None
-            pipe_pool, self._pipe_pool = self._pipe_pool, None
         if recheck_pool is not None:
             recheck_pool.shutdown(wait=True, cancel_futures=False)
-        if pipe_pool is not None:
-            pipe_pool.shutdown(wait=True, cancel_futures=False)
         if self._owns_wakeup_bus:
             self._wakeup_bus.close()
 
@@ -591,7 +576,7 @@ class Worker:
             self.settings.sop_final_group_max_points if phase == 'final'
             else self.settings.sop_group_max_points
         )
-        recheck_pool, pipe_pool = self._get_pools()
+        recheck_pool = self._get_recheck_pool()
         if claim['kind'] != MINUTES:
             return review_coverage(
                 runtime=runtime, rules=rules, segments=sources, phase=phase, through_seq=claim['target'],
@@ -602,195 +587,32 @@ class Worker:
                 settings=self.settings, recheck_pool=recheck_pool,
             )
 
-        # Validate prior first (0 calls), then launch minutes_route at t=0 in parallel
-        # with independent sop_final_review, and stream-launch speculative drafts as rules confirm.
-        prior = supplement if supplement is not None else main
-        if phase == 'final':
-            validate_stage_prior(rules, sources, prior, supplement=supplement is not None)
+        # Complete independent final SOP coverage review first so Stage 1 minutes_route receives
+        # ONLY covered_compact_rules + full authoritative coverage_anchors.
+        effective_glossary = self.settings.asr_glossary
+        coverage = review_coverage(
+            runtime=runtime, rules=rules, segments=sources, phase=phase, through_seq=claim['target'],
+            reviewed_seq=plan['reviewed_seq'], previous=previous, main_baseline=main, supplement_baseline=supplement,
+            phase_final=bool(claim['phase_final']), phase_seal=True,
+            group_max_points=group_max_points, overlap_segments=overlap_segments,
+            asr_glossary=effective_glossary,
+            settings=self.settings, recheck_pool=recheck_pool,
+        )
 
         meeting_info = plan['meeting_info']
-        supplement_used = bool(meeting_info.get('supplement_used'))
         retry_generation = len(plan.get('reruns', []))
-        base_prefix = f'{_MINUTES_PREFIX}/aligned'
-        prefix = f'{base_prefix}/rerun/{retry_generation}' if retry_generation else base_prefix
-        effective_glossary = self.settings.asr_glossary
-        draft_prompt = build_draft_prompt(effective_glossary) if effective_glossary else DRAFT_PROMPT
-        draft_retry_prompt = build_draft_retry_prompt(effective_glossary) if effective_glossary else DRAFT_RETRY_PROMPT
+        minutes_sig = inspect.signature(generate).parameters
+        minutes_extra = {}
+        if 'asr_glossary' in minutes_sig:
+            minutes_extra['asr_glossary'] = effective_glossary
 
-        compact_by_id = {r['id']: _compact_rule(r) for r in rules}
-        all_rule_names = {r['id']: r['name'] for r in rules}
-        main_omitted = set(main.get('omitted_rule_ids', ())) if isinstance(main, dict) else set()
-        prior_covered_ids = (
-            {r['rule_id'] for r in prior.get('rules', ()) if r.get('status') == 'covered'}
-            if isinstance(prior, dict) else set()
+        minutes = generate(
+            runtime=runtime, rules=rules, segments=sources, meeting_info=meeting_info,
+            main_baseline=main, final_coverage=coverage,
+            align_final_evidence=True,
+            retry_generation=retry_generation,
+            **minutes_extra,
         )
-        confirmed_order: list[str] = []
-        confirmed_set: set[str] = set()
-        prelaunched_drafts: dict = {}
-        draft_lock = Lock()
-        route_cancel = _ScopedCancelEvent(cancel_event)
-        route_runtime = _derive_runtime(runtime, route_cancel)
-
-        document_cached = (
-            self.store.artifact(claim, sha256(f'{base_prefix}/document'.encode('utf-8')).hexdigest()) is not None
-        )
-        route_future = (
-            pipe_pool.submit(
-                pre_route_meeting,
-                runtime=route_runtime, rules=rules, segments=sources, supplement_used=supplement_used,
-                align_final_evidence=True, retry_generation=retry_generation,
-                asr_glossary=effective_glossary,
-            )
-            if sources and not document_cached else None
-        )
-
-        def on_rule_confirmed(rule, point_findings):
-            ident = rule['id']
-            with draft_lock:
-                if ident not in confirmed_set:
-                    confirmed_set.add(ident)
-                    confirmed_order.append(ident)
-                confirmed_snapshot = list(confirmed_order)
-            if route_future is None or not route_future.done():
-                return
-            try:
-                routed_data = route_future.result()
-            except Exception:
-                return
-            compact_rule = compact_by_id.get(ident)
-            if (
-                compact_rule is None
-                or _is_macro_overview_rule(compact_rule)
-                or compact_rule.get('sopStage') == _COMPLEX_QA_STAGE
-            ):
-                # Macro overview and complex Q&A stages need complete cross-rule context; skip speculative draft.
-                return
-
-            # Build exact required anchors & route entry for this confirmed rule.
-            missing = []
-            main_only = []
-            raw_refs = []
-            for pt in rule['recognitionPoints']:
-                finding = point_findings.get(pt['name'])
-                if not finding or finding['status'] != 'covered':
-                    missing.append(pt['name'])
-                    main_only.append(False)
-                    continue
-                pt_refs = finding['evidence']
-                main_only.append(all(ref['phase'] == 'main' for ref in pt_refs))
-                raw_refs.extend(pt_refs)
-            aggregate = all if rule['coverageMode'] == 'all' else any
-            covered_by = 'main' if aggregate(main_only) else 'supplement'
-            supp_req = ident in main_omitted and covered_by == 'supplement'
-
-            refs = []
-            seen_refs = set()
-            for ref in raw_refs:
-                if ref['phase'] == 'main' or supp_req:
-                    rk = (ref['phase'], ref['segment_id'], ref['seq'], ref['quote'])
-                    if rk not in seen_refs:
-                        seen_refs.add(rk)
-                        refs.append(ref)
-
-            final_review = {'status': 'covered', 'covered_by': covered_by, 'missing_points': missing}
-            pure_supp = supp_req and not any(ref['phase'] == 'main' for ref in refs)
-            main_seqs, supp_seqs, notes = set(), set(), []
-            for res in routed_data['raw_results']:
-                for entry in res['routes']:
-                    if entry['rule_id'] != ident:
-                        continue
-                    if not pure_supp:
-                        main_seqs.update(entry['main_seqs'])
-                    if supp_req:
-                        supp_seqs.update(entry['supplement_seqs'])
-                    if entry['notes'] and entry['notes'] not in notes:
-                        notes.append(entry['notes'])
-            for ref in refs:
-                if ref['phase'] == 'main':
-                    main_seqs.add(ref['seq'])
-                elif supp_req:
-                    supp_seqs.add(ref['seq'])
-            route_entry = {
-                'main_seqs': sorted(main_seqs),
-                'supplement_seqs': sorted(supp_seqs) if supp_req else [],
-                'notes': '；'.join(notes)[:200],
-            }
-            if not route_entry['main_seqs'] and not route_entry['supplement_seqs'] and not refs:
-                return
-            vkey = verified_topic_key_for(base_prefix, compact_rule, route_entry, refs, final_review, supp_req)
-            safe_id = sha256(ident.encode('utf-8')).hexdigest()[:12]
-            draft_key = f'{prefix}/draft/{safe_id}'
-            retry_key = f'{prefix}/draft-retry/{safe_id}'
-            # Include prior-covered and newly confirmed rules while excluding double-uncovered rules.
-            sibling_ids = (prior_covered_ids | set(confirmed_snapshot)) - {ident}
-            siblings = [all_rule_names[r['id']] for r in rules if r['id'] in sibling_ids]
-            spec_cancel = _ScopedCancelEvent(cancel_event)
-            spec_runtime = _derive_runtime(runtime, spec_cancel)
-
-            def _spec_draft():
-                def execute_topic():
-                    try:
-                        return _draft_topic(
-                            spec_runtime, draft_key, retry_key, compact_rule, route_entry, refs,
-                            supplement_required=supp_req, final_review=final_review,
-                            sources=routed_data['sources'], by_position=routed_data['by_position'],
-                            sibling_covered_topics=siblings,
-                            draft_prompt=draft_prompt, draft_retry_prompt=draft_retry_prompt,
-                        )
-                    except MinutesError as exc:
-                        return {'error': {'code': exc.code, 'message': str(exc), 'retryable': exc.retryable}}
-
-                return spec_runtime.memo(vkey, execute_topic, cache_if=lambda res: 'error' not in res)
-
-            with draft_lock:
-                if ident not in prelaunched_drafts:
-                    prelaunched_drafts[ident] = (vkey, pipe_pool.submit(_spec_draft), spec_cancel)
-
-        try:
-            coverage = review_coverage(
-                runtime=runtime, rules=rules, segments=sources, phase=phase, through_seq=claim['target'],
-                reviewed_seq=plan['reviewed_seq'], previous=previous, main_baseline=main, supplement_baseline=supplement,
-                phase_final=bool(claim['phase_final']), phase_seal=True,
-                group_max_points=group_max_points, overlap_segments=overlap_segments,
-                asr_glossary=effective_glossary,
-                on_rule_confirmed=on_rule_confirmed if route_future is not None else None,
-                settings=self.settings, recheck_pool=recheck_pool,
-            )
-
-            precomputed_routes = None
-            if route_future is not None:
-                try:
-                    precomputed_routes = route_future.result()
-                except MinutesError:
-                    precomputed_routes = None
-
-            with draft_lock:
-                draft_snapshot = dict(prelaunched_drafts)
-
-            minutes_sig = inspect.signature(generate).parameters
-            minutes_extra = {}
-            if 'asr_glossary' in minutes_sig:
-                minutes_extra['asr_glossary'] = effective_glossary
-            if 'precomputed_routes' in minutes_sig and precomputed_routes is not None:
-                minutes_extra['precomputed_routes'] = precomputed_routes
-            if 'prelaunched_drafts' in minutes_sig and draft_snapshot:
-                minutes_extra['prelaunched_drafts'] = draft_snapshot
-
-            minutes = generate(
-                runtime=runtime, rules=rules, segments=sources, meeting_info=meeting_info,
-                main_baseline=main, final_coverage=coverage,
-                align_final_evidence=True,
-                retry_generation=retry_generation,
-                **minutes_extra,
-            )
-        finally:
-            route_cancel.set()
-            if route_future is not None:
-                route_future.cancel()
-            with draft_lock:
-                for _, spec_fut, spec_cancel in prelaunched_drafts.values():
-                    spec_cancel.set()
-                    spec_fut.cancel()
         runtime.memo('coverage_reconciliation', lambda: {
             'main_task_id': plan['main_baseline'], 'main_changes': reconciliation(main, coverage),
             'supplement_task_id': plan['supplement_baseline'], 'supplement_changes': reconciliation(supplement, coverage),

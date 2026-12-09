@@ -265,9 +265,25 @@ def test_dialogue_multiturn_rejects_interleaved_chronology_and_accepts_ordered()
     segs = [source('main', i, f'第{i}段发言。') for i in range(1, 7)]
     shown = Presented(segs, {('main', s['segment_id'], s['seq']): s for s in segs})
 
-    # Q1(1) -> A(2), A(5) -> Q2(3): Q2(3) precedes prev_answers[-1] (seq 5), must be rejected.
-    interleaved = Block.model_validate(qa(
-        '穿插倒序问答',
+    # Reversed round starts Q1(3) -> A(4) -> Q2(2) -> A(5): Q2(2) < Q1(3), MUST be rejected.
+    reversed_rounds = Block.model_validate(qa(
+        '倒序多轮问答',
+        [
+            turn('question', segs[2]),
+            turn('answer', segs[3]),
+            turn('question', segs[1]),
+            turn('answer', segs[4]),
+        ],
+        mode='dialogue',
+        include_top_evidence=False,
+    ))
+    with pytest.raises(MinutesError) as exc:
+        public_block(reversed_rounds, shown)
+    assert exc.value.code == 'MODEL_INVALID_OUTPUT'
+
+    # Late purser wrap-up citation in earlier round (Q1(1) -> A(2), A(5) -> Q2(3)) is ALLOWED under round-start monotonicity!
+    late_recap = Block.model_validate(qa(
+        '含后段回补点评问答',
         [
             turn('question', segs[0]),
             turn('answer', segs[1]),
@@ -277,9 +293,8 @@ def test_dialogue_multiturn_rejects_interleaved_chronology_and_accepts_ordered()
         mode='dialogue',
         include_top_evidence=False,
     ))
-    with pytest.raises(MinutesError) as exc:
-        public_block(interleaved, shown)
-    assert exc.value.code == 'MODEL_INVALID_OUTPUT'
+    rendered_recap = public_block(late_recap, shown)
+    assert [line['evidence'][0]['seq'] for line in rendered_recap['turns']] == [1, 2, 5, 3]
 
     ordered = Block.model_validate(qa(
         '顺序多轮问答',

@@ -317,7 +317,7 @@ def test_windowed_route_recovery_after_storage_disconnect_reuses_saved_window(mi
         return replay_model(key, prompt, payload, schema, **limits)
 
     worker = Worker(app.state.service, model)
-    worker.settings = worker.settings.model_copy(update={'v07_model_context_tokens': 30_000})
+    worker.settings = worker.settings.model_copy(update={'v07_model_context_tokens': 34_000})
     worker.queue.settings = worker.settings
     r_omitted = {**deepcopy(RULE), 'id': 'r_omitted', 'name': '未覆盖规则',
                  'recognitionPoints': [{'name': '未覆盖点', 'description': '未覆盖点'}]}

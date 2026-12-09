@@ -383,8 +383,8 @@ class Settings(BaseSettings):
     sop_result_url: str = ''
     sop_result_token: SecretStr = SecretStr('')
     sop_result_ca_file: str = ''
-    sop_group_max_points: int = Field(16, ge=1)
-    sop_final_group_max_points: int = Field(16, ge=1)
+    sop_group_max_points: int = Field(8, ge=1)
+    sop_final_group_max_points: int = Field(8, ge=1)
     asr_glossary: dict[str, str] = Field(default_factory=dict)
     main_review_min_segments: int = Field(50, ge=1)
     main_review_max_wait_seconds: float = Field(300, gt=0)

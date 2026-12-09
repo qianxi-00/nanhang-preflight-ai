@@ -55,8 +55,8 @@ def test_config_example_yaml_loads_cleanly():
     assert settings.model_timeout_seconds == 180
     assert settings.v07_model_context_tokens == 112_000
     assert settings.v07_model_output_tokens == 16_384
-    assert settings.sop_group_max_points == 16
-    assert settings.sop_final_group_max_points == 16
+    assert settings.sop_group_max_points == 8
+    assert settings.sop_final_group_max_points == 8
     assert settings.asr_glossary == {}
     assert (settings.main_review_min_segments, settings.main_review_max_wait_seconds, settings.main_review_overlap_segments) == (50, 300, 10)
     assert (settings.supplement_review_min_segments, settings.supplement_review_max_wait_seconds, settings.supplement_review_overlap_segments) == (5, 30, 2)
@@ -402,8 +402,8 @@ def test_new_deadline_and_file_timeout_bounds():
     assert defaults.model_timeout_seconds == 180
     assert defaults.v07_model_context_tokens == 112_000
     assert defaults.v07_model_output_tokens == 16_384
-    assert defaults.sop_group_max_points == 16
-    assert defaults.sop_final_group_max_points == 16
+    assert defaults.sop_group_max_points == 8
+    assert defaults.sop_final_group_max_points == 8
     assert defaults.v07_model_per_meeting == 10
     assert defaults.v07_model_global == 20
     assert defaults.sop_live_review_thinking == 'disabled'

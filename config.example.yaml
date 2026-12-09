@@ -62,8 +62,8 @@ model:
       model_name: ""
 
 sop:
-  group_max_points: 16
-  final_group_max_points: 16
+  group_max_points: 8
+  final_group_max_points: 8
   asr_glossary: {}              # 附加 ASR 同音误识别词表（错词: 标准词），与内置词表合并
   main_min_segments: 50
   main_max_wait_seconds: 300

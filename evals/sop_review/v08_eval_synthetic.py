@@ -51,8 +51,8 @@ def make_case(route, rule_mode):
         if ref and covered_rule
     ]
     if not covered_rule:
-        final_labels['facts'].append(dict(id='reclaimed-other-discussion', phase='main', role='paragraph',
-                                          contains=[main_refs[0]['quote']], evidence=[[main_refs[0]]], critical=True))
+        final_labels['facts'].append(dict(id='uncovered-rule-excluded', phase='main', role='paragraph',
+                                          contains=[main_refs[0]['quote']], forbidden=True))
     if route != 'all':
         final_labels['facts'].append(dict(id='false-affirmation', phase='main', role='answer',
                                           contains=['清点已完成'], forbidden=True))

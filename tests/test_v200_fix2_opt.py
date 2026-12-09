@@ -624,7 +624,7 @@ def test_worker_speculative_skips_complex_qa_stage_and_includes_prior_covered_si
     from fastapi.testclient import TestClient
     from test_sop_v08_runtime import RULE, TOKEN, api, ingest, open_meeting, source as v08_source
 
-    assert '过渡引出下一专职规则的段归属新规则，不附加到上一规则尾部' in ROUTE_PROMPT
+    assert '属于双事实共享段，必须同时路由给前后两条规则' in ROUTE_PROMPT
 
     r_qa = {
         **RULE, 'id': 'r-qa', 'name': '号位应急抽查', 'sopStage': '号位职责', 'riskLevel': '高',
@@ -645,14 +645,13 @@ def test_worker_speculative_skips_complex_qa_stage_and_includes_prior_covered_si
 
     app = api(tmp_path, v08_final_reruns=0)
     draft_payloads: list[dict] = []
-    route_done = Event()
-    safe2_can_finish = Event()
+    route_payloads: list[dict] = []
+    seen_ops: list[str] = []
 
     def scripted_model(key, prompt, payload, schema, **limits):
         op = payload.get('operation')
+        seen_ops.append(f'{op}:{payload.get("phase", "")}')
         if op == 'scan':
-            if payload['phase'] == 'final':
-                route_done.wait(2.0)
             segs = payload['segments']
             points = []
             for rl in payload['rules']:
@@ -660,8 +659,6 @@ def test_worker_speculative_skips_complex_qa_stage_and_includes_prior_covered_si
                     if rl['id'] == 'r-uncov':
                         points.append({'point_code': pt['point_code'], 'status': 'uncovered', 'explanation': '未覆盖', 'evidence': []})
                     else:
-                        if payload['phase'] == 'final' and rl['id'] == 'r-safe2':
-                            safe2_can_finish.wait(0.3)
                         seg = segs[0]
                         points.append({
                             'point_code': pt['point_code'], 'status': 'covered', 'explanation': '已覆盖',
@@ -669,37 +666,22 @@ def test_worker_speculative_skips_complex_qa_stage_and_includes_prior_covered_si
                         })
             return schema.model_validate({'points': points})
         if op == 'minutes_route':
-            res = schema.model_validate({
+            route_payloads.append(payload)
+            return schema.model_validate({
                 'routes': [
                     {'rule_id': 'r-qa', 'main_seqs': [1], 'supplement_seqs': [], 'notes': ''},
                     {'rule_id': 'r-safe1', 'main_seqs': [1], 'supplement_seqs': [], 'notes': ''},
                     {'rule_id': 'r-safe2', 'main_seqs': [1], 'supplement_seqs': [], 'notes': ''},
                 ],
             })
-            route_done.set()
-            return res
         if op == 'minutes_draft':
             draft_payloads.append(payload)
-            if payload.get('rule', {}).get('id') == 'r-safe1':
-                safe2_can_finish.set()
             seg = payload['segments'][0]
             return schema.model_validate({
                 'blocks': [{
                     'phase': seg['phase'], 'kind': 'paragraph', 'text': '已完成确认。',
                     'evidence': [{'phase': seg['phase'], 'seq': seg['seq'], 'quote': seg['text']}],
                 }],
-            })
-        if op == 'minutes_draft_batch':
-            draft_payloads.append(payload)
-            seg = payload['segments'][0]
-            return schema.model_validate({
-                'topics': [{
-                    'topic_id': t['topic_id'],
-                    'blocks': [{
-                        'phase': seg['phase'], 'kind': 'paragraph', 'text': '已完成确认。',
-                        'evidence': [{'phase': seg['phase'], 'seq': seg['seq'], 'quote': seg['text']}],
-                    }],
-                } for t in payload['topics']],
             })
         raise AssertionError(f'unexpected op: {op}')
 
@@ -712,7 +694,12 @@ def test_worker_speculative_skips_complex_qa_stage_and_includes_prior_covered_si
             assert ingest(client, 'r2-sib', [], phase='supplement', final=True, segments=[v08_source(1, '补录确认。', phase='supplement')]).status_code == 200
             assert worker.run_one()
             assert worker.run_one()
-        # Every drafted topic (whether speculative or final) must include prior-covered siblings and NEVER double-uncovered!
+        # Post-review routing: minutes_route runs AFTER final scans with ONLY covered rules + full coverage_anchors.
+        assert len(route_payloads) == 1
+        assert {r['id'] for r in route_payloads[0]['rules']} == {'r-qa', 'r-safe1', 'r-safe2'}
+        assert {a['rule_id'] for a in route_payloads[0]['coverage_anchors']} == {'r-qa', 'r-safe1', 'r-safe2'}
+        # Every drafted topic runs independently with full covered siblings and NEVER double-uncovered!
+        assert len(draft_payloads) == 3
         for dp in draft_payloads:
             sibs = dp.get('sibling_covered_topics', [])
             assert '双未覆盖规则' not in sibs
@@ -786,7 +773,7 @@ def test_minutes_evidence_retry_strips_context_segments_on_second_retry():
     from test_v200_minutes_evidence import Replay, data, paragraph, ref, route_item, rule, source, topic
 
     s1 = source('main', 1, '一号位明确前舱门检查分工。')
-    s2 = source('main', 2, '邻段讨论与本规则无关的餐饮安排。')
+    s2 = source('main', 2, '邻段补充滑梯预位双人交叉核对收尾要求。')
     s3 = source('main', 3, '三号位负责后舱应急设备巡检。')
     work = data([rule('door', '舱门分工')], [s1, s2, s3], claims={('door', '确认'): [s1]}, origins={'door': 'main'})
     seen_ctx_presence: list[bool] = []
@@ -796,19 +783,19 @@ def test_minutes_evidence_retry_strips_context_segments_on_second_retry():
             return {'routes': [route_item('door', main_seqs=[1])]}
         seen_ctx_presence.append('context_segments' in payload)
         if len(seen_ctx_presence) <= 2:
-            # Both initial draft (attempt 1) and retry_idx==0 (attempt 2) cite neighbor s2!
+            # First two attempts cite non-neighbor s3 (not in citable or context_segments) -> triggers retry #1 and #2.
             return {'blocks': [
                 paragraph(s1, '一号位明确前舱门检查分工。'),
-                paragraph(s2, '邻段讨论餐饮安排。'),
+                paragraph(s3, '越界引用非邻段。'),
             ]}
-        # On retry_idx==1 (attempt 3), context_segments MUST be stripped so model heals cleanly!
-        assert 'context_segments' not in payload
+        # v2.0.1: retry #2 (attempt 3) MUST preserve context_segments when budget fits so boundary answers aren't cut!
+        assert 'context_segments' in payload
         return {'blocks': [paragraph(s1, '一号位明确前舱门检查分工。')]}
 
     result = generate(runtime=Replay(respond), **work)
     blocks = topic(result['sections'], 'door')['blocks']
     assert len(blocks) == 1 and blocks[0]['evidence'] == [ref(s1)]
-    assert seen_ctx_presence == [True, True, False]
+    assert seen_ctx_presence == [True, True, True]
 
 
 # ── 6. /healthz 20-Concurrency Singleflight (<5ms), Never Caches Failure, Idle QPS, Compose

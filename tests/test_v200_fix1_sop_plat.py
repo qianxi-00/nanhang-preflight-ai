@@ -260,7 +260,8 @@ def test_p1_2_macro_arbitration_authoritative_only_phase_guard_and_optional_cita
     )
     assert [r['seq'] for r in eff_req['sop-base-07']] == [1]
     assert [r['seq'] for r in opt['sop-base-07']] == [2]
-    assert routed_main['sop-base-07'] == {1}
+    # v2.0.1: routed_main MUST NOT delete demoted macro anchors so sop-base-07 retains flight/pax/weather context!
+    assert routed_main['sop-base-07'] == {1, 2}
 
     # 2) If ALL macro anchors collide with specialized anchors, macro still keeps at least 1 authoritative anchor
     routed_main2 = {'sop-base-07': {2, 99}, 'sop-base-09': {2}}
@@ -336,52 +337,27 @@ def test_p1_3_batch_max_topics_siblings_and_timeout_fallback():
     origins = {f'r{i}': 'main' for i in range(1, 7)}
     work = data(rules, segs, claims=claims, origins=origins)
 
-    batch_sizes: list[int] = []
-    batch_siblings_seen: list[tuple[set[str], list[str]]] = []
-    timed_out_once = [False]
+    draft_ops: list[str] = []
+    siblings_seen: list[tuple[str, list[str]]] = []
 
     def respond(key, payload):
         op = payload['operation']
         if op == 'minutes_route':
             return {'routes': [route_item(f'r{i}', main_seqs=[i]) for i in range(1, 7)]}
-        if op == 'minutes_draft_batch':
-            tids = [t['topic_id'] for t in payload['topics']]
-            batch_sizes.append(len(tids))
-            batch_siblings_seen.append((set(tids), list(payload['sibling_covered_topics'])))
-            if not timed_out_once[0]:
-                timed_out_once[0] = True
-                raise ExecutionError('MODEL_TIMEOUT', retryable=True)
-            return {'topics': [
-                {'topic_id': tid, 'blocks': [paragraph(segs[int(tid[1:]) - 1], f'{tid}已完成确认。')]}
-                for tid in tids
-            ]}
-        # Fallback single drafts for the timed-out batch
+        draft_ops.append(op)
+        assert op == 'minutes_draft'  # v2.0.1: multi-topic stage batching disabled; all topics draft independently!
         tid = payload['rule']['id']
-        return {'blocks': [paragraph(segs[int(tid[1:]) - 1], f'{tid}单项降级确认。')]}
+        siblings_seen.append((tid, list(payload['sibling_covered_topics'])))
+        return {'blocks': [paragraph(segs[int(tid[1:]) - 1], f'{tid}已完成确认。')]}
 
-    class BudgetReplay(Replay):
-        def __init__(self, handler, rem_sec: float):
-            super().__init__(handler)
-            self._rem = rem_sec
-
-        def remaining(self):
-            return self._rem
-
-    doc = generate(runtime=BudgetReplay(respond, 60.0), align_final_evidence=True, **work)
-    assert sorted(batch_sizes) == [2, 4]
+    doc = generate(runtime=Replay(respond), align_final_evidence=True, **work)
+    assert len(draft_ops) == 6
     assert len(doc['sections'][0]['topics']) == 6
-    # Sibling topics for each batch must include topics from the OTHER batch in the same stage!
-    for tids, sibs in batch_siblings_seen:
-        expected_other = {f'短议题{i}' for i in range(1, 7) if f'r{i}' not in tids}
-        assert expected_other.issubset(set(sibs))
+    for tid, sibs in siblings_seen:
+        expected_other = {f'短议题{i}' for i in range(1, 7) if f'r{i}' != tid}
+        assert expected_other == set(sibs)
 
-    # Insufficient remaining budget (<15s) must NOT swallow MODEL_TIMEOUT
-    timed_out_once[0] = False
-    with pytest.raises(ExecutionError) as err_low_budget:
-        generate(runtime=BudgetReplay(respond, 5.0), align_final_evidence=True, **work)
-    assert err_low_budget.value.code == 'MODEL_TIMEOUT'
-
-    # SOP final_conflict_recheck_batch also falls back to per-point on MODEL_TIMEOUT when budget is sufficient
+    # SOP final_conflict_recheck_batch still falls back to per-point on MODEL_TIMEOUT when budget is sufficient
     sop_rules = [sop_rule('r1', ['要点甲', '要点乙'], mode='all')]
     parts = [sop_segment(1, '要点甲已落实。'), sop_segment(2, '要点乙已落实。')]
     q1, q2 = sop_ref(parts[0]), sop_ref(parts[1])
@@ -478,9 +454,6 @@ def test_p1_4_worker_speculative_supp_req_and_siblings_exclude_uncovered(tmp_pat
     def scripted_model(key, prompt, payload, schema, **limits):
         op = payload.get('operation')
         if op == 'scan':
-            if payload['phase'] == 'final':
-                # Wait briefly so pre_route finishes before final scan returns, forcing speculative draft execution!
-                route_done.wait(2.0)
             segs = payload['segments']
             points = []
             for rl in payload['rules']:
@@ -1028,17 +1001,21 @@ def test_p2_4_case_turns_role_order_and_direct_route_reclaims_uncovered_to_other
     for bad_turns in (
         [turn('answer', s2, '无开头背景')],
         [turn('question', s1, '背景一'), turn('question', s3, '连续背景二')],
-        [turn('question', s1, '背景一'), turn('question', s3, '背景二'), turn('answer', s2, '措施')],
     ):
         with pytest.raises(MinutesError) as err:
             public_block(Block.model_validate(case_block('异常案例', turns=bad_turns)), shown)
         assert err.value.code == 'MODEL_INVALID_OUTPUT'
 
-    # Valid case.turns role sequences accepted
+    # Valid case.turns role sequences accepted (including [Q, Q, A] merged backgrounds)
     ok_case = public_block(Block.model_validate(case_block(
         '标准案例', turns=[turn('question', s1, '背景。'), turn('answer', s2, '防控措施。')],
     )), shown)
     assert [t['role'] for t in ok_case['turns']] == ['question', 'answer']
+
+    merged_bg_case = public_block(Block.model_validate(case_block(
+        '合并背景案例', turns=[turn('question', s1, '背景一。'), turn('question', s3, '补充背景二。'), turn('answer', s2, '防控措施。')],
+    )), shown)
+    assert [t['role'] for t in merged_bg_case['turns']] == ['question', 'question', 'answer']
 
     # Direct generate() (no precomputed_routes) reclaims uncovered-rule segments to __other__ just like pre_route!
     r_cov = rule('cov', '已覆盖规则', stage='协作确认')
