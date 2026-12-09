@@ -1,22 +1,22 @@
-# 南航航前协作 AI 平台 — 内网生产部署与运维手册（v2.0.0）
+# 南航航前协作 AI 平台 — 内网生产部署与运维手册
 
-## 1. 部署架构与双模式说明（v2.0.0）
+## 1. 部署架构说明（纯外接 OceanBase / MySQL 8.0 单应用容器）
 
-`v2.0.0` 采用 **默认内嵌私有 MySQL 8.0.39 + 一键切换外接 OceanBase/MySQL** 的双模式离线部署架构（无 Nginx，直接暴露 HTTP），一套编排与运维脚本通过 `.env` 中的 `DB_MODE` 一键切换：
+内网生产离线交付包采用 **纯外接数据库 + 单一体化应用容器（`nanhang-preflight-ai`）** 的轻量化离线部署架构（无 Nginx，直接暴露 HTTP；不再内嵌数据库容器或第三方数据库镜像）：
 
-| 部署模式 | `DB_MODE` | 运行容器 | 适用场景 |
-|---|---|---|---|
-| **模式一：内置私有 MySQL 8.0.39（默认推荐，开箱即用）** | `embedded`（默认） | `mysql` + `app` 双容器 | 常规内网交付、快速上线、暂未分配外部数据库的服务器（`mysql` 不暴露任何宿主机端口） |
-| **模式二：外接内网 OceanBase / MySQL 8.0** | `external` | 单 `app` 容器 | 内网已由 DBA 提供 OceanBase（MySQL 兼容模式）或外部 MySQL 8.0 实例 |
+| 组件 | 部署位置 | 说明 |
+|---|---|---|
+| **应用容器（`app`）** | 本交付包唯一容器镜像 `nanhang-preflight-ai` | 内置 API（`8443`）、SOP/纪要 Worker、QA Worker、Sender 与测试控制台（`18118`），启动前自动探测外接数据库连通性并幂等建表 |
+| **关系数据库** | 内网既有 **OceanBase（OBProxy 2881 MySQL 兼容协议）** 或 **外部 MySQL 8.0（3306）** | 由内网 DBA 统一建库、高可用与快照备份；平台以 `DATABASE_URL` 连接，零外部向量库依赖 |
 
-### 1.1 `v2.0.0` 核心变化与兼容性承诺
+### 1.1 核心特性与兼容性承诺
 
-- **默认内嵌 MySQL 8.0.39**：默认交付包（`pack_offline.sh --mode full`）已同时包含 `app` 镜像与 `mysql:8.0.39` 镜像，`.env` 默认 `DB_MODE=embedded`，且内置 MySQL 已调优 `--max-connections=300`、`--max-allowed-packet=67108864`、`utf8mb4`，避免高并发连接打满默认 151 上限。
-- **开箱目录与分卷双形态**：打包脚本新增 `--no-split`（或 `--dir-only`）直接输出未压缩、未分片的开箱即用部署目录；同时兼容传统 `<=95 MiB` 分卷打包模式。
+- **轻量化单镜像交付**：离线交付包（`pack_offline.sh`）仅包含应用镜像 `images/nanhang-preflight-ai-<version>.tar` 与编排/脚本/手册，不携带任何数据库镜像，体积更小、交付更安全。
+- **开箱目录与分卷双形态**：打包脚本支持 `--no-split`（或 `--dir-only`）直接输出未压缩、未分片的开箱即用部署目录；默认输出 `<=95 MiB` 分卷压缩包以适配单文件 `100 MiB` 传输限制。
 - **原有 HiAgent 与统一凭证零改动**：严格保留既有默认 `HIAGENT_BASE_URL=https://test-agent.csair.com/api/proxy/api/v1`、`HIAGENT_USER_ID=nanhang-preflight-ai` 与三模块统一令牌 `SERVICE_TOKEN=NH-Preflight-AI-2026`；升级命令绝不覆盖现网 `.env`。
-- **知识库切片升级为 600 字**：`v2.0.0` 默认单切片上限调整为 `QA_CHUNK_MAX_CHARS=600`、滑窗重叠 `QA_CHUNK_OVERLAP_CHARS=80`（测试控制台动态读取并展示该阈值）。
-- **默认关闭 Embedding 与 Rerank**：内网包模板中所有 `QA_EMBEDDING_*` / `QA_RERANK_*` 默认保持注释关闭，零外部向量库依赖，走 MySQL/OceanBase 原生倒排索引（BM25），后续可零代码热启用。
-- **无损升级**：后续版本升级只替换 `app` 容器，永不触碰数据库实例与 `${DATA_DIR}/mysql`，零数据丢失。
+- **知识库切片为 600 字**：默认单切片上限 `QA_CHUNK_MAX_CHARS=600`、滑窗重叠 `QA_CHUNK_OVERLAP_CHARS=80`（测试控制台动态读取并展示该阈值）。
+- **默认关闭 Embedding 与 Rerank**：内网包模板中所有 `QA_EMBEDDING_*` / `QA_RERANK_*` 默认保持注释关闭，零外部向量库依赖，走 OceanBase / MySQL 原生倒排索引（BM25），后续可零代码热启用。
+- **无损升级**：后续版本升级只替换 `app` 容器，永不触碰外部数据库与宿主机 `${DATA_DIR}/console`，零数据丢失。
 
 ---
 
@@ -24,30 +24,24 @@
 
 ### 2.1 服务器要求
 - Linux x86_64，已安装 Docker（`>= 20.10`）与 Docker Compose v2（`docker compose version` 可用）。
-- 建议配置：`>= 4 vCPU`、`>= 8 GB 内存`、`>= 30 GB` 可用磁盘。
-- 网络要求：服务器可访问内网 HiAgent 工作流网关；模式二（`external`）下需可访问目标 OceanBase / MySQL 端口（如 `2881` 或 `3306`）。
+- 建议配置：`>= 4 vCPU`、`>= 8 GB 内存`、`>= 20 GB` 可用磁盘。
+- 网络要求：服务器可访问内网 HiAgent 工作流网关，以及目标 **OceanBase OBProxy（默认 `2881`）** 或 **外部 MySQL 8.0（默认 `3306`）** 端口。
 
 ### 2.2 宿主机目录规划（由运维自行决定路径）
-所有数据、日志、备份路径均在 `.env` 中配置，不强制写死系统目录。以下以 `/data/nanhang-preflight` 为例，请替换为实际规划路径：
+所有数据与日志路径均在 `.env` 中配置，不强制写死系统目录。以下以 `/data/nanhang-preflight` 为例，请替换为实际规划路径：
 
 ```bash
-# 模式一（embedded 默认内置 MySQL）：创建 mysql / console / logs / backups
-mkdir -p /data/nanhang-preflight/data/mysql \
-         /data/nanhang-preflight/data/console \
-         /data/nanhang-preflight/logs \
-         /data/nanhang-preflight/backups
-
-# 模式二（external 外接数据库）：只需创建 console / logs / backups（无需 data/mysql）
-# mkdir -p /data/nanhang-preflight/data/console /data/nanhang-preflight/logs /data/nanhang-preflight/backups
+# 仅需创建应用数据（console）与滚动日志（logs）目录，无需本地数据库目录
+mkdir -p /data/nanhang-preflight/data/console \
+         /data/nanhang-preflight/logs
 
 # app 容器以非 root 用户（UID 10001）运行，需给 console 和 logs 赋权
-# 重要：切勿对 data/mysql 执行 chown 10001（mysql 容器自行管理其文件属主）
 chown -R 10001:10001 /data/nanhang-preflight/data/console /data/nanhang-preflight/logs
 ```
 
-### 2.3 模式二前置：外接 OceanBase / MySQL 建库与授权 SQL
+### 2.3 前置：外接 OceanBase / MySQL 8.0 建库与授权 SQL
 
-仅当选择 `DB_MODE=external` 时，需由 DBA 在目标 OceanBase（MySQL 兼容租户）或外部 MySQL 8.0 上预先建库并授予最小权限（字符集须为 `utf8mb4` / `utf8mb4_unicode_ci`，无需 `SUPER` 权限，应用启动时自动幂等建表）：
+首次部署前，需由 DBA 在目标 **OceanBase（MySQL 兼容租户）** 或 **外部 MySQL 8.0** 上预先建库并授予最小权限（字符集须为 `utf8mb4`，无需 `SUPER` 权限，应用启动时自动幂等建表）：
 
 ```sql
 -- 1. 建库（utf8mb4）
@@ -62,18 +56,21 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES
 FLUSH PRIVILEGES;
 ```
 
-> **数据库参数建议**：`max_allowed_packet >= 64M`（`67108864`），`max_connections >= 300`，以支持大型手册切片与高并发会议转写入库。
+> **数据库参数建议**：`max_allowed_packet >= 64M`（`67108864`），`max_connections >= 300`，以支持大型手册切片与高并发会议转写入库（若 OceanBase 租户默认 `max_allowed_packet` 为 `16M`，建议在入库超长文档前由 DBA 适当调大）。
 
 #### OceanBase 连接串特殊字符转义（必读）
-OceanBase 用户名通常包含租户与集群标识（格式 `user@tenant#cluster`），写入 SQLAlchemy `DATABASE_URL` 时**必须进行 URL 编码**：
+OceanBase 经 OBProxy（默认端口 `2881`）接入时，用户名可能包含租户与集群标识（格式 `user@tenant#cluster`），写入 SQLAlchemy `DATABASE_URL` 时**必须进行 URL 编码**：
 - 用户名中的 `@` → **`%40`**
 - 用户名中的 `#` → **`%23`**
 - 密码中若含 `@`、`#`、`:`、`/`、`%`、`$` 等特殊字符，同样必须先做 URL 编码（如 `$` → **`%24`**），并在 `.env` 中用**单引号**包裹该值（如 `DATABASE_URL='...'`），防止 `deploy.sh` 加载 `.env` 时误触发 Shell 变量展开；注意密钥或密码本身请避免包含单引号 `'`（Docker Compose `.env` 解析器不支持单引号内拼接转义）。
 
 连接串对照示例：
 ```ini
-# OceanBase（MySQL 兼容模式，常见端口 2881 / 2883）：
+# OceanBase（OBProxy 2881，带租户与集群标识）：
 DATABASE_URL='mysql+pymysql://user%40tenant%23cluster:YOUR_PASSWORD@10.x.x.x:2881/preflight?charset=utf8mb4'
+
+# OceanBase（OBProxy 2881，默认租户直连用户名）：
+DATABASE_URL='mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:2881/preflight?charset=utf8mb4'
 
 # 标准外接 MySQL 8.0（常见端口 3306）：
 DATABASE_URL='mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:3306/preflight?charset=utf8mb4'
@@ -87,25 +84,23 @@ DATABASE_URL='mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:3306/preflight?ch
 
 | 优先级 | 来源 | 职责范围 | 变更生效方式 |
 |---|---|---|---|
-| **1（最高）** | `.env`（经 `docker-compose.yaml` 透传到容器环境变量） | 密钥、数据库模式与连接串、端口、宿主机目录、按需覆写参数 | `bash deploy.sh --no-mkdir restart`（改 `DB_MODE` 用 `up`） |
+| **1（最高）** | `.env`（经 `docker-compose.yaml` 透传到容器环境变量） | 密钥、外接数据库连接串、端口、宿主机目录、按需覆写参数 | `bash deploy.sh --no-mkdir restart` |
 | **2** | `config.prod.yaml`（只读挂载到 `/run/config/config.yaml`） | 非敏感算法参数（并发度、分组大小、思考开关、切片策略、超时等） | `bash deploy.sh --no-mkdir restart` |
 | **3（兜底）** | 代码内置默认值 | 上述两层均未设置或环境变量留空（`${VAR:-}`）时的安全默认值 | — |
 
 ### 3.2 `.env` 核心参数速查
 
-交付包内已附带开箱即用的 `.env`（若从模板初始化，执行 `cp .env.example .env && chmod 600 .env`）。**全新默认部署只需核对 `HIAGENT_API_KEY`、端口与宿主机目录**，其余项均已配好默认值：
+交付包内已附带带完整注释的 `.env`（若从模板初始化，执行 `cp .env.example .env && chmod 600 .env`）。**全新部署重点填写 `DATABASE_URL`、`HIAGENT_API_KEY`、端口与宿主机目录**，其余项均已配好默认值：
 
 | 参数名 | 默认值 | 是否需修改 | 说明 |
 |---|---|---|---|
-| `DB_MODE` | `embedded` | 按需切换 | `embedded`（**默认**，内置私有 MySQL 8.0.39 双容器）或 `external`（外接 OceanBase/MySQL 单 `app` 容器） |
-| `DATABASE_URL` | 内置 `mysql:3306` | `external` 必填 | MySQL / OceanBase 连接串（`mysql+pymysql://...?charset=utf8mb4`）；`embedded` 保持默认即可；OceanBase 须转义 `@`→`%40`、`#`→`%23`、`$`→`%24` 并用单引号包裹 |
+| `DATABASE_URL` | 示例占位 | **首次必填** | 外接 OceanBase（OBProxy `2881`）或 MySQL 8.0（`3306`）连接串（`mysql+pymysql://...?charset=utf8mb4`）；须转义 `@`→`%40`、`#`→`%23`、`$`→`%24` 并用单引号包裹 |
 | `CONSOLE_PORT` | `18118` | 按需修改 | **测试控制台**对外 HTTP 端口 |
 | `API_PORT` | `18117` | 按需修改 | **算法接口**对外 HTTP 端口（供业务后端调用 `/api/v1/*`） |
 | `CONSOLE_ENABLED` | `true` | 按需修改 | 是否启用测试控制台；上线验收完成后如需关闭可改 `false` 并 `restart` |
 | `CONSOLE_ACCESS_PASSWORD` | 留空 | 可选 | 测试控制台登录密码；留空则内网直接打开免密 |
-| `DATA_DIR` | `./data` | 建议改绝对路径 | 宿主机数据根目录（`embedded` 含 `mysql` + `console`；`external` 仅含 `console`） |
+| `DATA_DIR` | `./data` | 建议改绝对路径 | 宿主机应用数据根目录（仅含 `console`，不含本地数据库目录） |
 | `LOG_DIR` | `./logs` | 建议改绝对路径 | 宿主机滚动日志目录（UID 10001 可写） |
-| `BACKUP_DIR` | `./backups` | 建议改绝对路径 | 宿主机本地备份目录（仅 `embedded` 模式产出 `.sql.gz`） |
 | `AUTH_DISABLED` | `false` | 一般不改 | 是否关闭接口鉴权；设为 `true` 时三模块均无需传 Token |
 | `SERVICE_TOKEN` | `NH-Preflight-AI-2026` | 一般不改 | **统一接口 Token**（SOP、智能问答、AI 风险解读三模块共用同一个，`Authorization: Bearer <值>`） |
 | `HIAGENT_BASE_URL` | `https://test-agent.csair.com/api/proxy/api/v1` | 一般不改 | HiAgent 工作流网关地址（保持既有默认不变） |
@@ -116,7 +111,6 @@ DATABASE_URL='mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:3306/preflight?ch
 | `QA_CHUNK_MAX_CHARS` / `QA_CHUNK_OVERLAP_CHARS` | `600` / `80` | 一般不改 | 知识库文档单切片最大字符数与重叠字符数（测试控制台动态同步该阈值） |
 | `APP_IMAGE` / `APP_VERSION` | `nanhang-preflight-ai` / `v2.0.0` | 升级时改 | 应用镜像名与版本号 |
 | `LOG_LEVEL` | `INFO` | 排障时改 | 日志级别；排查问题可临时改 `DEBUG` 并 `restart` |
-| `MYSQL_IMAGE` / `MYSQL_*` | `mysql:8.0.39` / 默认 | 一般不改 | 内置 MySQL 镜像与凭据（仅 `DB_MODE=embedded` 生效，**首次初始化库后切勿修改**） |
 | `SOP_RESULT_URL` / `SOP_RESULT_TOKEN` / `SOP_RESULT_ALLOW_HTTP_URLS` | 留空 | 对接回调时填 | 业务后端接收 SOP/纪要异步推送回调地址、独立 Token 与 HTTP 放行白名单 |
 | `QA_EMBEDDING_*` / `QA_RERANK_*` | **默认注释关闭** | 进阶按需启用 | 详见第 9.1 节，内网交付默认关闭，严禁向模板写入真实 API Key |
 
@@ -124,64 +118,48 @@ DATABASE_URL='mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:3306/preflight?ch
 
 ## 4. 全新一键部署与启动验收
 
-### 4.1 模式一（默认推荐）：内嵌私有 MySQL 8.0.39 一键部署
+### 4.1 准备交付包并启动单应用容器
 
 > **交付包形态说明**：
-> - 若收到的是 **未压缩开箱目录**（`pack_offline.sh --no-split` 产物，如 `nanhang-preflight-ai-v2.0.0-full-offline/`），直接拷贝到目标目录（如 `/opt/nanhang-preflight-ai`）进入执行即可；
+> - 若收到的是 **未压缩开箱目录**（`pack_offline.sh --no-split` 产物，如 `nanhang-preflight-ai-v2.0.0-offline/`），直接拷贝到目标目录（如 `/opt/nanhang-preflight-ai`）进入执行即可；
 > - 若收到的是 **`<=95 MiB` 分卷压缩包**（`*.tar.gz.part*`），先合并并解压：
 >   ```bash
->   cat nanhang-preflight-ai-v2.0.0-full-offline.tar.gz.part* > nanhang-preflight-ai-v2.0.0-full-offline.tar.gz
->   sha256sum -c nanhang-preflight-ai-v2.0.0-full-offline.tar.gz.parts.SHA256SUMS
->   tar -xzf nanhang-preflight-ai-v2.0.0-full-offline.tar.gz -C /opt/
+>   cat nanhang-preflight-ai-v2.0.0-offline.tar.gz.part* > nanhang-preflight-ai-v2.0.0-offline.tar.gz
+>   sha256sum -c nanhang-preflight-ai-v2.0.0-offline.tar.gz.parts.SHA256SUMS
+>   tar -xzf nanhang-preflight-ai-v2.0.0-offline.tar.gz -C /opt/
 >   ```
 
-进入部署目录执行：
+确认 DBA 已执行第 2.3 节建库授权 SQL 后，进入部署目录执行：
 
 ```bash
-cd /opt/nanhang-preflight-ai-v2.0.0-full-offline
+cd /opt/nanhang-preflight-ai-v2.0.0-offline
 
 # 1. 校验离线交付文件完整性
 sha256sum -c SHA256SUMS.txt
 
-# 2. 核对 .env（默认已为 DB_MODE=embedded；重点核对 HIAGENT_API_KEY、API_PORT/CONSOLE_PORT 与 DATA_DIR/LOG_DIR/BACKUP_DIR）
+# 2. 编辑 .env（必填外接 OceanBase/MySQL 的 DATABASE_URL 与 HIAGENT_API_KEY，核对端口与目录）
 vi .env
 chmod 600 .env
 
-# 3. 按 .env 规划创建宿主机目录并赋权（切勿对 data/mysql 执行 chown 10001）
-#    若直接使用默认相对路径 ./data ./logs ./backups：
-mkdir -p data/mysql data/console logs backups
+# 3. 按 .env 规划创建宿主机目录并赋权（仅需 console 与 logs）
+#    若直接使用默认相对路径 ./data ./logs：
+mkdir -p data/console logs
 chown -R 10001:10001 data/console logs
 
 # 4. 只读环境与编排预检（自动脱敏展示 DATABASE_URL 与密钥长度）
 bash deploy.sh --no-mkdir check
 
-# 5. 导入离线镜像（含 nanhang-preflight-ai-v2.0.0.tar 与 mysql-8.0.39.tar）
+# 5. 导入离线应用镜像（仅含 nanhang-preflight-ai-<version>.tar）
 bash deploy.sh --no-mkdir load ./images
 
-# 6. 一键启动双容器（mysql + app）并等待健康检查（首次初始化 MySQL 约 20–40 秒）
+# 6. 启动应用容器（自动连通外接 OceanBase/MySQL、幂等建表并等待健康检查）
 bash deploy.sh --no-mkdir up
 ```
 
-### 4.2 模式二：一键切换外接 OceanBase / 外部 MySQL 8.0
-
-无论全新部署还是从内置 MySQL 切换至外接 OceanBase/MySQL，只需 3 步：
+### 4.2 启动验收探活与测试台验证
 
 ```bash
-# 1. 确认 DBA 已执行第 2.3 节建库授权 SQL
-# 2. 编辑 .env，仅修改以下两项（其余 HiAgent、Token、端口、目录保持不变）：
-#    DB_MODE=external
-#    DATABASE_URL='mysql+pymysql://user%40tenant%23cluster:YOUR_PASSWORD@10.x.x.x:2881/preflight?charset=utf8mb4'
-vi .env
-
-# 3. 预检并启动（deploy.sh 会自动不拉起内置 mysql 并通过 --remove-orphans 停掉已不再需要的内嵌 mysql 容器，不删任何数据目录）
-bash deploy.sh --no-mkdir check
-bash deploy.sh --no-mkdir up
-```
-
-### 4.3 启动验收探活与测试台验证
-
-```bash
-# 1. 查看容器状态、资源占用与 /healthz（embedded 模式下 mysql 绝无宿主机端口映射）
+# 1. 查看容器状态、资源占用与 /healthz
 bash deploy.sh status
 
 # 2. 核对算法接口与测试控制台 HTTP 探活
@@ -200,39 +178,40 @@ docker compose --env-file .env -f docker-compose.yaml exec app \
 
 ---
 
-## 5. 旧版本平滑升级指南
+## 5. 旧版本平滑升级与迁移指南
 
-### 5.1 `v1.1.x / v1.2.x (MySQL)` → `v2.0.0` 无损平滑升级
+### 5.1 既有外接库部署无损平滑升级
 
-> **铁律**：升级包（无论 `--app-only` 还是完整包）绝不可覆盖线上原有 `.env`！请始终保留现网 `.env` 中已验证通过的 `HIAGENT_BASE_URL`、`HIAGENT_API_KEY`、`HIAGENT_USER_ID`、`SERVICE_TOKEN`、`DATABASE_URL`、`DATA_DIR` 等配置。
+> **铁律**：升级包（无论 `--app-only` 还是首次交付包）绝不可覆盖线上原有 `.env`！请始终保留现网 `.env` 中已验证通过的 `DATABASE_URL`、`HIAGENT_BASE_URL`、`HIAGENT_API_KEY`、`HIAGENT_USER_ID`、`SERVICE_TOKEN`、`DATA_DIR` 等配置。
 
 ```bash
-# 1. 将 v2.0.0 交付包放至临时目录（例如 /tmp/nanhang-preflight-ai-v2.0.0-offline；如为分卷包先合并解压）
-ls -lh /tmp/nanhang-preflight-ai-v2.0.0-offline
+# 1. 升级前先确认内网 OceanBase / MySQL DBA 已完成目标库快照备份
 
-# 2. 进入既有线上部署目录，先手动拷贝一份现网 .env 备份留底
+# 2. 将新版本交付包放至临时目录（例如 /tmp/nanhang-preflight-ai-v2.0.0-upgrade-offline；如为分卷包先合并解压）
+ls -lh /tmp/nanhang-preflight-ai-v2.0.0-upgrade-offline
+
+# 3. 进入既有线上部署目录，先手动拷贝一份现网 .env 备份留底
 cd /opt/nanhang-preflight-ai-现有部署目录
 cp -p .env ".env.bak.$(date +%Y%m%d-%H%M%S)"
 
-# 3. 先将新版 deploy.sh 同步到当前目录（确保具备 v2.0.0 的 --sync-config 与旧 PG 检测能力）
+# 4. 同步新版 deploy.sh 到当前目录
 cp -p deploy.sh "deploy.sh.bak.$(date +%Y%m%d-%H%M%S)"
-cp /tmp/nanhang-preflight-ai-v2.0.0-offline/deploy.sh deploy.sh
+cp /tmp/nanhang-preflight-ai-v2.0.0-upgrade-offline/deploy.sh deploy.sh
 chmod 0755 deploy.sh
 
-# 4. 执行一步无损升级（加 --sync-config 自动备份并同步新版 docker-compose.yaml 与 config.prod.yaml，严格不碰 .env）：
-#    - embedded 模式：自动先热备内置 MySQL -> 导入 v2.0.0 镜像 -> 同步 compose/config -> 仅更新 APP_VERSION 并重建 app -> 健康检查
-#    - external 模式：跳过本地备份（请先确认 DBA 已做快照）-> 导入镜像 -> 同步 compose/config -> 仅更新 APP_VERSION 并重建 app -> 健康检查
-bash deploy.sh --no-mkdir upgrade --sync-config /tmp/nanhang-preflight-ai-v2.0.0-offline v2.0.0
+# 5. 执行一步无损升级（加 --sync-config 自动备份并同步新版 docker-compose.yaml 与 config.prod.yaml，严格不碰 .env）：
+bash deploy.sh --no-mkdir upgrade --sync-config /tmp/nanhang-preflight-ai-v2.0.0-upgrade-offline v2.0.0
 ```
 
+> **从旧版内嵌数据库环境升级提示**：若既有环境此前在 `.env` 中指向旧版内置容器 `@mysql:3306`，请先在 `.env` 中将 `DATABASE_URL` 切换为外接 OceanBase / MySQL 8.0 连接串，再执行上述升级；如需清理旧版孤立容器，执行 `bash deploy.sh --no-mkdir up`（附带 `--remove-orphans`，绝不删除任何宿主机数据目录）。
+
 升级完成后必做核对：
-1. **（仅 `embedded` 模式可选）生效 MySQL `--max-connections=300`**：`upgrade` 默认只重建 `app` 不动 `mysql`；如需让内置 MySQL 立即生效新连接数上限 `300`，在业务低峰执行一次 `bash deploy.sh --no-mkdir up`（短暂重启 `mysql` 约 5–10 秒，`${DATA_DIR}/mysql` 数据完整保留）。
-2. **知识库 600 字切片重切建议**：`v2.0.0` 将默认切片上限由 `1000` 字优化为 `600` 字（重叠 `80` 字）。升级后**存量历史切片仍可正常检索问答**，无需停机；为获得更精准的条款定位与召回质量，建议在业务低峰将存量重要手册通过业务端或测试台重新推送新版本（`update`）触发按 600 字重切。
-3. **验证 `.env` 原有 HiAgent 配置完好**：执行 `bash deploy.sh --no-mkdir check` 与 `bash deploy.sh status`。
+1. **知识库 600 字切片重切建议**：若从早期 `1000` 字切片版本升级，存量历史切片仍可正常检索问答，无需停机；为获得更精准的条款定位与召回质量，建议在业务低峰将存量重要手册通过业务端或测试台重新推送新版本（`update`）触发按 600 字重切。
+2. **验证 `.env` 原有 HiAgent 与数据库配置完好**：执行 `bash deploy.sh --no-mkdir check` 与 `bash deploy.sh status`。
 
-### 5.2 `v1.0.x (PostgreSQL)` → `v2.0.0 (MySQL / OceanBase)` 迁移与回滚
+### 5.2 `v1.0.x (PostgreSQL)` → 外接 OceanBase / MySQL 8.0 迁移与回滚
 
-`v1.0.x` 使用旧版 PostgreSQL + pgvector，自 `v1.1.0` / `v2.0.0` 起已全面切换为 MySQL 8.0 / OceanBase（零外部向量库依赖）。迁移步骤如下：
+`v1.0.x` 使用旧版 PostgreSQL + pgvector，现已全面切换为外接 OceanBase / MySQL 8.0（零外部向量库依赖）。迁移步骤如下：
 
 ```bash
 # 步骤 1：对旧版 PostgreSQL 做最终备份留档（请替换容器名、库名、用户名）
@@ -245,27 +224,27 @@ ls -lh /data/nanhang-preflight/backups/legacy-pg-*.dump
 cd /opt/旧v1.0.x部署目录
 docker compose down
 
-# 步骤 3：部署 v2.0.0 到新目录，并迁移原 .env 中的业务/HiAgent 参数
+# 步骤 3：部署新版到新目录，并迁移原 .env 中的业务/HiAgent 参数
 #         - 保留原有 HIAGENT_BASE_URL / HIAGENT_API_KEY / HIAGENT_USER_ID / SERVICE_TOKEN / API_PORT / CONSOLE_PORT
 #         - DATA_DIR 指向原数据根目录（直接复用原 ${DATA_DIR}/console 中的标杆历史 JSON 与上传文件！）
-#         - 数据库默认使用 DB_MODE=embedded（内置 MySQL 8.0.39）或改为 DB_MODE=external 对接 OceanBase
-cd /opt/nanhang-preflight-ai-v2.0.0-full-offline
+#         - DATABASE_URL 填写 DBA 已准备好的外接 OceanBase（2881）或 MySQL 8.0（3306）连接串
+cd /opt/nanhang-preflight-ai-v2.0.0-offline
 vi .env
+chmod 600 .env
 
-# 步骤 4：准备 mysql 目录并启动 v2.0.0（app 自动执行幂等建表与空 FAQ 引导）
-mkdir -p /data/nanhang-preflight/data/mysql
+# 步骤 4：校验权限并启动应用容器（自动执行幂等建表与空 FAQ 引导）
 chown -R 10001:10001 /data/nanhang-preflight/data/console /data/nanhang-preflight/logs
 bash deploy.sh --no-mkdir check
 bash deploy.sh --no-mkdir load ./images
 bash deploy.sh --no-mkdir up
 
-# 步骤 5：重新推送业务知识文档与 FAQ（按 v2.0.0 600 字切片建立 MySQL/OceanBase 原生倒排索引）
-#         通过业务系统或测试台 http://<IP>:18118 重新同步手册与 FAQ，并执行第 4.3 节验收点测。
+# 步骤 5：重新推送业务知识文档与 FAQ（按 600 字切片建立 OceanBase / MySQL 原生倒排索引）
+#         通过业务系统或测试台 http://<IP>:18118 重新同步手册与 FAQ，并执行第 4.2 节验收点测。
 ```
 
 **应急回滚方案（未清理旧 PG 数据前随时可回滚）**：
 ```bash
-cd /opt/nanhang-preflight-ai-v2.0.0-full-offline && bash deploy.sh down
+cd /opt/nanhang-preflight-ai-v2.0.0-offline && bash deploy.sh down
 cd /opt/旧v1.0.x部署目录 && docker compose up -d
 ```
 
@@ -274,9 +253,9 @@ cd /opt/旧v1.0.x部署目录 && docker compose up -d
 ## 6. 彻底清理旧 PostgreSQL 容器、镜像、数据目录与残留配置
 
 > **⚠️ 安全前提（务必确认）**：
-> 1. 必须先完成 `v2.0.0` MySQL/OceanBase 上线验收，且确认业务运行稳定、不再需要回滚至 `v1.0.x` PostgreSQL；
+> 1. 必须先完成外接 OceanBase / MySQL 上线验收，且确认业务运行稳定、不再需要回滚至 `v1.0.x` PostgreSQL；
 > 2. 清理前请确认已按第 5.2 节步骤 1 完成 `pg_dump` 离线归档，并妥善保存至少 30 天；
-> 3. **严禁误删 `${DATA_DIR}/mysql` 与 `${DATA_DIR}/console`**！
+> 3. **严禁误删 `${DATA_DIR}/console`**！
 
 按以下 6 步逐条核对并执行：
 
@@ -297,7 +276,7 @@ docker rmi pgvector/pgvector:0.8.2-pg16
 # 如有旧测试镜像 postgres:16-alpine 且确认无其他服务使用，也可一并清理：
 # docker rmi postgres:16-alpine
 
-# 第 4 步：清理旧版宿主机 PostgreSQL 数据目录（仅删 pgdata，绝不动 mysql 和 console！）
+# 第 4 步：清理旧版宿主机 PostgreSQL 数据目录（仅删 pgdata，绝不动 console！）
 ls -ld /data/nanhang-preflight/data/*
 # 确认路径仅为旧 pgdata 后再删除：
 rm -rf /data/nanhang-preflight/data/pgdata
@@ -308,9 +287,9 @@ docker volume ls | grep -iE 'pg|postgres'
 # docker volume rm <旧PG卷名>
 
 # 第 6 步：清理现网 .env 中已废弃的 POSTGRES_* 残留项（核对无误后手工删行）
-grep -n 'POSTGRES_' /opt/nanhang-preflight-ai-v2.0.0-full-offline/.env || echo ".env 已无 POSTGRES_ 残留"
+grep -n 'POSTGRES_' /opt/nanhang-preflight-ai-v2.0.0-offline/.env || echo ".env 已无 POSTGRES_ 残留"
 # 如输出了旧的 POSTGRES_IMAGE / POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD，使用 vi .env 删除这些行，
-# 确认 DATABASE_URL 为 mysql+pymysql://... 后执行预检确认干净：
+# 确认 DATABASE_URL 为外接 mysql+pymysql://... 后执行预检确认干净：
 bash deploy.sh --no-mkdir check
 ```
 
@@ -321,16 +300,15 @@ bash deploy.sh --no-mkdir check
 ### 7.1 为什么不能直接用 `docker restart`？（运维避坑必读）
 
 许多运维习惯改完配置后执行 `docker restart <app容器>`，但**该命令在以下两种场景均不会生效**：
-1. **修改 `.env` 无效**：Docker 容器的环境变量仅在容器 **创建（create）** 时由 Compose 注入并固化。`docker restart` 只是重启同一个旧容器实例，**不会重新读取 `.env`**，新端口、新 Token、新 HiAgent Key、新日志级别或新开启的 Embedding/Rerank 均不会生效。
+1. **修改 `.env` 无效**：Docker 容器的环境变量仅在容器 **创建（create）** 时由 Compose 注入并固化。`docker restart` 只是重启同一个旧容器实例，**不会重新读取 `.env`**，新端口、新 Token、新 HiAgent Key、新日志级别、新数据库连接串或新开启的 Embedding/Rerank 均不会生效。
 2. **修改 `config.prod.yaml` 可能无效（inode 替换陷阱）**：`docker-compose.yaml` 采用单文件只读挂载 `./config.prod.yaml:/run/config/config.yaml:ro`。使用 `vi`/`vim`/`sed -i` 保存文件时，编辑器会写入新临时文件并 `rename` 覆盖原路径，导致宿主机文件换了新 inode，而已运行容器内的单文件挂载点仍绑定旧 inode，因此 `docker restart` 后容器读到的仍是**修改前的旧配置**。
 
 ### 7.2 正确生效命令对照表
 
-| 修改内容 | 正确生效命令 | 是否影响内置 MySQL |
+| 修改内容 | 正确生效命令 | 是否影响外部数据库 |
 |---|---|---|
-| 修改 `.env` 中任意应用参数（Token、HiAgent Key、端口、日志级别、切片阈值、控制台密码、Embedding/Rerank、回调地址等） | `bash deploy.sh --no-mkdir restart` | **否**（仅 `--no-deps --force-recreate` 重建 `app`） |
+| 修改 `.env` 中任意应用参数（`DATABASE_URL`、Token、HiAgent Key、端口、日志级别、切片阈值、控制台密码、Embedding/Rerank、回调地址等） | `bash deploy.sh --no-mkdir restart` | **否**（仅 `--no-deps --force-recreate` 重建 `app`） |
 | 修改 `config.prod.yaml` 中任意非敏感算法参数（并发度、分组点数、超时、思考开关等） | `bash deploy.sh --no-mkdir restart` | **否**（重建 `app` 绑定最新文件 inode） |
-| 切换 `DB_MODE`（`embedded` ↔ `external`）或修改 `docker-compose.yaml` 中 `mysql` 服务参数 | `bash deploy.sh --no-mkdir up` | 会按新模式拉起/停止/更新 `mysql`（**不删数据目录**） |
 
 ### 7.3 配置修改后的验证命令
 
@@ -350,14 +328,14 @@ bash deploy.sh status
 
 ---
 
-## 8. 日志排查、备份恢复与常见故障速查
+## 8. 日志排查、备份策略与常见故障速查
 
 ### 8.1 日志文件位置与查看
 所有日志自动脱敏密钥与数据库密码，按 20 MB × 10 份滚动保存在宿主机 `${LOG_DIR}`：
 
 | 日志文件 | 对应模块 |
 |---|---|
-| `supervisor.log` | 容器启动、数据库连通等待、幂等建表与子进程守护状态 |
+| `supervisor.log` | 容器启动、外接数据库连通等待、幂等建表与子进程守护状态 |
 | `api.log` | 三模块 HTTP 请求耗时、鉴权拦截、QA SSE 推流、风险解读与 HiAgent 调用 |
 | `worker.log` | SOP 审查、终审、会议纪要任务耗时与 HiAgent 调用 |
 | `qa-worker.log` | QA 文档解析入库、问答执行、后台向量补算与 HiAgent 调用 |
@@ -366,36 +344,31 @@ bash deploy.sh status
 
 常用排查命令：
 ```bash
-bash deploy.sh logs api                      # 实时看 api.log（可选 supervisor|worker|qa-worker|sender|console|mysql|docker）
+bash deploy.sh logs api                      # 实时看 api.log（可选 supervisor|api|worker|qa-worker|sender|console|docker）
 grep -rn "ERROR\|WARNING" /你的日志目录/      # 查全部告警与报错
 grep -rn "req-xxx" /你的日志目录/             # 按 request_id / meeting_id / session_id 串联追踪
 ```
 
-### 8.2 备份、恢复与启停
+### 8.2 数据库备份与日常启停
 ```bash
-# 内置 MySQL 模式（DB_MODE=embedded）：热备与恢复
-# 底层使用：mysqldump --single-transaction --no-tablespaces --set-gtid-purged=OFF --default-character-set=utf8mb4 --routines --triggers --hex-blob
-bash deploy.sh --no-mkdir backup
-bash deploy.sh --no-mkdir restore /你的备份目录/mysql-preflight-20261208-120000.sql.gz
-
-# 通用启停（绝不触碰数据库卷与宿主机数据目录）
+# 日常启停（绝不触碰外部数据库与宿主机数据目录）
 bash deploy.sh --no-mkdir restart
 bash deploy.sh --no-mkdir down
 ```
 > **重要**：
-> 1. 外接数据库模式（`DB_MODE=external`）下 `backup` 会跳过本地备份、`restore` 会拒绝执行，统一由内网 OceanBase / MySQL DBA 侧执行快照备份与恢复。
-> 2. 日常启停严禁执行 `docker compose down -v`；`embedded` 模式下建议通过宿主机 `crontab` 每日定时调用 `bash deploy.sh --no-mkdir backup` 并将 `${DATA_DIR}/mysql` 纳入常规备份计划。
+> 1. 数据库备份、快照与恢复统一由内网 **OceanBase / MySQL DBA 侧**执行（`deploy.sh backup` 会跳过本地备份、`restore` 会拒绝本地恢复）。
+> 2. 宿主机 `${DATA_DIR}/console` 存放上传手册与标杆历史，建议纳入宿主机常规文件备份计划。
 
 ### 8.3 常见故障速查
 
 | 现象 | 常见原因 | 排查与解决 |
 |---|---|---|
-| `bash deploy.sh up` 提示 `DB_MODE=external 但 DATABASE_URL 仍指向 mysql:3306` | 切了 `external` 但忘记改连接串，或本意使用内置 MySQL | 外接模式填真实 OceanBase/MySQL `DATABASE_URL`；内置模式保持 `DB_MODE=embedded` |
+| `bash deploy.sh up` 报 `DATABASE_URL 为空 / 仍指向已移除的旧版内置容器 mysql:3306 / 仍包含占位密码` | 未在 `.env` 填写真实外接连接串，或沿用了旧版内置库 `.env` | 在 `.env` 填写真实外接 OceanBase（`2881`）或 MySQL 8.0（`3306`）的 `DATABASE_URL` |
 | `supervisor.log` 报 `Access denied` 或解析主机名错误 | OceanBase 用户名中的 `@` / `#` 或密码 `$` 未转义 | 核对 `@`→`%40`、`#`→`%23`、`$`→`%24`，并在 `.env` 用单引号包裹 `DATABASE_URL` |
-| `supervisor.log` 报 `database_wait_timeout` | 防火墙拦截目标端口，或内置 MySQL 首次初始化较慢 | 外接模式验证到 OB/MySQL 端口连通性；内置模式看 `bash deploy.sh logs mysql`，必要时在 `.env` 调大 `DB_WAIT_SECONDS=120` |
-| `app` 容器日志报权限拒绝（`Permission denied`） | `${DATA_DIR}/console` 或 `${LOG_DIR}` 非 UID 10001 可写 | 执行 `chown -R 10001:10001 <DATA_DIR>/console <LOG_DIR>`（切勿对 `mysql` 目录执行） |
+| `supervisor.log` 报 `database_wait_timeout` | 防火墙/安全组未放行 OBProxy `2881` 或 MySQL `3306` 端口 | 验证宿主机到目标数据库端口的 TCP 连通性，必要时在 `.env` 调大 `DB_WAIT_SECONDS=120` |
+| `app` 容器日志报权限拒绝（`Permission denied`） | `${DATA_DIR}/console` 或 `${LOG_DIR}` 非 UID 10001 可写 | 执行 `chown -R 10001:10001 <DATA_DIR>/console <LOG_DIR>` |
 | 改完 `.env` 或 `config.prod.yaml` 未生效 | 误用了 `docker restart` | 改用 `bash deploy.sh --no-mkdir restart` 重建 `app` 容器 |
-| 启动提示 `检测到宿主机存在旧版 PostgreSQL 容器` | 历史 `v1.0.x` PG 容器尚未清理 | 确认 MySQL 新库验收通过后，按第 6 节分步安全清理 |
+| 启动提示 `检测到宿主机存在旧版 PostgreSQL 容器` | 历史 `v1.0.x` PG 容器尚未清理 | 确认外接新库验收通过后，按第 6 节分步安全清理 |
 
 ---
 
@@ -405,7 +378,7 @@ bash deploy.sh --no-mkdir down
 
 ### 9.1 零代码热接入内网 Embedding 与 Rerank 模型（默认关闭）
 
-- **默认状态**：内网交付包模板中 `QA_EMBEDDING_*` 与 `QA_RERANK_*` **默认全部注释关闭**，智能问答直接使用 MySQL / OceanBase 原生持久化倒排索引表（`qa_index_postings`）执行 BM25 纯关键词检索，无外部向量库依赖。
+- **默认状态**：内网交付包模板中 `QA_EMBEDDING_*` 与 `QA_RERANK_*` **默认全部注释关闭**，智能问答直接使用 OceanBase / MySQL 原生持久化倒排索引表（`qa_index_postings`）执行 BM25 纯关键词检索，无外部向量库依赖。
 - **按需零外部向量库即插即用**：
   1. 在 `.env` 中取消注释并配置内网 OpenAI 兼容 `/v1/embeddings` 与/或 `/v1/rerank` 接口：
      ```ini
@@ -425,12 +398,12 @@ bash deploy.sh --no-mkdir down
      ```
   2. 执行 `bash deploy.sh --no-mkdir restart` 重启 `app` 容器即自动开启「BM25 + 向量」混合检索（配 Rerank 则精排，未配则自动走 RRF 融合）。
 - **紧凑 `MEDIUMBLOB` 存储与自动后台补算**：
-  - 在 MySQL / OceanBase 中，向量以 IEEE-754 float32 二进制紧凑存入 `qa_index_chunks.embedding_blob`（`MEDIUMBLOB`，较 JSON 省约 5 倍存储空间），由内置 `numpy` 矩阵快速计算余弦相似度。
+  - 在 OceanBase / MySQL 中，向量以 IEEE-754 float32 二进制紧凑存入 `qa_index_chunks.embedding_blob`（`MEDIUMBLOB`，较 JSON 省约 5 倍存储空间），由内置 `numpy` 矩阵快速计算余弦相似度。
   - 开启向量模型后，新入库手册即时生成向量；同时 `qa-worker` 会在空闲时段自动在后台逐本为历史存量手册补算向量（无需手工重导入），可通过 `grep qa_embedding_backfill_done ${LOG_DIR}/qa-worker.log` 观察进度。
 - **内网自签 HTTPS CA 证书**：若模型网关使用自签证书，可将 CA 证书文件放到宿主机 `${DATA_DIR}/console/certs/ca.pem`（容器内映射路径 `/var/lib/test-console/certs/ca.pem`，确保 UID `10001` 可读），并在 `.env` 中设置 `QA_EMBEDDING_CA_FILE=/var/lib/test-console/certs/ca.pem` 与/或 `QA_RERANK_CA_FILE=/var/lib/test-console/certs/ca.pem`。
 - **故障优雅降级**：Embedding 与 Rerank 均内置默认 3 次指数退避重试；若模型服务短暂异常，系统会自动降级回纯关键词检索或跳过重排，不阻塞前台问答。
 
-### 9.2 HiAgent 工作流 YAML 更新说明（`v2.0.0`）与模型预算调优
+### 9.2 HiAgent 工作流 YAML 更新说明与模型预算调优
 
 - **HiAgent 工作流仅做单节点性能调优，调用信息零改动**：
   - `docs/生产HiAgentDSL/南航航前协作.yaml` 中大模型（LLM）节点已更新为 **`Retries: 0`** + **`MaxTokens: 16384`**（`OutputFormat: json` 保持不变）：

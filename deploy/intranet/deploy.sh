@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
-# 南航航前协作 AI 平台 — 内网生产双模式运维辅助脚本（v2.0.0 默认内嵌 MySQL 8.0.39）
-# 支持一套编排覆盖两种数据库部署形态（由 .env 中 DB_MODE 切换）：
-#   - embedded（默认）：内置私有 MySQL 8.0.39 + app 双容器（零宿主机数据库端口，开箱即用）
-#   - external        ：外接内网 OceanBase（MySQL 模式）或外部 MySQL 8.0，仅运行单 app 容器
+# 南航航前协作 AI 平台 — 内网生产运维辅助脚本（纯外接 OceanBase / MySQL 8.0 单应用容器）
+# 本交付包仅运行一体化应用容器（app），外接内网 OceanBase（OBProxy 2881 MySQL 兼容协议）或外部 MySQL 8.0。
 # 所有目录路径均支持通过命令行参数或 .env 由运维自主决定，默认不强行写死系统路径。
 # 用法示例：
 #   bash deploy.sh --data-dir /data/preflight --log-dir /var/log/preflight check
 #   bash deploy.sh --no-mkdir up
 #   bash deploy.sh --no-mkdir upgrade --sync-config ./nanhang-preflight-ai-v2.0.0-offline v2.0.0
-#   bash deploy.sh backup
 #   bash deploy.sh logs api
 
 set -euo pipefail
@@ -18,7 +15,6 @@ COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.yaml"
 ENV_FILE="${SCRIPT_DIR}/.env"
 OVERRIDE_DATA_DIR=""
 OVERRIDE_LOG_DIR=""
-OVERRIDE_BACKUP_DIR=""
 NO_MKDIR=0
 
 usage() {
@@ -27,22 +23,19 @@ usage() {
 
 全局参数（均可选，用于覆盖 .env 中的目录设置）:
   --env-file <路径>      指定 .env 文件路径（默认：脚本同目录 .env）
-  --data-dir <路径>      覆盖 DATA_DIR（宿主机数据目录；embedded 含 mysql/console，external 含 console）
+  --data-dir <路径>      覆盖 DATA_DIR（宿主机数据目录，仅使用 ${DATA_DIR}/console）
   --log-dir <路径>       覆盖 LOG_DIR（宿主机滚动排查日志目录）
-  --backup-dir <路径>    覆盖 BACKUP_DIR（宿主机本地备份目录，仅 embedded 模式使用）
   --no-mkdir             严格不自动建目录/改权限，仅校验运维已手工建好的目录
 
 命令:
-  check                  部署前环境、模式、配置（自动脱敏）、目录与编排预检（只读）
-  load [镜像目录或tar]    加载离线 Docker 镜像包（默认加载 ./images/*.tar）
-  up                     按 DB_MODE 启动容器（默认 embedded 为 mysql + app；external 仅 app）并等待健康
+  check                  部署前环境、外接数据库配置（自动脱敏）、目录与编排预检（只读）
+  load [镜像目录或tar]    加载离线 Docker 应用镜像包（默认加载 ./images/*.tar）
+  up                     启动应用容器（app，外接 OceanBase / MySQL 8.0）并等待健康
   upgrade [--sync-config] <tar或目录> [版本]
-                         无损升级应用（embedded 先热备 MySQL -> 加载新镜像 -> 可选同步 compose/config 但永不覆盖 .env -> 仅重建 app -> 健康检查）
-  backup                 立即热备份内置 MySQL 到 BACKUP_DIR（external 模式跳过并提示由 DBA 备份）
-  restore <sql.gz>       从 .sql.gz 恢复内置 MySQL（仅 embedded 模式；先停 app 防写入冲突）
+                         无损升级应用（加载新镜像 -> 可选同步 compose/config 但永不覆盖 .env -> 重建 app -> 健康检查）
   status                 查看容器状态、端口映射、资源占用与 /healthz
-  logs [服务名]          查看日志（可选: supervisor|api|worker|qa-worker|sender|console|mysql|docker）
-  restart                重建并重启 app 容器以应用 .env / config.prod.yaml 新配置（不动数据库，不丢数据）
+  logs [服务名]          查看日志（可选: supervisor|api|worker|qa-worker|sender|console|docker）
+  restart                重建并重启 app 容器以应用 .env / config.prod.yaml 新配置（不动外部数据库，不丢数据）
   down                   停止并移除容器（绝不加 -v，绝不删除宿主机数据目录）
 EOF
 }
@@ -52,7 +45,6 @@ while [[ $# -gt 0 ]]; do
     --env-file)    ENV_FILE="$2"; shift 2 ;;
     --data-dir)    OVERRIDE_DATA_DIR="$2"; shift 2 ;;
     --log-dir)     OVERRIDE_LOG_DIR="$2"; shift 2 ;;
-    --backup-dir)  OVERRIDE_BACKUP_DIR="$2"; shift 2 ;;
     --no-mkdir)    NO_MKDIR=1; shift ;;
     -h|--help)     usage; exit 0 ;;
     *)             break ;;
@@ -90,16 +82,33 @@ warn_legacy_postgres() {
   local legacy_pg
   legacy_pg="$(docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}' 2>/dev/null | grep -iE 'postgres|pgvector' || true)"
   if [[ -n "$legacy_pg" ]]; then
-    echo "[WARN] 检测到宿主机存在旧版 PostgreSQL 容器（v2.0.0 已默认切换为 MySQL 8.0 / OceanBase）："
+    echo "[WARN] 检测到宿主机存在旧版 PostgreSQL 容器（当前架构已全面切换为外接 OceanBase / MySQL 8.0）："
     printf '       %s\n' "$legacy_pg"
     echo "       如需彻底清理旧 PG 容器、镜像与数据目录，请确认新库验证通过后按部署手册《彻底清理旧 PostgreSQL》章节操作。"
   fi
 }
 
+database_url_issue() {
+  local url="${DATABASE_URL:-}"
+  if [[ -z "$url" ]]; then
+    echo "DATABASE_URL 为空，请在 ${ENV_FILE} 中配置外接 OceanBase（2881）或 MySQL 8.0（3306）连接串。"
+    return 0
+  fi
+  if [[ "$url" =~ @mysql(:|/) ]]; then
+    echo "DATABASE_URL 仍指向已移除的旧版内置容器 mysql:3306，请改为外接 OceanBase（2881）或外部 MySQL 8.0 连接串。"
+    return 0
+  fi
+  if [[ "$url" == *"REPLACE_WITH_DB_PASSWORD"* || "$url" == *"YOUR_PASSWORD"* ]]; then
+    echo "DATABASE_URL 仍包含示例占位密码，请替换为真实外接 OceanBase / MySQL 8.0 凭据后再启动。"
+    return 0
+  fi
+  return 1
+}
+
 load_env() {
   if [[ ! -f "$ENV_FILE" ]]; then
     echo "[ERROR] 未找到配置文件: $ENV_FILE" >&2
-    echo "        请先复制 .env.example 为 .env 并填入 DATABASE_URL 与 HIAGENT_API_KEY 等配置。" >&2
+    echo "        请先复制 .env.example 为 .env 并填入外接 DATABASE_URL 与 HIAGENT_API_KEY 等配置。" >&2
     exit 1
   fi
   set -a
@@ -107,23 +116,13 @@ load_env() {
   source "$ENV_FILE"
   set +a
 
-  DB_MODE="$(printf '%s' "${DB_MODE:-embedded}" | tr '[:upper:]' '[:lower:]')"
-  if [[ "$DB_MODE" != "external" && "$DB_MODE" != "embedded" ]]; then
-    echo "[ERROR] 无效的 DB_MODE='${DB_MODE}'，仅支持 embedded（默认内置 MySQL 8.0）或 external（外接 OceanBase/MySQL）。" >&2
-    exit 1
-  fi
-
   DATA_DIR="${OVERRIDE_DATA_DIR:-${DATA_DIR:-./data}}"
   LOG_DIR="${OVERRIDE_LOG_DIR:-${LOG_DIR:-./logs}}"
-  BACKUP_DIR="${OVERRIDE_BACKUP_DIR:-${BACKUP_DIR:-./backups}}"
   API_PORT="${API_PORT:-18117}"
   CONSOLE_PORT="${CONSOLE_PORT:-18118}"
   CONSOLE_ENABLED="${CONSOLE_ENABLED:-true}"
   APP_IMAGE="${APP_IMAGE:-nanhang-preflight-ai}"
   APP_VERSION="${APP_VERSION:-v2.0.0}"
-  MYSQL_IMAGE="${MYSQL_IMAGE:-mysql:8.0.39}"
-  MYSQL_DATABASE="${MYSQL_DATABASE:-preflight}"
-  MYSQL_USER="${MYSQL_USER:-preflight}"
   DATABASE_URL="${DATABASE_URL:-}"
 
   # 将相对路径规范为基于 ENV_FILE 所在目录的绝对路径
@@ -131,29 +130,16 @@ load_env() {
   env_dir="$(cd "$(dirname "$ENV_FILE")" && pwd)"
   [[ "$DATA_DIR" != /* ]] && DATA_DIR="${env_dir}/${DATA_DIR#./}"
   [[ "$LOG_DIR" != /* ]] && LOG_DIR="${env_dir}/${LOG_DIR#./}"
-  [[ "$BACKUP_DIR" != /* ]] && BACKUP_DIR="${env_dir}/${BACKUP_DIR#./}"
 
-  export DB_MODE DATA_DIR LOG_DIR BACKUP_DIR API_PORT CONSOLE_PORT CONSOLE_ENABLED APP_IMAGE APP_VERSION MYSQL_IMAGE
+  export DATA_DIR LOG_DIR API_PORT CONSOLE_PORT CONSOLE_ENABLED APP_IMAGE APP_VERSION
 }
 
 dc() {
-  if [[ "$DB_MODE" == "embedded" ]]; then
-    "${COMPOSE_BIN[@]}" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" --profile embedded-mysql "$@"
-  else
-    "${COMPOSE_BIN[@]}" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
-  fi
-}
-
-dc_all() {
-  "${COMPOSE_BIN[@]}" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" --profile embedded-mysql "$@"
+  "${COMPOSE_BIN[@]}" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
 }
 
 required_dirs() {
-  if [[ "$DB_MODE" == "embedded" ]]; then
-    printf '%s\n' "${DATA_DIR}/mysql" "${DATA_DIR}/console" "${LOG_DIR}" "${BACKUP_DIR}"
-  else
-    printf '%s\n' "${DATA_DIR}/console" "${LOG_DIR}" "${BACKUP_DIR}"
-  fi
+  printf '%s\n' "${DATA_DIR}/console" "${LOG_DIR}"
 }
 
 ensure_dirs() {
@@ -175,7 +161,7 @@ ensure_dirs() {
   for d in "${dirs[@]}"; do
     mkdir -p "$d"
   done
-  # 应用容器以 UID/GID 10001 运行，确保 console 与 logs 目录对其可写（绝不动 mysql 目录归属，避免 777）
+  # 应用容器以 UID/GID 10001 运行，确保 console 与 logs 目录对其可写（避免 777）
   if [[ "$(id -u)" -eq 0 ]]; then
     chown -R 10001:10001 "${DATA_DIR}/console" "${LOG_DIR}"
     chmod 0750 "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
@@ -196,61 +182,33 @@ ensure_dirs() {
 wait_healthy() {
   local timeout="${1:-120}"
   local elapsed=0
-  if [[ "$DB_MODE" == "embedded" ]]; then
-    echo "[INFO] 等待双容器（mysql + app）启动并通过健康检查（最长 ${timeout}s）..."
-  else
-    echo "[INFO] 等待应用容器（app，外接数据库模式）启动并通过健康检查（最长 ${timeout}s）..."
-  fi
+  echo "[INFO] 等待应用容器（app，外接 OceanBase / MySQL 8.0）启动并通过健康检查（最长 ${timeout}s）..."
 
-  local mysql_status="skipped"
   local app_status="starting"
   while [[ "$elapsed" -lt "$timeout" ]]; do
-    local app_id mysql_id
+    local app_id
     app_id="$(dc ps -q app 2>/dev/null || true)"
     app_status="starting"
     if [[ -n "$app_id" ]]; then
       app_status="$(docker inspect -f '{{.State.Health.Status}}' "$app_id" 2>/dev/null || echo 'starting')"
     fi
 
-    if [[ "$DB_MODE" == "embedded" ]]; then
-      mysql_id="$(dc ps -q mysql 2>/dev/null || true)"
-      mysql_status="starting"
-      if [[ -n "$mysql_id" ]]; then
-        mysql_status="$(docker inspect -f '{{.State.Health.Status}}' "$mysql_id" 2>/dev/null || echo 'starting')"
+    if [[ "$app_status" == "healthy" ]]; then
+      echo "[OK] 应用容器（app）已 healthy！"
+      echo "     算法 HTTP API  : http://127.0.0.1:${API_PORT}/healthz"
+      if [[ "${CONSOLE_ENABLED}" == "true" ]]; then
+        echo "     测试控制台 UI  : http://127.0.0.1:${CONSOLE_PORT}"
       fi
-      if [[ "$mysql_status" == "healthy" && "$app_status" == "healthy" ]]; then
-        echo "[OK] 双容器（mysql + app）均已 healthy！"
-        echo "     算法 HTTP API    : http://127.0.0.1:${API_PORT}/healthz"
-        if [[ "${CONSOLE_ENABLED}" == "true" ]]; then
-          echo "     测试控制台 UI    : http://127.0.0.1:${CONSOLE_PORT}"
-        fi
-        echo "     宿主机日志目录   : ${LOG_DIR}"
-        echo "     MySQL 持久化目录 : ${DATA_DIR}/mysql（未暴露任何宿主机端口）"
-        return 0
-      fi
-    else
-      if [[ "$app_status" == "healthy" ]]; then
-        echo "[OK] 应用容器（app，外接数据库模式）已 healthy！"
-        echo "     算法 HTTP API  : http://127.0.0.1:${API_PORT}/healthz"
-        if [[ "${CONSOLE_ENABLED}" == "true" ]]; then
-          echo "     测试控制台 UI  : http://127.0.0.1:${CONSOLE_PORT}"
-        fi
-        echo "     外接数据库     : $(redact_database_url "${DATABASE_URL}")"
-        echo "     宿主机日志目录 : ${LOG_DIR}"
-        return 0
-      fi
+      echo "     外接数据库     : $(redact_database_url "${DATABASE_URL}")"
+      echo "     宿主机日志目录 : ${LOG_DIR}"
+      return 0
     fi
 
     sleep 3
     elapsed=$((elapsed + 3))
   done
 
-  if [[ "$DB_MODE" == "embedded" ]]; then
-    echo "[ERROR] 等待超时（mysql=${mysql_status:-unknown}, app=${app_status:-unknown}），请检查日志：" >&2
-    echo "        bash deploy.sh logs mysql" >&2
-  else
-    echo "[ERROR] 等待超时（app=${app_status:-unknown}），请检查外接数据库连通性与日志：" >&2
-  fi
+  echo "[ERROR] 等待超时（app=${app_status:-unknown}），请检查外接 OceanBase/MySQL 连通性与日志：" >&2
   echo "        bash deploy.sh logs supervisor" >&2
   echo "        bash deploy.sh logs docker" >&2
   exit 1
@@ -262,19 +220,13 @@ cmd_check() {
   "${COMPOSE_BIN[@]}" version
   echo "=== 2. 关键配置检查（已自动脱敏） ==="
   echo "  ENV_FILE         = ${ENV_FILE}"
-  echo "  DB_MODE          = ${DB_MODE}"
+  echo "  DEPLOY_ARCH      = external-db-only（仅 app 容器，外接 OceanBase / MySQL 8.0）"
   echo "  DATABASE_URL     = $(redact_database_url "${DATABASE_URL}")"
   echo "  APP_IMAGE        = ${APP_IMAGE}:${APP_VERSION}"
-  if [[ "$DB_MODE" == "embedded" ]]; then
-    echo "  MYSQL_IMAGE      = ${MYSQL_IMAGE}"
-  else
-    echo "  MYSQL_IMAGE      = ${MYSQL_IMAGE}（external 模式不启动内置容器）"
-  fi
   echo "  API_PORT         = ${API_PORT}"
   echo "  CONSOLE_PORT     = ${CONSOLE_PORT} (CONSOLE_ENABLED=${CONSOLE_ENABLED})"
   echo "  DATA_DIR         = ${DATA_DIR}"
   echo "  LOG_DIR          = ${LOG_DIR}"
-  echo "  BACKUP_DIR       = ${BACKUP_DIR}"
   echo "  HIAGENT_BASE_URL = ${HIAGENT_BASE_URL:-<未配置>}"
   echo "  AUTH_DISABLED    = ${AUTH_DISABLED:-false}"
   if [[ -z "${HIAGENT_API_KEY:-}" || "${HIAGENT_API_KEY:-}" == "REPLACE_WITH_YOUR_HIAGENT_API_KEY" ]]; then
@@ -282,10 +234,9 @@ cmd_check() {
   else
     echo "  HIAGENT_API_KEY  = <已配置，长度 ${#HIAGENT_API_KEY}>"
   fi
-  if [[ "$DB_MODE" == "external" ]]; then
-    if [[ -z "${DATABASE_URL}" || "${DATABASE_URL}" =~ @mysql(:|/) ]]; then
-      echo "  [WARN] DB_MODE=external 但 DATABASE_URL 为空或仍指向内置容器 mysql:3306，启动前请修改为外接 OceanBase/MySQL 连接串！"
-    fi
+  local db_issue
+  if db_issue="$(database_url_issue)"; then
+    echo "  [WARN] ${db_issue}"
   fi
   warn_legacy_postgres
   echo "=== 3. 目录存在性与磁盘空间 ==="
@@ -298,7 +249,7 @@ cmd_check() {
   done < <(required_dirs)
   df -h "${SCRIPT_DIR}" | tail -n 1
   echo "=== 4. 校验 docker-compose.yaml 渲染 ==="
-  dc config -q && echo "  [OK] docker-compose.yaml 校验通过（DB_MODE=${DB_MODE}）"
+  dc config -q && echo "  [OK] docker-compose.yaml 校验通过（纯外接数据库单应用容器）"
 }
 
 cmd_load() {
@@ -325,75 +276,29 @@ cmd_load() {
 }
 
 cmd_backup() {
-  if [[ "$DB_MODE" != "embedded" ]]; then
-    echo "[INFO] 当前为外接数据库模式（DB_MODE=external），跳过本地数据库备份；请由内网 OceanBase / MySQL DBA 侧执行快照备份。"
-    return 0
-  fi
-  ensure_dirs
-  local mysql_cid
-  mysql_cid="$(dc ps -q mysql 2>/dev/null || true)"
-  if [[ -z "$mysql_cid" ]]; then
-    echo "[ERROR] mysql 容器未运行，无法执行在线备份。" >&2
-    exit 1
-  fi
-  local ts outfile
-  ts="$(date +%Y%m%d-%H%M%S)"
-  outfile="${BACKUP_DIR}/mysql-${MYSQL_DATABASE}-${ts}.sql.gz"
-  echo "[INFO] 正在热备份内置 MySQL -> ${outfile} ..."
-  if ! (docker exec "$mysql_cid" sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u"$MYSQL_USER" --single-transaction --no-tablespaces --set-gtid-purged=OFF --default-character-set=utf8mb4 --routines --triggers --hex-blob "$MYSQL_DATABASE"' | gzip > "$outfile"); then
-    rm -f "$outfile"
-    echo "[ERROR] MySQL 备份失败，已清理不完整文件: ${outfile}" >&2
-    exit 1
-  fi
-  gzip -t "$outfile"
-  if [[ ! -s "$outfile" ]]; then
-    rm -f "$outfile"
-    echo "[ERROR] MySQL 备份文件为空，已清理: ${outfile}" >&2
-    exit 1
-  fi
-  local size
-  size="$(du -h "$outfile" | awk '{print $1}')"
-  echo "[OK] 备份完成并校验通过: ${outfile} (${size})"
+  echo "[INFO] 当前为纯外接 OceanBase / MySQL 8.0 架构（无内置数据库容器），跳过本地备份；请由内网 DBA 侧执行数据库快照备份。"
+}
+
+cmd_restore() {
+  echo "[ERROR] 当前为纯外接 OceanBase / MySQL 8.0 架构（无内置数据库容器），禁止通过本地脚本执行数据库恢复，请联系内网 DBA 在目标数据库侧恢复。" >&2
+  exit 1
 }
 
 cmd_up() {
-  if [[ "$DB_MODE" == "external" ]]; then
-    if [[ -z "${DATABASE_URL}" || "${DATABASE_URL}" =~ @mysql(:|/) ]]; then
-      echo "[ERROR] 当前 DB_MODE=external，但 DATABASE_URL 未配置或仍指向内置容器 mysql:3306。" >&2
-      echo "        请在 ${ENV_FILE} 中填写外接 OceanBase/MySQL 连接串，或将 DB_MODE 设为 embedded 使用内置 MySQL 8.0。" >&2
-      exit 1
-    fi
+  local db_issue
+  if db_issue="$(database_url_issue)"; then
+    echo "[ERROR] ${db_issue}" >&2
+    exit 1
   fi
 
   warn_legacy_postgres
 
-  local loaded_images=0
   if [[ -d "${SCRIPT_DIR}/images" ]] && ! docker image inspect "${APP_IMAGE}:${APP_VERSION}" >/dev/null 2>&1; then
     cmd_load "${SCRIPT_DIR}/images"
-    loaded_images=1
-  fi
-  if [[ "$DB_MODE" == "embedded" ]] && ! docker image inspect "${MYSQL_IMAGE}" >/dev/null 2>&1; then
-    if [[ "$loaded_images" -eq 0 && -d "${SCRIPT_DIR}/images" ]]; then
-      cmd_load "${SCRIPT_DIR}/images"
-    fi
-    if ! docker image inspect "${MYSQL_IMAGE}" >/dev/null 2>&1; then
-      echo "[WARN] 本地尚未检测到内置数据库镜像 ${MYSQL_IMAGE}；离线环境请先导入 MySQL 镜像包（docker load -i images/mysql-*.tar）。" >&2
-    fi
   fi
 
   ensure_dirs
-  if [[ "$DB_MODE" == "embedded" ]]; then
-    echo "[INFO] 启动双容器（mysql + app，DB_MODE=embedded，附加 --remove-orphans 清理已停用孤立容器，绝不删除宿主机数据目录）..."
-  else
-    local old_mysql_cid
-    old_mysql_cid="$(dc_all ps -a -q mysql 2>/dev/null || true)"
-    if [[ -n "$old_mysql_cid" ]]; then
-      echo "[INFO] 检测到切换为 external 模式前遗留的内置 mysql 容器，正在停止并移除（绝不删除 ${DATA_DIR}/mysql 数据目录）..."
-      dc_all stop mysql >/dev/null 2>&1 || true
-      dc_all rm -f mysql >/dev/null 2>&1 || true
-    fi
-    echo "[INFO] 启动应用容器（app，DB_MODE=external，附加 --remove-orphans 清理已停用孤立容器，绝不删除宿主机数据目录）..."
-  fi
+  echo "[INFO] 启动应用容器（app，外接 OceanBase / MySQL 8.0；附加 --remove-orphans 清理已停用孤立容器，绝不删除宿主机数据目录）..."
   dc up -d --remove-orphans
   wait_healthy 120
 }
@@ -466,19 +371,20 @@ cmd_upgrade() {
       exit 1
     fi
     tar_file="${candidates[0]}"
-    echo "[INFO] 自动定位到增量包镜像: ${tar_file}"
+    echo "[INFO] 自动定位到应用镜像包: ${tar_file}"
   fi
   if [[ -z "$tar_file" || ! -f "$tar_file" ]]; then
     echo "[ERROR] 用法: bash deploy.sh [--no-mkdir] upgrade [--sync-config] <新镜像.tar或升级包目录> [新版本号]" >&2
     exit 1
   fi
 
-  if [[ "$DB_MODE" == "embedded" ]]; then
-    echo "=== 步骤 1/4: 升级前自动热备内置 MySQL ==="
-    cmd_backup
-  else
-    echo "=== 步骤 1/4: 外接数据库模式（DB_MODE=external），跳过本地备份（请确认 DBA 侧已完成快照） ==="
+  local db_issue
+  if db_issue="$(database_url_issue)"; then
+    echo "[ERROR] 升级前校验失败：${db_issue}" >&2
+    exit 1
   fi
+
+  echo "=== 步骤 1/4: 确认外接 OceanBase / MySQL 8.0 快照已由 DBA 侧完成 ==="
 
   echo "=== 步骤 2/4: 加载新版本应用镜像 ==="
   local load_out
@@ -493,11 +399,7 @@ cmd_upgrade() {
   fi
 
   if [[ -n "$new_version" ]]; then
-    if [[ "$DB_MODE" == "embedded" ]]; then
-      echo "=== 步骤 3/4: 更新 ${ENV_FILE} 中 APP_VERSION=${new_version} 并仅重建 app 容器（不动 mysql，保留既有 .env 业务/HiAgent 配置） ==="
-    else
-      echo "=== 步骤 3/4: 更新 ${ENV_FILE} 中 APP_VERSION=${new_version} 并平滑重建 app 容器（保留既有 .env 业务/HiAgent 配置） ==="
-    fi
+    echo "=== 步骤 3/4: 更新 ${ENV_FILE} 中 APP_VERSION=${new_version} 并平滑重建 app 容器（保留既有 .env 业务/HiAgent/数据库配置） ==="
     if grep -q '^APP_VERSION=' "$ENV_FILE"; then
       sed -i.bak "s|^APP_VERSION=.*|APP_VERSION=${new_version}|" "$ENV_FILE"
       rm -f "${ENV_FILE}.bak"
@@ -514,37 +416,8 @@ cmd_upgrade() {
   wait_healthy 120
 }
 
-cmd_restore() {
-  if [[ "$DB_MODE" != "embedded" ]]; then
-    echo "[ERROR] 当前为外接数据库模式（DB_MODE=external），禁止通过本地脚本执行数据库恢复，请联系 OceanBase / MySQL DBA 在数据库侧恢复。" >&2
-    exit 1
-  fi
-  local backup_file="${1:-}"
-  if [[ -z "$backup_file" || ! -f "$backup_file" ]]; then
-    echo "[ERROR] 用法: bash deploy.sh restore <备份文件.sql.gz>" >&2
-    exit 1
-  fi
-  gzip -t "$backup_file"
-  local mysql_cid
-  mysql_cid="$(dc ps -q mysql 2>/dev/null || true)"
-  if [[ -z "$mysql_cid" ]]; then
-    echo "[ERROR] mysql 容器未运行，请先启动 mysql（docker compose --env-file ${ENV_FILE} -f ${COMPOSE_FILE} --profile embedded-mysql up -d mysql）。" >&2
-    exit 1
-  fi
-  echo "[INFO] 暂停 app 容器避免恢复期间并发写入..."
-  dc stop app || true
-  echo "[INFO] 正在恢复内置 MySQL <- ${backup_file} ..."
-  if ! (gunzip -c "$backup_file" | docker exec -i "$mysql_cid" sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -u"$MYSQL_USER" --default-character-set=utf8mb4 "$MYSQL_DATABASE"'); then
-    echo "[ERROR] 内置 MySQL 恢复失败（app 保持停止以防数据错乱），请排查备份文件后重试。" >&2
-    exit 1
-  fi
-  echo "[INFO] 重新启动 app 容器..."
-  dc start app
-  wait_healthy 120
-}
-
 cmd_status() {
-  echo "--- 当前模式: DB_MODE=${DB_MODE} ---"
+  echo "--- 当前架构: 纯外接 OceanBase / MySQL 8.0 单应用容器 ---"
   dc ps
   echo "--- 容器资源占用 ---"
   local cids
@@ -566,13 +439,6 @@ cmd_logs() {
     docker)
       dc logs --tail 200 -f app
       ;;
-    mysql)
-      if [[ "$DB_MODE" != "embedded" ]]; then
-        echo "[ERROR] 当前为外接数据库模式（DB_MODE=external），无内置 mysql 容器日志。" >&2
-        exit 1
-      fi
-      dc logs --tail 200 -f mysql
-      ;;
     supervisor|api|worker|qa-worker|sender|console)
       local f="${LOG_DIR}/${target}.log"
       if [[ ! -f "$f" ]]; then
@@ -583,7 +449,7 @@ cmd_logs() {
       fi
       ;;
     *)
-      echo "[ERROR] 未知日志目标: $target（可选: supervisor|api|worker|qa-worker|sender|console|mysql|docker）" >&2
+      echo "[ERROR] 未知日志目标: $target（可选: supervisor|api|worker|qa-worker|sender|console|docker）" >&2
       exit 1
       ;;
   esac
@@ -598,10 +464,10 @@ case "$CMD" in
   up)       cmd_up ;;
   upgrade)  cmd_upgrade "$@" ;;
   backup)   cmd_backup ;;
-  restore)  cmd_restore "$@" ;;
+  restore)  cmd_restore ;;
   status)   cmd_status ;;
   logs)     cmd_logs "$@" ;;
   restart)  dc up -d --no-deps --force-recreate app && wait_healthy 120 ;;
-  down)     echo "[INFO] 停止并移除容器（宿主机数据目录 ${DATA_DIR} 保持完整不删）..."; dc_all down --remove-orphans ;;
+  down)     echo "[INFO] 停止并移除容器（宿主机数据目录 ${DATA_DIR} 保持完整不删）..."; dc down --remove-orphans ;;
   *)        echo "[ERROR] 未知命令: $CMD" >&2; usage; exit 1 ;;
 esac
