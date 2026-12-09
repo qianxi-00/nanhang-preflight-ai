@@ -1133,3 +1133,139 @@ def test_sm13_dedup_macro_blocks_does_not_mutate_cached_result_dict():
     # List element updated to shallow copy with 1 block, original cached dict untouched (still 2 blocks)!
     assert len(sop_results[0]['blocks']) == 1
     assert len(cached_macro_res['blocks']) == 2
+
+
+# ===========================================================================
+# Review Round 2 regressions (SM2-01, SM2-02)
+# ===========================================================================
+
+
+def test_sm2_01_factual_anchoring_eliminates_all_6_real_data_false_positive_classes():
+    # Class 1: N个人 -> N人 & 1个+角色 -> 1名+角色
+    s1 = source('main', 1, '今天客舱机组一共六个人，旅客里有三十个人是团队，另外有一个党员。', speaker='purser')
+    # Class 2: ASR letter-digit spacing (R 三版 / A 320 / CZ 3101) + _CABIN_DOOR_RE excludes 版本号 (R3版)
+    s2 = source('main', 2, '按照R 三版手册执行，本班执飞CZ 3101，机型A 320，重点核查L 1门状态。', speaker='purser')
+    # Class 3: Time adverbs 前一日/前一晚/前一天/上一班/下一班 must not normalize to bare digit 1
+    s3 = source('main', 3, '前一日出现过一次延误，前一晚航班备降，上一班交接正常，下一班继续跟进。', speaker='purser')
+    # Class 4: Indefinite singular 一名旅客 / 一位乘客 generalizing singular 乘客/旅客
+    s4 = source('main', 4, '登机后乘客要求下机，乘务员立即报告机长并核查该旅客行李。', speaker='purser')
+    # Class 5: Stand / date / door \d+号 only require bare numeric grounding in ev_nums
+    s5 = source('main', 5, '十二月五号航班停靠二十六停机位，二门廊桥对接。', speaker='purser')
+    # Class 6: Adjacent ascending dual digits 左右12门 / 12号位
+    s6 = source('main', 6, '左右一二门由一二号位负责交叉检查。', speaker='purser')
+    # Negated role guard: 无党员 / 没有党员 MUST still catch hallucinated 一名党员
+    s7 = source('main', 7, '本班没有党员，全体组员按常规分工配合。', speaker='purser')
+    # Real hallucination baseline
+    s8 = source('main', 8, '三号位负责确认颠簸呼唤铃和客舱应急处置。', speaker='purser')
+
+    all_segs = [s1, s2, s3, s4, s5, s6, s7, s8]
+    sources = {('main', s['segment_id'], s['seq']): s for s in all_segs}
+
+    # All 6 legitimate classes MUST pass with zero false positives!
+    assert find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '机组共6人，团队旅客30人，另有1名党员。', 'evidence': [ref(s1)]},
+        sources,
+    ) == []
+    assert find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '按R3版手册执行（R3要求），CZ3101（A320）核查L1门。', 'evidence': [ref(s2)]},
+        sources,
+    ) == []
+    assert find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '前一日延误、前一晚备降，上一班交接正常、下一班继续跟进，某一天曾作复盘。', 'evidence': [ref(s3)]},
+        sources,
+    ) == []
+    assert find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '一名旅客要求下机，一位乘务员随即核查并报告机长。', 'evidence': [ref(s4)]},
+        sources,
+    ) == []
+    assert find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '12月5号停靠26号停机位，2号门廊桥对接。', 'evidence': [ref(s5)]},
+        sources,
+    ) == []
+    assert find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '左右1、2门由1号位与2号位负责交叉检查。', 'evidence': [ref(s6)]},
+        sources,
+    ) == []
+
+    # Negated role word MUST NOT allow indefinite singular hallucination!
+    assert '1名' in find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '本班有一名党员带头开展工作。', 'evidence': [ref(s7)]},
+        sources,
+    )
+    assert '1' in find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '本班有一位党员带头开展工作。', 'evidence': [ref(s7)]},
+        sources,
+    )
+    # >=2 plural counts, ungrounded stand/door, and all 3 real hallucinations MUST stay caught!
+    assert '2名' in find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '两名旅客要求下机。', 'evidence': [ref(s4)]},
+        sources,
+    )
+    assert '28号' in find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '停靠28号停机位。', 'evidence': [ref(s5)]},
+        sources,
+    )
+    missing_real = find_ungrounded_facts(
+        {'kind': 'paragraph', 'text': '本班停靠远机位，成立三人灭火小组，中度颠簸响2声呼唤铃，核查R3门。', 'evidence': [ref(s8)]},
+        sources,
+    )
+    assert {'远机位', '3人', '2声', 'R3'} <= set(missing_real)
+
+
+def test_sm2_02_multiturn_qa_followup_question_inherits_prior_aspect_context():
+    s1 = source('main', 1, '三号位，抽查一下无准备陆地撤离的口令怎么喊？', speaker='purser')
+    s2 = source('main', 2, '解开安全带，快速离开，不要拿行李。', speaker='crew-3')
+    s3 = source('main', 3, '还有前半句呢？弯腰低头那句怎么说？', speaker='purser')
+    s4 = source('main', 4, '防冲击姿势，弯腰低头紧抓脚踝。', speaker='crew-3')
+    s5 = source('main', 5, '嗯，注意动作和声音到位。', speaker='purser')
+    # Fake QA: monologue where purser talks alone without aspect/answer grounding
+    s6 = source('main', 6, '今天客舱秩序总体平稳，大家注意巡视。', speaker='purser')
+    all_segs = [s1, s2, s3, s4, s5, s6]
+    sources = {('main', s['segment_id'], s['seq']): s for s in all_segs}
+
+    # 5-turn follow-up QA: Q2 mentions "口令" while s3 itself is anaphoric ("还有前半句呢？弯腰低头那句怎么说？").
+    # Because q0 (s1) already grounded "口令", Q2 inherits prior turns' evidence for _QA_ASPECT_GUARDS!
+    five_turn_qa = {
+        'kind': 'qa',
+        'title': '无准备撤离口令抽查',
+        'source_mode': 'dialogue',
+        'turns': [
+            {'role': 'question', 'text': '抽查三号位无准备陆地撤离口令。', 'evidence': [ref(s1)]},
+            {'role': 'answer', 'text': '解开安全带、快速离开、不要拿行李。', 'evidence': [ref(s2)]},
+            {'role': 'question', 'text': '追问防冲击弯腰低头前半句口令怎么说？', 'evidence': [ref(s3)]},
+            {'role': 'answer', 'text': '防冲击姿势，弯腰低头紧抓脚踝。', 'evidence': [ref(s4)]},
+            {'role': 'answer', 'text': '补充提醒动作和声音到位。', 'evidence': [ref(s4), ref(s5)]},
+        ],
+        'evidence': [ref(s1), ref(s2), ref(s3), ref(s4), ref(s5)],
+    }
+    validated = _validate_qa_turns(five_turn_qa, sources)
+    assert validated['kind'] == 'qa'
+    assert len(validated['turns']) == 5
+
+    # Ungrounded q0 MUST still degrade to paragraph!
+    bad_q0 = {
+        'kind': 'qa',
+        'title': '伪抽查口令',
+        'source_mode': 'dialogue',
+        'turns': [
+            {'role': 'question', 'text': '抽查无准备撤离口令。', 'evidence': [ref(s6)]},
+            {'role': 'answer', 'text': '答复保持巡视。', 'evidence': [ref(s2)]},
+        ],
+        'evidence': [ref(s6), ref(s2)],
+    }
+    assert _validate_qa_turns(bad_q0, sources)['kind'] == 'paragraph'
+
+    # Follow-up question introducing a completely ungrounded NEW aspect ("使用时间") NOT in q0 or prior turns MUST still degrade!
+    bad_followup_aspect = {
+        'kind': 'qa',
+        'title': '伪追问有效期',
+        'source_mode': 'dialogue',
+        'turns': [
+            {'role': 'question', 'text': '抽查三号位无准备陆地撤离口令。', 'evidence': [ref(s1)]},
+            {'role': 'answer', 'text': '解开安全带、快速离开。', 'evidence': [ref(s2)]},
+            {'role': 'question', 'text': '追问弯腰低头那句的有效期和使用时间？', 'evidence': [ref(s3)]},
+            {'role': 'answer', 'text': '弯腰低头紧抓脚踝。', 'evidence': [ref(s4)]},
+        ],
+        'evidence': [ref(s1), ref(s2), ref(s3), ref(s4)],
+    }
+    assert _validate_qa_turns(bad_followup_aspect, sources)['kind'] == 'paragraph'

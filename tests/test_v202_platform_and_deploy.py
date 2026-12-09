@@ -1244,3 +1244,117 @@ def test_deploy_p1_4_p2_3_p3_6_rollback_configs_dir_guard_and_env_edge_cases(tmp
     assert 'APP_VERSION=v2.0.1' in test_env.read_text(encoding='utf-8')
     assert list(work.glob('config.prod.yaml.bak.*'))
     assert list(work.glob('docker-compose.yaml.bak.*'))
+
+
+# ── Review Round 2 regressions (DEPLOY-R2-P3-1, PLAT-R2-P3-3) ────────────────
+
+
+def test_deploy_r2_p3_1_bad_version_fails_before_sync_upgrade_configs(tmp_path):
+    """DEPLOY-R2-P3-1: cmd_upgrade must reject invalid new_version BEFORE touching config.prod.yaml/docker-compose.yaml."""
+    bash_bin = _find_bash()
+    if bash_bin is None:
+        pytest.skip('No working bash interpreter available in test environment')
+
+    work = tmp_path / 'deploy_badver'
+    pkg = tmp_path / 'pkg_v202'
+    work.mkdir()
+    (pkg / 'images').mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / 'deploy' / 'intranet' / 'deploy.sh', work / 'deploy.sh')
+
+    v201_cfg = 'sop:\n  group_max_points: 6\n'
+    v202_cfg = 'sop:\n  group_max_points: 8\n'
+    v201_compose = 'services:\n  app:\n    image: nanhang-preflight-ai:${APP_VERSION}\n'
+    v202_compose = 'services:\n  app:\n    image: nanhang-preflight-ai:${APP_VERSION}\n    mem_limit: 4g\n'
+    (work / 'config.prod.yaml').write_text(v201_cfg, encoding='utf-8')
+    (work / 'docker-compose.yaml').write_text(v201_compose, encoding='utf-8')
+    (pkg / 'config.prod.yaml').write_text(v202_cfg, encoding='utf-8')
+    (pkg / 'docker-compose.yaml').write_text(v202_compose, encoding='utf-8')
+    (pkg / 'images' / 'nanhang-preflight-ai-v2.0.2.tar').write_bytes(b'fake-v202')
+    (work / 'data' / 'console').mkdir(parents=True)
+    (work / 'logs').mkdir(parents=True)
+    test_env = work / '.env'
+    test_env.write_text(
+        "DATABASE_URL='mysql+pymysql://preflight:realpass@10.0.0.8:2881/preflight?charset=utf8mb4'\n"
+        'HIAGENT_API_KEY=real-key\n'
+        'APP_IMAGE=nanhang-preflight-ai\n'
+        'APP_VERSION=v2.0.1\n'
+        'DATA_DIR=./data\n'
+        'LOG_DIR=./logs\n',
+        encoding='utf-8',
+    )
+
+    mock_bin = work / 'mock_bin'
+    mock_bin.mkdir()
+    mock_docker = mock_bin / 'docker'
+    mock_docker.write_bytes(
+        (
+            '#!/usr/bin/env bash\n'
+            'if [[ "$1" == "compose" && "$2" == "version" ]]; then echo "Docker Compose v2"; exit 0; fi\n'
+            'if [[ "$1" == "load" ]]; then echo "Loaded image: nanhang-preflight-ai:bad/tag"; exit 0; fi\n'
+            'exit 0\n'
+        ).encode('utf-8')
+    )
+    mock_docker.chmod(0o755)
+
+    def _run_upgrade(extra_args: str):
+        return subprocess.run(
+            [
+                bash_bin,
+                '-c',
+                'MOCK_DIR=' + shlex.quote(mock_bin.as_posix()) + '; '
+                'if command -v cygpath >/dev/null 2>&1; then MOCK_DIR="$(cygpath -u "$MOCK_DIR")"; fi; '
+                'export PATH="${MOCK_DIR}:${PATH}"; '
+                f'cd {shlex.quote(work.as_posix())}; '
+                f'bash deploy.sh --no-mkdir upgrade --sync-config {shlex.quote(pkg.as_posix())} {extra_args}',
+            ],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+        )
+
+    # Case 1: explicit invalid CLI arg "bad/version" fails BEFORE sync_upgrade_configs
+    r1 = _run_upgrade('"bad/version"')
+    assert r1.returncode != 0
+    assert (work / 'config.prod.yaml').read_text(encoding='utf-8') == v201_cfg
+    assert (work / 'docker-compose.yaml').read_text(encoding='utf-8') == v201_compose
+    assert not list(work.glob('config.prod.yaml.bak.*'))
+
+    # Case 2: invalid version parsed from `docker load` output ALSO fails BEFORE sync_upgrade_configs
+    r2 = _run_upgrade('')
+    assert r2.returncode != 0
+    assert (work / 'config.prod.yaml').read_text(encoding='utf-8') == v201_cfg
+    assert (work / 'docker-compose.yaml').read_text(encoding='utf-8') == v201_compose
+    assert not list(work.glob('config.prod.yaml.bak.*'))
+
+
+def test_plat_r2_p3_3_basic_auth_unclosed_quote_redaction_and_preamble_trailing_comma():
+    """PLAT-R2-P3-3: redact Basic auth & unclosed quoted secrets; guard _strip_trailing_commas against prose [3.5\" 屏]."""
+    from time import perf_counter
+    from preflight_ai.platform.hiagent_model import _parse_json_dict_with_reason
+
+    # (a) Authorization: Basic <b64> & Proxy-Authorization: Basic <b64> redacted without hurting normal prose
+    basic_line = 'Authorization: Basic dXNlcjpzZWNyZXQ= Proxy-Authorization: Basic cHJveHk6cGFzcw=='
+    masked_basic = redact_secrets(basic_line)
+    assert 'dXNlcjpzZWNyZXQ=' not in masked_basic
+    assert 'cHJveHk6cGFzcw==' not in masked_basic
+    assert redact_secrets('Basic health check passed') == 'Basic health check passed'
+
+    # Unclosed double/single quoted secret values (e.g. truncated log lines) MUST be redacted in O(n) time
+    unclosed_dq = redact_secrets('token="unclosed_secret_value')
+    assert 'unclosed_secret_value' not in unclosed_dq and 'token="***' in unclosed_dq
+    unclosed_sq = redact_secrets("api_key='unclosed_single_secret")
+    assert 'unclosed_single_secret' not in unclosed_sq and "api_key='***" in unclosed_sq
+
+    # Linear time check on long unclosed quoted string
+    t0 = perf_counter()
+    long_unclosed = redact_secrets('token="' + 'a' * 20000)
+    assert (perf_counter() - t0) < 0.05
+    assert 'aaaa' not in long_unclosed
+
+    # (b) Preamble prose brackets/braces with stray inch-quote MUST NOT flip quote state in _strip_trailing_commas
+    parsed1, reason1 = _parse_json_dict_with_reason('前言 [3.5" 屏] 然后 {"val": "a,}",}')
+    assert reason1 == 'ok' and parsed1 == {'val': 'a,}'}
+
+    parsed2, reason2 = _parse_json_dict_with_reason('前言 {注意 3.5" 屏} 然后 {"val": "a,}",}')
+    assert reason2 == 'ok' and parsed2 == {'val': 'a,}'}

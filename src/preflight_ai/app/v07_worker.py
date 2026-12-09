@@ -18,6 +18,7 @@ from preflight_ai.modules.sop_review.v07_review import (
     ReviewError,
     _DEFAULT_GROUP_MAX_POINTS,
     _Findings,
+    _PLAN_RETRY_RESERVE_GENERATION,
     _combine_scans,
     _digest,
     _findings,
@@ -30,7 +31,7 @@ from preflight_ai.modules.sop_review.v07_review import (
     _snapshot,
     review,
 )
-from preflight_ai.modules.sop_review.v07_service import MAIN_LIVE, MINUTES, SopService
+from preflight_ai.modules.sop_review.v07_service import MINUTES, SopService
 from preflight_ai.modules.sop_review.v07_windows import WindowBudgetError, transcript_windows
 from preflight_ai.modules.sop_review.v08_final_evidence import (
     _POLICY as _RECHECK_POLICY,
@@ -186,7 +187,7 @@ def _deep_verify_uncovered(runtime, key: str, group: list[dict], segments: list[
 
     def fits_group(sub_group: list[dict], window: list[dict]) -> bool:
         prompt, payload = _scan_request('final', sub_group, window, asr_glossary=asr_glossary,
-                                        retry_generation=retry_generation)
+                                        retry_generation=_PLAN_RETRY_RESERVE_GENERATION)
         return runtime.fits(prompt, payload, _Findings)
 
     def verify_sub(sub_key: str, sub_group: list[dict]) -> list[dict]:
@@ -654,7 +655,7 @@ class Worker:
     @contextmanager
     def heartbeat(self, claim, *, cancel_event=None):
         done = Event()
-        base_period = min(1.5, self.settings.v07_lease_seconds / 3) if claim['kind'] == MAIN_LIVE else self.settings.v07_lease_seconds / 3
+        base_period = min(1.5, self.settings.v07_lease_seconds / 3) if not claim.get('phase_final') else self.settings.v07_lease_seconds / 3
 
         def renew():
             wait_seconds = base_period

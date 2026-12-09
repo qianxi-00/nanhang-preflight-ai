@@ -543,12 +543,17 @@ sync_upgrade_configs() {
   fi
 }
 
-set_env_app_version() {
+validate_app_version() {
   local ver="$1"
   if [[ -z "$ver" || ! "$ver" =~ ^[A-Za-z0-9._-]+$ ]]; then
     echo "[ERROR] 非法 APP_VERSION 值: ${ver}" >&2
     exit 1
   fi
+}
+
+set_env_app_version() {
+  local ver="$1"
+  validate_app_version "$ver"
   if grep -q '^APP_VERSION=' "$ENV_FILE"; then
     sed -i.bak "s|^APP_VERSION=.*|APP_VERSION=${ver}|" "$ENV_FILE"
     rm -f "${ENV_FILE}.bak"
@@ -599,6 +604,9 @@ cmd_upgrade() {
     echo "[ERROR] 用法: bash deploy.sh [--no-mkdir] upgrade [--sync-config] <新镜像.tar或升级包目录> [新版本号]" >&2
     exit 1
   fi
+  if [[ -n "$new_version" ]]; then
+    validate_app_version "$new_version"
+  fi
 
   local db_issue
   if db_issue="$(database_url_issue)"; then
@@ -614,6 +622,9 @@ cmd_upgrade() {
   echo "$load_out"
   if [[ -z "$new_version" ]]; then
     new_version="$(echo "$load_out" | awk -F':' '/Loaded image:/{print $NF; exit}' | tr -d '[:space:]')"
+  fi
+  if [[ -n "$new_version" ]]; then
+    validate_app_version "$new_version"
   fi
 
   if [[ -n "$pkg_dir" ]]; then

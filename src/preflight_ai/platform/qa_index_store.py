@@ -10,6 +10,7 @@ from math import log
 import re
 import struct
 from threading import Event, Lock, Thread
+from time import monotonic, sleep
 from unicodedata import normalize
 from uuid import uuid4
 
@@ -720,6 +721,8 @@ _VEC_CACHE_MAX_FLOATS = 64_000_000
 _LEX_CACHE_MAX_CHUNKS = 12_000
 _LEX_CACHE_MAX_POSTINGS = 5_000_000
 _LOAD_LOCKS_PRUNE_THRESHOLD = 4096
+_SCHEMA_CAPS_RECHECK_SECONDS = 5.0
+_GC_DEADLOCK_MAX_RETRIES = 3
 
 
 def _pack_embedding(vec) -> bytes | None:
@@ -933,6 +936,15 @@ def _is_mysql_table_exists_error(exc: Exception) -> bool:
     return '1050' in msg and 'already exists' in msg
 
 
+def _is_mysql_deadlock_error(exc: Exception) -> bool:
+    orig = getattr(exc, 'orig', exc)
+    args = getattr(orig, 'args', ())
+    if args and args[0] == 1213:
+        return True
+    msg = str(orig).lower()
+    return '1213' in msg or 'deadlock' in msg
+
+
 class IndexStore:
     max_outbox_attempts = _MAX_OUTBOX_ATTEMPTS
 
@@ -978,6 +990,9 @@ class IndexStore:
         if not hasattr(self, '_schema_caps_lock'):
             self._schema_caps_lock = Lock()
             self._schema_caps = None
+            self._schema_caps_checked_at = 0.0
+        if not hasattr(self, '_schema_caps_checked_at'):
+            self._schema_caps_checked_at = 0.0
         if not hasattr(self, '_cache_lock'):
             self._cache_lock = Lock()
             self._vec_cache = OrderedDict()
@@ -986,10 +1001,16 @@ class IndexStore:
             self._lex_cache_chunks = 0
             self._lex_cache_postings = 0
             self._lex_epoch: dict[tuple[str, int], int] = {}
+            self._lex_oversized: set[tuple[str, int]] = set()
+            self._lex_ver_postings: dict[tuple[str, int], int] = {}
         if not hasattr(self, '_lex_cache_postings'):
             self._lex_cache_postings = 0
         if not hasattr(self, '_lex_epoch'):
             self._lex_epoch = {}
+        if not hasattr(self, '_lex_oversized'):
+            self._lex_oversized = set()
+        if not hasattr(self, '_lex_ver_postings'):
+            self._lex_ver_postings = {}
         if not hasattr(self, '_load_locks_guard'):
             self._load_locks_guard = Lock()
             self._load_locks: dict[tuple, Lock] = {}
@@ -997,7 +1018,10 @@ class IndexStore:
             self._lex_warm_lock = Lock()
             self._lex_warm_stop = Event()
             self._lex_warm_pending: OrderedDict[tuple[str, int], None] = OrderedDict()
+            self._lex_warm_scopes: dict[tuple[str, int], frozenset[tuple[str, int]]] = {}
             self._lex_warm_thread: Thread | None = None
+        if not hasattr(self, '_lex_warm_scopes'):
+            self._lex_warm_scopes = {}
 
     def _prune_idle_load_locks(self, predicate=None) -> None:
         with self._load_locks_guard:
@@ -1226,12 +1250,18 @@ class IndexStore:
                 'embedding_blob': True,
                 'updated_at': True,
             }
+            self._schema_caps_checked_at = monotonic()
 
     def _caps(self, conn) -> dict[str, bool]:
         self._init_runtime_state()
+        now = monotonic()
         with self._schema_caps_lock:
-            if self._schema_caps is not None:
-                return self._schema_caps
+            cached = self._schema_caps
+            if cached is not None and (
+                all(cached.get(k) for k in ('stats', 'postings', 'embedding_blob', 'updated_at'))
+                or (now - self._schema_caps_checked_at) < _SCHEMA_CAPS_RECHECK_SECONDS
+            ):
+                return cached
         insp = inspect(conn)
         ver_cols = {c['name'] for c in insp.get_columns(versions.name)} if insp.has_table(versions.name) else set()
         chunk_cols = {c['name'] for c in insp.get_columns(chunks.name)} if insp.has_table(chunks.name) else set()
@@ -1244,6 +1274,7 @@ class IndexStore:
         }
         with self._schema_caps_lock:
             self._schema_caps = caps
+            self._schema_caps_checked_at = now
         return caps
 
     def close(self):
@@ -1251,6 +1282,7 @@ class IndexStore:
         with self._lex_warm_lock:
             self._lex_warm_stop.set()
             self._lex_warm_pending.clear()
+            self._lex_warm_scopes.clear()
             warm_thread = self._lex_warm_thread
         if warm_thread is not None and warm_thread.is_alive():
             warm_thread.join(timeout=2.0)
@@ -1271,6 +1303,8 @@ class IndexStore:
             self._lex_cache.clear()
             self._lex_cache_chunks = 0
             self._lex_cache_postings = 0
+            self._lex_oversized.clear()
+            self._lex_ver_postings.clear()
         self._prune_idle_load_locks()
 
     def _invalidate_version_cache(self, document_id, version, *, expected_pre_epoch: int | None = None):
@@ -1278,10 +1312,13 @@ class IndexStore:
         key = (document_id, version)
         with self._lex_warm_lock:
             self._lex_warm_pending.pop(key, None)
+            self._lex_warm_scopes.pop(key, None)
         with self._cache_lock:
             prev_epoch = self._lex_epoch.get(key, 0)
             new_epoch = prev_epoch + 1
             self._lex_epoch[key] = new_epoch
+            self._lex_oversized.discard(key)
+            self._lex_ver_postings.pop(key, None)
             for vkey in [k for k in self._vec_cache if k[0] == document_id and k[1] == version]:
                 _, _, num_floats = self._vec_cache.pop(vkey)
                 self._vec_cache_floats -= num_floats
@@ -1301,8 +1338,11 @@ class IndexStore:
         key = (document_id, version)
         with self._lex_warm_lock:
             self._lex_warm_pending.pop(key, None)
+            self._lex_warm_scopes.pop(key, None)
         with self._cache_lock:
             self._lex_epoch[key] = self._lex_epoch.get(key, 0) + 1
+            self._lex_oversized.discard(key)
+            self._lex_ver_postings.pop(key, None)
             lex = self._lex_cache.pop(key, None)
             if lex is not None:
                 self._lex_cache_chunks = max(0, self._lex_cache_chunks - lex['count'])
@@ -1328,13 +1368,19 @@ class IndexStore:
             self._lex_warm_thread = thread
             thread.start()
 
-    def _warm_one_lexical_version(self, key: tuple[str, int], *, stop: Event | None = None) -> bool:
+    def _warm_one_lexical_version(
+        self,
+        key: tuple[str, int],
+        *,
+        stop: Event | None = None,
+        protected_keys: set[tuple[str, int]] | frozenset[tuple[str, int]] | None = None,
+    ) -> bool:
         """Load and populate L1 lexical cache for one version with epoch-guarded stale-write protection."""
         with self._version_load_lock(('lex', key[0], key[1])):
             if self._lex_warm_stop.is_set() or (stop is not None and stop.is_set()):
                 return False
             with self._cache_lock:
-                if key in self._lex_cache:
+                if key in self._lex_cache or key in self._lex_oversized:
                     return False
                 epoch = self._lex_epoch.get(key, 0)
             with self._connection_lock, self.engine.connect() as conn:
@@ -1352,7 +1398,7 @@ class IndexStore:
             if not raw_rows or self._lex_warm_stop.is_set() or (stop is not None and stop.is_set()):
                 return False
             built = _build_lexical_version(raw_rows)
-            return self._put_lexical_cache(key, built, expected_epoch=epoch)
+            return self._put_lexical_cache(key, built, expected_epoch=epoch, protected_keys=protected_keys)
 
     def _run_lex_warmup(self) -> None:
         while not self._lex_warm_stop.is_set():
@@ -1361,18 +1407,24 @@ class IndexStore:
                     self._lex_warm_thread = None
                     return
                 key, _ = self._lex_warm_pending.popitem(last=False)
+                scope_keys = self._lex_warm_scopes.pop(key, None)
             with self._cache_lock:
-                if key in self._lex_cache:
+                if key in self._lex_cache or key in self._lex_oversized:
+                    continue
+                if scope_keys and (
+                    any(k in self._lex_oversized for k in scope_keys)
+                    or sum(self._lex_ver_postings.get(k, 0) for k in scope_keys) > _LEX_CACHE_MAX_POSTINGS
+                ):
                     continue
             try:
-                self._warm_one_lexical_version(key)
+                self._warm_one_lexical_version(key, protected_keys=scope_keys)
             except Exception as exc:
                 _log.debug('qa_lex_warmup_error key=%s error=%s', key, type(exc).__name__)
                 if self._lex_warm_stop.is_set():
                     return
 
     def warm_active_lexical_cache(self, *, stop: Event | None = None) -> int:
-        """Warm L1 lexical cache for currently active completed documents up to _LEX_CACHE_MAX_CHUNKS."""
+        """Warm L1 lexical cache for currently active completed documents up to _LEX_CACHE_MAX_CHUNKS/POSTINGS."""
         self._init_runtime_state()
         if self._lex_warm_stop.is_set() or (stop is not None and stop.is_set()):
             return 0
@@ -1393,31 +1445,39 @@ class IndexStore:
                 .order_by(versions.c.document_id)
             )
             rows = conn.execute(q).all()
-        to_warm: list[tuple[str, int]] = []
-        planned_chunks = 0
+        if not rows:
+            return 0
+        active_keys = [(row[0], row[1]) for row in rows]
+        total_chunks = sum(int(row[2]) if len(row) > 2 and row[2] is not None else 0 for row in rows)
+        if total_chunks > _LEX_CACHE_MAX_CHUNKS:
+            return 0
+        active_set = frozenset(active_keys)
         with self._cache_lock:
-            existing_chunks = self._lex_cache_chunks
+            if (
+                any(k in self._lex_oversized for k in active_keys)
+                or sum(self._lex_ver_postings.get(k, 0) for k in active_keys) > _LEX_CACHE_MAX_POSTINGS
+            ):
+                return 0
             cached_keys = set(self._lex_cache.keys())
-        for row in rows:
-            key = (row[0], row[1])
-            if key in cached_keys:
-                continue
-            cnt = int(row[2]) if len(row) > 2 and row[2] is not None else 0
-            if cnt > _LEX_CACHE_MAX_CHUNKS:
-                continue
-            if cnt and existing_chunks + planned_chunks + cnt > _LEX_CACHE_MAX_CHUNKS:
-                continue
-            to_warm.append(key)
-            planned_chunks += cnt
+        to_warm = [k for k in active_keys if k not in cached_keys]
         warmed = 0
         for key in to_warm:
             if self._lex_warm_stop.is_set() or (stop is not None and stop.is_set()):
                 break
             try:
-                if self._warm_one_lexical_version(key, stop=stop):
+                if self._warm_one_lexical_version(key, stop=stop, protected_keys=active_set):
                     warmed += 1
             except Exception as exc:
                 _log.debug('qa_startup_lex_warmup_error key=%s error=%s', key, type(exc).__name__)
+                continue
+            with self._cache_lock:
+                if (
+                    key in self._lex_oversized
+                    or sum(self._lex_ver_postings.get(k, 0) for k in active_keys) > _LEX_CACHE_MAX_POSTINGS
+                    or self._lex_cache_chunks >= _LEX_CACHE_MAX_CHUNKS
+                    or self._lex_cache_postings >= _LEX_CACHE_MAX_POSTINGS
+                ):
+                    break
         return warmed
 
     def wait_lexical_warmup(self, timeout: float = 5.0) -> bool:
@@ -1430,17 +1490,39 @@ class IndexStore:
         thread.join(timeout=timeout)
         return not thread.is_alive()
 
-    def _put_lexical_cache(self, key, built, *, expected_epoch: int | None = None) -> bool:
+    def _put_lexical_cache(
+        self,
+        key,
+        built,
+        *,
+        expected_epoch: int | None = None,
+        protected_keys: set[tuple[str, int]] | frozenset[tuple[str, int]] | None = None,
+    ) -> bool:
         self._init_runtime_state()
         posting_count = int(built.get('posting_count', 0))
-        if built['count'] > _LEX_CACHE_MAX_CHUNKS or posting_count > _LEX_CACHE_MAX_POSTINGS:
-            return False
+        oversized = built['count'] > _LEX_CACHE_MAX_CHUNKS or posting_count > _LEX_CACHE_MAX_POSTINGS
         with self._cache_lock:
             if expected_epoch is not None and self._lex_epoch.get(key, 0) != expected_epoch:
                 return False
+            self._lex_ver_postings[key] = posting_count
+            if oversized:
+                self._lex_oversized.add(key)
+                return False
+            self._lex_oversized.discard(key)
             if not self._lex_cache:
                 self._lex_cache_chunks = 0
                 self._lex_cache_postings = 0
+            if protected_keys:
+                prot_chunks = sum(
+                    v['count'] for k, v in self._lex_cache.items() if k in protected_keys and k != key
+                ) + built['count']
+                prot_postings = sum(
+                    int(v.get('posting_count', 0))
+                    for k, v in self._lex_cache.items()
+                    if k in protected_keys and k != key
+                ) + posting_count
+                if prot_chunks > _LEX_CACHE_MAX_CHUNKS or prot_postings > _LEX_CACHE_MAX_POSTINGS:
+                    return False
             if key in self._lex_cache:
                 prev = self._lex_cache[key]
                 self._lex_cache_chunks = max(0, self._lex_cache_chunks - prev['count'])
@@ -1453,7 +1535,18 @@ class IndexStore:
                 (self._lex_cache_chunks > _LEX_CACHE_MAX_CHUNKS or self._lex_cache_postings > _LEX_CACHE_MAX_POSTINGS)
                 and len(self._lex_cache) > 1
             ):
-                _, evicted = self._lex_cache.popitem(last=False)
+                victim = None
+                if protected_keys:
+                    for cand in self._lex_cache:
+                        if cand != key and cand not in protected_keys:
+                            victim = cand
+                            break
+                    if victim is None:
+                        break
+                if victim is None:
+                    _, evicted = self._lex_cache.popitem(last=False)
+                else:
+                    evicted = self._lex_cache.pop(victim)
                 self._lex_cache_chunks = max(0, self._lex_cache_chunks - evicted['count'])
                 self._lex_cache_postings = max(0, self._lex_cache_postings - int(evicted.get('posting_count', 0)))
         return True
@@ -1754,6 +1847,23 @@ class IndexStore:
                                     func.set_config('statement_timeout', timeout, True)))
             return self._renew_stage_lease_in_tx(conn, claim, lease_seconds)
 
+    def _run_deadlock_retry_tx(self, fn, *, max_retries: int = _GC_DEADLOCK_MAX_RETRIES):
+        """Run a short write transaction with bounded retry on transient MySQL/OceanBase deadlock (1213)."""
+        for attempt in range(max_retries + 1):
+            try:
+                with self._transaction() as conn:
+                    return fn(conn)
+            except SQLAlchemyError as exc:
+                if not _is_mysql_deadlock_error(exc) or attempt >= max_retries:
+                    raise
+                _log.warning(
+                    'qa_index_delete_deadlock_retry attempt=%d/%d error=%s',
+                    attempt + 1,
+                    max_retries,
+                    type(exc).__name__,
+                )
+                sleep(0.02 * (attempt + 1))
+
     def _delete_version_rows_batched(
         self,
         document_id: str,
@@ -1766,52 +1876,68 @@ class IndexStore:
     ) -> bool:
         """Delete chunks and postings for a version in small committed batches with strict versions->postings->chunks lock order."""
         eff_lease = max(1.0, float(lease_seconds if lease_seconds is not None else getattr(self, '_last_lease_seconds', 120.0)))
-        while True:
-            with self._transaction() as conn:
-                if claim is not None and not self._renew_stage_lease_in_tx(conn, claim, eff_lease):
-                    conn.rollback()
-                    return False
-                pos_rows = conn.scalars(
-                    select(chunks.c.position)
-                    .where(*_key(chunks, document_id, version))
-                    .order_by(chunks.c.position)
-                    .limit(batch_size)
-                ).all()
-                if not pos_rows:
-                    break
-                if has_postings:
-                    conn.execute(
-                        postings.delete().where(
-                            *_key(postings, document_id, version),
-                            postings.c.position.in_(pos_rows),
-                        )
-                    )
+
+        def _delete_chunk_batch(conn) -> str:
+            if claim is not None and not self._renew_stage_lease_in_tx(conn, claim, eff_lease):
+                conn.rollback()
+                return 'lost'
+            pos_rows = conn.scalars(
+                select(chunks.c.position)
+                .where(*_key(chunks, document_id, version))
+                .order_by(chunks.c.position)
+                .limit(batch_size)
+            ).all()
+            if not pos_rows:
+                return 'done'
+            if has_postings:
                 conn.execute(
-                    chunks.delete().where(
-                        *_key(chunks, document_id, version),
-                        chunks.c.position.in_(pos_rows),
+                    postings.delete().where(
+                        *_key(postings, document_id, version),
+                        postings.c.position.in_(pos_rows),
                     )
                 )
+            conn.execute(
+                chunks.delete().where(
+                    *_key(chunks, document_id, version),
+                    chunks.c.position.in_(pos_rows),
+                )
+            )
+            return 'more'
+
+        while True:
+            state = self._run_deadlock_retry_tx(_delete_chunk_batch)
+            if state == 'lost':
+                return False
+            if state == 'done':
+                break
+
         if has_postings:
-            while True:
-                with self._transaction() as conn:
-                    if claim is not None and not self._renew_stage_lease_in_tx(conn, claim, eff_lease):
-                        conn.rollback()
-                        return False
-                    rem_positions = conn.scalars(
-                        select(postings.c.position)
-                        .where(*_key(postings, document_id, version))
-                        .distinct()
-                        .limit(batch_size)
-                    ).all()
-                    if not rem_positions:
-                        break
-                    conn.execute(
-                        postings.delete().where(
-                            *_key(postings, document_id, version),
-                            postings.c.position.in_(rem_positions),
-                        )
+            def _delete_posting_batch(conn) -> str:
+                if claim is not None and not self._renew_stage_lease_in_tx(conn, claim, eff_lease):
+                    conn.rollback()
+                    return 'lost'
+                rem_positions = conn.scalars(
+                    select(postings.c.position)
+                    .where(*_key(postings, document_id, version))
+                    .distinct()
+                    .limit(batch_size)
+                ).all()
+                if not rem_positions:
+                    return 'done'
+                conn.execute(
+                    postings.delete().where(
+                        *_key(postings, document_id, version),
+                        postings.c.position.in_(rem_positions),
                     )
+                )
+                return 'more'
+
+            while True:
+                state = self._run_deadlock_retry_tx(_delete_posting_batch)
+                if state == 'lost':
+                    return False
+                if state == 'done':
+                    break
         return True
 
     def _stage_chunks(
@@ -2500,6 +2626,13 @@ class IndexStore:
     def _schedule_missing_warmup(self, public_hits, missing, ver_chunk_counts) -> None:
         if not public_hits or not missing:
             return
+        if sum(ver_chunk_counts.values()) > _LEX_CACHE_MAX_CHUNKS:
+            return
+        with self._cache_lock:
+            if any(k in self._lex_oversized for k in ver_chunk_counts):
+                return
+            if sum(self._lex_ver_postings.get(k, 0) for k in ver_chunk_counts) > _LEX_CACHE_MAX_POSTINGS:
+                return
         missing_set = set(missing)
         hit_versions = [
             k for k in dict.fromkeys((h['document_id'], h['version']) for h in public_hits)
@@ -2514,6 +2647,13 @@ class IndexStore:
                 to_warm.append(k)
                 warm_chunks += cnt
         if to_warm:
+            self._init_runtime_state()
+            scope_set = frozenset(ver_chunk_counts)
+            with self._lex_warm_lock:
+                for k in to_warm:
+                    prev_scope = self._lex_warm_scopes.get(k)
+                    if prev_scope is None or len(scope_set) < len(prev_scope):
+                        self._lex_warm_scopes[k] = scope_set
             self._schedule_lex_warmup(to_warm)
 
     def _lexical_via_postings(

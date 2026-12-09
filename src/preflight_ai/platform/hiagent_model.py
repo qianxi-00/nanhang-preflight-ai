@@ -300,8 +300,14 @@ def _strip_trailing_commas(text: str) -> str:
             in_string = True
             out.append(ch)
             continue
-        if ch in '{[':
-            depth += 1
+        if ch == '{':
+            if depth > 0 or _next_non_ws(text, i + 1) in ('"', '}'):
+                depth += 1
+            out.append(ch)
+            continue
+        if ch == '[':
+            if depth > 0 or _looks_like_json_array_start(text, i):
+                depth += 1
             out.append(ch)
             continue
         if ch in '}]':

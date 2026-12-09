@@ -35,6 +35,7 @@ _CN_IDIOM_RE = re.compile(
     r'一方面|两方面|三方面|不一样|一样|不一定|一般|一直|一致|一些|一切|统一|唯一|再三|一旦'
     r'|第一时间|进一步|逐一|一律|一并|一经|一再|一贯|一如|一例|一同|一齐|一边|一概|一旁'
     r'|一一|万无一失|一丝不苟|一视同仁|一清二楚|一目了然|每一'
+    r'|前一日|前一晚|前一天|前一阵|前一段|后一天|上一班|下一班|下一段|某一天'
     r'|(?:再(?:进行|开展|做|核对|检查|确认|复核|提醒|强调)?|进行|开展|做)一次'
     r'|(?<![十百千万\d])(?:一下|一定|一起)'
     r'|(?<![零一二两三四五六七八九十百千\d])(?:万一|千万(?!元|人|米|吨|次))'
@@ -1307,11 +1308,24 @@ _QA_ASPECT_GUARDS = (
 )
 
 _AIRCRAFT_FLIGHT_RE = re.compile(r'(?<![A-Za-z0-9])(?:[A-Z]{1,3}\d{2,4}[A-Z]?|\d{2}[A-Z])(?![A-Za-z0-9])')
-_CABIN_DOOR_RE = re.compile(r'(?<![A-Za-z0-9])(?:[LR][1-4]|[1-4][LR])(?![A-Za-z0-9])')
+_CABIN_DOOR_RE = re.compile(r'(?<![A-Za-z0-9])(?:[LR][1-4]|[1-4][LR])(?![A-Za-z0-9版])')
 _SEAT_ROLE_RE = re.compile(r'(\d+)号')
+_NON_SEAT_HAO_PREFIX_RE = re.compile(r'(?:停机位|机位|廊桥|登机口|月)(?:为|在|是)?\s*$')
+_NON_SEAT_HAO_SUFFIX_RE = re.compile(r'^(?:门|停机位|机位|廊桥|登机口)')
 _SEAT_LIST_RE = re.compile(r'(?<!\d)(\d+(?:\s*[、,，和及与]\s*\d+)+)号')
 _SEAT_RANGE_RE = re.compile(r'(?<!\d)(\d+)\s*(?:至|到|~|～|-|—|–)\s*(\d+)号')
+_ADJ_DOOR_PAIR_RE = re.compile(r'(左右|左|右)([1-4])([2-5])号?门')
+_ADJ_SEAT_PAIR_RE = re.compile(r'(?<!\d)([1-6])([2-7])号位')
 _PERSON_QTY_RE = re.compile(r'(\d+(?:\.\d+)?)(人|名)')
+_PERSON_ROLE_NOUN_PAT = r'(?:旅客|乘客|乘务员|组员|党员|安全员|飞行员|机长|儿童|老人)'
+_INDEF_SINGULAR_ROLE_RE = re.compile(r'^[^，,。；;！？!?\s]{0,6}?(旅客|乘客|乘务员|组员|党员)')
+_INDEF_SINGULAR_ROLE_GROUPS: dict[str, tuple[str, ...]] = {
+    '旅客': ('旅客', '乘客'),
+    '乘客': ('旅客', '乘客'),
+    '乘务员': ('乘务员', '组员'),
+    '组员': ('乘务员', '组员'),
+    '党员': ('党员',),
+}
 _CHIME_QTY_RE = re.compile(r'(\d+(?:\.\d+)?)声')
 _HALF_PLUS_HOUR_RE = re.compile(r'(\d+)个半小时')
 _TIME_QTY_RE = re.compile(r'(\d+(?:\.\d+)?)(分钟|小时)')
@@ -1422,7 +1436,13 @@ def _turn_speakers(turn: dict, sources: dict) -> set[str]:
     return speakers
 
 
-def _question_turn_grounded(q_turn: dict, sources: dict, glossary_pairs: list[tuple[str, str]]) -> bool:
+def _question_turn_grounded(
+    q_turn: dict,
+    sources: dict,
+    glossary_pairs: list[tuple[str, str]],
+    *,
+    context_evidence: list[dict] | None = None,
+) -> bool:
     raw_q = (q_turn.get('text') or '').strip()
     if len(_cjk_alnum_norm(raw_q)) < _QA_MIN_QUESTION_NORM_CHARS:
         return True
@@ -1437,8 +1457,21 @@ def _question_turn_grounded(q_turn: dict, sources: dict, glossary_pairs: list[tu
     ev_raw = ' '.join(ev_parts)
     ev_expanded = _expand_evidence_with_glossary(ev_raw, glossary_pairs)
 
+    if context_evidence:
+        ctx_parts = list(ev_parts)
+        for cite in context_evidence:
+            quote = cite.get('quote', '')
+            if quote:
+                ctx_parts.append(quote)
+            src = sources.get(address(cite))
+            if isinstance(src, dict) and src.get('text'):
+                ctx_parts.append(src['text'])
+        aspect_ev_expanded = _expand_evidence_with_glossary(' '.join(ctx_parts), glossary_pairs)
+    else:
+        aspect_ev_expanded = ev_expanded
+
     for q_pat, src_pat in _QA_ASPECT_GUARDS:
-        if q_pat.search(raw_q) and not src_pat.search(ev_expanded):
+        if q_pat.search(raw_q) and not src_pat.search(aspect_ev_expanded):
             return False
 
     q_clean = _QA_FRAME_PREFIX_RE.sub('', raw_q.strip(' 。？！?!；;'))
@@ -1486,8 +1519,15 @@ def _validate_qa_turns(
         return convert_block_to_paragraph(block)
 
     glossary_pairs = _clean_glossary_pairs(asr_glossary)
-    for line in turns:
-        if line.get('role') == 'question' and not _question_turn_grounded(line, sources, glossary_pairs):
+    for idx, line in enumerate(turns):
+        if line.get('role') != 'question':
+            continue
+        prior_evidence = (
+            [cite for prev in turns[:idx] for cite in (prev.get('evidence') or ())]
+            if idx > 0
+            else None
+        )
+        if not _question_turn_grounded(line, sources, glossary_pairs, context_evidence=prior_evidence):
             log.info('minutes_qa_degraded reason=ungrounded_question title=%r', block.get('title'))
             return convert_block_to_paragraph(block)
 
@@ -1631,8 +1671,23 @@ def _evidence_corpus(
         d = m.group(1) or m.group(2)
         extra_codes.extend((f'R{d}', f'{d}R'))
 
+    adj_door_nums: set[str] = set()
+    for m in _ADJ_DOOR_PAIR_RE.finditer(ev_norm_num):
+        side, d1, d2 = m.group(1), m.group(2), m.group(3)
+        if int(d2) == int(d1) + 1:
+            adj_door_nums.update((d1, d2))
+            for d in (d1, d2):
+                if '左' in side:
+                    extra_codes.extend((f'L{d}', f'{d}L'))
+                if '右' in side:
+                    extra_codes.extend((f'R{d}', f'{d}R'))
+
     ev_upper = f'{ev_norm_num.upper()} {" ".join(extra_codes)}' if extra_codes else ev_norm_num.upper()
+    ev_upper_compact = re.sub(r'([A-Z])\s+(\d)', r'\1\2', ev_upper)
+    if ev_upper_compact != ev_upper:
+        ev_upper = f'{ev_upper} {ev_upper_compact}'
     ev_nums = {_norm_num_token(tok) for tok in _DIGIT_TOKEN_RE.findall(ev_norm_num)}
+    ev_nums.update(adj_door_nums)
     ev_seats: set[str] = set()
     for m in _SEAT_ROLE_RE.finditer(ev_norm_num):
         ev_seats.add(_norm_num_token(m.group(1)))
@@ -1645,6 +1700,11 @@ def _evidence_corpus(
             for n in range(start_n, end_n + 1):
                 ev_seats.add(str(n))
                 ev_nums.add(str(n))
+    for m in _ADJ_SEAT_PAIR_RE.finditer(ev_norm_num):
+        d1, d2 = m.group(1), m.group(2)
+        if int(d2) == int(d1) + 1:
+            ev_seats.update((d1, d2))
+            ev_nums.update((d1, d2))
 
     ev_time_qtys: set[tuple[str, str]] = set()
     if _HALF_HOUR_RE.search(ev_norm_num) or '半小时' in ev_norm_num:
@@ -1714,13 +1774,24 @@ def _find_ungrounded_facts_in_text(
             if tok_upper not in ev_upper and tok_upper not in allowed_codes:
                 _record(tok)
 
-    # 2) Crew seat/role numbers (\d+号, supporting ranges like 三、四号位 / 一至四号位)
+    # 2) Crew seat/role numbers (\d+号, supporting ranges like 三、四号位 / 一至四号位);
+    #    stand/date/door numbers and numbers > 20 only require bare numeric grounding in ev_nums.
     for m in _SEAT_ROLE_RE.finditer(text_norm_num):
         if _span_overlaps(m.start(), m.end(), covered_spans):
             continue
         covered_spans.append((m.start(), m.end()))
         num = _norm_num_token(m.group(1))
-        if num not in ev_seats:
+        before = text_norm_num[max(0, m.start() - 6):m.start()]
+        after = text_norm_num[m.end():m.end() + 4]
+        is_seat_role = (
+            1 <= int(num) <= 20
+            and not _NON_SEAT_HAO_PREFIX_RE.search(before)
+            and not _NON_SEAT_HAO_SUFFIX_RE.match(after)
+        )
+        if is_seat_role:
+            if num not in ev_seats:
+                _record(m.group(0))
+        elif num not in ev_nums:
             _record(m.group(0))
 
     # 3) Quantity patterns (person, chime, time, item)
@@ -1729,10 +1800,24 @@ def _find_ungrounded_facts_in_text(
             continue
         covered_spans.append((m.start(), m.end()))
         num = _norm_num_token(m.group(1))
+        unit = m.group(2)
         is_pair_equiv = (num == '2' and any(tok in ev_norm_num for tok in ('双人', '双方', '俩人'))) or (
             num == '1' and '单人' in ev_norm_num
         )
-        if not is_pair_equiv and not re.search(rf'(?<!\d)0*{re.escape(num)}(?:人|名|(?<!号)位)', ev_norm_num):
+        is_indef_singular = False
+        if num == '1' and unit in ('名', '位'):
+            role_m = _INDEF_SINGULAR_ROLE_RE.match(text_norm_num[m.end():])
+            if role_m:
+                role_group = _INDEF_SINGULAR_ROLE_GROUPS[role_m.group(1)]
+                is_indef_singular = any(
+                    re.search(rf'(?<!无)(?<!没有)(?<!非)(?<!零){re.escape(r)}', ev_norm_num)
+                    for r in role_group
+                )
+        has_ev_qty = bool(
+            re.search(rf'(?<!\d)0*{re.escape(num)}(?:个?人|名|(?<!号)位)', ev_norm_num)
+            or re.search(rf'(?<!\d)0*{re.escape(num)}个[^，,。；;！？!?\s]{{0,6}}?{_PERSON_ROLE_NOUN_PAT}', ev_norm_num)
+        )
+        if not is_pair_equiv and not is_indef_singular and not has_ev_qty:
             _record(m.group(0))
 
     for m in _CHIME_QTY_RE.finditer(text_norm_num):
@@ -1814,6 +1899,13 @@ def _find_ungrounded_facts_in_text(
             continue
         if raw_tok.isdigit() and 1 <= int(raw_tok) <= 5 and _DISCOURSE_ENUM_AFTER_RE.match(after_slice):
             continue
+        if norm_tok == '1' and after_slice.startswith('位'):
+            role_m = _INDEF_SINGULAR_ROLE_RE.match(after_slice[1:])
+            if role_m and any(
+                re.search(rf'(?<!无)(?<!没有)(?<!非)(?<!零){re.escape(r)}', ev_norm_num)
+                for r in _INDEF_SINGULAR_ROLE_GROUPS[role_m.group(1)]
+            ):
+                continue
         if norm_tok not in ev_nums:
             _record(raw_tok)
 

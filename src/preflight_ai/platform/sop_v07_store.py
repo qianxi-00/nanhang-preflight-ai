@@ -2,6 +2,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
+import json
 import logging
 from threading import Event, Lock
 from time import monotonic
@@ -153,7 +154,7 @@ class Store:
         self.postgres_dsn = (self.engine.url.set(drivername='postgresql').render_as_string(hide_password=False)
                              if self.postgres else None)
         self.clock = clock
-        self._artifact_cache: OrderedDict[tuple[str, str], object] = OrderedDict()
+        self._artifact_cache: OrderedDict[tuple[str, str, str], object] = OrderedDict()
         self._artifact_lock = Lock()
         self._artifact_cache_max = max(0, int(artifact_cache_size))
         self._close_lock = Lock()
@@ -163,10 +164,20 @@ class Store:
         self._health_inflight: list | None = None
         self._health_cache_seconds = 1.0
 
-    def _cache_get(self, task_id: str, key: str):
+    @staticmethod
+    def _artifact_binding_sig(claim) -> str:
+        plan = claim.get('plan') if isinstance(claim, dict) else None
+        if not isinstance(plan, dict):
+            return ''
+        sig_obj = (plan.get('model'), plan.get('model_binding'))
+        if sig_obj == (None, None):
+            return ''
+        return json.dumps(sig_obj, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+    def _cache_get(self, task_id: str, binding_sig: str, key: str):
         if self._artifact_cache_max <= 0:
             return None
-        cache_key = (task_id, key)
+        cache_key = (task_id, binding_sig, key)
         with self._artifact_lock:
             value = self._artifact_cache.get(cache_key)
             if value is None:
@@ -174,10 +185,10 @@ class Store:
             self._artifact_cache.move_to_end(cache_key)
             return deepcopy(value)
 
-    def _cache_put(self, task_id: str, key: str, value) -> None:
+    def _cache_put(self, task_id: str, binding_sig: str, key: str, value) -> None:
         if self._artifact_cache_max <= 0 or value is None:
             return
-        cache_key = (task_id, key)
+        cache_key = (task_id, binding_sig, key)
         stored = deepcopy(value)
         with self._artifact_lock:
             self._artifact_cache[cache_key] = stored
@@ -369,7 +380,8 @@ class Store:
 
     def artifact(self, claim, key):
         task_id = claim['id']
-        cached = self._cache_get(task_id, key)
+        binding_sig = self._artifact_binding_sig(claim)
+        cached = self._cache_get(task_id, binding_sig, key)
         if cached is not None:
             return cached
         with self.engine.connect() as conn:
@@ -377,12 +389,13 @@ class Store:
                 artifacts.c.task_id == task_id, artifacts.c.work_key == key,
             ))
         if value is not None:
-            self._cache_put(task_id, key, value)
+            self._cache_put(task_id, binding_sig, key, value)
             return deepcopy(value)
         return None
 
     def save_artifact(self, claim, key, value):
         task_id = claim['id']
+        binding_sig = self._artifact_binding_sig(claim)
         with self.fenced(claim) as (conn, row, _):
             original = conn.scalar(select(artifacts.c.body).where(
                 artifacts.c.task_id == row['id'], artifacts.c.work_key == key,
@@ -390,10 +403,10 @@ class Store:
             if original is not None:
                 if original != value:
                     raise ValueError('verified work key produced conflicting results')
-                self._cache_put(task_id, key, original)
+                self._cache_put(task_id, binding_sig, key, original)
                 return original
             conn.execute(insert(artifacts).values(task_id=row['id'], work_key=key, body=value))
-        self._cache_put(task_id, key, value)
+        self._cache_put(task_id, binding_sig, key, value)
         return value
 
     def reserve_call(self, claim, input_tokens, max_calls, max_tokens):

@@ -14,20 +14,22 @@ _DEFAULT_DATEFMT = '%Y-%m-%d %H:%M:%S'
 _NOISY_LOGGERS = ('httpx', 'httpcore', 'openai', 'urllib3', 'multipart')
 
 _BEARER_RE = re.compile(r'(?i)\b(Bearer|Apikey)\s+([^\s,;\]}"\']+)')
+_AUTH_SCHEME_RE = re.compile(r'(?i)\b(Authorization\s*[:=]\s*)(?:Basic|Digest|Token)\s+([^\s,;\]}"\']+)')
 _KV_SECRET_RE = re.compile(
     r'(?i)(?<![a-z0-9_-])(["\']?)('
     r'(?!has[_-])[a-z0-9_-]*(?:api[_-]?key|password|passwd|secret(?:[_-]?key)?)'
     r'|(?!has[_-])(?!(?:cost|input|output|prompt|completion|total|reasoning|max|context|qa_share)[_-]?token\b)[a-z0-9_-]*token'
     r'|authorization'
-    r')(\1\s*[:=]\s*)(?:(")((?:\\.|[^"\\\r\n])+)"|(\')((?:\\.|[^\'\\\r\n])+)\'|([^\s,;\'"}]+))'
+    r')(\1\s*[:=]\s*)(?:(")(?:\\.|[^"\\\r\n])+\\?("?)|(\')(?:\\.|[^\'\\\r\n])+\\?(\'?)|([^\s,;\'"}]+))'
 )
 _DSN_CRED_RE = re.compile(r'(?i)\b((?:postgres(?:ql)?|mysql)(?:\+\w+)?://[^:/\s]+:)([^/\s]+)(@)')
 _CTRL_CHAR_RE = re.compile(r'[\x00-\x1f\x7f]')
 
 
 def _mask_kv_secret(match: re.Match[str]) -> str:
-    quote = match.group(4) or match.group(6) or ''
-    return f'{match.group(1)}{match.group(2)}{match.group(3)}{quote}***{quote}'
+    open_q = match.group(4) or match.group(6) or ''
+    close_q = match.group(5) or match.group(7) or ''
+    return f'{match.group(1)}{match.group(2)}{match.group(3)}{open_q}***{close_q}'
 
 
 def _escape_ctrl_char(match: re.Match[str]) -> str:
@@ -56,6 +58,7 @@ def redact_secrets(text: str) -> str:
     if not text:
         return text
     masked = _BEARER_RE.sub(r'\1 ***', text)
+    masked = _AUTH_SCHEME_RE.sub(r'\1***', masked)
     masked = _KV_SECRET_RE.sub(_mask_kv_secret, masked)
     masked = _DSN_CRED_RE.sub(r'\1***\3', masked)
     return masked

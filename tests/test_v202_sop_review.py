@@ -954,7 +954,7 @@ def test_sm10_model_configuration_changed_rerun_purges_old_artifacts_and_cache(t
         store.save_artifact(claim1, 'stale-key', {'model': 'old-v1'})
         store.save_artifact(claim2, 'other-key', {'model': 'keep-me'})
         assert store.artifact(claim1, 'stale-key') == {'model': 'old-v1'}
-        assert (tid1, 'stale-key') in store._artifact_cache
+        assert any(k[0] == tid1 and k[-1] == 'stale-key' for k in store._artifact_cache)
 
         app.state.settings.model_name = 'upgraded-model-v2'
         queue.complete(claim1, {'stale': True})
@@ -1048,3 +1048,157 @@ def test_sm13_docs_and_openapi_consistency():
         text = (docs_dir / fname).read_text(encoding='utf-8')
         assert 'SUPERSEDED_BY_FINAL' in text, fname
         assert 'status="absorbed"' not in text, fname
+
+    # 4) SM2-05: TaskAccepted.status & TaskFailed.retryable have no stale MAIN_FINAL rerun/replay wording
+    assert '主会末检不进行内部重跑' not in spec['components']['schemas']['TaskAccepted']['properties']['status']['description']
+    assert '重放最终批只复用原收稿回执' not in spec['components']['schemas']['TaskFailed']['properties']['retryable']['description']
+
+
+# ===========================================================================
+# Review Round 2 regressions (SM2-03, SM2-04, SM2-05)
+# ===========================================================================
+
+
+@pytest.mark.parametrize(
+    'phrase',
+    [
+        '开始检查应急设备。',
+        '开始核对旅客人数。',
+        '开始检查救生衣。',
+        '开始做手提行李管控。',
+        '到了平飞就发餐。',
+        '到了巡航阶段开始发餐。',
+        '到了高度后开始服务。',
+        '到了落地前做检查。',
+        '接下来开始安全检查。',
+    ],
+)
+def test_sm2_03_substantive_action_phrases_are_not_pure_transitions(phrase):
+    assert not _is_pure_transition_quote(phrase), phrase
+
+
+@pytest.mark.parametrize(
+    'phrase',
+    [
+        '接下来看下一个议题。',
+        '下面看下一项。',
+        '下面开始下一个话题。',
+        '好，到了下一个议题。',
+        '接下来开始说一下锂电池。',
+    ],
+)
+def test_sm2_03_topic_transitions_with_kan_kaishi_daole_are_caught(phrase):
+    assert _is_pure_transition_quote(phrase), phrase
+
+
+def test_sm2_04_supplement_live_uses_fast_heartbeat_and_cancels_promptly(tmp_path):
+    """SM2-04: Non-final supplement.live uses fast 1.5s heartbeat (just like MAIN_LIVE), while final keeps lease/3."""
+    from types import SimpleNamespace
+    from preflight_ai.app.v07_worker import Worker
+    from preflight_ai.platform.sop_v07_store import LeaseLost
+
+    periods: list[float] = []
+
+    class _FakeStore:
+        def __init__(self, fail_renew: bool = False):
+            self.fail_renew = fail_renew
+            self.calls = 0
+
+        def renew(self, _claim, _lease):
+            self.calls += 1
+            if self.fail_renew:
+                raise LeaseLost
+
+    settings = SimpleNamespace(v07_lease_seconds=60.0)
+    worker = Worker.__new__(Worker)
+    worker.settings = settings
+    worker.store = _FakeStore(fail_renew=True)
+
+    # Intercept Event.wait to record exact base_period without sleeping 20s!
+    from preflight_ai.app import v07_worker as worker_mod
+
+    orig_event = worker_mod.Event
+
+    class _RecordingEvent:
+        def __init__(self):
+            self._ev = orig_event()
+            self._first = True
+
+        def wait(self, timeout=None):
+            if self._first:
+                periods.append(float(timeout))
+                self._first = False
+                return False  # Trigger one renew() cycle immediately.
+            return True
+
+        def set(self):
+            self._ev.set()
+
+        def is_set(self):
+            return self._ev.is_set()
+
+    worker_mod.Event = _RecordingEvent
+    try:
+        cancel_sup_live = Event()
+        with worker.heartbeat({'id': 't-sup-live', 'kind': 'supplement_coverage', 'phase_final': 0}, cancel_event=cancel_sup_live):
+            assert cancel_sup_live.wait(2.0), 'superseded supplement.live should set cancel_event on LeaseLost'
+
+        cancel_main_live = Event()
+        with worker.heartbeat({'id': 't-main-live', 'kind': 'main_coverage', 'phase_final': 0}, cancel_event=cancel_main_live):
+            assert cancel_main_live.wait(2.0)
+
+        cancel_sup_final = Event()
+        with worker.heartbeat({'id': 't-sup-final', 'kind': 'supplement_coverage', 'phase_final': 1}, cancel_event=cancel_sup_final):
+            assert cancel_sup_final.wait(2.0)
+    finally:
+        worker_mod.Event = orig_event
+
+    assert periods == [1.5, 1.5, 20.0]
+
+
+def test_sm2_05_artifact_cache_isolates_model_binding_and_deep_verify_uses_reserve_gen(tmp_path):
+    """SM2-05: _artifact_cache keys include model/binding signature; _deep_verify_uncovered fits_group uses reserve gen."""
+    from preflight_ai.app.v07_worker import _deep_verify_uncovered
+    from preflight_ai.modules.sop_review.v07_review import _PLAN_RETRY_RESERVE_GENERATION
+
+    app = api(tmp_path)
+    store = app.state.service.store
+    clock = [1000.0]
+    store.clock = lambda: clock[0]
+    queue = Queue(app.state.service)
+
+    with TestClient(app, headers=TOKEN) as client:
+        assert open_meeting(client, 'sm205-m').status_code == 201
+        ingest(client, 'sm205-m', [1], final=True)
+        claim = queue.claim('sm205-m')
+        assert claim is not None
+        store.save_artifact(claim, 'work-k', {'v': 1})
+        assert store.artifact(claim, 'work-k') == {'v': 1}
+
+        # Simulate another worker process having purged DB artifacts & re-claimed under a new model binding:
+        # this process's in-memory _artifact_cache still has the old entry, so the new binding signature MUST NOT hit it!
+        from sqlalchemy import delete
+        from preflight_ai.platform.sop_v07_store import artifacts as art_table
+        with store.engine.begin() as conn:
+            conn.execute(delete(art_table).where(art_table.c.task_id == claim['id']))
+        new_claim = {
+            **claim,
+            'plan': {**claim['plan'], 'model': 'new-model-v2', 'model_binding': {'backend': 'hiagent_workflow'}},
+        }
+        assert store.artifact(new_claim, 'work-k') is None
+
+    # Verify _deep_verify_uncovered passes _PLAN_RETRY_RESERVE_GENERATION in fits_group!
+    seen_fit_prompts: list[str] = []
+    segs = [sop_segment(1, '一号位已核对滑梯预位状态。')]
+    rules = [sop_rule('r1', ['滑梯预位'])]
+    index = {('main', segs[0]['segment_id'], 1): segs[0]}
+
+    class _SpyRuntime(ModelDouble):
+        def fits(self, prompt, payload, schema):
+            seen_fit_prompts.append(prompt)
+            return super().fits(prompt, payload, schema)
+
+    rt = _SpyRuntime(lambda payload: answer_each(payload, lambda _: judgment([ref(segs[0])])))
+    _deep_verify_uncovered(rt, 'dv-k', rules, segs, index, None, retry_generation=0)
+    assert seen_fit_prompts
+    assert f'第 {_PLAN_RETRY_RESERVE_GENERATION} 次重审' in seen_fit_prompts[0]

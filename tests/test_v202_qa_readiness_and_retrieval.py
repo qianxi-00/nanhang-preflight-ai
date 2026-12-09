@@ -1458,3 +1458,240 @@ def test_qa_p3_7_prewarm_backoff_shutdown_doc_sync_sort_readiness_and_none_pinne
         assert err.value.code == 'KNOWLEDGE_NOT_READY'
     finally:
         turn_store.close()
+
+
+# ── Review Round 2 regressions (QA-R2-P1-1, QA-R2-P3-2) ──────────────────────
+
+
+def _seed_4_docs_3_chunks_each(store: IndexStore) -> list[tuple[str, int]]:
+    scope: list[tuple[str, int]] = []
+    for i in range(1, 5):
+        doc_id = f'thrash-doc-{i}'
+        res = store.sync_item({
+            'document_id': doc_id, 'version': 'v1', 'operation': 'create',
+            'file_name': f'manual_{i}.txt', 'file_url': f'https://files.example.test/{doc_id}',
+            'category': 'manual', 'sequence': i,
+        })
+        assert res['result'] == 'ok'
+        claim = store.claim(120)
+        assert claim is not None
+        recs = [
+            _record(
+                {'quote': f'手册{i}第{j}条：客舱锂电池起火应急处置与灭火瓶检查规范。', 'locator': {'format': 'txt', 'start_line': j, 'end_line': j, 'section': f'{i}.{j}'}},
+                'txt',
+                file_name=f'manual_{i}.txt',
+            )
+            for j in range(1, 4)
+        ]
+        assert store.finish(claim, records=recs, actual_format='txt') is True
+        scope.append((doc_id, 1))
+    return scope
+
+
+def test_qa_r2_p1_1_no_l1_thrashing_across_all_4_oversized_scenarios(tmp_path, monkeypatch):
+    """QA-R2-P1-1: Oversized chunks/postings gracefully stay on L2 with ZERO thrashing across all 4 scenarios."""
+    from preflight_ai.platform import qa_index_store as qis
+
+    q_words = ['锂电池', '灭火瓶', '应急']
+
+    def _clear_l1(store: IndexStore) -> None:
+        with store._cache_lock:
+            store._lex_cache.clear()
+            store._lex_cache_chunks = 0
+            store._lex_cache_postings = 0
+            store._lex_oversized.clear()
+            store._lex_ver_postings.clear()
+
+    def _wrap_warm_counter(store: IndexStore) -> list[tuple[str, int]]:
+        warm_calls: list[tuple[str, int]] = []
+        orig = store._warm_one_lexical_version
+
+        def counted(key, **kw):
+            warm_calls.append(key)
+            return orig(key, **kw)
+
+        monkeypatch.setattr(store, '_warm_one_lexical_version', counted)
+        return warm_calls
+
+    # Scenario 1: Single doc exceeds MAX_POSTINGS (MAX_CHUNKS=100, MAX_POSTINGS=20)
+    store1 = IndexStore(f'sqlite:///{(tmp_path / "s1.db").as_posix()}', initialize=True)
+    try:
+        scope = _seed_4_docs_3_chunks_each(store1)
+        _clear_l1(store1)
+        monkeypatch.setattr(qis, '_LEX_CACHE_MAX_CHUNKS', 100)
+        monkeypatch.setattr(qis, '_LEX_CACHE_MAX_POSTINGS', 20)
+        calls = _wrap_warm_counter(store1)
+
+        # Query 1 discovers oversized version once; Queries 2 and 3 MUST trigger 0 warmup loads!
+        assert store1.lexical(scope, q_words, 5)
+        assert store1.wait_lexical_warmup(5.0)
+        after_q1 = len(calls)
+        assert after_q1 == 1
+        assert len(store1._lex_cache) == 0
+        assert len(store1._lex_oversized) >= 1
+
+        for _ in range(2):
+            assert store1.lexical(scope, q_words, 5)
+            assert store1.wait_lexical_warmup(5.0)
+        assert len(calls) == after_q1, f'Scenario 1 thrashed: calls={calls}'
+
+        # Invalidation & close clear _lex_oversized and _lex_ver_postings.
+        first_key = calls[0]
+        store1._invalidate_version_cache(*first_key)
+        assert first_key not in store1._lex_oversized
+        assert first_key not in store1._lex_ver_postings
+    finally:
+        store1.close()
+    assert not store1._lex_oversized and not store1._lex_ver_postings
+
+    # Scenario 2: Multi-doc total postings exceeds limit, chunks do NOT (MAX_CHUNKS=100, MAX_POSTINGS=70)
+    monkeypatch.setattr(qis, '_LEX_CACHE_MAX_CHUNKS', 100)
+    monkeypatch.setattr(qis, '_LEX_CACHE_MAX_POSTINGS', 10_000)
+    store2 = IndexStore(f'sqlite:///{(tmp_path / "s2.db").as_posix()}', initialize=True)
+    try:
+        scope = _seed_4_docs_3_chunks_each(store2)
+        with store2._cache_lock:
+            per_doc = [int(store2._lex_cache[k]['posting_count']) for k in scope]
+        # Set MAX_POSTINGS so 2 docs fit, 3 docs overflow!
+        two_doc_cap = per_doc[0] + per_doc[1] + 2
+        assert two_doc_cap < sum(per_doc[:3])
+        _clear_l1(store2)
+        monkeypatch.setattr(qis, '_LEX_CACHE_MAX_CHUNKS', 100)
+        monkeypatch.setattr(qis, '_LEX_CACHE_MAX_POSTINGS', two_doc_cap)
+        calls = _wrap_warm_counter(store2)
+
+        assert store2.lexical(scope, q_words, 5)
+        assert store2.wait_lexical_warmup(5.0)
+        after_q1 = len(calls)
+        assert after_q1 <= 3  # Stops immediately once 3rd doc pushes scope sum over cap (4th doc untouched!)
+        assert len(store2._lex_cache) == 2
+
+        # Queries 2, 3, 4 MUST trigger ZERO additional warmup loads!
+        for _ in range(3):
+            assert store2.lexical(scope, q_words, 5)
+            assert store2.wait_lexical_warmup(5.0)
+        assert len(calls) == after_q1, f'Scenario 2 thrashed: calls={calls}'
+
+        # Sub-scope of the 2 cached docs STILL gets an L1 hit without touching L2!
+        cached_subscope = list(store2._lex_cache.keys())
+        assert len(cached_subscope) == 2
+        assert store2.lexical(cached_subscope, q_words, 5)
+        assert len(calls) == after_q1
+    finally:
+        store2.close()
+
+    # Scenario 3: Multi-doc total chunks exceeds limit (MAX_CHUNKS=6, MAX_POSTINGS=10000)
+    store3 = IndexStore(f'sqlite:///{(tmp_path / "s3.db").as_posix()}', initialize=True)
+    try:
+        scope = _seed_4_docs_3_chunks_each(store3)
+        _clear_l1(store3)
+        monkeypatch.setattr(qis, '_LEX_CACHE_MAX_CHUNKS', 6)
+        monkeypatch.setattr(qis, '_LEX_CACHE_MAX_POSTINGS', 10_000)
+        calls = _wrap_warm_counter(store3)
+
+        for _ in range(4):
+            assert store3.lexical(scope, q_words, 5)
+            assert store3.wait_lexical_warmup(5.0)
+        assert len(calls) == 0, f'Scenario 3 thrashed: calls={calls}'
+        assert len(store3._lex_cache) == 0
+    finally:
+        store3.close()
+
+    # Scenario 4: Startup warm_active_lexical_cache() stops cleanly without evicting warmed docs
+    monkeypatch.setattr(qis, '_LEX_CACHE_MAX_CHUNKS', 100)
+    monkeypatch.setattr(qis, '_LEX_CACHE_MAX_POSTINGS', 10_000)
+    store4 = IndexStore(f'sqlite:///{(tmp_path / "s4.db").as_posix()}', initialize=True)
+    try:
+        scope = _seed_4_docs_3_chunks_each(store4)
+        for doc_id, _ in scope:
+            assert store4.sync_item({'document_id': doc_id, 'version': 'v2', 'operation': 'enable'})['result'] == 'ok'
+        with store4._cache_lock:
+            per_doc = [int(store4._lex_cache[k]['posting_count']) for k in scope]
+        two_doc_cap = per_doc[0] + per_doc[1] + 2
+        _clear_l1(store4)
+
+        # 4a) Chunks over limit -> returns 0 immediately without touching DB
+        monkeypatch.setattr(qis, '_LEX_CACHE_MAX_CHUNKS', 6)
+        monkeypatch.setattr(qis, '_LEX_CACHE_MAX_POSTINGS', 10_000)
+        calls_a = _wrap_warm_counter(store4)
+        assert store4.warm_active_lexical_cache() == 0
+        assert len(calls_a) == 0
+
+        # 4b) Postings over limit -> warms 2 docs, stops on 3rd without evicting 1st/2nd, never loads 4th!
+        monkeypatch.setattr(qis, '_LEX_CACHE_MAX_CHUNKS', 100)
+        monkeypatch.setattr(qis, '_LEX_CACHE_MAX_POSTINGS', two_doc_cap)
+        calls_b = _wrap_warm_counter(store4)
+        warmed = store4.warm_active_lexical_cache()
+        assert warmed == 2
+        assert len(store4._lex_cache) == 2
+        assert len(calls_b) == 3  # d1, d2 cached; d3 probed & rejected without eviction; d4 skipped!
+        # Second call returns 0 immediately (known total postings already exceeds cap).
+        assert store4.warm_active_lexical_cache() == 0
+        assert len(calls_b) == 3
+    finally:
+        store4.close()
+
+
+def test_qa_r2_p3_2_caps_lazy_recheck_and_gc_deadlock_1213_retry(tmp_path, monkeypatch):
+    """QA-R2-P3-2: _caps() lazily picks up updated_at added later; Phase 2 GC retries MySQL/OB deadlock 1213."""
+    from preflight_ai.platform import qa_index_store as qis
+
+    # (a) Lazy re-check when updated_at was previously cached False (e.g. api started before migrate/worker)
+    dsn = f'sqlite:///{(tmp_path / "caps_recheck.db").as_posix()}'
+    store = IndexStore(dsn, initialize=True)
+    try:
+        monkeypatch.setattr(qis, '_SCHEMA_CAPS_RECHECK_SECONDS', 0.0)
+        with store._schema_caps_lock:
+            store._schema_caps = {
+                'stats': True,
+                'pgvector': False,
+                'postings': True,
+                'embedding_blob': True,
+                'updated_at': False,
+            }
+            store._schema_caps_checked_at = 0.0
+        with store.engine.connect() as conn:
+            refreshed = store._caps(conn)
+        assert refreshed['updated_at'] is True
+
+        # (b) Transient MySQL/OB deadlock 1213 during Phase 2 GC batch delete retries cleanly and succeeds!
+        scope = _seed_4_docs_3_chunks_each(store)
+        doc_id, ver = scope[0]
+        attempts = [0]
+        orig_tx = store._transaction
+
+        class _DeadlockOnce:
+            def __init__(self):
+                self._cm = orig_tx()
+
+            def __enter__(self):
+                attempts[0] += 1
+                if attempts[0] <= 2:
+                    raise OperationalError(
+                        'DELETE FROM qa_index_postings',
+                        {},
+                        Exception(1213, 'Deadlock found when trying to get lock; try restarting transaction'),
+                    )
+                return self._cm.__enter__()
+
+            def __exit__(self, exc_type, exc, tb):
+                return self._cm.__exit__(exc_type, exc, tb)
+
+        monkeypatch.setattr(qis, 'sleep', lambda _s: None)
+        monkeypatch.setattr(store, '_transaction', lambda: _DeadlockOnce())
+        assert store._delete_version_rows_batched(doc_id, ver, has_postings=True, batch_size=2) is True
+        assert attempts[0] >= 4  # 2 deadlocks retried + actual batch deletes succeeded
+        with store.engine.connect() as conn:
+            rem_chunks = conn.scalar(
+                select(func.count()).select_from(chunks_table).where(
+                    chunks_table.c.document_id == doc_id, chunks_table.c.version == ver,
+                )
+            )
+            rem_postings = conn.scalar(
+                select(func.count()).select_from(postings_table).where(
+                    postings_table.c.document_id == doc_id, postings_table.c.version == ver,
+                )
+            )
+        assert rem_chunks == 0 and rem_postings == 0
+    finally:
+        store.close()
