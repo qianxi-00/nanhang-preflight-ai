@@ -234,6 +234,160 @@ export function formatHistorySnapshot(sourceState = {}, overrides = {}) {
   };
 }
 
+function formatEvidenceTimestamp(audioStartMs) {
+  if (typeof audioStartMs === 'number') return Number.isFinite(audioStartMs) ? formatAudioMs(audioStartMs) : '';
+  if (typeof audioStartMs === 'string' && audioStartMs.trim() !== '') return formatAudioMs(audioStartMs);
+  return '';
+}
+
+function renderEvidenceQuoteItem(ev) {
+  const isSupp = ev.phase === 'supplement';
+  const hasSeq = ev.seq !== null && ev.seq !== undefined && String(ev.seq).trim() !== '';
+  const ts = formatEvidenceTimestamp(ev.audio_start_ms);
+  return `
+    <div class="evidence-quote">
+      <div class="evidence-meta">
+        <span class="badge ${isSupp ? 'badge-warning' : 'badge-primary'}">${isSupp ? '补录' : '主会'}</span>
+        ${hasSeq ? `<span class="badge badge-muted mono">seq #${escapeHtml(ev.seq)}</span>` : ''}
+        ${ev.segment_id ? `<span class="mono">${escapeHtml(ev.segment_id)}</span>` : ''}
+        ${ts ? `<span class="badge badge-navy mono">${escapeHtml(ts)}</span>` : ''}
+      </div>
+      <div>“${escapeHtml(ev.quote)}”</div>
+    </div>
+  `;
+}
+
+function renderTurnEvidence(turn) {
+  const turnEvs = Array.isArray(turn?.evidence)
+    ? turn.evidence.filter((ev) => ev && typeof ev === 'object')
+    : [];
+  if (!turnEvs.length) return '';
+
+  const pillsHtml = turnEvs
+    .map((ev) => {
+      const isSupp = ev.phase === 'supplement';
+      const phaseLabel = isSupp ? '补录' : '主会';
+      const hasSeq = ev.seq !== null && ev.seq !== undefined && String(ev.seq).trim() !== '';
+      const locPart = hasSeq
+        ? ` #${escapeHtml(ev.seq)}`
+        : ev.segment_id
+          ? ` ${escapeHtml(ev.segment_id)}`
+          : '';
+      const ts = formatEvidenceTimestamp(ev.audio_start_ms);
+      const tsPart = ts ? ` · ${escapeHtml(ts)}` : '';
+      const segTitle = ev.segment_id ? ` title="${escapeHtml(ev.segment_id)}"` : '';
+      return `<span class="turn-evidence-pill ${isSupp ? 'is-supplement' : 'is-main'}"${segTitle}>${phaseLabel}${locPart}${tsPart}</span>`;
+    })
+    .join('');
+
+  return `
+    <div class="turn-evidence-bar">
+      <div class="turn-evidence-pills">${pillsHtml}</div>
+      <details class="turn-evidence-details">
+        <summary>本轮原文 (${turnEvs.length})</summary>
+        <div class="evidence-list">
+          ${turnEvs.map((ev) => renderEvidenceQuoteItem(ev)).join('')}
+        </div>
+      </details>
+    </div>
+  `;
+}
+
+export function renderMinutesBlock(block) {
+  const safeBlock = block && typeof block === 'object' ? block : {};
+  const kind = safeBlock.kind || 'paragraph';
+  const evidences = Array.isArray(safeBlock.evidence)
+    ? safeBlock.evidence.filter((ev) => ev && typeof ev === 'object')
+    : [];
+  const turns = Array.isArray(safeBlock.turns)
+    ? safeBlock.turns.filter((t) => t && typeof t === 'object')
+    : [];
+
+  let bodyHtml = '';
+  if (kind === 'qa') {
+    const modeBadge =
+      safeBlock.source_mode === 'dialogue'
+        ? '<span class="badge badge-primary">真实对话 dialogue</span>'
+        : safeBlock.source_mode === 'summarized'
+          ? '<span class="badge badge-purple">整理问答 summarized</span>'
+          : '<span class="badge badge-navy">抽查问答</span>';
+    bodyHtml = `
+      <div class="minutes-block-head">
+        <span class="minutes-block-title">${escapeHtml(safeBlock.title || '现场抽查与问答')}</span>
+        ${modeBadge}
+      </div>
+      <div class="qa-turn-list">
+        ${turns
+          .map((t) => {
+            const isQ = t.role === 'question';
+            return `
+              <div class="qa-turn">
+                <span class="turn-badge ${isQ ? 'turn-badge-q' : 'turn-badge-a'}">${isQ ? 'Q' : 'A'}</span>
+                <div class="qa-turn-body">
+                  <div class="qa-turn-text">${escapeHtml(t.text)}</div>
+                  ${renderTurnEvidence(t)}
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    `;
+  } else if (kind === 'case') {
+    const isUnexpanded =
+      (typeof safeBlock.text === 'string' && safeBlock.text.includes('未展开讲述')) ||
+      (turns.length === 1 && typeof turns[0]?.text === 'string' && turns[0].text.includes('未展开讲述'));
+    bodyHtml = `
+      <div class="minutes-block-head">
+        <span class="minutes-block-title">⚠ 风险案例：${escapeHtml(safeBlock.title || '案例警示')}</span>
+        <span class="badge ${isUnexpanded ? 'badge-muted' : 'badge-warning'}">${isUnexpanded ? '未展开讲述' : '案例防控'}</span>
+      </div>
+      ${turns.length
+        ? `
+          <div class="qa-turn-list">
+            ${turns
+              .map((t) => {
+                const isBg = t.role === 'question';
+                return `
+                  <div class="qa-turn">
+                    <span class="turn-badge ${isBg ? 'turn-badge-bg' : 'turn-badge-act'}">${isBg ? '事件背景' : '处置要求'}</span>
+                    <div class="qa-turn-body">
+                      <div class="qa-turn-text">${escapeHtml(t.text)}</div>
+                      ${renderTurnEvidence(t)}
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        `
+        : `<div style="white-space:pre-wrap;">${escapeHtml(safeBlock.text || '未展开讲述')}</div>`}
+    `;
+  } else {
+    bodyHtml = `
+      ${safeBlock.title ? `<div class="minutes-block-head"><span class="minutes-block-title">${escapeHtml(safeBlock.title)}</span></div>` : ''}
+      <div style="white-space:pre-wrap;">${escapeHtml(safeBlock.text || '')}</div>
+    `;
+  }
+
+  const hasTurns = (kind === 'qa' || kind === 'case') && turns.length > 0;
+  const evidenceSummary = hasTurns
+    ? `本块去重汇总引文 (${evidences.length})`
+    : `查看原文引文 (${evidences.length})`;
+  const evidenceHtml = evidences.length
+    ? `
+      <details class="evidence-details">
+        <summary>${evidenceSummary}</summary>
+        <div class="evidence-list">
+          ${evidences.map((ev) => renderEvidenceQuoteItem(ev)).join('')}
+        </div>
+      </details>
+    `
+    : '';
+
+  return `<div class="minutes-block kind-${escapeHtml(kind)}">${bodyHtml}${evidenceHtml}</div>`;
+}
+
 function todayDateStr() {
   const d = new Date();
   const pad = (n) => String(n).padStart(2, '0');
@@ -1979,101 +2133,6 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
           .join('')}
       </div>
     `;
-  }
-
-  function renderMinutesBlock(block) {
-    const kind = block.kind || 'paragraph';
-    const evidences = Array.isArray(block.evidence) ? block.evidence : [];
-    const turns = Array.isArray(block.turns) ? block.turns : [];
-
-    let bodyHtml = '';
-    if (kind === 'qa') {
-      const modeBadge =
-        block.source_mode === 'dialogue'
-          ? '<span class="badge badge-primary">真实对话 dialogue</span>'
-          : block.source_mode === 'summarized'
-            ? '<span class="badge badge-purple">整理问答 summarized</span>'
-            : '<span class="badge badge-navy">抽查问答</span>';
-      bodyHtml = `
-        <div class="minutes-block-head">
-          <span class="minutes-block-title">${escapeHtml(block.title || '现场抽查与问答')}</span>
-          ${modeBadge}
-        </div>
-        <div class="qa-turn-list">
-          ${turns
-            .map((t) => {
-              const isQ = t.role === 'question';
-              return `
-                <div class="qa-turn">
-                  <span class="turn-badge ${isQ ? 'turn-badge-q' : 'turn-badge-a'}">${isQ ? 'Q' : 'A'}</span>
-                  <div style="flex:1;">${escapeHtml(t.text)}</div>
-                </div>
-              `;
-            })
-            .join('')}
-        </div>
-      `;
-    } else if (kind === 'case') {
-      const isUnexpanded =
-        (block.text && block.text.includes('未展开讲述')) ||
-        (turns.length === 1 && turns[0]?.text?.includes('未展开讲述'));
-      bodyHtml = `
-        <div class="minutes-block-head">
-          <span class="minutes-block-title">⚠ 风险案例：${escapeHtml(block.title || '案例警示')}</span>
-          <span class="badge ${isUnexpanded ? 'badge-muted' : 'badge-warning'}">${isUnexpanded ? '未展开讲述' : '案例防控'}</span>
-        </div>
-        ${turns.length
-          ? `
-            <div class="qa-turn-list">
-              ${turns
-                .map((t) => {
-                  const isBg = t.role === 'question';
-                  return `
-                    <div class="qa-turn">
-                      <span class="turn-badge ${isBg ? 'turn-badge-bg' : 'turn-badge-act'}">${isBg ? '事件背景' : '处置要求'}</span>
-                      <div style="flex:1;">${escapeHtml(t.text)}</div>
-                    </div>
-                  `;
-                })
-                .join('')}
-            </div>
-          `
-          : `<div style="white-space:pre-wrap;">${escapeHtml(block.text || '未展开讲述')}</div>`}
-      `;
-    } else {
-      bodyHtml = `
-        ${block.title ? `<div class="minutes-block-head"><span class="minutes-block-title">${escapeHtml(block.title)}</span></div>` : ''}
-        <div style="white-space:pre-wrap;">${escapeHtml(block.text || '')}</div>
-      `;
-    }
-
-    const evidenceHtml = evidences.length
-      ? `
-        <details class="evidence-details">
-          <summary>查看原文引文 (${evidences.length})</summary>
-          <div class="evidence-list">
-            ${evidences
-              .map((ev) => {
-                const ts = formatAudioMs(ev.audio_start_ms);
-                return `
-                  <div class="evidence-quote">
-                    <div class="evidence-meta">
-                      <span class="badge ${ev.phase === 'supplement' ? 'badge-warning' : 'badge-primary'}">${ev.phase === 'supplement' ? '补录' : '主会'}</span>
-                      <span class="badge badge-muted mono">seq #${escapeHtml(ev.seq)}</span>
-                      <span class="mono">${escapeHtml(ev.segment_id)}</span>
-                      ${ts ? `<span class="badge badge-navy mono">${escapeHtml(ts)}</span>` : ''}
-                    </div>
-                    <div>“${escapeHtml(ev.quote)}”</div>
-                  </div>
-                `;
-              })
-              .join('')}
-          </div>
-        </details>
-      `
-      : '';
-
-    return `<div class="minutes-block kind-${escapeHtml(kind)}">${bodyHtml}${evidenceHtml}</div>`;
   }
 
   function renderInspectorShell() {

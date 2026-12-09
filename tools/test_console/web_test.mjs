@@ -45,6 +45,7 @@ import {
   getAllStageCoverages,
   normalizeCoverageForStage,
   pickDefaultCoverageStage,
+  renderMinutesBlock,
 } from './web/meeting.mjs';
 import {
   applyFormPatchToPayload,
@@ -817,4 +818,285 @@ test('P1-10 & P2-5: risk.mjs cancels pending debounced edits and qa.mjs checks v
   assert.ok(qaSrc.includes('updateChatControlsDom(sess);'));
   assert.ok(qaSrc.includes('data-qa-composer-action'));
   assert.ok(qaSrc.includes('data-qa-archive-slot'));
+});
+
+test('renderMinutesBlock renders per-turn evidence pills, collapsible quotes, and deduped block summary for qa blocks', () => {
+  const html = renderMinutesBlock({
+    kind: 'qa',
+    title: '合成设备参数抽查',
+    source_mode: 'dialogue',
+    turns: [
+      {
+        role: 'question',
+        text: '请复述灭火瓶使用前检查要点。',
+        evidence: [
+          {
+            phase: 'main',
+            segment_id: 'main-0033',
+            seq: 33,
+            quote: '合成主会提问原文：灭火瓶检查看哪几项？',
+            audio_start_ms: 135000,
+            audio_end_ms: 142000,
+          },
+        ],
+      },
+      {
+        role: 'answer',
+        text: '检查压力表指针在绿区、铅封完好且在有效期内。',
+        evidence: [
+          {
+            phase: 'main',
+            segment_id: 'main-0034',
+            seq: 34,
+            quote: '合成主会回答原文：压力指针在绿区且铅封完好。',
+            audio_start_ms: 165000,
+            audio_end_ms: 173000,
+          },
+          {
+            phase: 'supplement',
+            segment_id: 'supp-0002',
+            seq: 2,
+            quote: '合成补录补充原文：同时核对有效期标签。',
+            audio_start_ms: null,
+            audio_end_ms: null,
+          },
+        ],
+      },
+    ],
+    evidence: [
+      {
+        phase: 'main',
+        segment_id: 'main-0033',
+        seq: 33,
+        quote: '合成主会提问原文：灭火瓶检查看哪几项？',
+        audio_start_ms: 135000,
+      },
+      {
+        phase: 'main',
+        segment_id: 'main-0034',
+        seq: 34,
+        quote: '合成主会回答原文：压力指针在绿区且铅封完好。',
+        audio_start_ms: 165000,
+      },
+      {
+        phase: 'supplement',
+        segment_id: 'supp-0002',
+        seq: 2,
+        quote: '合成补录补充原文：同时核对有效期标签。',
+      },
+    ],
+  });
+
+  // Per-turn bodies and distinct attribution between Q and A (isolated from block-level summary)
+  const [turnsHtml, blockSummaryHtml = ''] = html.split('<details class="evidence-details">');
+  const turnParts = turnsHtml.split('<div class="qa-turn">').slice(1);
+  assert.equal(turnParts.length, 2);
+
+  // Q turn: main pill with timestamp + collapsible per-turn quote (1)
+  assert.ok(turnParts[0].includes('turn-badge-q'));
+  assert.ok(turnParts[0].includes('<div class="qa-turn-body">'));
+  assert.ok(turnParts[0].includes('<span class="turn-evidence-pill is-main" title="main-0033">主会 #33 · 02:15</span>'));
+  assert.ok(turnParts[0].includes('<details class="turn-evidence-details">'));
+  assert.ok(turnParts[0].includes('<summary>本轮原文 (1)</summary>'));
+  assert.ok(turnParts[0].includes('“合成主会提问原文：灭火瓶检查看哪几项？”'));
+  assert.ok(!turnParts[0].includes('合成主会回答原文'));
+
+  // A turn: main pill with timestamp + supplement pill without timestamp + collapsible per-turn quotes (2)
+  assert.ok(turnParts[1].includes('turn-badge-a'));
+  assert.ok(turnParts[1].includes('<span class="turn-evidence-pill is-main" title="main-0034">主会 #34 · 02:45</span>'));
+  assert.ok(turnParts[1].includes('<span class="turn-evidence-pill is-supplement" title="supp-0002">补录 #2</span>'));
+  assert.ok(turnParts[1].includes('<summary>本轮原文 (2)</summary>'));
+  assert.ok(turnParts[1].includes('“合成主会回答原文：压力指针在绿区且铅封完好。”'));
+  assert.ok(turnParts[1].includes('“合成补录补充原文：同时核对有效期标签。”'));
+  assert.ok(!turnParts[1].includes('合成主会提问原文'));
+
+  // Block-level deduped summary retained with updated label and all 3 quotes
+  assert.ok(blockSummaryHtml.includes('<summary>本块去重汇总引文 (3)</summary>'));
+  assert.ok(blockSummaryHtml.includes('“合成主会提问原文：灭火瓶检查看哪几项？”'));
+  assert.ok(blockSummaryHtml.includes('“合成主会回答原文：压力指针在绿区且铅封完好。”'));
+  assert.ok(blockSummaryHtml.includes('“合成补录补充原文：同时核对有效期标签。”'));
+  assert.ok(!html.includes('查看原文引文'));
+});
+
+test('renderMinutesBlock renders per-turn evidence independently for case 2-turn blocks (事件背景 vs 处置要求)', () => {
+  const html = renderMinutesBlock({
+    kind: 'case',
+    title: '合成电子设备发热处置案例',
+    turns: [
+      {
+        role: 'question',
+        text: '某合成航班客舱巡视发现座椅旁移动电源异常发热。',
+        evidence: [
+          {
+            phase: 'main',
+            segment_id: 'main-0041',
+            seq: 41,
+            quote: '合成背景原文：上月发生一起移动电源发热事件。',
+            audio_start_ms: 0,
+          },
+        ],
+      },
+      {
+        role: 'answer',
+        text: '立即断电隔离并使用清水持续降温，同步报告机长。',
+        evidence: [
+          {
+            phase: 'main',
+            segment_id: 'main-0042',
+            seq: 42,
+            quote: '合成处置原文：先控火降温再隔离监控并报告驾驶舱。',
+            audio_start_ms: 210000,
+          },
+        ],
+      },
+    ],
+    evidence: [
+      {
+        phase: 'main',
+        segment_id: 'main-0041',
+        seq: 41,
+        quote: '合成背景原文：上月发生一起移动电源发热事件。',
+        audio_start_ms: 0,
+      },
+      {
+        phase: 'main',
+        segment_id: 'main-0042',
+        seq: 42,
+        quote: '合成处置原文：先控火降温再隔离监控并报告驾驶舱。',
+        audio_start_ms: 210000,
+      },
+    ],
+  });
+
+  assert.ok(html.includes('kind-case'));
+  assert.ok(html.includes('案例防控'));
+  const [turnsHtml, blockSummaryHtml = ''] = html.split('<details class="evidence-details">');
+  const turnParts = turnsHtml.split('<div class="qa-turn">').slice(1);
+  assert.equal(turnParts.length, 2);
+
+  // Background turn (also verifies audio_start_ms=0 renders 00:00)
+  assert.ok(turnParts[0].includes('turn-badge-bg">事件背景</span>'));
+  assert.ok(turnParts[0].includes('主会 #41 · 00:00'));
+  assert.ok(turnParts[0].includes('<summary>本轮原文 (1)</summary>'));
+  assert.ok(turnParts[0].includes('“合成背景原文：上月发生一起移动电源发热事件。”'));
+  assert.ok(!turnParts[0].includes('合成处置原文'));
+
+  // Disposal turn
+  assert.ok(turnParts[1].includes('turn-badge-act">处置要求</span>'));
+  assert.ok(turnParts[1].includes('主会 #42 · 03:30'));
+  assert.ok(turnParts[1].includes('<summary>本轮原文 (1)</summary>'));
+  assert.ok(turnParts[1].includes('“合成处置原文：先控火降温再隔离监控并报告驾驶舱。”'));
+  assert.ok(!turnParts[1].includes('合成背景原文'));
+
+  // Block-level summary
+  assert.ok(blockSummaryHtml.includes('<summary>本块去重汇总引文 (2)</summary>'));
+  assert.ok(blockSummaryHtml.includes('“合成背景原文：上月发生一起移动电源发热事件。”'));
+  assert.ok(blockSummaryHtml.includes('“合成处置原文：先控火降温再隔离监控并报告驾驶舱。”'));
+});
+
+test('renderMinutesBlock keeps text-only case and paragraph blocks unchanged with 查看原文引文 summary', () => {
+  const textCaseHtml = renderMinutesBlock({
+    kind: 'case',
+    title: '合成简短提及案例',
+    text: '仅口头提醒注意二次开门风险（未展开讲述）。',
+    evidence: [
+      {
+        phase: 'main',
+        segment_id: 'main-0018',
+        seq: 18,
+        quote: '合成简述原文：大家注意二次开门风险。',
+        audio_start_ms: 65000,
+      },
+    ],
+  });
+
+  assert.ok(textCaseHtml.includes('未展开讲述'));
+  assert.ok(textCaseHtml.includes('<summary>查看原文引文 (1)</summary>'));
+  assert.ok(!textCaseHtml.includes('本块去重汇总引文'));
+  assert.ok(!textCaseHtml.includes('turn-evidence-bar'));
+  assert.ok(!textCaseHtml.includes('turn-evidence-details'));
+
+  const paraHtml = renderMinutesBlock({
+    kind: 'paragraph',
+    text: '本场航前确认航线气象与特殊旅客服务分工。',
+    evidence: [
+      {
+        phase: 'main',
+        segment_id: 'main-0005',
+        seq: 5,
+        quote: '合成段落原文：航线平稳，重点关注轮椅旅客。',
+        audio_start_ms: 20000,
+      },
+    ],
+  });
+
+  assert.ok(paraHtml.includes('kind-paragraph'));
+  assert.ok(paraHtml.includes('<summary>查看原文引文 (1)</summary>'));
+  assert.ok(!paraHtml.includes('本块去重汇总引文'));
+  assert.ok(!paraHtml.includes('turn-evidence-bar'));
+  assert.ok(!paraHtml.includes('turn-evidence-details'));
+});
+
+test('renderMinutesBlock escapes XSS vectors in turn evidence and handles missing/empty turn.evidence gracefully', () => {
+  const html = renderMinutesBlock({
+    kind: 'qa',
+    title: '<script>alert("title")</script>',
+    source_mode: 'summarized',
+    turns: [
+      {
+        role: 'question',
+        text: '提问 <img src=x onerror=alert(1)>',
+        evidence: [
+          {
+            phase: 'main',
+            segment_id: 'seg-" onmouseover="alert(1)',
+            seq: '<svg/onload=alert(2)>',
+            quote: '<script>alert("quote")</script> & "safe"',
+            audio_start_ms: '',
+          },
+        ],
+      },
+      {
+        role: 'answer',
+        text: '无证据字段的回答轮次',
+      },
+      {
+        role: 'answer',
+        text: '空数组证据的回答轮次',
+        evidence: [],
+      },
+      {
+        role: 'answer',
+        text: '仅含无效元素的证据轮次',
+        evidence: [null, undefined],
+      },
+    ],
+    evidence: [],
+  });
+
+  // Zero raw HTML injection across title, turn text, segment_id attribute, seq, and quote
+  assert.ok(!html.includes('<script>'));
+  assert.ok(!html.includes('<img '));
+  assert.ok(!html.includes('<svg'));
+  assert.ok(!html.includes('" onmouseover="'));
+  assert.ok(html.includes('&lt;script&gt;alert(&quot;title&quot;)&lt;/script&gt;'));
+  assert.ok(html.includes('title="seg-&quot; onmouseover=&quot;alert(1)"'));
+  assert.ok(html.includes('#&lt;svg/onload=alert(2)&gt;'));
+  assert.ok(html.includes('“&lt;script&gt;alert(&quot;quote&quot;)&lt;/script&gt; &amp; &quot;safe&quot;”'));
+  // Empty string audio_start_ms should NOT render bogus 00:00
+  assert.ok(!html.includes('00:00'));
+
+  // Missing / empty / malformed turn.evidence renders zero extra evidence chrome
+  const turnParts = html.split('<div class="qa-turn">').slice(1);
+  assert.equal(turnParts.length, 4);
+  assert.ok(turnParts[0].includes('turn-evidence-bar'));
+  assert.ok(!turnParts[1].includes('turn-evidence-bar'));
+  assert.ok(!turnParts[2].includes('turn-evidence-bar'));
+  assert.ok(!turnParts[3].includes('turn-evidence-bar'));
+
+  // Empty block.evidence renders no block-level <details class="evidence-details">
+  assert.ok(!html.includes('class="evidence-details"'));
+
+  // Null block does not throw
+  assert.ok(renderMinutesBlock(null).includes('kind-paragraph'));
 });
