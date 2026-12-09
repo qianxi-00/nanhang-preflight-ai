@@ -13,18 +13,15 @@ from preflight_ai.platform.retry import RetryPolicy, compute_backoff, sleep_with
 from preflight_ai.platform.sop_v07_model import ExecutionError
 
 from ._v07_content import (
-    BATCH_DRAFT_PROMPT,
     DRAFT_PROMPT,
     DRAFT_RETRY_PROMPT,
     ROUTE_PROMPT,
     ROUTE_RETRY_PROMPT,
-    BatchDraftOutput,
     DraftOutput,
     MinutesError,
     Presented,
     RouteOutput,
     address,
-    build_batch_draft_prompt,
     build_draft_prompt,
     build_draft_retry_prompt,
     build_route_prompt,
@@ -41,7 +38,7 @@ from ._v07_coverage import (
 )
 
 log = logging.getLogger(__name__)
-_PREFIX = 'minutes/v10'
+_PREFIX = 'minutes/v11'
 _OTHER = '其他会议事项'
 _BATCH_MAX_SEGMENTS = 18
 _BATCH_MAX_TOPICS = 4
@@ -78,17 +75,6 @@ def _minutes_retry_backoff(runtime, attempt: int) -> bool:
             remaining_fn()
         return False
     return True
-
-
-def _has_remaining_budget(runtime, min_seconds: float = 15.0) -> bool:
-    """Return True when runtime has at least min_seconds left (or is a bare test double without remaining())."""
-    remaining_fn = getattr(runtime, 'remaining', None)
-    if not callable(remaining_fn):
-        return True
-    try:
-        return float(remaining_fn()) >= min_seconds
-    except ExecutionError:
-        return False
 
 
 def _context_limit() -> MinutesError:
@@ -544,7 +530,8 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
     topic_label = rule['name'] if rule is not None else _OTHER
 
     def attempt(call_key: str, call_prompt: str, call_payload: dict, *,
-                salvage: bool = False) -> tuple[list[dict], list[tuple[str, str]], DraftOutput | None]:
+                salvage: bool = False,
+                call_presented: Presented = presented) -> tuple[list[dict], list[tuple[str, str]], DraftOutput | None]:
         try:
             output = _call_minutes(runtime, call_key, call_prompt, call_payload, DraftOutput)
         except Exception as exc:
@@ -557,7 +544,7 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
                 return [], [('MODEL_OUTPUT_LIMIT', '模型输出超长被截断，请精简块数与文字篇幅并输出完整合法 JSON')], None
             return [], [('MODEL_INVALID_OUTPUT', '模型输出不符合 DraftOutput JSON 结构规范')], None
         valid, errors = _validate_draft_output(
-            output, presented, required=win_required, supplement_required=supplement_required,
+            output, call_presented, required=win_required, supplement_required=supplement_required,
             salvage=salvage, topic_label=topic_label,
         )
         return valid, errors, output
@@ -597,8 +584,14 @@ def _draft_window(runtime, draft_key: str, retry_key: str, base_payload: dict,
         if not _minutes_retry_backoff(runtime, retry_idx):
             break
         is_final_retry = retry_idx == len(retry_keys) - 1
+        retry_presented = (
+            presented
+            if ('context_segments' in retry_payload or not context_segments)
+            else Presented(win_citable, sources)
+        )
         valid, errors, prev_output = attempt(
-            current_retry_key, draft_retry_prompt, retry_payload, salvage=is_final_retry,
+            current_retry_key, draft_retry_prompt, retry_payload,
+            salvage=is_final_retry, call_presented=retry_presented,
         )
         if not errors:
             return {'blocks': valid}
@@ -888,19 +881,24 @@ def verified_topic_key_for(
     refs: list[dict],
     final_review: dict | None = None,
     supplement_required: bool = False,
+    optional_anchors: list[dict] | None = None,
 ) -> str:
-    """Stable per-topic memo key depending solely on this rule's own (rule_id, anchors, segments, review)."""
+    """Stable per-topic memo key depending solely on this rule's own (rule_id, anchors, optional_anchors, segments, review)."""
     rule_id = rule['id'] if rule is not None else '__other__'
     anchor_sigs = sorted(
         (ref['phase'], ref['seq'], ref.get('segment_id', ''), ref.get('quote', ''))
         for ref in refs
+    )
+    opt_sigs = sorted(
+        (ref['phase'], ref['seq'])
+        for ref in (optional_anchors or ())
     )
     seg_sigs = {
         'main': sorted(set(route_entry.get('main_seqs', ()))),
         'supplement': sorted(set(route_entry.get('supplement_seqs', ()))) if supplement_required else [],
     }
     deps = json.dumps(
-        [rule_id, anchor_sigs, seg_sigs, final_review, bool(supplement_required)],
+        [rule_id, anchor_sigs, opt_sigs, seg_sigs, final_review, bool(supplement_required)],
         sort_keys=True,
         ensure_ascii=False,
         separators=(',', ':'),
@@ -1077,7 +1075,10 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
             opt_refs = opt_anchors.get(ident, []) if ident is not None else []
             draft_key = f'{prefix}/draft/{index}'
             retry_key = f'{prefix}/draft-retry/{index}'
-            vkey = verified_topic_key_for(base_prefix, rule, route_entry, refs, review_for(rule), supp_req)
+            vkey = verified_topic_key_for(
+                base_prefix, rule, route_entry, refs, review_for(rule), supp_req,
+                optional_anchors=opt_refs or None,
+            )
 
             def execute_topic():
                 try:
@@ -1113,7 +1114,11 @@ def generate(*, runtime, rules: list[dict], segments: list[dict], meeting_info: 
                 topic_results[index] = {'blocks': []}
                 continue
 
-            vkey = verified_topic_key_for(base_prefix, rule, route_entry, refs, review_for(rule), supp_req)
+            opt_refs = opt_anchors.get(ident, []) if ident is not None else []
+            vkey = verified_topic_key_for(
+                base_prefix, rule, route_entry, refs, review_for(rule), supp_req,
+                optional_anchors=opt_refs or None,
+            )
             if ident in speculative:
                 spec_entry = speculative[ident]
                 spec_vkey, spec_future = spec_entry[0], spec_entry[1]

@@ -1100,3 +1100,92 @@ test('renderMinutesBlock escapes XSS vectors in turn evidence and handles missin
   // Null block does not throw
   assert.ok(renderMinutesBlock(null).includes('kind-paragraph'));
 });
+
+test('renderMinutesBlock handles segment_id pill fallback, 3-turn case, edge timestamps, and malformed kind/phase/role', () => {
+  // 1) 3-turn [question, question, answer] case + missing-seq segment_id fallback + numeric/negative/non-finite timestamps + whitespace segment_id
+  const caseHtml = renderMinutesBlock({
+    kind: 'case',
+    title: '合成三轮案例边界检查',
+    turns: [
+      {
+        role: 'question',
+        text: '背景一：某航班巡航发现异常发热。',
+        evidence: [
+          {
+            phase: 'main',
+            segment_id: 'seg-fallback-01',
+            quote: '合成原文：缺少seq时回退显示segment_id。',
+            audio_start_ms: '65000',
+          },
+        ],
+      },
+      {
+        role: 'question',
+        text: '背景二：同时存在空白segment_id与非法时间戳。',
+        evidence: [
+          {
+            phase: 'unknown-phase',
+            segment_id: '   ',
+            seq: 12,
+            quote: '合成原文：非法时间戳应忽略。',
+            audio_start_ms: 'Infinity',
+          },
+          {
+            phase: 'main',
+            segment_id: 'seg-neg',
+            seq: 13,
+            quote: '合成原文：负值时间戳应忽略。',
+            audio_start_ms: -5000,
+          },
+        ],
+      },
+      {
+        role: 'unexpected-role',
+        text: '处置要求：按异常处置并核对边界时间戳。',
+        evidence: [
+          {
+            phase: 'supplement',
+            segment_id: 'supp-zero',
+            seq: 1,
+            quote: '合成原文：字符串零毫秒应渲染00:00。',
+            audio_start_ms: '0',
+          },
+          {
+            phase: 'main',
+            segment_id: 'seg-neginf',
+            seq: 14,
+            quote: '合成原文：负无穷时间戳应忽略。',
+            audio_start_ms: '-Infinity',
+          },
+        ],
+      },
+    ],
+    evidence: [],
+  });
+
+  const turnParts = caseHtml.split('<div class="qa-turn">').slice(1);
+  assert.equal(turnParts.length, 3);
+  assert.ok(turnParts[0].includes('turn-badge-bg">事件背景</span>'));
+  assert.ok(turnParts[0].includes('<span class="turn-evidence-pill is-main" title="seg-fallback-01">主会 seg-fallback-01 · 01:05</span>'));
+
+  assert.ok(turnParts[1].includes('turn-badge-bg">事件背景</span>'));
+  assert.ok(turnParts[1].includes('<span class="turn-evidence-pill is-main">主会 #12</span>'));
+  assert.ok(!turnParts[1].includes('title="   "'));
+  assert.ok(!turnParts[1].includes('Infinity'));
+  assert.ok(!turnParts[1].includes('NaN'));
+  assert.ok(!turnParts[1].includes('00:00'));
+
+  assert.ok(turnParts[2].includes('turn-badge-act">处置要求</span>'));
+  assert.ok(turnParts[2].includes('<span class="turn-evidence-pill is-supplement" title="supp-zero">补录 #1 · 00:00</span>'));
+  assert.ok(turnParts[2].includes('<span class="turn-evidence-pill is-main" title="seg-neginf">主会 #14</span>'));
+  assert.ok(!turnParts[2].includes('Infinity'));
+
+  // 2) Malformed kind class token ("paragraph hidden") MUST normalize to kind-paragraph (never inject .hidden)
+  const malformedKindHtml = renderMinutesBlock({
+    kind: 'paragraph hidden',
+    text: '边界内容不应被隐藏。',
+    evidence: [],
+  });
+  assert.ok(malformedKindHtml.includes('<div class="minutes-block kind-paragraph">'));
+  assert.ok(!malformedKindHtml.includes('kind-paragraph hidden'));
+});

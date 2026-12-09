@@ -31,7 +31,24 @@ _CN_SINGLE_DIGIT = {
     '八': '8',
     '九': '9',
 }
-_CN_NONZERO_DIGIT = frozenset('一二两三四五六七八九')
+_CN_IDIOM_RE = re.compile(
+    r'一方面|不一样|不一定|一般|一直|一致|一些|一切|统一|唯一|再三|一旦'
+    r'|(?<![十百\d])(?:一下|一定|一起)'
+    r'|(?<![零一二两三四五六七八九十百\d])万一'
+    r'|(?<![零一二两三四五六七八九十百\d])十分(?!钟)'
+)
+_CN_NUMERAL_RE = re.compile(
+    r'(?:'
+    r'(?P<hun>[一二两三四五六七八九])百'
+    r'(?:零(?P<hun_z>[一二两三四五六七八九])'
+    r'|(?P<hun_t>[一二两三四五六七八九])十(?P<hun_tu>[一二两三四五六七八九])?'
+    r'|(?P<hun_st>十)(?P<hun_stu>[一二两三四五六七八九])?'
+    r'|(?P<hun_c>[一二两三四五六七八九])(?![十百]))?'
+    r'|(?P<ten_h>[一二两三四五六七八九])?十(?P<ten_u>[一二两三四五六七八九])?'
+    r'|(?P<dig>[零一二两三四五六七八九])'
+    r')'
+    r'(?:点(?P<dec>[零一二两三四五六七八九]+)(?![十百]))?'
+)
 
 _COMPACT_PUNCT = str.maketrans({
     '，': ',',
@@ -55,7 +72,7 @@ _COMPACT_PUNCT = str.maketrans({
 _DIGIT_TOKEN_RE = re.compile(r'\d+(?:\.\d+)?')
 _ELLIPSIS_SPLIT_RE = re.compile(r'(?:\.{3,}|…{1,2})')
 _STRONG_SENT_RE = re.compile(r'[^。！？；\n]+[。！？；\n]*')
-_CLAUSE_SPLIT_RE = re.compile(r'[^，,、：:]+[，,、：:]*')
+_CLAUSE_SPLIT_RE = re.compile(r'[^，,、：:。！？；\n]+[，,、：:。！？；\n]*')
 
 
 class MinutesError(ValueError):
@@ -209,7 +226,7 @@ _DRAFT_STYLE_AND_BLOCKS = '''
    - 会上仅简短提及而未展开讲述的案例，必须统一使用顶层 text + evidence 呈现（不填 turns），明确写明“未展开讲述”（如“会上另提及一例手机冒烟事件，并表示本次航班不涉及，未展开讲述。”），严禁编造细节或处置措施。
 
 【证据与阶段红线】
-1. 每条证据必须输出 {"phase": "main"|"supplement", "seq": <整数>, "quote": "<10–25字精确连续原文子串>"}（可省略 segment_id）；quote 必须是所引 segments 原文 text 中真实连续的 10–25 字锚点子串（短于 10 字的原段则照抄原段），严禁改写或拼凑。系统将据此确定性核验并自动提取包含该锚点的精准完整自然句/条款摘录与音频时间戳。
+1. 每条证据必须输出 {"phase": "main"|"supplement", "seq": <整数>, "quote": "<10–25字精确连续原文子串>"}（可省略 segment_id）；quote 必须是所引原段 text 中真实连续的 10–25 字锚点子串（短于 10 字的原段则照抄原段），严禁改写或拼凑。系统将据此确定性核验并自动提取包含该锚点的精准完整自然句/条款摘录与音频时间戳。
 2. segments 为本议题主可引用段，所有常规引用优先来自 segments；context_segments 为 ±1 过渡邻段，默认用于辅助理解上下文衔接，仅当问答答复/收口或案例防控/处置要求确实跨段落在 ±1 邻段时，允许显式声明该同阶段邻段 (phase, seq) 并提供 >=6 字精确连续原文子串（或完整短答原话）按需引用，严禁随意扩大引用无关邻段。
 3. 严格阶段隔离：phase="main" 的块及其全部 turns 只能引用 phase="main" 的 segments；phase="supplement" 的块及其全部 turns 只能引用 phase="supplement" 的 segments。
 4. 仅当 supplement_required 为 true 时才可输出 phase="supplement" 块，且只整理对本规则覆盖有贡献的实际补讲；supplement_required 为 false 时严禁输出 phase="supplement" 块。若主会发问、补录作答（且 supplement_required=true），主会保留真实未答问题，补录以有补录证据的 paragraph 呈现补答。
@@ -220,16 +237,16 @@ _DRAFT_STYLE_AND_BLOCKS = '''
 _DRAFT_PROMPT_BASE = _SAFETY + '''
 
 【任务：阶段二 · 单议题高质量纪要撰写】
-针对当前 rule（rule 为 null 时为“其他会议事项”），仅根据本次提供的可引用段 segments（以及可选只读 context_segments 辅助理解）撰写结构清晰、书面精炼的会议纪要块，输出 DraftOutput：{"blocks": [...]}。''' + _DRAFT_STYLE_AND_BLOCKS
+针对当前 rule（rule 为 null 时为“其他会议事项”），仅根据本次提供的可引用段 segments（以及衔接处可按需精确引用的 ±1 邻段 context_segments）撰写结构清晰、书面精炼的会议纪要块，输出 DraftOutput：{"blocks": [...]}。''' + _DRAFT_STYLE_AND_BLOCKS
 
 _BATCH_DRAFT_PROMPT_BASE = _SAFETY + '''
 
 【任务：阶段二 · 同阶段多短议题批量纪要撰写】
-针对同一 sop_stage 下的多个短议题 topics，仅根据本次提供的共享可引用段 segments（以及可选只读 context_segments 辅助理解）为每个议题独立撰写结构清晰、书面精炼的会议纪要块，输出 BatchDraftOutput：
+针对同一 sop_stage 下的多个短议题 topics，仅根据本次提供的共享可引用段 segments（以及衔接处可按需精确引用的 ±1 邻段 context_segments）为每个议题独立撰写结构清晰、书面精炼的会议纪要块，输出 BatchDraftOutput：
 {"topics": [{"topic_id": "<与输入 topics[*].topic_id 一致>", "blocks": [...]}]}。
 【批量撰写额外约束】
 - 必须按输入顺序为 topics 中的每个 topic_id 恰好返回一条记录，严禁遗漏、重复或新增 topic_id。
-- 每个议题的 blocks 仅可引用该议题自身 citable_seqs 列出的 (phase, seq)（严禁跨议题引用其他议题专属段，严禁引用 context_segments）。
+- 每个议题的 blocks 仅可引用该议题自身 citable_seqs 列出的 (phase, seq)（严禁跨议题引用其他议题专属段）。
 - 每个议题独立满足其自身的 coverage_evidence、supplement_required 与 final_review 约束。''' + _DRAFT_STYLE_AND_BLOCKS
 
 _DRAFT_RETRY_SUFFIX = '''
@@ -391,33 +408,79 @@ def _clause_spans(text: str, base_start: int, base_end: int) -> list[tuple[int, 
     return spans or [(base_start, base_end)]
 
 
+def _cn_numeral_to_arabic(match: re.Match[str]) -> str:
+    hun = match.group('hun')
+    if hun is not None:
+        val = int(_CN_SINGLE_DIGIT[hun]) * 100
+        if match.group('hun_z') is not None:
+            val += int(_CN_SINGLE_DIGIT[match.group('hun_z')])
+        elif match.group('hun_t') is not None:
+            val += int(_CN_SINGLE_DIGIT[match.group('hun_t')]) * 10
+            if match.group('hun_tu') is not None:
+                val += int(_CN_SINGLE_DIGIT[match.group('hun_tu')])
+        elif match.group('hun_st') is not None:
+            val += 10
+            if match.group('hun_stu') is not None:
+                val += int(_CN_SINGLE_DIGIT[match.group('hun_stu')])
+        elif match.group('hun_c') is not None:
+            val += int(_CN_SINGLE_DIGIT[match.group('hun_c')]) * 10
+        int_part = str(val)
+    elif match.group('dig') is not None:
+        int_part = _CN_SINGLE_DIGIT[match.group('dig')]
+    else:
+        ten_h = match.group('ten_h')
+        ten_u = match.group('ten_u')
+        val = (int(_CN_SINGLE_DIGIT[ten_h]) if ten_h is not None else 1) * 10
+        if ten_u is not None:
+            val += int(_CN_SINGLE_DIGIT[ten_u])
+        int_part = str(val)
+
+    dec = match.group('dec')
+    if dec is not None:
+        frac = ''.join(_CN_SINGLE_DIGIT[ch] for ch in dec)
+        return f'{int_part}.{frac}'
+    return int_part
+
+
 def _normalize_cn_numerals(norm_text: str, indices: list[int] | None = None) -> tuple[str, list[int]]:
-    """Normalize basic Chinese numerals (零..十, 两) to Arabic digits while preserving character index mapping."""
+    """Normalize genuine Chinese numerals (0..999 + decimals) while skipping common non-numeric idioms."""
     out_chars: list[str] = []
     out_indices: list[int] = []
-    n = len(norm_text)
-    for i, ch in enumerate(norm_text):
-        orig_idx = indices[i] if indices is not None else i
-        if ch in _CN_SINGLE_DIGIT:
-            out_chars.append(_CN_SINGLE_DIGIT[ch])
-            out_indices.append(orig_idx)
-        elif ch == '十':
-            prev_nz = i > 0 and norm_text[i - 1] in _CN_NONZERO_DIGIT
-            next_nz = i + 1 < n and norm_text[i + 1] in _CN_NONZERO_DIGIT
-            if prev_nz and next_nz:
-                rep = ''
-            elif prev_nz:
-                rep = '0'
-            elif next_nz:
-                rep = '1'
-            else:
-                rep = '10'
-            for c in rep:
-                out_chars.append(c)
-                out_indices.append(orig_idx)
-        else:
-            out_chars.append(ch)
-            out_indices.append(orig_idx)
+
+    def _orig(pos: int) -> int:
+        return indices[pos] if indices is not None else pos
+
+    def _emit_verbatim(start: int, end: int) -> None:
+        for pos in range(start, end):
+            out_chars.append(norm_text[pos])
+            out_indices.append(_orig(pos))
+
+    def _emit_converted_slice(start: int, end: int) -> None:
+        cursor = start
+        for match in _CN_NUMERAL_RE.finditer(norm_text, start, end):
+            m_start, m_end = match.start(), match.end()
+            if m_start > cursor:
+                _emit_verbatim(cursor, m_start)
+            rep = _cn_numeral_to_arabic(match)
+            src_span_len = m_end - m_start
+            rep_len = len(rep)
+            for k, ch in enumerate(rep):
+                rel = 0 if rep_len == 1 else round(k * (src_span_len - 1) / (rep_len - 1))
+                out_chars.append(ch)
+                out_indices.append(_orig(m_start + rel))
+            cursor = m_end
+        if cursor < end:
+            _emit_verbatim(cursor, end)
+
+    cursor = 0
+    for idiom in _CN_IDIOM_RE.finditer(norm_text):
+        i_start, i_end = idiom.start(), idiom.end()
+        if i_start > cursor:
+            _emit_converted_slice(cursor, i_start)
+        _emit_verbatim(i_start, i_end)
+        cursor = i_end
+    if cursor < len(norm_text):
+        _emit_converted_slice(cursor, len(norm_text))
     return ''.join(out_chars), out_indices
 
 
@@ -430,7 +493,7 @@ def _find_fuzzy_span_in_segment(anchor: str, text: str) -> tuple[int, int] | Non
     num_anchor, _ = _normalize_cn_numerals(norm_anchor)
     if not num_anchor:
         return None
-    anchor_digits = _DIGIT_TOKEN_RE.findall(num_anchor)
+    anchor_digits = set(_DIGIT_TOKEN_RE.findall(num_anchor))
 
     candidates: list[tuple[int, int]] = []
     for s_start, s_end in _sentence_spans(text):
@@ -453,8 +516,10 @@ def _find_fuzzy_span_in_segment(anchor: str, text: str) -> tuple[int, int] | Non
         num_win, num_win_indices = _normalize_cn_numerals(norm_win, win_indices)
         if not num_win:
             continue
-        if anchor_digits and any(tok not in num_win for tok in anchor_digits):
-            continue
+        if anchor_digits:
+            win_digits = set(_DIGIT_TOKEN_RE.findall(num_win))
+            if not anchor_digits.issubset(win_digits):
+                continue
         blocks = [
             b for b in SequenceMatcher(None, num_anchor, num_win, autojunk=False).get_matching_blocks()
             if b.size > 0
@@ -477,18 +542,26 @@ def _find_fuzzy_span_in_segment(anchor: str, text: str) -> tuple[int, int] | Non
     return best_span
 
 
-def _extract_sentence_excerpt(
+def _trim_span(text: str, start: int, end: int) -> tuple[int, int]:
+    s, e = max(0, start), min(len(text), end)
+    while s < e and text[s].isspace():
+        s += 1
+    while e > s and text[e - 1].isspace():
+        e -= 1
+    return (s, e) if s < e else (max(0, start), min(len(text), end))
+
+
+def _extract_sentence_excerpt_span(
     text: str,
     span_start: int,
     span_end: int,
     *,
     min_chars: int = _EXCERPT_MIN_CHARS,
     max_chars: int = _EXCERPT_MAX_CHARS,
-) -> str:
-    """Return full verbatim text when <=260 chars, else a natural sentence/clause excerpt <=max_chars covering [span_start, span_end)."""
+) -> tuple[int, int]:
+    """Return exact trimmed [start, end) covering [span_start, span_end) at sentence/clause boundaries <= max_chars."""
     if len(text) <= max_chars:
-        stripped = text.strip()
-        return stripped if stripped and stripped in text else text
+        return _trim_span(text, 0, len(text))
 
     sents = _sentence_spans(text)
     covered = [i for i, (s, e) in enumerate(sents) if s < span_end and e > span_start]
@@ -512,9 +585,9 @@ def _extract_sentence_excerpt(
             break
 
     if ext_end - ext_start <= max_chars:
-        excerpt = text[ext_start:ext_end].strip()
-        if excerpt and excerpt in text:
-            return excerpt
+        s, e = _trim_span(text, ext_start, ext_end)
+        if s < e:
+            return s, e
 
     # Long unpunctuated/comma-chained VAD sentence: narrow to covering clauses and expand cleanly <= max_chars.
     clauses = _clause_spans(text, ext_start, ext_end)
@@ -535,15 +608,14 @@ def _extract_sentence_excerpt(
                     grew = True
                 if not grew:
                     break
-            excerpt = text[c_start:c_end].strip()
-            if excerpt and excerpt in text:
-                return excerpt
+            s, e = _trim_span(text, c_start, c_end)
+            if s < e:
+                return s, e
         ext_start, ext_end = c_start, c_end
 
     # Single clause still exceeds max_chars: keep full anchor if anchor itself >= max_chars, else center window.
     if span_end - span_start >= max_chars:
-        excerpt = text[span_start:span_end].strip()
-        return excerpt if excerpt and excerpt in text else text[span_start:span_end]
+        return _trim_span(text, span_start, span_end)
 
     slack = max_chars - (span_end - span_start)
     win_start = max(ext_start, span_start - slack // 2)
@@ -552,28 +624,41 @@ def _extract_sentence_excerpt(
     # Ensure anchor is strictly contained.
     win_start = min(win_start, span_start)
     win_end = max(win_end, span_end)
-    excerpt = text[win_start:win_end].strip()
-    return excerpt if excerpt and excerpt in text else text[span_start:span_end]
+    s, e = _trim_span(text, win_start, win_end)
+    return (s, e) if s < e else (span_start, span_end)
 
 
-def _select_best_excerpt(
+def _extract_sentence_excerpt(
+    text: str,
+    span_start: int,
+    span_end: int,
+    *,
+    min_chars: int = _EXCERPT_MIN_CHARS,
+    max_chars: int = _EXCERPT_MAX_CHARS,
+) -> str:
+    """Return full verbatim text when <=260 chars, else a natural sentence/clause excerpt <=max_chars covering [span_start, span_end)."""
+    s, e = _extract_sentence_excerpt_span(text, span_start, span_end, min_chars=min_chars, max_chars=max_chars)
+    return text[s:e]
+
+
+def _select_best_excerpt_span(
     text: str,
     spans: list[tuple[int, int]],
     *,
     max_chars: int = _EXCERPT_MAX_CHARS,
-) -> str:
-    """Merge multiple anchor spans within one segment into one authoritative verbatim excerpt."""
+) -> tuple[int, int]:
+    """Select exact [start, end) range covering the strongest cluster of anchor spans within max_chars."""
     if len(text) <= max_chars or len(spans) <= 1:
         s0, e0 = spans[0]
-        return _extract_sentence_excerpt(text, s0, e0, max_chars=max_chars)
+        return _extract_sentence_excerpt_span(text, s0, e0, max_chars=max_chars)
 
     ordered = sorted(spans)
     min_start = ordered[0][0]
     max_end = max(e for _, e in ordered)
     if max_end - min_start <= max_chars:
-        return _extract_sentence_excerpt(text, min_start, max_end, max_chars=max_chars)
+        return _extract_sentence_excerpt_span(text, min_start, max_end, max_chars=max_chars)
 
-    candidates: list[str] = []
+    candidates: list[tuple[int, int]] = []
     seen_ranges: set[tuple[int, int]] = set()
     for i, (s_i, e_i) in enumerate(ordered):
         cur_end = e_i
@@ -585,31 +670,47 @@ def _select_best_excerpt(
             rng = (s_i, cur_end)
             if rng not in seen_ranges:
                 seen_ranges.add(rng)
-                candidates.append(_extract_sentence_excerpt(text, s_i, cur_end, max_chars=max_chars))
+                candidates.append(_extract_sentence_excerpt_span(text, s_i, cur_end, max_chars=max_chars))
 
-    def _score(ex: str) -> tuple[int, int]:
-        pos = text.find(ex)
-        if pos < 0:
-            return (0, len(ex))
-        end = pos + len(ex)
-        covered = sum(1 for s, e in ordered if pos <= s and e <= end)
-        return (covered, len(ex))
+    def _score(cand: tuple[int, int]) -> tuple[int, int]:
+        c_start, c_end = cand
+        covered = sum(1 for s, e in ordered if c_start <= s and e <= c_end)
+        return (covered, c_end - c_start)
 
     return max(candidates, key=_score)
 
 
-def _merge_turn_evidence(turns: list[dict], sources: dict) -> list[dict]:
+def _select_best_excerpt(
+    text: str,
+    spans: list[tuple[int, int]],
+    *,
+    max_chars: int = _EXCERPT_MAX_CHARS,
+) -> str:
+    """Merge multiple anchor spans within one segment into one authoritative verbatim excerpt."""
+    best_s, best_e = _select_best_excerpt_span(text, spans, max_chars=max_chars)
+    return text[best_s:best_e]
+
+
+def _merge_turn_evidence(
+    turns: list[dict],
+    sources: dict,
+    *,
+    turn_spans: dict[int, dict[tuple[str, str, int], tuple[int, int]]] | None = None,
+) -> list[dict]:
     """Deduplicate turn.evidence into block.evidence by (phase, segment_id, seq) with span merging."""
-    grouped: dict[tuple[str, str, int], list[dict]] = {}
+    grouped: dict[tuple[str, str, int], list[tuple[dict, tuple[int, int] | None]]] = {}
     for line in turns:
+        line_spans = turn_spans.get(id(line), {}) if turn_spans else {}
         for cite in line['evidence']:
-            grouped.setdefault(address(cite), []).append(cite)
+            key = address(cite)
+            grouped.setdefault(key, []).append((cite, line_spans.get(key)))
 
     merged: list[dict] = []
-    for key, cites in grouped.items():
-        if len(cites) == 1:
-            merged.append(cites[0])
+    for key, entries in grouped.items():
+        if len(entries) == 1:
+            merged.append(entries[0][0])
             continue
+        cites = [cite for cite, _ in entries]
         source = sources.get(key)
         source_text = source.get('text', '') if isinstance(source, dict) else ''
         if source_text:
@@ -623,21 +724,21 @@ def _merge_turn_evidence(turns: list[dict], sources: dict) -> list[dict]:
                     ))
                     continue
             spans: list[tuple[int, int]] = []
-            for cite in cites:
-                pos = source_text.find(cite['quote'])
-                if pos >= 0:
-                    spans.append((pos, pos + len(cite['quote'])))
+            for cite, exact_span in entries:
+                if exact_span is not None:
+                    spans.append(exact_span)
+                else:
+                    pos = source_text.find(cite['quote'])
+                    if pos >= 0:
+                        spans.append((pos, pos + len(cite['quote'])))
             if spans:
-                min_s = min(s for s, _ in spans)
-                max_e = max(e for _, e in spans)
-                if max_e - min_s <= _EXCERPT_MAX_CHARS:
-                    phase, ident, seq = key
-                    excerpt = _extract_sentence_excerpt(source_text, min_s, max_e)
-                    merged.append(normalize_evidence(
-                        {'phase': phase, 'segment_id': ident, 'seq': seq, 'quote': excerpt},
-                        sources,
-                    ))
-                    continue
+                phase, ident, seq = key
+                excerpt = _select_best_excerpt(source_text, spans)
+                merged.append(normalize_evidence(
+                    {'phase': phase, 'segment_id': ident, 'seq': seq, 'quote': excerpt},
+                    sources,
+                ))
+                continue
         merged.append(max(cites, key=lambda c: len(c['quote'])))
 
     return sorted(merged, key=order)
@@ -706,7 +807,11 @@ class Presented:
             if isinstance(part, str) and part and part in source_text
         ]
 
-    def evidence(self, citations: list[SourceRef], phase: str | None = None) -> list[dict]:
+    def _resolve_evidence(
+        self,
+        citations: list[SourceRef],
+        phase: str | None = None,
+    ) -> tuple[list[dict], dict[tuple[str, str, int], tuple[int, int]]]:
         grouped_hits: dict[tuple[str, str, int], dict[str, list[tuple[int, int]]]] = {}
         for citation in citations:
             anchor = citation.quote.strip() if isinstance(citation.quote, str) else ''
@@ -878,12 +983,25 @@ class Presented:
             raise MinutesError('INVALID_EVIDENCE', '块或轮次缺少有效原文证据引用', retryable=True)
 
         results: list[dict] = []
+        exact_spans: dict[tuple[str, str, int], tuple[int, int]] = {}
         for (res_phase, res_ident, res_seq), by_part in grouped_hits.items():
             best_part, spans = max(by_part.items(), key=lambda kv: (len(kv[1]), len(kv[0])))
-            excerpt = _select_best_excerpt(best_part, spans)
+            best_s, best_e = _select_best_excerpt_span(best_part, spans)
+            excerpt = best_part[best_s:best_e]
+            addr = (res_phase, res_ident, res_seq)
+            source = self.sources.get(addr)
+            source_text = source.get('text', '') if isinstance(source, dict) else ''
+            if source_text:
+                base_off = 0 if best_part == source_text else source_text.find(best_part)
+                if base_off >= 0:
+                    exact_spans[addr] = (base_off + best_s, base_off + best_e)
             ref = {'phase': res_phase, 'segment_id': res_ident, 'seq': res_seq, 'quote': excerpt}
             results.append(normalize_evidence(ref, self.sources))
-        return sorted(results, key=order)
+        return sorted(results, key=order), exact_spans
+
+    def evidence(self, citations: list[SourceRef], phase: str | None = None) -> list[dict]:
+        results, _ = self._resolve_evidence(citations, phase)
+        return results
 
 
 def public_block(block: Block, presented: Presented) -> dict:
@@ -902,14 +1020,18 @@ def public_block(block: Block, presented: Presented) -> dict:
     title = block.title.strip()
 
     turns = []
+    turn_spans: dict[int, dict[tuple[str, str, int], tuple[int, int]]] = {}
     for turn in block.turns or []:
         if not turn.text.strip():
             raise invalid('turns 中存在空白文本轮次')
-        turns.append({
+        turn_ev, ev_spans = presented._resolve_evidence(turn.evidence, block.phase)
+        rendered_turn = {
             'role': turn.role,
             'text': turn.text.strip(),
-            'evidence': presented.evidence(turn.evidence, block.phase),
-        })
+            'evidence': turn_ev,
+        }
+        turns.append(rendered_turn)
+        turn_spans[id(rendered_turn)] = ev_spans
 
     if block.kind == 'qa':
         has_qa_text = bool(block.text and block.text.strip())
@@ -929,9 +1051,11 @@ def public_block(block: Block, presented: Presented) -> dict:
             if block.source_mode == 'summarized' and not raw_answers:
                 raise invalid('summarized 问答至少需要 1 条 answer 轮次')
             answers = sorted(raw_answers, key=_turn_order)
-            q_start, _ = _turn_order(q_open)
-            if block.source_mode == 'dialogue' and any(_turn_order(ans)[0] < q_start for ans in answers):
-                raise invalid('dialogue 问答的 answer 起始证据段不能早于 question')
+            q_start, q_end = _turn_order(q_open)
+            if block.source_mode == 'dialogue' and any(
+                _turn_order(ans)[0] < q_start or _turn_order(ans)[1] < q_end for ans in answers
+            ):
+                raise invalid('dialogue 问答的 answer 证据区间不能早于 question')
             ordered_turns = [q_open, *answers]
         else:
             ordered_turns = []
@@ -941,12 +1065,12 @@ def public_block(block: Block, presented: Presented) -> dict:
                 if not is_last and not raw_answers:
                     raise invalid('qa 多轮问答中不得出现无 answer 间隔的连续 question')
                 answers = sorted(raw_answers, key=_turn_order)
-                q_start, _ = _turn_order(q_turn)
+                q_start, q_end = _turn_order(q_turn)
                 if block.source_mode == 'dialogue':
                     if prev_q_start is not None and q_start < prev_q_start:
                         raise invalid('dialogue 多轮问答的后续提问/收口起始段不能早于前轮提问')
-                    if any(_turn_order(ans)[0] < q_start for ans in answers):
-                        raise invalid('dialogue 问答的 answer 起始证据段不能早于所属轮次的 question')
+                    if any(_turn_order(ans)[0] < q_start or _turn_order(ans)[1] < q_end for ans in answers):
+                        raise invalid('dialogue 问答的 answer 证据区间不能早于所属轮次的 question')
                 ordered_turns.append(q_turn)
                 ordered_turns.extend(answers)
                 prev_q_start = q_start
@@ -956,7 +1080,7 @@ def public_block(block: Block, presented: Presented) -> dict:
             'title': title,
             'source_mode': block.source_mode,
             'turns': ordered_turns,
-            'evidence': _merge_turn_evidence(ordered_turns, presented.sources),
+            'evidence': _merge_turn_evidence(ordered_turns, presented.sources, turn_spans=turn_spans),
         }
 
     # kind == 'case': normalize harmless JSON quirks so non-thinking models are not forced to retreat to paragraph.
@@ -980,7 +1104,7 @@ def public_block(block: Block, presented: Presented) -> dict:
         if len(turns) > 1 and not any(t['role'] == 'answer' for t in turns):
             raise invalid('多轮 case 至少需要 1 条 answer 轮次')
         result['turns'] = turns
-        merged = _merge_turn_evidence(turns, presented.sources)
+        merged = _merge_turn_evidence(turns, presented.sources, turn_spans=turn_spans)
         if not merged:
             raise MinutesError('INVALID_EVIDENCE', 'case 块缺少有效原文证据引用', retryable=True)
         result['evidence'] = merged
@@ -993,6 +1117,6 @@ def public_block(block: Block, presented: Presented) -> dict:
 
 
 def _turn_order(turn: dict) -> tuple[tuple[bool, int], tuple[bool, int]]:
-    """Return full (start_order, end_order) evidence interval of a turn to prevent tail-segment smuggling."""
+    """Return (start_order, end_order) evidence interval of a turn for chronology and same-round tail-smuggling checks."""
     ev = turn['evidence']
     return order(ev[0]), order(ev[-1])

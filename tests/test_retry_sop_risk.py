@@ -584,14 +584,14 @@ def test_minutes_route_and_draft_recover_on_third_attempt_and_respect_budget(mon
     assert draft_attempts[0] == 3
     assert len(sleeps) == 4  # 2 route retries + 2 draft retries
     assert [k for k, _ in replay.calls if '/route/' in k] == [
-        'minutes/v10/route/0/0',
-        'minutes/v10/route/0/0/retry',
-        'minutes/v10/route/0/0/retry:2',
+        'minutes/v11/route/0/0',
+        'minutes/v11/route/0/0/retry',
+        'minutes/v11/route/0/0/retry:2',
     ]
     assert [k for k, _ in replay.calls if '/draft' in k] == [
-        'minutes/v10/draft/0',
-        'minutes/v10/draft-retry/0',
-        'minutes/v10/draft-retry/0:2',
+        'minutes/v11/draft/0',
+        'minutes/v11/draft-retry/0',
+        'minutes/v11/draft-retry/0:2',
     ]
 
     # Budget < 2.0s aborts route retry immediately without sleeping

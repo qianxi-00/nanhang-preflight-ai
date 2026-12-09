@@ -73,7 +73,7 @@ def test_cached_minutes_failure_gets_a_bounded_fresh_attempt(
         expired = []
         if failure_timing == 'deadline':
             save = store.save_artifact
-            target = sha256(b'minutes/v10/aligned/routed').hexdigest()
+            target = sha256(b'minutes/v11/aligned/routed').hexdigest()
 
             def save_then_expire(claim, key, value):
                 saved = save(claim, key, value)
@@ -267,7 +267,7 @@ def test_completed_minutes_survive_deadline_rerun_unchanged(minutes_app, monkeyp
         assert worker.run_one()
         task_id = client.get(f"{BASE}/tasks/{receipt['review_task_id']}").json()['next_minutes_task_id']
         save = store.save_artifact
-        target = sha256(b'minutes/v10/aligned/document').hexdigest()
+        target = sha256(b'minutes/v11/aligned/document').hexdigest()
         completed = []
 
         def save_then_expire(claim, key, value):

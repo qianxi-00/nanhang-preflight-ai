@@ -16,12 +16,14 @@ from preflight_ai.modules.meeting_minutes.v07 import (
 from preflight_ai.modules.sop_review.v07_queue import Queue
 from preflight_ai.modules.sop_review.v07_review import (
     ReviewError,
+    _DEFAULT_GROUP_MAX_POINTS,
     _Findings,
     _combine_scans,
     _digest,
     _findings,
     _locked_segments,
     _ordered_parallel,
+    _pack_groups,
     _parallel_limit,
     _read_baseline,
     _scan_request,
@@ -265,11 +267,14 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
             asr_glossary=asr_glossary,
         )
 
-    # Independent full scan + streaming group-level escalation:
-    # - Always recheck prior/final conflicts (batched per rule to avoid 1-point-1-call fragmentation).
-    # - When sop_final_review == sop_review (same non-thinking route), skip deep rescan of
-    #   both_uncovered points inside low/medium already-covered rules; keep group-batched deep verify
-    #   for completely uncovered rules AND high-risk / case / QA rules (riskLevel=='高' or sopStage in ('号位职责', '安全必讲')).
+    # Independent full scan + streaming conflict rechecks + cross-group re-packed deep verification:
+    # - Always recheck prior/final conflicts immediately as groups complete (batched per rule).
+    # - Accumulate both_uncovered points across all scan groups and re-pack via _pack_groups (8 pts/batch)
+    #   after review() finishes, running packed deep-verify calls in parallel with in-flight conflict rechecks.
+    # - When sop_final_review == sop_review (same non-thinking route), skip redundant deep verify for
+    #   already-covered low/medium rules AND already-covered rules whose initial scan group had <=4 points;
+    #   keep deep verify for all completely uncovered rules and already-covered riskLevel=='高' /
+    #   sopStage in ('号位职责', '安全必讲') rules from >4-point scan groups.
     effective_settings = (
         settings
         or getattr(runtime, 'settings', None)
@@ -285,6 +290,7 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
     stream_seed = _digest([_RECHECK_POLICY, snap_rules, segments, prior, merged_asr_glossary(asr_glossary)])
     prelaunched_rechecks: dict = {}
     prelaunched_uncovered: dict = {}
+    accumulated_uncovered_names: set[tuple[str, str]] = set()
     stream_lock = Lock()
     limit = max(2, _parallel_limit(runtime))
     recheck_cancel = _ScopedCancelEvent(getattr(runtime, 'cancel_event', None))
@@ -296,8 +302,9 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
             for row in group_scans:
                 scans_by_point[row['rule_id'], row['point_name']].append(row)
             points_by_name = {(row['rule_id'], row['point_name']): row for row in group_points}
+            group_total_points = sum(len(r['recognitionPoints']) for r in group)
 
-            uncovered_rules = []
+            uncovered_names_in_group: list[tuple[str, str]] = []
             confirmed_in_group: list[tuple[dict, dict]] = []
             for rule in group:
                 rule_id = rule['id']
@@ -377,14 +384,19 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
                     or rule.get('sopStage') in ('号位职责', '安全必讲')
                 )
                 if both_uncovered_pts:
-                    if skip_covered_rule_deep_verify and rule_already_covered and not high_priority_deep_verify:
+                    skip_deep_verify = (
+                        skip_covered_rule_deep_verify
+                        and rule_already_covered
+                        and (not high_priority_deep_verify or group_total_points <= 4)
+                    )
+                    if skip_deep_verify:
                         log.debug(
-                            'skip_non_thinking_deep_verify_covered_rule rule_id=%s skipped_points=%d',
-                            rule_id, len(both_uncovered_pts),
+                            'skip_non_thinking_deep_verify_covered_rule rule_id=%s skipped_points=%d group_points=%d',
+                            rule_id, len(both_uncovered_pts), group_total_points,
                         )
                     else:
                         rule_has_escalation = True
-                        uncovered_rules.append({**rule, 'recognitionPoints': both_uncovered_pts})
+                        uncovered_names_in_group.extend((rule_id, pt['name']) for pt in both_uncovered_pts)
 
                 if not rule_has_escalation and on_rule_confirmed is not None and full_rule_present and rule_already_covered:
                     confirmed_in_group.append((rule, rule_point_findings))
@@ -393,35 +405,9 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
                 for rule, rule_point_findings in confirmed_in_group:
                     on_rule_confirmed(rule, rule_point_findings)
 
-            if uncovered_rules:
-                names = [(r['id'], pt['name']) for r in uncovered_rules for pt in r['recognitionPoints']]
+            if uncovered_names_in_group:
                 with stream_lock:
-                    pending_names = [name for name in names if name not in prelaunched_uncovered]
-                    if pending_names:
-                        pending_set = set(pending_names)
-                        pending_rules = [
-                            {**r, 'recognitionPoints': [
-                                pt for pt in r['recognitionPoints'] if (r['id'], pt['name']) in pending_set
-                            ]}
-                            for r in uncovered_rules
-                        ]
-                        pending_rules = [r for r in pending_rules if r['recognitionPoints']]
-                        uncovered_key = f'final-uncovered:{stream_seed}:group:{_digest(pending_names)}'
-
-                        def _run_uncovered(uk=uncovered_key, ur=pending_rules):
-                            try:
-                                return _deep_verify_uncovered(recheck_runtime, uk, ur, segments, index, asr_glossary)
-                            except (ReviewError, WindowBudgetError, ExecutionError) as exc:
-                                code = getattr(exc, 'code', None)
-                                if code in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT', 'INVALID_EVIDENCE',
-                                            'INPUT_BUDGET_EXCEEDED', 'MODEL_CONTEXT_LIMIT'):
-                                    log.warning('final_deep_verify_degraded key=%s code=%s', uk[:24], code)
-                                    return {}
-                                raise
-
-                        group_fut = pool.submit(_run_uncovered)
-                        for name in pending_names:
-                            prelaunched_uncovered[name] = _PointFutureAdapter(group_fut, name)
+                    accumulated_uncovered_names.update(uncovered_names_in_group)
 
         evidence = {}
         try:
@@ -436,6 +422,34 @@ def review_coverage(*, runtime, rules, segments, phase, through_seq, reviewed_se
                 on_group_complete=on_group_complete,
                 final_candidates=evidence,
             )
+            with stream_lock:
+                pending_uncovered = set(accumulated_uncovered_names) - set(prelaunched_rechecks)
+            if pending_uncovered:
+                ordered_uncovered_rules = []
+                for rule in snap_rules:
+                    pts = [pt for pt in rule['recognitionPoints'] if (rule['id'], pt['name']) in pending_uncovered]
+                    if pts:
+                        ordered_uncovered_rules.append({**rule, 'recognitionPoints': pts})
+                packed_limit = max(1, int(group_max_points or _DEFAULT_GROUP_MAX_POINTS))
+                for batch_rules in _pack_groups(ordered_uncovered_rules, max_points=packed_limit):
+                    batch_names = [(r['id'], pt['name']) for r in batch_rules for pt in r['recognitionPoints']]
+                    uncovered_key = f'final-uncovered:{stream_seed}:group:{_digest(batch_names)}'
+
+                    def _run_uncovered(uk=uncovered_key, ur=batch_rules):
+                        try:
+                            return _deep_verify_uncovered(recheck_runtime, uk, ur, segments, index, asr_glossary)
+                        except (ReviewError, WindowBudgetError, ExecutionError) as exc:
+                            code = getattr(exc, 'code', None)
+                            if code in ('MODEL_INVALID_OUTPUT', 'MODEL_OUTPUT_LIMIT', 'INVALID_EVIDENCE',
+                                        'INPUT_BUDGET_EXCEEDED', 'MODEL_CONTEXT_LIMIT'):
+                                log.warning('final_deep_verify_degraded key=%s code=%s', uk[:24], code)
+                                return {}
+                            raise
+
+                    group_fut = pool.submit(_run_uncovered)
+                    with stream_lock:
+                        for name in batch_names:
+                            prelaunched_uncovered[name] = _PointFutureAdapter(group_fut, name)
             reconciled, summary = reconcile_final(
                 runtime=runtime, rules=rules, segments=segments, prior=prior, final=coverage,
                 candidates=evidence['scans'], findings=evidence['findings'],

@@ -1035,10 +1035,13 @@ button:disabled {
   background: #f8fafc;
   border-left: 3px solid var(--primary);
   font-size: 12.5px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .evidence-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   margin-bottom: 4px;
@@ -1202,8 +1205,11 @@ button:disabled {
 }
 
 .turn-evidence-pill {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
   padding: 1px 7px;
   border-radius: 999px;
   font-family: var(--font-mono);
@@ -1233,6 +1239,7 @@ button:disabled {
 .turn-evidence-details[open] {
   display: block;
   flex: 1 0 100%;
+  max-width: 100%;
 }
 
 .turn-evidence-details summary {

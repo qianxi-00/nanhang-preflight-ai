@@ -235,21 +235,24 @@ export function formatHistorySnapshot(sourceState = {}, overrides = {}) {
 }
 
 function formatEvidenceTimestamp(audioStartMs) {
-  if (typeof audioStartMs === 'number') return Number.isFinite(audioStartMs) ? formatAudioMs(audioStartMs) : '';
-  if (typeof audioStartMs === 'string' && audioStartMs.trim() !== '') return formatAudioMs(audioStartMs);
-  return '';
+  if (audioStartMs === null || audioStartMs === undefined) return '';
+  if (typeof audioStartMs === 'string' && audioStartMs.trim() === '') return '';
+  if (typeof audioStartMs !== 'number' && typeof audioStartMs !== 'string') return '';
+  const n = Number(audioStartMs);
+  return Number.isFinite(n) && n >= 0 ? formatAudioMs(n) : '';
 }
 
 function renderEvidenceQuoteItem(ev) {
   const isSupp = ev.phase === 'supplement';
   const hasSeq = ev.seq !== null && ev.seq !== undefined && String(ev.seq).trim() !== '';
+  const segId = ev.segment_id !== null && ev.segment_id !== undefined ? String(ev.segment_id).trim() : '';
   const ts = formatEvidenceTimestamp(ev.audio_start_ms);
   return `
     <div class="evidence-quote">
       <div class="evidence-meta">
         <span class="badge ${isSupp ? 'badge-warning' : 'badge-primary'}">${isSupp ? '补录' : '主会'}</span>
         ${hasSeq ? `<span class="badge badge-muted mono">seq #${escapeHtml(ev.seq)}</span>` : ''}
-        ${ev.segment_id ? `<span class="mono">${escapeHtml(ev.segment_id)}</span>` : ''}
+        ${segId ? `<span class="mono">${escapeHtml(segId)}</span>` : ''}
         ${ts ? `<span class="badge badge-navy mono">${escapeHtml(ts)}</span>` : ''}
       </div>
       <div>“${escapeHtml(ev.quote)}”</div>
@@ -268,14 +271,15 @@ function renderTurnEvidence(turn) {
       const isSupp = ev.phase === 'supplement';
       const phaseLabel = isSupp ? '补录' : '主会';
       const hasSeq = ev.seq !== null && ev.seq !== undefined && String(ev.seq).trim() !== '';
+      const segId = ev.segment_id !== null && ev.segment_id !== undefined ? String(ev.segment_id).trim() : '';
       const locPart = hasSeq
         ? ` #${escapeHtml(ev.seq)}`
-        : ev.segment_id
-          ? ` ${escapeHtml(ev.segment_id)}`
+        : segId
+          ? ` ${escapeHtml(segId)}`
           : '';
       const ts = formatEvidenceTimestamp(ev.audio_start_ms);
       const tsPart = ts ? ` · ${escapeHtml(ts)}` : '';
-      const segTitle = ev.segment_id ? ` title="${escapeHtml(ev.segment_id)}"` : '';
+      const segTitle = segId ? ` title="${escapeHtml(segId)}"` : '';
       return `<span class="turn-evidence-pill ${isSupp ? 'is-supplement' : 'is-main'}"${segTitle}>${phaseLabel}${locPart}${tsPart}</span>`;
     })
     .join('');
@@ -295,7 +299,7 @@ function renderTurnEvidence(turn) {
 
 export function renderMinutesBlock(block) {
   const safeBlock = block && typeof block === 'object' ? block : {};
-  const kind = safeBlock.kind || 'paragraph';
+  const kind = safeBlock.kind === 'qa' || safeBlock.kind === 'case' ? safeBlock.kind : 'paragraph';
   const evidences = Array.isArray(safeBlock.evidence)
     ? safeBlock.evidence.filter((ev) => ev && typeof ev === 'object')
     : [];

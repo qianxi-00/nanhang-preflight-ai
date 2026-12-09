@@ -260,7 +260,7 @@ def test_two_stage_map_reduce_reconciles_main_supplement_and_other_matters():
     assert 'speaker_id' not in json.dumps(result) and 'anonymous-replay-id' not in json.dumps(result)
     assert work['final_coverage']['omitted_rule_ids'] == ['record', 'extra']
     # Single Stage 1 route call + dedicated single-topic Stage 2 draft calls (duty, equipment, other).
-    assert [key for key, _ in replay.calls if '/route/' in key] == ['minutes/v10/route/0/0']
+    assert [key for key, _ in replay.calls if '/route/' in key] == ['minutes/v11/route/0/0']
     assert len([key for key, _ in replay.calls if '/draft' in key]) == 3
     assert replay.capabilities == ['minutes_route', 'minutes_compose', 'minutes_compose', 'minutes_compose']
 
@@ -513,9 +513,9 @@ def test_single_topic_targeted_retry_on_invalid_address_and_missing_anchor():
     assert failure.value.code == 'INVALID_EVIDENCE' and failure.value.retryable is True
     assert len([key for key, _ in bad_replay.calls if '/draft/' in key]) == 1
     assert [key for key, _ in bad_replay.calls if '/draft-retry/' in key] == [
-        'minutes/v10/draft-retry/0',
-        'minutes/v10/draft-retry/0:2',
-        'minutes/v10/draft-retry/0:3',
+        'minutes/v11/draft-retry/0',
+        'minutes/v11/draft-retry/0:2',
+        'minutes/v11/draft-retry/0:3',
     ]
 
 

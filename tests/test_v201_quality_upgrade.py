@@ -31,16 +31,22 @@ from preflight_ai.modules.meeting_minutes._v07_content import (
     MinutesError,
     Presented,
     SourceRef,
+    _clause_spans,
     _find_exact_span,
     _find_fuzzy_span_in_segment,
+    _merge_turn_evidence,
+    _normalize_cn_numerals,
+    _select_best_excerpt,
     public_block,
 )
 from preflight_ai.modules.meeting_minutes.v07 import (
+    _PREFIX,
     _SHORT_ANCHOR_QUOTE_CHARS,
     _arbitrate_required_anchors,
     _light_coverage_evidence,
     _short_anchor_quote,
     generate,
+    verified_topic_key_for,
 )
 from preflight_ai.modules.sop_review.v07_review import (
     _DEFAULT_FINAL_GROUP_MAX_POINTS,
@@ -484,21 +490,24 @@ def test_m4_sop_defaults_8_point_packing_and_high_risk_deep_verify():
 
     # Under same non-thinking route (skip_covered_rule_deep_verify=True):
     # - Medium/low covered 协作确认 rule skips both_uncovered deep verify;
+    # - Covered solo <=4-pt high-risk rule (like sop-base-08 4-pt solo) skips redundant deep verify;
     # - Completely uncovered rule STILL runs deep verify;
-    # - Covered high-risk rule (riskLevel='高') STILL runs deep verify on missing points;
-    # - Covered 号位职责 & 安全必讲 rules (even medium risk) STILL run deep verify on missing points!
+    # - Covered high-risk / 号位职责 / 安全必讲 rules in >4-pt scan groups STILL run deep verify on missing points!
     r_low_cov = {**sop_rule('r_low', ['低A', '低B'], mode='any', stage='协作确认'), 'riskLevel': '中'}
+    r_uncov = {**sop_rule('r_uncov', ['漏C', '漏D'], mode='all', stage='协作确认'), 'riskLevel': '中'}
     r_high_cov = {**sop_rule('r_high', ['高A', '高B'], mode='any', stage='航班信息'), 'riskLevel': '高'}
     r_duty_cov = {**sop_rule('r_duty', ['号A', '号B'], mode='any', stage='号位职责'), 'riskLevel': '中'}
-    r_safe_cov = {**sop_rule('r_safe', ['安A', '安B'], mode='any', stage='安全必讲'), 'riskLevel': '中'}
-    r_uncov = {**sop_rule('r_uncov', ['漏C'], mode='all', stage='协作确认'), 'riskLevel': '中'}
-    all_rules = [r_low_cov, r_high_cov, r_duty_cov, r_safe_cov, r_uncov]
+    r_safe_cov = {**sop_rule('r_safe', ['安A', '安B', '安C'], mode='any', stage='安全必讲'), 'riskLevel': '中'}
+    r_safe_pair = {**sop_rule('r_safe2', ['安D', '安E'], mode='any', stage='安全必讲'), 'riskLevel': '中'}
+    r_solo_high = {**sop_rule('r_solo', ['独A', '独B', '独C', '独D'], mode='any', stage='专项抽查'), 'riskLevel': '高'}
+    all_rules = [r_low_cov, r_uncov, r_high_cov, r_duty_cov, r_safe_cov, r_safe_pair, r_solo_high]
+    assert [sum(len(r['recognitionPoints']) for r in g) for g in _pack_groups(all_rules, max_points=8)] == [8, 5, 4]
 
     segs = [
-        sop_segment(1, '低A高A号A安A均已覆盖。'),
-        sop_segment(2, '高B号B安B漏C在深入复核中发现已覆盖。'),
+        sop_segment(1, '低A高A号A安A安D独A均已覆盖。'),
+        sop_segment(2, '高B号B安B安C安E漏C漏D在深入复核中发现已覆盖。'),
     ]
-    covered_a = {'低A', '高A', '号A', '安A'}
+    covered_a = {'低A', '高A', '号A', '安A', '安D', '独A'}
     prior = review(
         runtime=ModelDouble(lambda p: answer_each(p, lambda n: judgment([sop_ref(segs[0], n)]) if n in covered_a else judgment())),
         rules=all_rules, segments=segs, phase='main', through_seq=2, phase_final=True, phase_seal=True,
@@ -516,7 +525,7 @@ def test_m4_sop_defaults_8_point_packing_and_high_risk_deep_verify():
             return super().call(key, prompt, payload, schema, **kwargs)
 
     def fast_and_deep(payload):
-        # Fast scan sees only covered_a; deep scan (only uncovered points) recovers 高B, 号B, 安B, 漏C!
+        # Fast scan sees only covered_a; deep scan (only uncovered points) recovers pending points!
         req_names = {pt['name'] for r in payload['rules'] for pt in r['recognitionPoints']}
         if req_names.isdisjoint(covered_a):
             return answer_each(payload, lambda n: judgment([sop_ref(segs[1], n)]))
@@ -528,10 +537,286 @@ def test_m4_sop_defaults_8_point_packing_and_high_risk_deep_verify():
         main_baseline=prior, phase_final=True, phase_seal=True,
     )
     assert '低B' not in deep_points  # skipped for medium-risk covered 协作确认 rule
-    assert set(deep_points) == {'高B', '号B', '安B', '漏C'}
-    assert res['covered_rule_count'] == 5
+    assert '独B' not in deep_points  # skipped for solo 4-pt (<=4) already-covered high-risk rule
+    assert set(deep_points) == {'高B', '号B', '安B', '安C', '安E', '漏C', '漏D'}
+    assert res['covered_rule_count'] == len(all_rules)
     by_id = {r['rule_id']: r for r in res['rules']}
     assert by_id['r_low']['missing_points'] == ['低B']
+    assert by_id['r_solo']['missing_points'] == ['独B', '独C', '独D']
     assert by_id['r_high']['missing_points'] == []
     assert by_id['r_duty']['missing_points'] == []
     assert by_id['r_safe']['missing_points'] == []
+    assert by_id['r_uncov']['missing_points'] == []
+
+
+# ===========================================================================
+# Round 1 Audit Fixes (P1-1..P1-5 & P2-7/P2-8)
+# ===========================================================================
+
+
+def test_r1_p1_1_cn_numerals_exact_tokens_hundreds_decimals_and_idiom_exclusions():
+    # 1) Exact numeric token set comparison (NOT substring tok in num_win)
+    assert _find_fuzzy_span_in_segment('本班共有10名旅客需关注', '本班共有100名旅客需关注') is None
+    assert _find_fuzzy_span_in_segment('安排2名乘务员负责前舱', '安排20名乘务员负责前舱') is None
+    assert _find_fuzzy_span_in_segment('本班共有10名旅客需关注', '本班共有十名旅客需关注') is not None
+
+    # 2) Hundreds (百) and decimals (点) normalization
+    assert _normalize_cn_numerals('两百名旅客')[0] == '200名旅客'
+    assert _normalize_cn_numerals('一百二十名旅客')[0] == '120名旅客'
+    assert _normalize_cn_numerals('一百零五名旅客')[0] == '105名旅客'
+    assert _normalize_cn_numerals('航程一点五小时')[0] == '航程1.5小时'
+    assert _normalize_cn_numerals('间隔零点五米')[0] == '间隔0.5米'
+    assert _normalize_cn_numerals('重量两点三五公斤')[0] == '重量2.35公斤'
+    assert _normalize_cn_numerals('八点二十分起飞')[0] == '8点20分起飞'
+    assert _normalize_cn_numerals('三点半到位')[0] == '3点半到位'
+    assert _normalize_cn_numerals('百分之八十客座')[0] == '百分之80客座'
+    assert _find_fuzzy_span_in_segment('本班共200名旅客登机确认', '本班共两百名旅客登机确认') is not None
+    assert _find_fuzzy_span_in_segment('本班共120名旅客登机确认', '本班共一百二十名旅客登机确认') is not None
+    assert _find_fuzzy_span_in_segment('本班共105名旅客登机确认', '本班共一百零五名旅客登机确认') is not None
+    assert _find_fuzzy_span_in_segment('本次航程1.5小时完成服务', '本次航程一点五小时完成服务') is not None
+    assert _find_fuzzy_span_in_segment('本班共100名旅客登机确认', '本班共两百名旅客登机确认') is None
+
+    # 3) Common non-numeric idioms MUST NOT become hard digit gates or pollute win_digits
+    assert _find_fuzzy_span_in_segment('大家检查一下灭火瓶压力表', '大家检查下灭火瓶压力表') is not None
+    assert _find_fuzzy_span_in_segment('必须保持统一沟通标准执行', '必须保持统衣沟通标准执行') is not None
+    assert _find_fuzzy_span_in_segment('1号位负责前舱门检查', '一定要负责前舱门检查') is None
+    assert _find_fuzzy_span_in_segment('10号位负责客舱安全', '十分重视负责客舱安全') is None
+    # Genuine 十分钟 (10 minutes) still converts to 10分钟!
+    assert _find_fuzzy_span_in_segment('起飞前10分钟关闭舱门确认', '起飞前十分钟关闭舱门确认') is not None
+    # All required non-numeric idioms stay intact (zero spurious Arabic digits introduced)
+    for idiom in (
+        '一下', '一定', '一起', '一般', '一直', '一致', '一些', '一切',
+        '统一', '唯一', '万一', '十分重视', '再三', '一旦', '一方面', '不一样', '不一定',
+    ):
+        normalized, _ = _normalize_cn_numerals(idiom)
+        assert normalized == idiom, f'idiom {idiom!r} unexpectedly normalized to {normalized!r}'
+
+
+def test_r1_p1_2_cross_group_deep_verify_repacking_compresses_18_rule_remnants():
+    raw_rules = json.loads((REPO_ROOT / 'docs/静态SOP.json').read_text(encoding='utf-8'))
+    base_rules = [r for r in raw_rules if r['enabled'] and r['ruleType'] == 'base']
+    # Build an 18-rule set (13 base + 5 dynamic high/medium rules across distinct stages) -> 8 scan groups.
+    dyn_rules = [
+        {**sop_rule('dyn-01', ['动1A', '动1B'], mode='any', stage='动态安全一'), 'riskLevel': '中'},
+        {**sop_rule('dyn-02', ['动2A', '动2B'], mode='any', stage='动态安全一'), 'riskLevel': '中'},
+        {**sop_rule('dyn-03', ['动3A', '动3B'], mode='any', stage='安全必讲'), 'riskLevel': '高'},
+        {**sop_rule('dyn-04', ['动4A', '动4B'], mode='any', stage='动态风险二'), 'riskLevel': '高'},
+        {**sop_rule('dyn-05', ['动5A', '动5B'], mode='any', stage='动态风险三'), 'riskLevel': '高'},
+    ]
+    rules_18 = [*base_rules, *dyn_rules]
+    scan_groups = _pack_groups(rules_18, max_points=8)
+    assert len(scan_groups) >= 8
+
+    # First point of each base rule (plus dyn-03) is covered in main & fast-scan; dyn-01, dyn-02, dyn-04, dyn-05 are
+    # completely uncovered in fast-scan -> remnants span 6+ distinct scan groups!
+    covered_first = {
+        r['recognitionPoints'][0]['name']
+        for r in [*base_rules, dyn_rules[2]]
+    }
+    segs = [
+        sop_segment(1, '基础覆盖原文。'),
+        sop_segment(2, '深度复核补回原文。'),
+    ]
+    prior = review(
+        runtime=ModelDouble(
+            lambda p: answer_each(p, lambda n: judgment([sop_ref(segs[0], segs[0]['text'])]) if n in covered_first else judgment())
+        ),
+        rules=rules_18, segments=segs, phase='main', through_seq=2, phase_final=True, phase_seal=True,
+    )
+
+    s_same = Settings(_env_file=None, model_backend='hiagent_workflow', v07_model_thinking='disabled')
+    deep_batches: list[list[str]] = []
+
+    class TrackingRuntime(ModelDouble):
+        settings = s_same
+
+        def call(self, key, prompt, payload, schema, **kwargs):
+            cap = kwargs.get('capability')
+            if cap == 'sop_final_review' and payload.get('operation') == 'scan':
+                deep_batches.append([
+                    f"{r['id']}:{pt['name']}" for r in payload['rules'] for pt in r['recognitionPoints']
+                ])
+                return schema.model_validate(answer_each(payload, lambda n: judgment([sop_ref(segs[1], segs[1]['text'])])))
+            return super().call(key, prompt, payload, schema, **kwargs)
+
+    def fast_scan_only(payload):
+        return answer_each(payload, lambda n: judgment([sop_ref(segs[0], segs[0]['text'])]) if n in covered_first else judgment())
+
+    res = review_coverage(
+        runtime=TrackingRuntime(fast_scan_only),
+        rules=rules_18, segments=segs, phase='final', through_seq=2,
+        main_baseline=prior, phase_final=True, phase_seal=True,
+        group_max_points=8,
+    )
+    # Solo <=4-pt covered sop-base-08 skipped; all remaining remnants from 6+ scan groups re-packed into <=3 batches (each <=8 pts)!
+    all_deep_items = [item for batch in deep_batches for item in batch]
+    assert not any(item.startswith('sop-base-08:') for item in all_deep_items)
+    assert any(item.startswith('sop-base-09:') for item in all_deep_items)
+    assert any(item.startswith('sop-base-11:') for item in all_deep_items)
+    assert any(item.startswith('dyn-01:') for item in all_deep_items)
+    assert any(item.startswith('dyn-04:') for item in all_deep_items)
+    assert any(item.startswith('dyn-05:') for item in all_deep_items)
+    assert all(len(batch) <= 8 for batch in deep_batches)
+    assert len(deep_batches) <= 3  # compressed from 6+ per-group calls into packed 8-pt batches!
+    assert res['covered_rule_count'] == len(rules_18)
+
+
+def test_r1_p1_3_and_p1_4_prefix_v11_optional_anchors_key_and_prompt_consistency():
+    assert _PREFIX == 'minutes/v11'
+
+    r_macro = rule('sop-base-07', '航班信息与重点风险识别', stage='航班信息')
+    s1 = source('main', 1, '航班宏观信息。')
+    s2 = source('main', 2, '补充信息。')
+    route_entry = {'main_seqs': [1, 2], 'supplement_seqs': []}
+    k_none = verified_topic_key_for('minutes/v11/aligned', r_macro, route_entry, [ref(s2)])
+    k_empty = verified_topic_key_for('minutes/v11/aligned', r_macro, route_entry, [ref(s2)], optional_anchors=[])
+    k_opt1 = verified_topic_key_for('minutes/v11/aligned', r_macro, route_entry, [ref(s2)], optional_anchors=[ref(s1)])
+    k_opt2 = verified_topic_key_for('minutes/v11/aligned', r_macro, route_entry, [ref(s2)], optional_anchors=[ref(s2)])
+    assert k_none == k_empty
+    assert k_opt1 != k_none
+    assert k_opt1 != k_opt2
+
+    # P1-4: Zero contradictory "只读 context_segments" wording in DRAFT_PROMPT / DRAFT_RETRY_PROMPT
+    assert '只读 context_segments' not in DRAFT_PROMPT
+    assert '衔接处可按需精确引用的 ±1 邻段 context_segments' in DRAFT_PROMPT
+    assert '所引原段 text' in DRAFT_PROMPT
+    assert '所引 segments 原文 text' not in DRAFT_PROMPT
+
+
+def test_r1_p1_5_excerpt_repeated_phrase_multiturn_cluster_and_cross_period_clause_split():
+    # 1) _CLAUSE_SPLIT_RE splits cleanly at sentence periods (。！？；\n) instead of straddling across 。
+    cross_sent = '第一句内容很长需要截断处理。第二句开头紧随其后，并且还有逗号分句。'
+    clauses = _clause_spans(cross_sent, 0, len(cross_sent))
+    clause_texts = [cross_sent[s:e] for s, e in clauses]
+    assert clause_texts == ['第一句内容很长需要截断处理。', '第二句开头紧随其后，', '并且还有逗号分句。']
+
+    # 2) Repeated phrase at index 0 vs late 2-span cluster in >260-char segment:
+    # _select_best_excerpt MUST score exact (start, end) ranges and pick the 2-span cluster!
+    repeated = '请各号位按标准完成复核确认工作。'
+    filler_a = '甲' * 110 + '，' + '乙' * 110 + '。'
+    late_b = '后舱灭火瓶压力表指针处于绿区且铅封完好无松动，须做好上机核验记录。'
+    late_c = '同时复核便携式氧气瓶压力指示与应急撤离口令，确保全员掌握处置步骤。'
+    text = repeated + filler_a + repeated + late_b + late_c
+    assert len(text) > 260
+    second_pos = text.index(repeated, len(repeated))
+    b_pos = text.index(late_b)
+    c_pos = text.index(late_c)
+    span_early = (0, len(repeated))
+    span_late_rep = (second_pos, second_pos + len(repeated))
+    span_late_b = (b_pos, b_pos + len(late_b))
+    span_late_c = (c_pos, c_pos + len(late_c))
+
+    best = _select_best_excerpt(text, [span_early, span_late_rep, span_late_b, span_late_c])
+    assert len(best) <= 260
+    assert repeated in best and late_b in best and late_c in best
+
+    # 3) Multi-turn >260 cluster preservation in _merge_turn_evidence (both via public_block & direct call)
+    seg = source('main', 1, text)
+    sources = {('main', seg['segment_id'], seg['seq']): seg}
+    shown = Presented([seg], sources)
+    qa_blk = Block.model_validate(qa(
+        '长段多轮聚合',
+        [
+            {'role': 'question', 'text': '开场提醒。',
+             'evidence': [{'phase': 'main', 'seq': 1, 'quote': '甲甲甲甲甲甲甲甲甲甲'}]},
+            {'role': 'answer', 'text': '答复一：复核灭火瓶压力。',
+             'evidence': [{'phase': 'main', 'seq': 1, 'quote': '后舱灭火瓶压力表指针处于绿区且铅封完好'}]},
+            {'role': 'answer', 'text': '答复二：复核氧气瓶与撤离口令。',
+             'evidence': [{'phase': 'main', 'seq': 1, 'quote': '便携式氧气瓶压力指示与应急撤离口令'}]},
+        ],
+        mode='dialogue',
+        include_top_evidence=False,
+    ))
+    rendered = public_block(qa_blk, shown)
+    assert len(rendered['evidence']) == 1
+    merged_quote = rendered['evidence'][0]['quote']
+    assert len(merged_quote) <= 260
+    assert '后舱灭火瓶压力表指针处于绿区' in merged_quote
+    assert '便携式氧气瓶压力指示与应急撤离口令' in merged_quote
+
+    # Direct _merge_turn_evidence call without turn_spans also preserves 2-turn cluster over far outlier
+    direct_merged = _merge_turn_evidence(rendered['turns'], sources)
+    assert len(direct_merged) == 1
+    assert '后舱灭火瓶压力表指针处于绿区' in direct_merged[0]['quote']
+    assert '便携式氧气瓶压力指示与应急撤离口令' in direct_merged[0]['quote']
+
+
+def test_r1_p2_7_and_p2_8_tail_smuggling_blocked_and_retry_drops_neighbor_promotion():
+    # P2-7: same-round Q1(1, 40) -> A1(2) tail smuggling MUST be rejected in dialogue mode!
+    segs = {seq: source('main', seq, f'第{seq}段详细会议原话内容。') for seq in (1, 2, 3, 4, 33, 34, 37, 38, 40)}
+    shown = Presented(list(segs.values()), {('main', s['segment_id'], s['seq']): s for s in segs.values()})
+
+    with pytest.raises(MinutesError) as err_single:
+        public_block(Block.model_validate(qa(
+            '单轮尾段偷渡',
+            [
+                {'role': 'question', 'text': '提问偷渡尾段。', 'evidence': [source_ref(segs[1]), source_ref(segs[40])]},
+                turn('answer', segs[2], '答复仅在第2段。'),
+            ],
+            mode='dialogue',
+            include_top_evidence=False,
+        )), shown)
+    assert err_single.value.code == 'MODEL_INVALID_OUTPUT'
+
+    with pytest.raises(MinutesError) as err_multi:
+        public_block(Block.model_validate(qa(
+            '多轮尾段偷渡',
+            [
+                {'role': 'question', 'text': '首轮提问偷渡尾段。', 'evidence': [source_ref(segs[1]), source_ref(segs[40])]},
+                turn('answer', segs[2], '首轮答复。'),
+                turn('question', segs[3], '二轮提问。'),
+                turn('answer', segs[4], '二轮答复。'),
+            ],
+            mode='dialogue',
+            include_top_evidence=False,
+        )), shown)
+    assert err_multi.value.code == 'MODEL_INVALID_OUTPUT'
+
+    # Late purser recap A1=[34, 40] -> Q2=[37] -> A2=[38] STILL passes!
+    ok_recap = public_block(Block.model_validate(qa(
+        '后段回补合法',
+        [
+            turn('question', segs[33], '首轮提问。'),
+            {'role': 'answer', 'text': '答复及后段回补。', 'evidence': [source_ref(segs[34]), source_ref(segs[40])]},
+            turn('question', segs[37], '二轮追问。'),
+            turn('answer', segs[38], '二轮答复。'),
+        ],
+        mode='dialogue',
+        include_top_evidence=False,
+    )), shown)
+    assert len(ok_recap['turns']) == 4
+
+    # P2-8: when context budget drops context_segments on retry, Stage 1.5 neighbor promotion MUST be disabled for that retry!
+    s1 = source('main', 1, '主议题段确认灭火瓶位置。')
+    s2 = source('main', 2, '相邻过渡段补充说明冷却监控要求。')
+    work = data([rule('equip', '应急设备检查')], [s1, s2], claims={('equip', '确认'): [s1]}, origins={'equip': 'main'})
+
+    class DropContextOnRetryReplay(Replay):
+        def fits(self, prompt, payload, schema):
+            if payload.get('operation') == 'minutes_draft_retry' and 'context_segments' in payload:
+                return False
+            return super().fits(prompt, payload, schema)
+
+    retry_neighbor_rejected = []
+
+    def respond(key, payload):
+        if payload['operation'] == 'minutes_route':
+            return {'routes': [route_item('equip', main_seqs=[1])]}
+        if payload['operation'] == 'minutes_draft':
+            # Trigger retry by omitting required anchor s1
+            return {'blocks': []}
+        assert 'context_segments' not in payload
+        if not key.endswith(':2'):
+            # Retry 1 attempts to cite dropped neighbor s2 verbatim -> MUST be rejected since retry_presented has no context_segments!
+            return {'blocks': [
+                paragraph(s1, '确认灭火瓶位置。'),
+                {'phase': 'main', 'kind': 'paragraph', 'text': '引用被裁剪邻段。',
+                 'evidence': [{'phase': 'main', 'seq': 2, 'quote': '相邻过渡段补充说明冷却监控要求'}]},
+            ]}
+        # Retry 2 receives validation_errors proving neighbor citation was rejected!
+        retry_neighbor_rejected.extend(payload['validation_errors'])
+        return {'blocks': [paragraph(s1, '确认灭火瓶位置。')]}
+
+    doc = generate(runtime=DropContextOnRetryReplay(respond), align_final_evidence=True, **work)
+    assert retry_neighbor_rejected and any('seq=2' in msg for msg in retry_neighbor_rejected)
+    assert len(topic(doc['sections'], 'equip')['blocks']) == 1

@@ -128,9 +128,9 @@ def test_malformed_draft_schema_retries_twice_then_raises_model_invalid_output()
     assert exc.value.code == 'MODEL_INVALID_OUTPUT' and exc.value.retryable is True
     assert '非法原始响应' not in repr(replay.work)
     assert [key for key, _ in replay.calls if '/draft-retry/' in key] == [
-        'minutes/v10/draft-retry/0',
-        'minutes/v10/draft-retry/0:2',
-        'minutes/v10/draft-retry/0:3',
+        'minutes/v11/draft-retry/0',
+        'minutes/v11/draft-retry/0:2',
+        'minutes/v11/draft-retry/0:3',
     ]
 
 
@@ -212,8 +212,8 @@ def test_tight_context_budget_splits_topic_into_windows_without_truncating_text(
     assert [blk['text'] for blk in blocks] == ['第一窗口核对完成。', '第二窗口交接完成。']
     assert [blk['evidence'][0]['seq'] for blk in blocks] == [1, 2]
     draft_keys = [key for key, _ in replay.calls if '/draft' in key]
-    assert draft_keys == ['minutes/v10/draft/0:w0', 'minutes/v10/draft/0:w1', 'minutes/v10/draft-retry/0:w1']
-    assert 'minutes/v10/draft/0:w0' in replay.work and 'minutes/v10/draft/0:w1' in replay.work
+    assert draft_keys == ['minutes/v11/draft/0:w0', 'minutes/v11/draft/0:w1', 'minutes/v11/draft-retry/0:w1']
+    assert 'minutes/v11/draft/0:w0' in replay.work and 'minutes/v11/draft/0:w1' in replay.work
 
     # Single segment exceeding budget raises non-retryable MODEL_CONTEXT_LIMIT.
     class ImpossibleDraftReplay(Replay):
@@ -441,7 +441,7 @@ def test_draft_second_retry_succeeds_with_valid_seqs_and_missing_anchors_feedbac
     replay = Replay(respond)
     result = generate(runtime=replay, **work)
     assert schema_accepts(result, SCHEMAS['MinutesDocument'])
-    assert [key for key, _ in retry_payloads] == ['minutes/v10/draft-retry/0', 'minutes/v10/draft-retry/0:2']
+    assert [key for key, _ in retry_payloads] == ['minutes/v11/draft-retry/0', 'minutes/v11/draft-retry/0:2']
     for _, payload in retry_payloads:
         assert payload['valid_seqs'] == {'main': [1, 2], 'supplement': []}
         assert payload['missing_required_anchors'] == [{'phase': 'main', 'seq': 2}]
@@ -473,9 +473,9 @@ def test_draft_final_retry_salvages_valid_blocks_when_all_required_anchors_cover
         result = generate(runtime=replay, **work)
     assert schema_accepts(result, SCHEMAS['MinutesDocument'])
     assert [key for key, _ in replay.calls if '/draft-retry/' in key] == [
-        'minutes/v10/draft-retry/0',
-        'minutes/v10/draft-retry/0:2',
-        'minutes/v10/draft-retry/0:3',
+        'minutes/v11/draft-retry/0',
+        'minutes/v11/draft-retry/0:2',
+        'minutes/v11/draft-retry/0:3',
     ]
     blocks = topic(result['sections'], 'door')['blocks']
     assert len(blocks) == 1 and blocks[0]['evidence'] == [ref(s1)]
