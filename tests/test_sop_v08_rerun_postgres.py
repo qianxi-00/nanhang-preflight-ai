@@ -36,7 +36,7 @@ def test_minutes_internal_rerun_resumes_postgres_checkpoint_and_publishes_once(p
         assert client.get(f'{BASE}/tasks/{minutes_id}').json()['status'] == 'queued'
         scans_before = list(scans)
         with store.engine.connect() as conn:
-            assert len(conn.scalars(select(outbox.c.id)).all()) == 1
+            assert len(conn.scalars(select(outbox.c.event_code)).all()) == 1
             assert store.task(conn, minutes_id)['plan']['reruns'][0]['error_code'] == 'MODEL_OUTPUT_LIMIT'
         assert Worker(app.state.service, model).run_one()
         result = client.get(f'{BASE}/tasks/{minutes_id}').json()

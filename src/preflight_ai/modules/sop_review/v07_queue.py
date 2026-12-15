@@ -41,7 +41,7 @@ class Queue:
             )).where(or_(
                 and_(tasks.c.status == 'queued', tasks.c.ready_at <= now),
                 and_(tasks.c.status == 'running', tasks.c.lease_until <= now),
-            )).order_by(tasks.c.ready_at, tasks.c.created_at, tasks.c.id).limit(limit)).all()
+            )).order_by(tasks.c.ready_at, tasks.c.created_at, tasks.c.task_code).limit(limit)).all()
 
     def model_matches(self, plan):
         return (plan['model'] == self.settings.model_name
@@ -247,7 +247,7 @@ class Queue:
         state['event_seq'] = seq
         event_id = 'evt-' + uuid4().hex
         envelope = dict(schema_version='1', event_id=event_id, event_seq=seq, event_type=event_type, task=body)
-        conn.execute(insert(outbox).values(id=event_id, task_id=task['id'], meeting_id=task['meeting_id'],
+        conn.execute(insert(outbox).values(event_code=event_id, task_id=task['id'], meeting_id=task['meeting_id'],
                                            event_seq=seq, body=envelope, status='pending', ready_at=now))
         return created_successor
 

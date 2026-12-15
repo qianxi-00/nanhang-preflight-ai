@@ -79,7 +79,7 @@ def run_final(sample, settings, model, *, directory):
             for phase in ('main', 'supplement'):
                 state[phase]['sealed'] = counts[phase]
             with store.transaction() as conn:
-                conn.execute(insert(meetings).values(id='replay', snapshot_id=digest(rules), rules=rules, state=state))
+                conn.execute(insert(meetings).values(meeting_code='replay', snapshot_id=digest(rules), rules=rules, state=state))
                 new_task(conn, 'replay', state, store.now(conn), MINUTES, 'final', through, final=True)
             worker = v07_worker.Worker(SopService(store, settings, protocol='0.8.0'), model)
             claim = worker.queue.claim('replay')

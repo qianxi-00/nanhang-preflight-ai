@@ -57,20 +57,22 @@ def initial_state():
 
 
 def active_tasks(conn, meeting_id):
-    return conn.execute(select(tasks).where(
+    rows = conn.execute(select(tasks).where(
         tasks.c.meeting_id == meeting_id, tasks.c.status.in_(ACTIVE),
     ).order_by(tasks.c.position)).mappings().all()
+    return [{**row, 'id': row['task_code']} for row in rows]
 
 
 def new_task(conn, meeting_id, state, now, kind, phase, target, *, final=False, ready_at=None):
     state['position'] += 1
-    task = {
-        'id': 'task-' + uuid4().hex, 'meeting_id': meeting_id, 'position': state['position'],
+    task_code = 'task-' + uuid4().hex
+    row_values = {
+        'task_code': task_code, 'meeting_id': meeting_id, 'position': state['position'],
         'kind': kind, 'phase': phase, 'phase_final': int(final), 'target': target, 'status': 'queued',
         'created_at': now, 'ready_at': now if ready_at is None else ready_at,
     }
-    conn.execute(insert(tasks).values(**task))
-    return task
+    conn.execute(insert(tasks).values(**row_values))
+    return {**row_values, 'id': task_code}
 
 
 def common_status(task):
@@ -116,11 +118,11 @@ class SopService:
         snapshot = 'snap-' + uuid4().hex
         try:
             with self.store.transaction() as conn:
-                conn.execute(insert(meetings).values(id=meeting_id, snapshot_id=snapshot, rules=rules, state=state))
+                conn.execute(insert(meetings).values(meeting_code=meeting_id, snapshot_id=snapshot, rules=rules, state=state))
             status = 201
         except IntegrityError:
             with self.store.engine.connect() as conn:
-                previous = conn.execute(select(meetings).where(meetings.c.id == meeting_id)).mappings().one_or_none()
+                previous = conn.execute(select(meetings).where(meetings.c.meeting_code == meeting_id)).mappings().one_or_none()
             if previous is None:
                 raise
             if previous['rules'] != rules or previous['state'].get('meeting_info') != state.get('meeting_info'):
@@ -291,7 +293,7 @@ class SopService:
                                         event_type=event_type, task=body,
                                     )
                                     conn.execute(insert(outbox).values(
-                                        id=event_id, task_id=task['id'], meeting_id=meeting_id,
+                                        event_code=event_id, task_id=task['id'], meeting_id=meeting_id,
                                         event_seq=seq, body=envelope, status='pending', ready_at=now,
                                     ))
                                     absorbed_notify = True
@@ -396,9 +398,9 @@ class SopService:
         with self.store.engine.connect() as conn:
             # Avoid reading 200KB tasks.result when V0.8 returns outbox.body.
             row = conn.execute(select(
-                tasks.c.id, tasks.c.meeting_id, tasks.c.kind, tasks.c.status,
+                tasks.c.task_code.label('id'), tasks.c.meeting_id, tasks.c.kind, tasks.c.status,
                 tasks.c.started_at, tasks.c.ended_at, tasks.c.error_code, tasks.c.retryable,
-            ).where(tasks.c.id == task_id)).mappings().one_or_none()
+            ).where(tasks.c.task_code == task_id)).mappings().one_or_none()
             if not row or row['kind'] == MAIN_LIVE:
                 raise Problem(404, 'TASK_NOT_FOUND')
             if row['status'] not in ACTIVE:
@@ -406,7 +408,7 @@ class SopService:
                 if event is not None:
                     return event['task']
                 if row['status'] == 'succeeded':
-                    result = conn.scalar(select(tasks.c.result).where(tasks.c.id == row['id']))
+                    result = conn.scalar(select(tasks.c.result).where(tasks.c.task_code == row['id']))
                     return self.serialize_task({**row, 'result': result})
             return self.serialize_task(row)
 

@@ -83,8 +83,8 @@ def test_callbacks_drive_minutes_and_match_get(tmp_path, route):
             assert worker.run_one()
             assert len(seen) == 1 and 'MAIN_PRIVATE' not in json.dumps(seen, ensure_ascii=False)
             with service.store.engine.connect() as conn:
-                usage = dict(conn.execute(select(tasks.c.id, tasks.c.calls).where(
-                    tasks.c.id.in_([live['review_task_id'], final['review_task_id']]))).all())
+                usage = dict(conn.execute(select(tasks.c.task_code, tasks.c.calls).where(
+                    tasks.c.task_code.in_([live['review_task_id'], final['review_task_id']]))).all())
             assert usage == {live['review_task_id']: 0, final['review_task_id']: 1}
             sealed = get(final['review_task_id'])
             assert sealed['result']['coverage_rate'] == 1
@@ -155,7 +155,7 @@ def test_failed_v08_operation_replay_keeps_original_terminal_task(tmp_path, targ
         assert not worker.run_one()
         assert client.get(lookup).json() == terminal
         with service.store.engine.connect() as conn:
-            assert len(conn.scalars(select(tasks.c.id)).all()) == (1 if target == 'main' else 2)
+            assert len(conn.scalars(select(tasks.c.task_code)).all()) == (1 if target == 'main' else 2)
             event = conn.scalar(select(outbox.c.body).where(outbox.c.task_id == task_id))
             assert event['task'] == terminal
 

@@ -744,10 +744,10 @@ def test_p1_8_drop_stale_mysql_index_1091_and_same_route_fields(monkeypatch):
 
     monkeypatch.setattr('preflight_ai.platform.sop_v07_store.inspect', lambda _c: FakeInsp())
     # 1091 treated as idempotently already dropped
-    _drop_stale_mysql_index(FakeConn(FakeMySQL1091()), 'sop_v07_tasks', 'ix_old', ('b', 'a'))
+    _drop_stale_mysql_index(FakeConn(FakeMySQL1091()), 'icc_ai_sop_task', 'ix_old', ('b', 'a'))
     # Non-1091 errors still propagate
     with pytest.raises(FakeOtherErr):
-        _drop_stale_mysql_index(FakeConn(FakeOtherErr()), 'sop_v07_tasks', 'ix_old', ('b', 'a'))
+        _drop_stale_mysql_index(FakeConn(FakeOtherErr()), 'icc_ai_sop_task', 'ix_old', ('b', 'a'))
 
     # _same_non_thinking_final_route checks transport_mode and base_url too
     @dataclass(frozen=True)

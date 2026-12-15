@@ -72,11 +72,11 @@ def test_sender_next_ready_delay_ignores_blocked_subsequent_events(tmp_path):
     with store.transaction() as conn:
         # Head event_seq=1 is backed off until t=1025, while event_seq=2 has stale ready_at=500.
         conn.execute(insert(outbox).values(
-            id='evt-1', meeting_id='m-blocked', task_id='t-1', event_seq=1,
+            event_code='evt-1', meeting_id='m-blocked', task_id='t-1', event_seq=1,
             status='pending', ready_at=1025.0, body={'event_id': 'evt-1'}, attempt_count=3,
         ))
         conn.execute(insert(outbox).values(
-            id='evt-2', meeting_id='m-blocked', task_id='t-2', event_seq=2,
+            event_code='evt-2', meeting_id='m-blocked', task_id='t-2', event_seq=2,
             status='pending', ready_at=500.0, body={'event_id': 'evt-2'}, attempt_count=0,
         ))
     with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(204))) as http:

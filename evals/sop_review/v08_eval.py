@@ -137,7 +137,7 @@ def run_case(sample, settings, model, directory, *, mode='flow', repeat=1):
     def event_rows():
         with store.engine.connect() as conn:
             query = (select(outbox.c.event_seq, outbox.c.body, tasks.c.calls, tasks.c.tokens)
-                     .join(tasks, tasks.c.id == outbox.c.task_id).where(outbox.c.meeting_id == meeting)
+                     .join(tasks, tasks.c.task_code == outbox.c.task_id).where(outbox.c.meeting_id == meeting)
                      .order_by(outbox.c.event_seq))
             return conn.execute(query).mappings().all()
 

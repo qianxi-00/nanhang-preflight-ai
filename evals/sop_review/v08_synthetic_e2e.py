@@ -32,13 +32,13 @@ from preflight_ai.platform.config import Settings
 from preflight_ai.platform.sop_v07_store import Store,tasks,attempts,outbox
 store=Store(Settings().database_url)
 with store.engine.connect() as conn:
-    rows=[dict(row) for row in conn.execute(select(tasks).where(tasks.c.meeting_id==sys.argv[1])).mappings()]
+    rows=[{**row,'id':row['task_code']} for row in conn.execute(select(tasks).where(tasks.c.meeting_id==sys.argv[1])).mappings()]
     for row in rows:
         row['attempts']=[dict(item) for item in conn.execute(select(attempts).where(
-            attempts.c.task_id==row['id']).order_by(attempts.c.started_at)).mappings()]
-    events=[dict(row) for row in conn.execute(select(outbox).where(
+            attempts.c.task_id==row['task_code']).order_by(attempts.c.started_at)).mappings()]
+    events=[{**row,'id':row['event_code']} for row in conn.execute(select(outbox).where(
         outbox.c.meeting_id==sys.argv[1]).order_by(outbox.c.event_seq)).mappings()]
-print(json.dumps(dict(tasks=rows,outbox=events)))
+print(json.dumps(dict(tasks=rows,outbox=events),default=str))
 '''
 INBOX_AUDIT = '''import json,sqlite3,sys
 with sqlite3.connect('file:/inbox/events.sqlite?mode=ro',uri=True) as db:

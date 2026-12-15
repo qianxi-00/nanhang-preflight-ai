@@ -623,7 +623,7 @@ def test_s12_queue_complete_config_changed_reruns_and_fail_honors_allow_deadline
         queue.complete(claim, {})
         with store.engine.connect() as conn:
             row = store.task(conn, tid_cfg)
-            ev_count = len(conn.scalars(select(outbox.c.id).where(outbox.c.task_id == tid_cfg)).all())
+            ev_count = len(conn.scalars(select(outbox.c.event_code).where(outbox.c.task_id == tid_cfg)).all())
         assert row['status'] == 'queued'
         assert row['plan']['model'] == 'upgraded-model-v2'
         assert [r['error_code'] for r in row['plan']['reruns']] == ['MODEL_CONFIGURATION_CHANGED']

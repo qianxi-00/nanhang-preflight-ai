@@ -8,13 +8,14 @@ from threading import Event, Lock
 from time import monotonic
 
 from sqlalchemy import (
-    JSON, Column, ForeignKey, Index, Integer, MetaData, String, Table, UniqueConstraint,
+    JSON, Column, Index, Integer, MetaData, String, Table, UniqueConstraint,
     insert, inspect, select, text, update,
 )
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from preflight_ai.platform.db_compat import (
     EPOCH_FLOAT,
+    audit_columns,
     db_now,
     dialect_flags,
     ensure_index,
@@ -23,6 +24,7 @@ from preflight_ai.platform.db_compat import (
     release_shared_engine,
     schema_lock,
     shared_server_engine,
+    surrogate_pk,
 )
 from preflight_ai.platform.wakeup import TOPIC_SOP_OUTBOX, TOPIC_SOP_TASK, notify_wakeup
 
@@ -46,62 +48,149 @@ def utc_time(timestamp):
 
 metadata = MetaData()
 meetings = Table(
-    'sop_v07_meetings', metadata,
-    Column('id', String(256), primary_key=True), Column('snapshot_id', String(64), nullable=False),
-    Column('rules', JSON, nullable=False), Column('state', JSON, nullable=False),
+    'icc_ai_sop_meeting', metadata,
+    surrogate_pk('sop_meeting_id', '会议记录主键ID'),
+    Column('meeting_code', String(256), nullable=False, comment='业务会议唯一标识'),
+    Column('snapshot_id', String(64), nullable=False, comment='规则快照唯一标识'),
+    Column('rules', JSON, nullable=False, comment='冻结的SOP审查规则JSON数组'),
+    Column('state', JSON, nullable=False, comment='会议阶段游标与任务状态机JSON'),
+    *audit_columns(),
+    UniqueConstraint('meeting_code', name='UK_AI_SOP_MTG_CODE'),
+    comment='算法SOP协作会议主表',
 )
 segments = Table(
-    'sop_v07_segments', metadata,
-    Column('meeting_id', String(256), ForeignKey(meetings.c.id), primary_key=True),
-    Column('phase', String(16), primary_key=True), Column('seq', Integer, primary_key=True),
-    Column('segment_id', String(256), nullable=False), Column('received_at', EPOCH_FLOAT, nullable=False),
-    Column('body', JSON, nullable=False), UniqueConstraint('meeting_id', 'segment_id'),
+    'icc_ai_sop_segment', metadata,
+    surrogate_pk('sop_segment_id', '转写分句主键ID'),
+    Column('meeting_id', String(256), nullable=False, comment='业务会议唯一标识'),
+    Column('phase', String(16), nullable=False, comment='转写阶段：main主会/supplement补录'),
+    Column('seq', Integer, nullable=False, comment='阶段内分句递增序号（从1开始）'),
+    Column('segment_id', String(256), nullable=False, comment='业务分句唯一标识'),
+    Column('received_at', EPOCH_FLOAT, nullable=False, comment='分句接收时间戳（Unix秒）'),
+    Column('body', JSON, nullable=False, comment='转写分句完整内容JSON'),
+    *audit_columns(),
+    UniqueConstraint('meeting_id', 'phase', 'seq', name='UK_AI_SOP_SEG_ADDR'),
+    UniqueConstraint('meeting_id', 'segment_id', name='UK_AI_SOP_SEG_UID'),
+    comment='算法SOP会议转写分句表',
 )
 batches = Table(
-    'sop_v07_batches', metadata,
-    Column('meeting_id', String(256), ForeignKey(meetings.c.id), primary_key=True),
-    Column('phase', String(16), primary_key=True), Column('batch_id', String(256), primary_key=True),
-    Column('digest', String(64), nullable=False), Column('receipt', JSON, nullable=False),
+    'icc_ai_sop_batch', metadata,
+    surrogate_pk('sop_batch_id', '转写批次主键ID'),
+    Column('meeting_id', String(256), nullable=False, comment='业务会议唯一标识'),
+    Column('phase', String(16), nullable=False, comment='转写阶段：main主会/supplement补录'),
+    Column('batch_id', String(256), nullable=False, comment='业务推送批次唯一标识'),
+    Column('digest', String(64), nullable=False, comment='批次请求载荷SHA256摘要'),
+    Column('receipt', JSON, nullable=False, comment='批次受理回执JSON'),
+    *audit_columns(),
+    UniqueConstraint('meeting_id', 'phase', 'batch_id', name='UK_AI_SOP_BATCH_KEY'),
+    comment='算法SOP转写批次幂等表',
 )
 tasks = Table(
-    'sop_v07_tasks', metadata,
-    Column('id', String(64), primary_key=True),
-    Column('meeting_id', String(256), ForeignKey(meetings.c.id), nullable=False),
-    Column('position', Integer, nullable=False), Column('kind', String(32), nullable=False),
-    Column('phase', String(16), nullable=False), Column('phase_final', Integer, nullable=False),
-    Column('target', Integer, nullable=False), Column('status', String(16), nullable=False),
-    Column('ready_at', EPOCH_FLOAT, nullable=False), Column('created_at', EPOCH_FLOAT, nullable=False),
-    Column('lease', String(64)), Column('lease_until', EPOCH_FLOAT), Column('started_at', EPOCH_FLOAT),
-    Column('ended_at', EPOCH_FLOAT), Column('recoveries', Integer, nullable=False, default=0),
-    Column('plan', JSON), Column('result', JSON), Column('error_code', String(64)),
-    Column('retryable', Integer), Column('calls', Integer, nullable=False, default=0),
-    Column('tokens', Integer, nullable=False, default=0), UniqueConstraint('meeting_id', 'position'),
+    'icc_ai_sop_task', metadata,
+    surrogate_pk('sop_task_id', '任务记录主键ID'),
+    Column('task_code', String(64), nullable=False, comment='任务唯一标识'),
+    Column('meeting_id', String(256), nullable=False, comment='业务会议唯一标识'),
+    Column('position', Integer, nullable=False, comment='会议内任务顺序号（从1开始）'),
+    Column(
+        'kind',
+        String(32),
+        nullable=False,
+        comment='任务类型：main_live_review主会实时/main_final_review主会末检/supplement_review补录审查/minutes_generate纪要生成',
+    ),
+    Column('phase', String(16), nullable=False, comment='所属阶段：main主会/supplement补录/final终审纪要'),
+    Column('phase_final', Integer, nullable=False, default=0, server_default=text('0'), comment='是否阶段封口任务：0否/1是'),
+    Column('target', Integer, nullable=False, comment='任务覆盖的目标分句序号上限'),
+    Column(
+        'status',
+        String(16),
+        nullable=False,
+        comment='任务状态：queued待执行/running执行中/succeeded成功/failed失败/absorbed已吸收',
+    ),
+    Column('ready_at', EPOCH_FLOAT, nullable=False, comment='任务最早可执行时间戳（Unix秒）'),
+    Column('created_at', EPOCH_FLOAT, nullable=False, comment='任务创建时间戳（Unix秒）'),
+    Column('lease', String(64), nullable=True, comment='当前执行租约令牌'),
+    Column('lease_until', EPOCH_FLOAT, nullable=True, comment='当前租约过期时间戳（Unix秒）'),
+    Column('started_at', EPOCH_FLOAT, nullable=True, comment='任务开始执行时间戳（Unix秒）'),
+    Column('ended_at', EPOCH_FLOAT, nullable=True, comment='任务结束时间戳（Unix秒）'),
+    Column('recoveries', Integer, nullable=False, default=0, server_default=text('0'), comment='租约过期自动恢复次数'),
+    Column('plan', JSON, nullable=True, comment='冻结的任务执行计划与模型路由JSON'),
+    Column('result', JSON, nullable=True, comment='任务执行结果JSON'),
+    Column('error_code', String(64), nullable=True, comment='任务失败错误码'),
+    Column('retryable', Integer, nullable=True, comment='失败是否可重试：0不可重试/1可重试'),
+    Column('calls', Integer, nullable=False, default=0, server_default=text('0'), comment='已消耗模型调用次数'),
+    Column('tokens', Integer, nullable=False, default=0, server_default=text('0'), comment='已消耗模型估算Token数'),
+    *audit_columns(),
+    UniqueConstraint('task_code', name='UK_AI_SOP_TASK_CODE'),
+    UniqueConstraint('meeting_id', 'position', name='UK_AI_SOP_TASK_POS'),
+    comment='算法SOP审查与纪要任务表',
 )
-Index('ix_sop_v07_task_ready', tasks.c.status, tasks.c.ready_at)
-Index('ix_sop_v07_task_lease', tasks.c.status, tasks.c.lease_until)
+Index('IDX_AI_SOP_TASK_READY', tasks.c.status, tasks.c.ready_at)
+Index('IDX_AI_SOP_TASK_LEASE', tasks.c.status, tasks.c.lease_until)
 artifacts = Table(
-    'sop_v07_artifacts', metadata,
-    Column('task_id', ForeignKey(tasks.c.id), primary_key=True),
-    Column('work_key', String(64), primary_key=True), Column('body', JSON, nullable=False),
+    'icc_ai_sop_artifact', metadata,
+    surrogate_pk('sop_artifact_id', '任务产物主键ID'),
+    Column('task_id', String(64), nullable=False, comment='关联任务唯一标识（task_code）'),
+    Column('work_key', String(64), nullable=False, comment='子步骤产物工作键SHA256摘要'),
+    Column('body', JSON, nullable=False, comment='已校验的中间产物JSON'),
+    *audit_columns(),
+    UniqueConstraint('task_id', 'work_key', name='UK_AI_SOP_ART_KEY'),
+    comment='算法SOP任务中间产物缓存表',
 )
 attempts = Table(
-    'sop_v07_attempts', metadata,
-    Column('lease', String(64), primary_key=True), Column('task_id', ForeignKey(tasks.c.id), nullable=False, index=True),
-    Column('started_at', EPOCH_FLOAT, nullable=False), Column('ended_at', EPOCH_FLOAT), Column('outcome', String(64)),
+    'icc_ai_sop_attempt', metadata,
+    surrogate_pk('sop_attempt_id', '执行尝试主键ID'),
+    Column('lease', String(64), nullable=False, comment='单次执行尝试租约唯一标识'),
+    Column('task_id', String(64), nullable=False, comment='关联任务唯一标识（task_code）'),
+    Column('started_at', EPOCH_FLOAT, nullable=False, comment='尝试开始时间戳（Unix秒）'),
+    Column('ended_at', EPOCH_FLOAT, nullable=True, comment='尝试结束时间戳（Unix秒）'),
+    Column('outcome', String(64), nullable=True, comment='尝试结果：succeeded成功/LEASE_EXPIRED租约过期/ABSORBED已吸收/错误码'),
+    *audit_columns(),
+    UniqueConstraint('lease', name='UK_AI_SOP_ATT_LEASE'),
+    comment='算法SOP任务执行租约尝试表',
 )
+Index('IDX_AI_SOP_ATT_TASK', attempts.c.task_id)
 
 
 outbox = Table(
-    'sop_v08_outbox', metadata,
-    Column('id', String(64), primary_key=True),
-    Column('meeting_id', String(256), ForeignKey(meetings.c.id), nullable=False),
-    Column('task_id', ForeignKey(tasks.c.id), nullable=False, unique=True),
-    Column('event_seq', Integer, nullable=False), Column('body', JSON, nullable=False),
-    Column('status', String(16), nullable=False), Column('ready_at', EPOCH_FLOAT, nullable=False),
-    Column('lease', String(64)), Column('attempt_count', Integer, nullable=False, default=0),
-    Column('last_error', String(64)), UniqueConstraint('meeting_id', 'event_seq'),
+    'icc_ai_sop_outbox', metadata,
+    surrogate_pk('sop_outbox_id', '回调发件箱主键ID'),
+    Column('event_code', String(64), nullable=False, comment='回调事件唯一标识'),
+    Column('meeting_id', String(256), nullable=False, comment='业务会议唯一标识'),
+    Column('task_id', String(64), nullable=False, comment='关联任务唯一标识（task_code）'),
+    Column('event_seq', Integer, nullable=False, comment='会议内回调事件递增序号（从1开始）'),
+    Column('body', JSON, nullable=False, comment='完整回调事件信封JSON'),
+    Column(
+        'status',
+        String(16),
+        nullable=False,
+        comment='投递状态：pending待发送/sending发送中/confirmed已确认/quarantined已隔离',
+    ),
+    Column('ready_at', EPOCH_FLOAT, nullable=False, comment='下次允许投递时间戳（Unix秒）'),
+    Column('lease', String(64), nullable=True, comment='发送器当前投递租约令牌'),
+    Column('attempt_count', Integer, nullable=False, default=0, server_default=text('0'), comment='已尝试回调投递次数'),
+    Column('last_error', String(64), nullable=True, comment='最近一次投递失败原因码'),
+    *audit_columns(),
+    UniqueConstraint('event_code', name='UK_AI_SOP_OB_CODE'),
+    UniqueConstraint('task_id', name='UK_AI_SOP_OB_TASK'),
+    UniqueConstraint('meeting_id', 'event_seq', name='UK_AI_SOP_OB_SEQ'),
+    comment='算法SOP与纪要结果回调发件箱表',
 )
-Index('ix_sop_v08_outbox_ready', outbox.c.status, outbox.c.ready_at)
+Index('IDX_AI_SOP_OB_READY', outbox.c.status, outbox.c.ready_at)
+
+
+def _meeting_row(row):
+    if row is None:
+        return None
+    data = dict(row)
+    data['id'] = data['meeting_code']
+    return data
+
+
+def _task_row(row):
+    if row is None:
+        return None
+    data = dict(row)
+    data['id'] = data['task_code']
+    return data
 
 
 def _is_mysql_cant_drop_index_error(exc: Exception) -> bool:
@@ -201,20 +290,20 @@ class Store:
             with schema_lock(conn, 'preflight_sop_schema', 1176505606):
                 metadata.create_all(conn)
                 # Ensure hot-path indexes exist with optimal leading columns on MySQL/OceanBase, PG, and SQLite.
-                _drop_stale_mysql_index(conn, tasks.name, 'ix_sop_v07_task_active_head', ('status', 'meeting_id', 'position'))
+                _drop_stale_mysql_index(conn, tasks.name, 'IDX_AI_SOP_TASK_HEAD', ('status', 'meeting_id', 'position'))
                 ensure_index(
                     conn,
                     tasks.name,
-                    'ix_sop_v07_task_active_head',
+                    'IDX_AI_SOP_TASK_HEAD',
                     'meeting_id, position',
                     where_sql="status IN ('queued', 'running')",
                     mysql_columns_sql='status, meeting_id, position',
                 )
-                _drop_stale_mysql_index(conn, outbox.name, 'ix_sop_v08_outbox_unconfirmed', ('meeting_id', 'event_seq', 'status'))
+                _drop_stale_mysql_index(conn, outbox.name, 'IDX_AI_SOP_OB_UNCONF', ('meeting_id', 'event_seq', 'status'))
                 ensure_index(
                     conn,
                     outbox.name,
-                    'ix_sop_v08_outbox_unconfirmed',
+                    'IDX_AI_SOP_OB_UNCONF',
                     'meeting_id, event_seq',
                     where_sql="status != 'confirmed'",
                     mysql_columns_sql='meeting_id, event_seq, status',
@@ -240,7 +329,7 @@ class Store:
 
     def ready(self):
         with self.engine.connect() as conn:
-            conn.execute(select(tasks.c.id).limit(1))
+            conn.execute(select(tasks.c.sop_task_id).limit(1))
 
     def _probe_health_once(self) -> None:
         engine = self._health_engine if self._health_engine is not None else self.engine
@@ -316,25 +405,25 @@ class Store:
 
     @staticmethod
     def meeting(conn, meeting_id, *, for_update: bool = True, skip_locked: bool = False):
-        stmt = select(meetings).where(meetings.c.id == meeting_id)
+        stmt = select(meetings).where(meetings.c.meeting_code == meeting_id)
         if for_update:
             stmt = stmt.with_for_update(skip_locked=skip_locked)
-        return conn.execute(stmt).mappings().one_or_none()
+        return _meeting_row(conn.execute(stmt).mappings().one_or_none())
 
     @staticmethod
     def task(conn, task_id, *, for_update: bool = False):
-        stmt = select(tasks).where(tasks.c.id == task_id)
+        stmt = select(tasks).where(tasks.c.task_code == task_id)
         if for_update:
             stmt = stmt.with_for_update()
-        return conn.execute(stmt).mappings().one_or_none()
+        return _task_row(conn.execute(stmt).mappings().one_or_none())
 
     @staticmethod
     def save_task(conn, task_id, **values):
-        conn.execute(update(tasks).where(tasks.c.id == task_id).values(**values))
+        conn.execute(update(tasks).where(tasks.c.task_code == task_id).values(**values))
 
     @staticmethod
     def save_state(conn, meeting_id, state):
-        conn.execute(update(meetings).where(meetings.c.id == meeting_id).values(state=state))
+        conn.execute(update(meetings).where(meetings.c.meeting_code == meeting_id).values(state=state))
 
     def _check_lease(self, row, claim, now, *, allow_deadline: bool = False):
         if not row or row['status'] != 'running' or row['lease'] != claim['lease']:
@@ -349,7 +438,7 @@ class Store:
 
     @contextmanager
     def fenced(self, claim, *, allow_deadline: bool = False):
-        """Row-level task lease fence without locking sop_v07_meetings."""
+        """Row-level task lease fence without locking icc_ai_sop_meeting."""
         with self.transaction() as conn:
             row = self.task(conn, claim['id'], for_update=self.server_db)
             now = self.now(conn)

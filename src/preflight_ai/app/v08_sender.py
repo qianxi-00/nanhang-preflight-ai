@@ -9,6 +9,7 @@ import signal
 import ssl
 from threading import Event
 from time import monotonic, sleep
+import traceback
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -51,10 +52,15 @@ def _parse_success_codes(raw: str | None) -> frozenset[int]:
     return frozenset(codes) or DEFAULT_SUCCESS_CODES
 
 
+def _safe_stack(exc: BaseException) -> str:
+    frames = traceback.extract_tb(exc.__traceback__)
+    return type(exc).__name__ + ''.join(f'\n  {frame.filename}:{frame.lineno} in {frame.name}' for frame in frames)
+
+
 def backlog(store):
     with store.engine.connect() as conn:
         counts = dict(conn.execute(select(outbox.c.status, func.count()).group_by(outbox.c.status)).all())
-        oldest = conn.scalar(select(func.min(tasks.c.ended_at)).join(outbox, outbox.c.task_id == tasks.c.id)
+        oldest = conn.scalar(select(func.min(tasks.c.ended_at)).join(outbox, outbox.c.task_id == tasks.c.task_code)
                              .where(outbox.c.status != 'confirmed'))
         age = max(0, store.now(conn) - float(oldest)) if oldest is not None else 0
     return {**dict.fromkeys(('pending', 'sending', 'quarantined', 'confirmed'), 0), **counts,
@@ -108,10 +114,10 @@ class Sender:
                 now_expr = func.unix_timestamp(func.now(6))
                 stmt = select(outbox, now_expr.label('_db_now')).where(
                     outbox.c.status.in_(('pending', 'sending')), outbox.c.ready_at <= now_expr,
-                    ~exists(select(earlier.c.id).where(earlier.c.meeting_id == outbox.c.meeting_id,
-                                                       earlier.c.event_seq < outbox.c.event_seq,
-                                                       earlier.c.status.in_(('pending', 'sending')))),
-                ).order_by(outbox.c.ready_at, outbox.c.id).limit(1)
+                    ~exists(select(earlier.c.event_code).where(earlier.c.meeting_id == outbox.c.meeting_id,
+                                                               earlier.c.event_seq < outbox.c.event_seq,
+                                                               earlier.c.status.in_(('pending', 'sending')))),
+                ).order_by(outbox.c.ready_at, outbox.c.event_code).limit(1)
                 if self.store.server_db:
                     stmt = stmt.with_for_update(skip_locked=supports_skip_locked(conn))
                 row = conn.execute(stmt).mappings().first()
@@ -122,16 +128,16 @@ class Sender:
                 now = self.store.now(conn)
                 stmt = select(outbox).where(
                     outbox.c.status.in_(('pending', 'sending')), outbox.c.ready_at <= now,
-                    ~exists(select(earlier.c.id).where(earlier.c.meeting_id == outbox.c.meeting_id,
-                                                       earlier.c.event_seq < outbox.c.event_seq,
-                                                       earlier.c.status.in_(('pending', 'sending')))),
-                ).order_by(outbox.c.ready_at, outbox.c.id).limit(1)
+                    ~exists(select(earlier.c.event_code).where(earlier.c.meeting_id == outbox.c.meeting_id,
+                                                               earlier.c.event_seq < outbox.c.event_seq,
+                                                               earlier.c.status.in_(('pending', 'sending')))),
+                ).order_by(outbox.c.ready_at, outbox.c.event_code).limit(1)
                 if self.store.server_db:
                     stmt = stmt.with_for_update(skip_locked=supports_skip_locked(conn))
                 row = conn.execute(stmt).mappings().first()
                 if row is None:
                     return None
-            skipped_quarantined = conn.scalar(select(earlier.c.id).where(
+            skipped_quarantined = conn.scalar(select(earlier.c.event_code).where(
                 earlier.c.meeting_id == row['meeting_id'],
                 earlier.c.event_seq < row['event_seq'],
                 earlier.c.status == 'quarantined',
@@ -139,11 +145,11 @@ class Sender:
             if skipped_quarantined is not None:
                 log.warning(
                     'sender_skipping_quarantined_predecessor event=%s meeting_id=%r event_seq=%s quarantined_event=%s',
-                    row['id'], row['meeting_id'], row['event_seq'], skipped_quarantined,
+                    row['event_code'], row['meeting_id'], row['event_seq'], skipped_quarantined,
                 )
             lease = uuid4().hex
             attempt = row['attempt_count'] + 1
-            conn.execute(update(outbox).where(outbox.c.id == row['id']).values(
+            conn.execute(update(outbox).where(outbox.c.event_code == row['event_code']).values(
                 status='sending', ready_at=now + 60, lease=lease, attempt_count=attempt))
             return row['body'], lease, attempt
 
@@ -169,7 +175,7 @@ class Sender:
         except httpx.TransportError:
             code = 0
         except Exception as exc:
-            log.warning('delivery_client_error event=%s error=%s', event.get('event_id'), type(exc).__name__)
+            log.warning('delivery_client_error event=%s error=%s', event.get('event_id'), _safe_stack(exc))
             code = 0
         if code in self.success_codes:
             status = 'confirmed'
@@ -179,7 +185,7 @@ class Sender:
             status = 'quarantined'
         delay = random.uniform(0.5, 1) * min(300, 2 ** min(attempt, 9)) if status == 'pending' else 0
         with self.store.transaction() as conn:
-            conn.execute(update(outbox).where(outbox.c.id == event['event_id'], outbox.c.lease == lease).values(
+            conn.execute(update(outbox).where(outbox.c.event_code == event['event_id'], outbox.c.lease == lease).values(
                 status=status, ready_at=self.store.now(conn) + delay, lease=None,
                 last_error=None if status == 'confirmed' else (f'HTTP_{code}' if code else 'NETWORK_ERROR')))
         if status == 'confirmed':
@@ -205,7 +211,7 @@ class Sender:
         earlier = outbox.alias('earlier')
         ready_filter = (
             outbox.c.status.in_(('pending', 'sending')),
-            ~exists(select(earlier.c.id).where(
+            ~exists(select(earlier.c.event_code).where(
                 earlier.c.meeting_id == outbox.c.meeting_id,
                 earlier.c.event_seq < outbox.c.event_seq,
                 earlier.c.status.in_(('pending', 'sending')),
@@ -255,7 +261,7 @@ class Sender:
                 if db_error is None:
                     db_error = exc
             except Exception as exc:
-                log.error('sender_delivery_future_error error=%s', type(exc).__name__)
+                log.error('sender_delivery_future_error error=%s', _safe_stack(exc))
         if db_error is not None:
             raise db_error
         dispatched = False
@@ -271,7 +277,7 @@ class Sender:
 
     def replay(self, event_id):
         with self.store.transaction() as conn:
-            ok = conn.execute(update(outbox).where(outbox.c.id == event_id, outbox.c.status == 'quarantined').values(
+            ok = conn.execute(update(outbox).where(outbox.c.event_code == event_id, outbox.c.status == 'quarantined').values(
                 status='pending', ready_at=self.store.now(conn), lease=None)).rowcount == 1
         if ok:
             self.store.notify('sop_v08_result')
@@ -334,7 +340,7 @@ class Sender:
                         except Exception as exc:
                             failures = min(failures + 1, 6)
                             delay = min(30, 2 ** (failures - 1))
-                            log.error('sender_unexpected_error error=%s delay=%s', type(exc).__name__, delay)
+                            log.error('sender_unexpected_error delay=%s error=%s', delay, _safe_stack(exc))
                             self._invoke_sleep(delay, backoff=True)
                 return
 
@@ -375,7 +381,7 @@ class Sender:
                 except Exception as exc:
                     failures = min(failures + 1, 6)
                     delay = min(30, 2 ** (failures - 1))
-                    log.error('sender_unexpected_error error=%s delay=%s', type(exc).__name__, delay)
+                    log.error('sender_unexpected_error delay=%s error=%s', delay, _safe_stack(exc))
                     self._invoke_sleep(delay, backoff=True)
         finally:
             if executor is not None:

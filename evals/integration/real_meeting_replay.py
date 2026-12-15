@@ -6,6 +6,7 @@ arguments retain v08_eval's destination guards. No container is started here.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime
 from hashlib import sha256
 import json
 import logging
@@ -303,10 +304,13 @@ def database_snapshot(store, meeting):
             if 'meeting_id' in table.c:
                 query = select(table).where(table.c.meeting_id == meeting)
             elif table is meetings:
-                query = select(table).where(table.c.id == meeting)
+                query = select(table).where(table.c.meeting_code == meeting)
             else:
-                query = select(table).where(table.c.task_id.in_(select(tasks.c.id).where(tasks.c.meeting_id == meeting)))
-            result[table.name] = [dict(row) for row in connection.execute(query).mappings()]
+                query = select(table).where(table.c.task_id.in_(select(tasks.c.task_code).where(tasks.c.meeting_id == meeting)))
+            result[table.name] = [
+                {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in row.items()}
+                for row in connection.execute(query).mappings()
+            ]
     return result
 
 
@@ -427,7 +431,7 @@ def run(args):
 
             def context(task_id):
                 with store.engine.connect() as connection:
-                    task = connection.execute(select(tasks).where(tasks.c.id == task_id)).mappings().one()
+                    task = connection.execute(select(tasks).where(tasks.c.task_code == task_id)).mappings().one()
                 return {'kind': task['kind'], 'phase': task['phase'], 'lease': task['lease'],
                         'rerun_generation': len((task['plan'] or {}).get('reruns', [])),
                         'recoveries': task['recoveries']}
@@ -474,7 +478,7 @@ def run(args):
                 observed = {}
                 while not stop.is_set():
                     with store.engine.connect() as connection:
-                        rows = connection.execute(select(tasks.c.id, tasks.c.status, tasks.c.kind).where(
+                        rows = connection.execute(select(tasks.c.task_code, tasks.c.status, tasks.c.kind).where(
                             tasks.c.meeting_id == meeting)).all()
                     for task_id, status, kind in rows:
                         if kind != 'main_live_review' and observed.get(task_id) != status:
@@ -615,11 +619,11 @@ def run(args):
                         'SELECT body FROM events WHERE meeting=? ORDER BY seq', (meeting,))]
                 for name, passed in audit_snapshot(snapshot, state['events'], inputs, state['submitted']).items():
                     check(name, passed)
-                evidence.set('task_context', {row['id']: {
+                evidence.set('task_context', {row['task_code']: {
                     'kind': row['kind'], 'status': row['status'], 'error_code': row['error_code'],
                     'plan': row['plan'], 'recoveries': row['recoveries'],
-                    'attempts': [attempt for attempt in snapshot[attempts.name] if attempt['task_id'] == row['id']],
-                    'artifact_keys': [item['work_key'] for item in snapshot[artifacts.name] if item['task_id'] == row['id']],
+                    'attempts': [attempt for attempt in snapshot[attempts.name] if attempt['task_id'] == row['task_code']],
+                    'artifact_keys': [item['work_key'] for item in snapshot[artifacts.name] if item['task_id'] == row['task_code']],
                 } for row in stored_tasks})
             except Exception as error:
                 check('database_snapshot_failed', False, error_type=type(error).__name__)

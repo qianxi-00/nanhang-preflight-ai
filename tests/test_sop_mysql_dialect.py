@@ -6,7 +6,7 @@ from threading import Event, Thread
 from time import monotonic
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import UniqueConstraint, select
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.schema import CreateIndex, CreateTable
@@ -17,8 +17,10 @@ from preflight_ai.app.v08_sender import NON_PG_IDLE_POLL_SECONDS as SENDER_IDLE_
 from preflight_ai.modules.sop_review.v07_queue import Queue
 from preflight_ai.modules.sop_review.v07_service import SopService
 from preflight_ai.platform.config import Settings
+from preflight_ai.platform.db_compat import AUDIT_COLUMN_NAMES, insert_ignore
 from preflight_ai.platform.sop_v07_store import (
     Store,
+    artifacts,
     attempts,
     batches,
     meetings,
@@ -49,13 +51,13 @@ def test_sop_metadata_mysql_ddl_has_bounded_strings_double_timestamps_and_no_par
             assert 'IF NOT EXISTS' not in idx_sql.upper(), f'IF NOT EXISTS leaked to MySQL DDL: {idx_sql}'
 
     # Public identifier columns must support the formal 256-char API contract while staying <= 3072B utf8mb4 key limit.
-    assert re.search(r'id\s+VARCHAR\(256\)', ddl_by_table['sop_v07_meetings'])
-    assert re.search(r'meeting_id\s+VARCHAR\(256\)', ddl_by_table['sop_v07_segments'])
-    assert re.search(r'segment_id\s+VARCHAR\(256\)', ddl_by_table['sop_v07_segments'])
-    assert re.search(r'meeting_id\s+VARCHAR\(256\)', ddl_by_table['sop_v07_batches'])
-    assert re.search(r'batch_id\s+VARCHAR\(256\)', ddl_by_table['sop_v07_batches'])
-    assert re.search(r'meeting_id\s+VARCHAR\(256\)', ddl_by_table['sop_v07_tasks'])
-    assert re.search(r'meeting_id\s+VARCHAR\(256\)', ddl_by_table['sop_v08_outbox'])
+    assert re.search(r'meeting_code\s+VARCHAR\(256\)', ddl_by_table['icc_ai_sop_meeting'])
+    assert re.search(r'meeting_id\s+VARCHAR\(256\)', ddl_by_table['icc_ai_sop_segment'])
+    assert re.search(r'segment_id\s+VARCHAR\(256\)', ddl_by_table['icc_ai_sop_segment'])
+    assert re.search(r'meeting_id\s+VARCHAR\(256\)', ddl_by_table['icc_ai_sop_batch'])
+    assert re.search(r'batch_id\s+VARCHAR\(256\)', ddl_by_table['icc_ai_sop_batch'])
+    assert re.search(r'meeting_id\s+VARCHAR\(256\)', ddl_by_table['icc_ai_sop_task'])
+    assert re.search(r'meeting_id\s+VARCHAR\(256\)', ddl_by_table['icc_ai_sop_outbox'])
 
     # All Unix epoch timestamp columns must compile to 64-bit DOUBLE on MySQL, and FLOAT on PG/SQLite.
     timestamp_cols = [
@@ -76,8 +78,95 @@ def test_sop_metadata_mysql_ddl_has_bounded_strings_double_timestamps_and_no_par
 
     # Hot-path indexes are created by Store.setup() via ensure_index, never as redundant metadata indexes.
     meta_index_names = {idx.name for table in metadata.sorted_tables for idx in table.indexes}
-    assert 'ix_sop_v07_task_active_head' not in meta_index_names
-    assert 'ix_sop_v08_outbox_unconfirmed' not in meta_index_names
+    assert 'IDX_AI_SOP_TASK_HEAD' not in meta_index_names
+    assert 'IDX_AI_SOP_OB_UNCONF' not in meta_index_names
+
+
+def test_sop_7_tables_match_v210_standardization_spec_and_insert_ignore(tmp_path):
+    chinese_re = re.compile(r'[\u4e00-\u9fff]')
+    snake_re = re.compile(r'^[a-z][a-z0-9_]*$')
+    expected_tables = {
+        'icc_ai_sop_meeting': ('sop_meeting_id', {'UK_AI_SOP_MTG_CODE'}, set()),
+        'icc_ai_sop_segment': ('sop_segment_id', {'UK_AI_SOP_SEG_ADDR', 'UK_AI_SOP_SEG_UID'}, set()),
+        'icc_ai_sop_batch': ('sop_batch_id', {'UK_AI_SOP_BATCH_KEY'}, set()),
+        'icc_ai_sop_task': (
+            'sop_task_id',
+            {'UK_AI_SOP_TASK_CODE', 'UK_AI_SOP_TASK_POS'},
+            {'IDX_AI_SOP_TASK_READY', 'IDX_AI_SOP_TASK_LEASE'},
+        ),
+        'icc_ai_sop_artifact': ('sop_artifact_id', {'UK_AI_SOP_ART_KEY'}, set()),
+        'icc_ai_sop_attempt': ('sop_attempt_id', {'UK_AI_SOP_ATT_LEASE'}, {'IDX_AI_SOP_ATT_TASK'}),
+        'icc_ai_sop_outbox': (
+            'sop_outbox_id',
+            {'UK_AI_SOP_OB_CODE', 'UK_AI_SOP_OB_TASK', 'UK_AI_SOP_OB_SEQ'},
+            {'IDX_AI_SOP_OB_READY'},
+        ),
+    }
+    assert set(metadata.tables) == set(expected_tables)
+
+    for table in metadata.sorted_tables:
+        pk_name, expected_uks, expected_idxs = expected_tables[table.name]
+        assert snake_re.match(table.name)
+        assert table.comment and chinese_re.search(table.comment), f'missing Chinese comment on {table.name}'
+        assert len(table.foreign_keys) == 0, f'unexpected FK on {table.name}'
+        assert [c.name for c in table.primary_key.columns] == [pk_name]
+        assert table.c[pk_name].type.compile(dialect=_MYSQL_DIALECT).upper() == 'BIGINT'
+        assert 'id' not in table.c, f'bare id column survived on {table.name}'
+        for audit_col in AUDIT_COLUMN_NAMES:
+            assert audit_col in table.c, f'missing audit column {audit_col} on {table.name}'
+        for col in table.columns:
+            assert snake_re.match(col.name), f'non-snake_case column {table.name}.{col.name}'
+            assert col.comment and chinese_re.search(col.comment), f'missing Chinese comment on {table.name}.{col.name}'
+            assert 'TIMESTAMP' not in col.type.compile(dialect=_MYSQL_DIALECT).upper()
+        uks = [c for c in table.constraints if isinstance(c, UniqueConstraint)]
+        assert all(c.name and c.name.startswith('UK_AI_SOP_') and len(c.name) <= 30 for c in uks)
+        assert {c.name for c in uks} == expected_uks
+        assert all(idx.name and idx.name.startswith('IDX_AI_SOP_') and len(idx.name) <= 30 for idx in table.indexes)
+        assert {idx.name for idx in table.indexes} == expected_idxs
+        mysql_ddl = str(CreateTable(table).compile(dialect=_MYSQL_DIALECT))
+        assert f"DEFAULT CHARSET=utf8mb4 COMMENT='{table.comment}'" in mysql_ddl
+        assert f'{pk_name} BIGINT NOT NULL AUTO_INCREMENT' in mysql_ddl
+
+    # Verify enum comments on status columns
+    for token in ('queued', 'running', 'succeeded', 'failed', 'absorbed'):
+        assert token in (tasks.c.status.comment or '')
+    for token in ('pending', 'sending', 'confirmed', 'quarantined'):
+        assert token in (outbox.c.status.comment or '')
+
+    # Verify insert_ignore against UK_AI_SOP_* constraints works on SQLite and compiles on PG & MySQL.
+    store = Store(f'sqlite:///{tmp_path / "ignore.db"}')
+    store.setup()
+    try:
+        with store.transaction() as conn:
+            stmt1 = insert_ignore(
+                conn,
+                meetings,
+                {'meeting_code': 'm-ig', 'snapshot_id': 's1', 'rules': [], 'state': {}},
+                index_elements=['meeting_code'],
+            )
+            assert conn.execute(stmt1).rowcount == 1
+            assert conn.execute(stmt1).rowcount == 0
+            stmt_art = insert_ignore(
+                conn,
+                artifacts,
+                {'task_id': 't-1', 'work_key': 'wk-1', 'body': {'ok': True}},
+                index_elements=['task_id', 'work_key'],
+            )
+            assert conn.execute(stmt_art).rowcount == 1
+            assert conn.execute(stmt_art).rowcount == 0
+        for dialect in (_PG_DIALECT, _MYSQL_DIALECT):
+            sql_m = str(
+                insert_ignore(
+                    dialect,
+                    meetings,
+                    {'meeting_code': 'm-ig', 'snapshot_id': 's1', 'rules': [], 'state': {}},
+                    index_elements=['meeting_code'],
+                ).compile(dialect=dialect)
+            )
+            assert 'icc_ai_sop_meeting' in sql_m
+            assert 'ON CONFLICT' in sql_m if dialect is _PG_DIALECT else 'INSERT IGNORE' in sql_m
+    finally:
+        store.close()
 
 
 def test_store_init_dialect_flags_and_pools():
@@ -131,7 +220,7 @@ def test_store_init_dialect_flags_and_pools():
 def test_store_setup_on_mysql_uses_schema_lock_and_optimal_composite_indexes(monkeypatch):
     store = Store('mysql://user:pass@127.0.0.1:3306/preflight')
     executed = []
-    existing_indexes: dict[str, list[dict]] = {'sop_v07_tasks': [], 'sop_v08_outbox': []}
+    existing_indexes: dict[str, list[dict]] = {'icc_ai_sop_task': [], 'icc_ai_sop_outbox': []}
 
     class FakeMySQLConn:
         dialect = _MYSQL_DIALECT
@@ -177,8 +266,8 @@ def test_store_setup_on_mysql_uses_schema_lock_and_optimal_composite_indexes(mon
         assert any('RELEASE_LOCK' in sql for sql in scalar_sqls)
         index_sqls = [sql for kind, sql, _ in executed if kind == 'execute']
         assert index_sqls == [
-            'CREATE INDEX ix_sop_v07_task_active_head ON sop_v07_tasks (status, meeting_id, position)',
-            'CREATE INDEX ix_sop_v08_outbox_unconfirmed ON sop_v08_outbox (meeting_id, event_seq, status)',
+            'CREATE INDEX IDX_AI_SOP_TASK_HEAD ON icc_ai_sop_task (status, meeting_id, position)',
+            'CREATE INDEX IDX_AI_SOP_OB_UNCONF ON icc_ai_sop_outbox (meeting_id, event_seq, status)',
         ]
 
         # Second call is completely idempotent (no duplicate CREATE INDEX).
@@ -289,7 +378,7 @@ def test_mysql_row_locking_and_query_compilation_for_queue_sender_and_sop_primar
 
         # 2) Verify FOR UPDATE SKIP LOCKED compiles cleanly for both meetings and outbox on MySQL.
         meeting_sql = str(
-            select(meetings).where(meetings.c.id == 'm1').with_for_update(skip_locked=True)
+            select(meetings).where(meetings.c.meeting_code == 'm1').with_for_update(skip_locked=True)
             .compile(dialect=_MYSQL_DIALECT)
         )
         assert 'FOR UPDATE SKIP LOCKED' in meeting_sql
@@ -327,7 +416,7 @@ def test_mysql_row_locking_and_query_compilation_for_queue_sender_and_sop_primar
         # 4) sop_primary legacy protocol query compiles using JSON_EXTRACT + JSON_UNQUOTE (no PG ->>).
         protocol = meetings.c.state['protocol'].as_string()
         primary_sql = str(
-            select(meetings.c.id)
+            select(meetings.c.meeting_code)
             .where(protocol.is_(None) | (protocol == '0.7.0'))
             .compile(dialect=_MYSQL_DIALECT, compile_kwargs={'literal_binds': True})
         )

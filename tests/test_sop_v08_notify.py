@@ -44,7 +44,7 @@ def test_postgres_notify_failure_preserves_settlement_and_scan_delivery(postgres
             # New leases are capped at the deadline. Keep a lease valid to exercise the defensive guard.
             clock[0] += claim['plan']['deadline_seconds']
             with store.transaction() as db:
-                db.execute(update(tasks).where(tasks.c.id == task_id).values(lease_until=clock[0] + 1))
+                db.execute(update(tasks).where(tasks.c.task_code == task_id).values(lease_until=clock[0] + 1))
         elif settle == 'claim_exhausted':
             for recovery in range(1, settings.v07_max_recoveries + 1):
                 clock[0] = claim['lease_until']
@@ -58,7 +58,7 @@ def test_postgres_notify_failure_preserves_settlement_and_scan_delivery(postgres
             if 'pg_notify(' not in statement.lower():
                 return statement, parameters
             with store.engine.connect() as db:
-                state = db.scalar(select(meetings.c.state).where(meetings.c.id == meeting))
+                state = db.scalar(select(meetings.c.state).where(meetings.c.meeting_code == meeting))
                 body = db.scalar(select(outbox.c.body).where(outbox.c.task_id == task_id))
                 successor = store.task(db, body['task']['next_minutes_task_id']) if body and not error_code else None
                 visible_at_notify.append((store.task(db, task_id)['status'], state['main'], body, successor))

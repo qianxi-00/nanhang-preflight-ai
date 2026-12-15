@@ -27,12 +27,12 @@ def test_store_partial_indexes_and_lockfree_artifact_lru_cache(tmp_path):
     with store.engine.connect() as conn:
         indexes = dict(conn.execute(text(
             "SELECT name, sql FROM sqlite_master WHERE type='index' AND name IN "
-            "('ix_sop_v07_task_active_head', 'ix_sop_v08_outbox_unconfirmed')"
+            "('IDX_AI_SOP_TASK_HEAD', 'IDX_AI_SOP_OB_UNCONF')"
         )).all())
-    assert 'ix_sop_v07_task_active_head' in indexes
-    assert 'WHERE' in (indexes['ix_sop_v07_task_active_head'] or '').upper()
-    assert 'ix_sop_v08_outbox_unconfirmed' in indexes
-    assert 'WHERE' in (indexes['ix_sop_v08_outbox_unconfirmed'] or '').upper()
+    assert 'IDX_AI_SOP_TASK_HEAD' in indexes
+    assert 'WHERE' in (indexes['IDX_AI_SOP_TASK_HEAD'] or '').upper()
+    assert 'IDX_AI_SOP_OB_UNCONF' in indexes
+    assert 'WHERE' in (indexes['IDX_AI_SOP_OB_UNCONF'] or '').upper()
 
     app = api(tmp_path)
     s = app.state.service.store

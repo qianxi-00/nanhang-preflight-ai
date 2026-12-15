@@ -105,7 +105,7 @@ def test_main_final_retryable_failure_publishes_failed_immediately_without_rerun
             expected = 'TASK_DEADLINE'
             clock[0] += claim['plan']['deadline_seconds']
             with store.transaction() as db:
-                db.execute(update(tasks).where(tasks.c.id == task_id).values(lease_until=clock[0] + 1))
+                db.execute(update(tasks).where(tasks.c.task_code == task_id).values(lease_until=clock[0] + 1))
             queue.complete(claim, {})
         terminal = client.get(f'{BASE}/tasks/{task_id}').json()
         [event] = events(store, task_id=task_id)
@@ -174,7 +174,7 @@ def test_deadline_failures_rerun_with_a_restarted_clock(tmp_path, path):
         else:
             # New leases are capped at the deadline. Keep this one valid to reach the guard in complete().
             with store.transaction() as db:
-                db.execute(update(tasks).where(tasks.c.id == task_id).values(lease_until=clock[0] + 1))
+                db.execute(update(tasks).where(tasks.c.task_code == task_id).values(lease_until=clock[0] + 1))
             queue.complete(claim, {})
         assert task_row(store, task_id)['status'] == 'queued' and events(store, task_id=task_id) == []
         clock[0] += 30
