@@ -76,28 +76,27 @@ pytestmark = pytest.mark.skipif(
 
 # Child-before-parent drop order so cleanup succeeds with FOREIGN_KEY_CHECKS=1.
 _ALL_PROJECT_TABLES = (
-    'sop_v08_outbox',
-    'sop_v07_attempts',
-    'sop_v07_artifacts',
-    'sop_v07_tasks',
-    'sop_v07_batches',
-    'sop_v07_segments',
-    'sop_v07_meetings',
-    'qa_turns',
-    'qa_index_snapshots',
-    'qa_sessions',
-    'qa_faq_current',
-    'qa_faq_head',
-    'qa_faq_snapshots',
-    'qa_index_outbox',
-    'qa_index_postings',
-    'qa_index_chunks',
-    'qa_index_versions',
-    'qa_index_documents',
-    'qa_sync_receipts',
-    'qa_sync_heads',
-    'qa_migration_003',
-    'risk_interpretation_runs',
+    'icc_ai_sop_outbox',
+    'icc_ai_sop_attempt',
+    'icc_ai_sop_artifact',
+    'icc_ai_sop_task',
+    'icc_ai_sop_batch',
+    'icc_ai_sop_segment',
+    'icc_ai_sop_meeting',
+    'icc_ai_qa_turn',
+    'icc_ai_qa_index_snapshot',
+    'icc_ai_qa_session',
+    'icc_ai_qa_faq_current',
+    'icc_ai_qa_faq_head',
+    'icc_ai_qa_faq_snapshot',
+    'icc_ai_qa_outbox',
+    'icc_ai_qa_posting',
+    'icc_ai_qa_chunk',
+    'icc_ai_qa_version',
+    'icc_ai_qa_document',
+    'icc_ai_qa_sync_receipt',
+    'icc_ai_qa_sync_head',
+    'icc_ai_risk_run',
 )
 
 
@@ -218,44 +217,37 @@ def test_schema_initialization_idempotency_and_pk_inspection(mysql_url: str) -> 
         sop_store.health_check()
         sop_store.ready()
 
-        # Verify QA runtime schema check & exact PyMySQL composite PK column ordering.
+        # Verify QA runtime schema check & exact PyMySQL surrogate PK / IDX_AI_* compliance.
         check_runtime_schema(turn_store.engine, require_initialized=True)
         with sop_store.engine.connect() as conn:
             insp = inspect(conn)
-            assert insp.get_pk_constraint('qa_sync_receipts')['constrained_columns'] == [
-                'kind',
-                'resource_id',
-                'version',
-            ]
-            assert insp.get_pk_constraint('qa_sync_heads')['constrained_columns'] == ['kind', 'resource_id']
-            assert insp.get_pk_constraint('qa_index_outbox')['constrained_columns'] == [
-                'document_id',
-                'version',
-                'status',
-            ]
+            assert insp.get_pk_constraint('icc_ai_qa_sync_receipt')['constrained_columns'] == ['qa_sync_receipt_id']
+            assert insp.get_pk_constraint('icc_ai_qa_sync_head')['constrained_columns'] == ['qa_sync_head_id']
+            assert insp.get_pk_constraint('icc_ai_qa_outbox')['constrained_columns'] == ['qa_outbox_id']
 
-            sop_task_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('sop_v07_tasks')}
-            assert sop_task_indexes['ix_sop_v07_task_active_head'] == ['status', 'meeting_id', 'position']
+            sop_task_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('icc_ai_sop_task')}
+            assert sop_task_indexes['IDX_AI_SOP_TASK_HEAD'] == ['status', 'meeting_id', 'position']
 
-            sop_outbox_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('sop_v08_outbox')}
-            assert sop_outbox_indexes['ix_sop_v08_outbox_unconfirmed'] == ['meeting_id', 'event_seq', 'status']
+            sop_outbox_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('icc_ai_sop_outbox')}
+            assert sop_outbox_indexes['IDX_AI_SOP_OB_UNCONF'] == ['meeting_id', 'event_seq', 'status']
 
-            qa_turn_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('qa_turns')}
-            assert qa_turn_indexes['ix_qa_turns_active_queue'] == ['status', 'deadline', 'lease_until', 'created_at']
-            assert qa_turn_indexes['ix_qa_turns_created_session'] == ['created_at', 'session_id']
+            qa_turn_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('icc_ai_qa_turn')}
+            assert qa_turn_indexes['IDX_AI_QA_TURN_QUEUE'] == ['status', 'deadline', 'lease_until', 'created_at']
+            assert qa_turn_indexes['IDX_AI_QA_TURN_TIME'] == ['created_at', 'session_id']
             assert 'ix_qa_turns_queue' not in qa_turn_indexes
 
-            qa_ver_cols = {c['name'] for c in insp.get_columns('qa_index_versions')}
-            assert {'chunk_count', 'total_chars'} <= qa_ver_cols
-            qa_ver_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('qa_index_versions')}
-            assert qa_ver_indexes['ix_qa_index_versions_active_queue'] == ['status', 'queued_at', 'lease_until']
+            qa_ver_cols = {c['name'] for c in insp.get_columns('icc_ai_qa_version')}
+            assert {'chunk_count', 'total_chars', 'postings_ready', 'updated_at'} <= qa_ver_cols
+            qa_ver_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('icc_ai_qa_version')}
+            assert qa_ver_indexes['IDX_AI_QA_VER_QUEUE'] == ['status', 'lease_until', 'queued_at']
             assert 'ix_qa_index_versions_queue' not in qa_ver_indexes
 
-            qa_outbox_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('qa_index_outbox')}
+            qa_outbox_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('icc_ai_qa_outbox')}
+            assert qa_outbox_indexes['IDX_AI_QA_OB_PEND'] == ['ready_at', 'lease_until']
             assert 'ix_qa_index_outbox_ready' not in qa_outbox_indexes
 
-            risk_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('risk_interpretation_runs')}
-            assert risk_indexes['ix_risk_runs_rule_created'] == ['rule_id', 'created_at']
+            risk_indexes = {idx['name']: idx['column_names'] for idx in insp.get_indexes('icc_ai_risk_run')}
+            assert risk_indexes['IDX_AI_RISK_RULE_TIME'] == ['rule_id', 'created_at']
     finally:
         risk_store.close()
         index_store.close()
@@ -327,7 +319,7 @@ def test_double_epoch_precision_and_256_char_utf8mb4_identifiers(mysql_url: str)
 
         # Read back SOP tables directly to verify zero truncation and 64-bit DOUBLE precision.
         with sop_store.engine.connect() as conn:
-            got_mid = conn.scalar(select(sop_meetings.c.id).where(sop_meetings.c.id == meeting_id))
+            got_mid = conn.scalar(select(sop_meetings.c.meeting_code).where(sop_meetings.c.meeting_code == meeting_id))
             assert got_mid == meeting_id
 
             seg_row = conn.execute(
@@ -372,7 +364,7 @@ def test_double_epoch_precision_and_256_char_utf8mb4_identifiers(mysql_url: str)
             assert abs(risk_ts - expected_ts) < 0.001
 
         with turn_store.engine.begin() as conn:
-            conn.execute(insert(qa_sessions).values(id='sess-ts-1', position=1))
+            conn.execute(insert(qa_sessions).values(session_code='sess-ts-1', position=1))
             conn.execute(
                 insert(qa_turns).values(
                     session_id='sess-ts-1',
@@ -527,7 +519,7 @@ def test_sop_lifecycle_skip_locked_artifacts_sender_and_primary_probe(mysql_url:
 
             with store.engine.begin() as conn_b:
                 locked_outbox = conn_b.execute(
-                    select(sop_outbox.c.id).where(sop_outbox.c.meeting_id == mid).with_for_update()
+                    select(sop_outbox.c.event_code).where(sop_outbox.c.meeting_id == mid).with_for_update()
                 ).scalar_one()
                 assert locked_outbox
                 t0 = monotonic()
@@ -556,13 +548,13 @@ def test_sop_lifecycle_skip_locked_artifacts_sender_and_primary_probe(mysql_url:
                 insert(sop_meetings),
                 [
                     {
-                        'id': 'mtg-v07-implicit',
+                        'meeting_code': 'mtg-v07-implicit',
                         'snapshot_id': 'snap-v07-a',
                         'rules': [],
                         'state': {'main': {'received': 0}},
                     },
                     {
-                        'id': 'mtg-v07-explicit',
+                        'meeting_code': 'mtg-v07-explicit',
                         'snapshot_id': 'snap-v07-b',
                         'rules': [],
                         'state': {'protocol': '0.7.0', 'main': {'received': 0}},
@@ -572,7 +564,7 @@ def test_sop_lifecycle_skip_locked_artifacts_sender_and_primary_probe(mysql_url:
             protocol_col = sop_meetings.c.state['protocol'].as_string()
             legacy_ids = frozenset(
                 conn.scalars(
-                    select(sop_meetings.c.id).where(protocol_col.is_(None) | (protocol_col == '0.7.0'))
+                    select(sop_meetings.c.meeting_code).where(protocol_col.is_(None) | (protocol_col == '0.7.0'))
                 )
             )
         assert legacy_ids == frozenset({'mtg-v07-implicit', 'mtg-v07-explicit'})
@@ -732,7 +724,7 @@ def test_qa_full_lifecycle_faq_document_index_and_turns(mysql_url: str) -> None:
         with index_store.engine.begin() as conn:
             conn.execute(
                 text(
-                    "UPDATE qa_index_versions SET chunk_count = NULL, total_chars = NULL "
+                    "UPDATE icc_ai_qa_version SET chunk_count = NULL, total_chars = NULL "
                     "WHERE document_id = 'doc-ops-1' AND version = 1"
                 )
             )
@@ -741,7 +733,7 @@ def test_qa_full_lifecycle_faq_document_index_and_turns(mysql_url: str) -> None:
         with index_store.engine.connect() as conn:
             stats_row = conn.execute(
                 text(
-                    "SELECT chunk_count, total_chars FROM qa_index_versions "
+                    "SELECT chunk_count, total_chars FROM icc_ai_qa_version "
                     "WHERE document_id = 'doc-ops-1' AND version = 1"
                 )
             ).one()
@@ -974,19 +966,19 @@ def test_console_database_reader_full_api_and_readonly_defense(mysql_url: str) -
         with pytest.raises(SQLAlchemyError):
             with reader._engine.begin() as ro_conn:
                 ro_conn.execute(
-                    insert(sop_meetings).values(id='ro-should-fail', snapshot_id='s', rules=[], state={})
+                    insert(sop_meetings).values(meeting_code='ro-should-fail', snapshot_id='s', rules=[], state={})
                 )
 
         # Seed a row via writable engine, then verify DELETE through read-only engine also fails.
         with sop_store.engine.begin() as rw_conn:
             rw_conn.execute(
-                insert(qa_sessions).values(id='ro-delete-target', position=0)
+                insert(qa_sessions).values(session_code='ro-delete-target', position=0)
             )
         with pytest.raises(SQLAlchemyError):
             with reader._engine.begin() as ro_conn:
-                ro_conn.execute(text("DELETE FROM qa_sessions WHERE id = 'ro-delete-target'"))
+                ro_conn.execute(text("DELETE FROM icc_ai_qa_session WHERE session_code = 'ro-delete-target'"))
         with sop_store.engine.begin() as rw_conn:
-            rw_conn.execute(text("DELETE FROM qa_sessions WHERE id = 'ro-delete-target'"))
+            rw_conn.execute(text("DELETE FROM icc_ai_qa_session WHERE session_code = 'ro-delete-target'"))
 
         # 6.3 Seed Documents + Chunks (500 CJK chars vs 1050 CJK chars) & verify list_documents / list_chunks.
         index_store.sync_batch(
@@ -1428,7 +1420,7 @@ def test_prune_test_history_dry_run_and_apply_on_mysql(mysql_url: str, capsys) -
             for mid, ts, st in sop_specs:
                 tid = f'task-{mid}'
                 conn.execute(
-                    insert(sop_meetings).values(id=mid, snapshot_id=f'snap-{mid}', rules=[], state={})
+                    insert(sop_meetings).values(meeting_code=mid, snapshot_id=f'snap-{mid}', rules=[], state={})
                 )
                 conn.execute(
                     insert(sop_segments).values(
@@ -1442,7 +1434,7 @@ def test_prune_test_history_dry_run_and_apply_on_mysql(mysql_url: str, capsys) -
                 )
                 conn.execute(
                     insert(sop_tasks).values(
-                        id=tid,
+                        task_code=tid,
                         meeting_id=mid,
                         position=1,
                         kind='main_final_review',
@@ -1460,7 +1452,7 @@ def test_prune_test_history_dry_run_and_apply_on_mysql(mysql_url: str, capsys) -
                 conn.execute(insert(sop_attempts).values(lease=f'lease-{mid}', task_id=tid, started_at=ts))
                 conn.execute(
                     insert(sop_outbox).values(
-                        id=f'evt-{mid}',
+                        event_code=f'evt-{mid}',
                         meeting_id=mid,
                         task_id=tid,
                         event_seq=1,
@@ -1479,7 +1471,7 @@ def test_prune_test_history_dry_run_and_apply_on_mysql(mysql_url: str, capsys) -
         ]
         with turn_store.engine.begin() as conn:
             for sid, ts, st in qa_specs:
-                conn.execute(insert(qa_sessions).values(id=sid, position=1))
+                conn.execute(insert(qa_sessions).values(session_code=sid, position=1))
                 conn.execute(
                     insert(qa_turns).values(
                         session_id=sid,
@@ -1549,7 +1541,7 @@ def test_prune_test_history_dry_run_and_apply_on_mysql(mysql_url: str, capsys) -
 
         with sop_store.engine.connect() as conn:
             # SOP: only mtg-newest + mtg-active survive; all child tables of pruned meetings deleted cleanly.
-            assert set(conn.scalars(select(sop_meetings.c.id)).all()) == {'mtg-newest', 'mtg-active'}
+            assert set(conn.scalars(select(sop_meetings.c.meeting_code)).all()) == {'mtg-newest', 'mtg-active'}
             assert conn.scalar(select(func.count()).select_from(sop_artifacts)) == 2
             assert conn.scalar(select(func.count()).select_from(sop_attempts)) == 2
             assert conn.scalar(select(func.count()).select_from(sop_outbox)) == 2
@@ -1558,7 +1550,7 @@ def test_prune_test_history_dry_run_and_apply_on_mysql(mysql_url: str, capsys) -
             assert conn.scalar(select(func.count()).select_from(sop_batches)) == 2
 
             # QA: only qa-newest + qa-active survive; FAQ & document/chunk knowledge tables untouched!
-            assert set(conn.scalars(select(qa_sessions.c.id)).all()) == {'qa-newest', 'qa-active'}
+            assert set(conn.scalars(select(qa_sessions.c.session_code)).all()) == {'qa-newest', 'qa-active'}
             assert conn.scalar(select(func.count()).select_from(qa_turns)) == 2
             assert conn.scalar(select(func.count()).select_from(faq_current)) == 1
             assert conn.scalar(select(func.count()).select_from(faq_head)) >= 1
@@ -1733,14 +1725,15 @@ def test_mysql_qa_postings_full_lifecycle_and_legacy_backfill(mysql_url: str) ->
     try:
         index_store.initialize()
 
-        # 9.1 SHOW TABLES & SHOW CREATE TABLE qa_index_postings: collation + composite PK.
+        # 9.1 SHOW TABLES & SHOW CREATE TABLE icc_ai_qa_posting: collation + surrogate PK + UK + index.
         with index_store.engine.connect() as conn:
             tables = {row[0] for row in conn.execute(text('SHOW TABLES')).all()}
-            assert 'qa_index_postings' in tables
-            create_sql = conn.execute(text('SHOW CREATE TABLE qa_index_postings')).one()[1]
-            assert 'utf8mb4_unicode_ci' in create_sql.lower()
-            assert 'primarykey(`term`,`document_id`,`version`,`position`)' in create_sql.lower().replace(' ', '')
-            assert 'ix_qa_index_postings_doc_ver' in create_sql.lower()
+            assert 'icc_ai_qa_posting' in tables
+            create_sql = conn.execute(text('SHOW CREATE TABLE icc_ai_qa_posting')).one()[1]
+            assert 'utf8mb4_bin' in create_sql.lower()
+            assert 'primarykey(`qa_posting_id`)' in create_sql.lower().replace(' ', '')
+            assert 'uk_ai_qa_post_key' in create_sql.lower()
+            assert 'idx_ai_qa_post_doc_ver' in create_sql.lower()
 
         # 9.2 Ingest multiple documents & chunks -> postings populated & L1 _lex_cache pre-warmed.
         claim_a = _sync_and_claim_doc(index_store, 'doc-postings-a', file_name='客舱安全手册A.pdf')
@@ -1790,10 +1783,10 @@ def test_mysql_qa_postings_full_lifecycle_and_legacy_backfill(mysql_url: str) ->
                 .where(qa_postings.c.document_id == 'doc-postings-a', qa_postings.c.version == 1)
             )
             ready_a = conn.scalar(text(
-                "SELECT postings_ready FROM qa_index_versions WHERE document_id = 'doc-postings-a' AND version = 1"
+                "SELECT postings_ready FROM icc_ai_qa_version WHERE document_id = 'doc-postings-a' AND version = 1"
             ))
             ready_b = conn.scalar(text(
-                "SELECT postings_ready FROM qa_index_versions WHERE document_id = 'doc-postings-b' AND version = 1"
+                "SELECT postings_ready FROM icc_ai_qa_version WHERE document_id = 'doc-postings-b' AND version = 1"
             ))
         assert total_postings > 0 and postings_a > 0
         assert bool(ready_a) is True and bool(ready_b) is True
@@ -1829,11 +1822,11 @@ def test_mysql_qa_postings_full_lifecycle_and_legacy_backfill(mysql_url: str) ->
                 event.remove(index_store.engine, 'before_cursor_execute', _capture_sql)
 
             assert l2_hits == l1_hits, f'L1/L2 mismatch on real MySQL for query={query!r}'
-            assert any('from qa_index_postings' in sql for sql in sql_log)
-            chunk_sqls = [sql for sql in sql_log if 'from qa_index_chunks' in sql]
+            assert any('from icc_ai_qa_posting' in sql for sql in sql_log)
+            chunk_sqls = [sql for sql in sql_log if 'from icc_ai_qa_chunk' in sql]
             if l2_hits:
                 assert len(chunk_sqls) >= 1
-                assert any('qa_index_chunks.position' in sql for sql in chunk_sqls)
+                assert any('icc_ai_qa_chunk.position' in sql for sql in chunk_sqls)
                 # v2.0.0: successful cold L2 hit schedules async L1 _lex_cache warm-up.
                 assert index_store.wait_lexical_warmup(timeout=5.0) is True
                 assert ('doc-postings-a', 1) in index_store._lex_cache or ('doc-postings-b', 1) in index_store._lex_cache
@@ -1894,7 +1887,7 @@ def test_mysql_qa_postings_full_lifecycle_and_legacy_backfill(mysql_url: str) ->
                 .where(qa_postings.c.document_id == 'doc-postings-a', qa_postings.c.version == 1)
             )
             conn.execute(text(
-                "UPDATE qa_index_versions SET postings_ready = NULL "
+                "UPDATE icc_ai_qa_version SET postings_ready = 0 "
                 "WHERE document_id = 'doc-postings-a' AND version = 1"
             ))
         assert _counts('doc-postings-a', 1)[1] == 0
@@ -1903,7 +1896,7 @@ def test_mysql_qa_postings_full_lifecycle_and_legacy_backfill(mysql_url: str) ->
         with index_store.engine.connect() as conn:
             restored_a = _counts('doc-postings-a', 1)[1]
             restored_ready = conn.scalar(text(
-                "SELECT postings_ready FROM qa_index_versions WHERE document_id = 'doc-postings-a' AND version = 1"
+                "SELECT postings_ready FROM icc_ai_qa_version WHERE document_id = 'doc-postings-a' AND version = 1"
             ))
         assert restored_a == postings_a
         assert bool(restored_ready) is True
@@ -1933,7 +1926,7 @@ def test_mysql_embedding_blob_numpy_dual_read_and_knowledge_backfill(mysql_url: 
 
         # 10.1 Verify embedding_blob column type in MySQL 8.0 is MEDIUMBLOB.
         with index_store.engine.connect() as conn:
-            col_row = conn.execute(text("SHOW COLUMNS FROM qa_index_chunks LIKE 'embedding_blob'")).mappings().one()
+            col_row = conn.execute(text("SHOW COLUMNS FROM icc_ai_qa_chunk LIKE 'embedding_blob'")).mappings().one()
             assert str(col_row['Type']).lower() == 'mediumblob'
 
         # 10.2 Write vectorized document -> LENGTH(embedding_blob) == dims * 4 and SQL embedding IS NULL.
@@ -1959,7 +1952,7 @@ def test_mysql_embedding_blob_numpy_dual_read_and_knowledge_backfill(mysql_url: 
         with index_store.engine.connect() as conn:
             raw_rows = conn.execute(text(
                 "SELECT position, LENGTH(embedding_blob) AS blob_len, (embedding IS NULL) AS emb_is_null "
-                "FROM qa_index_chunks WHERE document_id = 'doc-blob-vec' AND version = 1 ORDER BY position"
+                "FROM icc_ai_qa_chunk WHERE document_id = 'doc-blob-vec' AND version = 1 ORDER BY position"
             )).mappings().all()
         assert len(raw_rows) == 3
         for row in raw_rows:
@@ -2015,7 +2008,7 @@ def test_mysql_embedding_blob_numpy_dual_read_and_knowledge_backfill(mysql_url: 
             ))
             legacy_check = conn.execute(text(
                 "SELECT (embedding_blob IS NULL) AS blob_null, (embedding IS NOT NULL) AS emb_not_null "
-                "FROM qa_index_chunks WHERE document_id = 'doc-legacy-json-vec' AND version = 1"
+                "FROM icc_ai_qa_chunk WHERE document_id = 'doc-legacy-json-vec' AND version = 1"
             )).mappings().one()
             assert int(legacy_check['blob_null']) == 1 and int(legacy_check['emb_not_null']) == 1
 
@@ -2068,14 +2061,14 @@ def test_mysql_embedding_blob_numpy_dual_read_and_knowledge_backfill(mysql_url: 
         # Confirm doc-backfill-mysql now has compact MEDIUMBLOB vectors, NULL JSON, and works in vector_search().
         with index_store.engine.connect() as conn:
             ver_meta = conn.execute(text(
-                "SELECT embedding_id, dimensions FROM qa_index_versions "
+                "SELECT embedding_id, dimensions FROM icc_ai_qa_version "
                 "WHERE document_id = 'doc-backfill-mysql' AND version = 1"
             )).mappings().one()
             assert ver_meta['embedding_id'] == 'emb-mysql-v1'
             assert int(ver_meta['dimensions']) == dims
             bf_rows = conn.execute(text(
                 "SELECT position, LENGTH(embedding_blob) AS blob_len, (embedding IS NULL) AS emb_is_null "
-                "FROM qa_index_chunks WHERE document_id = 'doc-backfill-mysql' AND version = 1 ORDER BY position"
+                "FROM icc_ai_qa_chunk WHERE document_id = 'doc-backfill-mysql' AND version = 1 ORDER BY position"
             )).mappings().all()
         assert len(bf_rows) == 2
         for row in bf_rows:
@@ -2104,26 +2097,26 @@ def test_mysql_v200_indexes_batch_case_embeddings_events_batch_and_l2_l1_warmup(
         turn_store.ensure_fresh_faq_ready()
         index_store.initialize()
 
-        # 11.1 Verify v2.0.0 index leading columns AND automatic upgrade from legacy v1.x column order.
+        # 11.1 Verify v2.1.0 index leading columns AND automatic upgrade from stale column order.
         with sop_store.engine.begin() as conn:
-            conn.execute(text('DROP INDEX ix_sop_v07_task_active_head ON sop_v07_tasks'))
+            conn.execute(text('DROP INDEX IDX_AI_SOP_TASK_HEAD ON icc_ai_sop_task'))
             conn.execute(text(
-                'CREATE INDEX ix_sop_v07_task_active_head ON sop_v07_tasks (meeting_id, status, position)'
+                'CREATE INDEX IDX_AI_SOP_TASK_HEAD ON icc_ai_sop_task (meeting_id, status, position)'
             ))
-            conn.execute(text('DROP INDEX ix_sop_v08_outbox_unconfirmed ON sop_v08_outbox'))
+            conn.execute(text('DROP INDEX IDX_AI_SOP_OB_UNCONF ON icc_ai_sop_outbox'))
             conn.execute(text(
-                'CREATE INDEX ix_sop_v08_outbox_unconfirmed ON sop_v08_outbox (meeting_id, status, event_seq)'
+                'CREATE INDEX IDX_AI_SOP_OB_UNCONF ON icc_ai_sop_outbox (meeting_id, status, event_seq)'
             ))
         sop_store.setup()
         with sop_store.engine.connect() as conn:
             insp = inspect(conn)
-            task_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('sop_v07_tasks')}
-            outbox_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('sop_v08_outbox')}
-            turn_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('qa_turns')}
-            ver_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('qa_index_versions')}
-            qa_outbox_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('qa_index_outbox')}
-        assert task_idxs['ix_sop_v07_task_active_head'] == ['status', 'meeting_id', 'position']
-        assert outbox_idxs['ix_sop_v08_outbox_unconfirmed'] == ['meeting_id', 'event_seq', 'status']
+            task_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('icc_ai_sop_task')}
+            outbox_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('icc_ai_sop_outbox')}
+            turn_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('icc_ai_qa_turn')}
+            ver_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('icc_ai_qa_version')}
+            qa_outbox_idxs = {i['name']: i['column_names'] for i in insp.get_indexes('icc_ai_qa_outbox')}
+        assert task_idxs['IDX_AI_SOP_TASK_HEAD'] == ['status', 'meeting_id', 'position']
+        assert outbox_idxs['IDX_AI_SOP_OB_UNCONF'] == ['meeting_id', 'event_seq', 'status']
         assert 'ix_qa_turns_queue' not in turn_idxs
         assert 'ix_qa_index_versions_queue' not in ver_idxs
         assert 'ix_qa_index_outbox_ready' not in qa_outbox_idxs
@@ -2156,7 +2149,7 @@ def test_mysql_v200_indexes_batch_case_embeddings_events_batch_and_l2_l1_warmup(
         update_sqls: list[str] = []
 
         def _spy_update(conn, cursor, statement, parameters, context, executemany):
-            if statement.lstrip().upper().startswith('UPDATE QA_INDEX_CHUNKS'):
+            if statement.lstrip().upper().startswith('UPDATE ICC_AI_QA_CHUNK'):
                 update_sqls.append(statement)
 
         event.listen(index_store.engine, 'before_cursor_execute', _spy_update)
@@ -2180,7 +2173,7 @@ def test_mysql_v200_indexes_batch_case_embeddings_events_batch_and_l2_l1_warmup(
             stats = conn.execute(text(
                 "SELECT COUNT(*) AS cnt, MIN(LENGTH(embedding_blob)) AS min_len, "
                 "MAX(LENGTH(embedding_blob)) AS max_len, SUM(CASE WHEN embedding IS NULL THEN 1 ELSE 0 END) AS null_json "
-                "FROM qa_index_chunks WHERE document_id = 'doc-v200-batch1024' AND version = 1"
+                "FROM icc_ai_qa_chunk WHERE document_id = 'doc-v200-batch1024' AND version = 1"
             )).mappings().one()
         assert int(stats['cnt']) == row_count
         assert int(stats['min_len']) == dims * 4
@@ -2246,7 +2239,7 @@ def test_mysql_v200_indexes_batch_case_embeddings_events_batch_and_l2_l1_warmup(
             event.remove(turn_store.engine, 'before_cursor_execute', _spy_batch)
 
         assert len(batch_sqls) == 1
-        assert 'qa_turns.session_id' in batch_sqls[0]
+        assert 'icc_ai_qa_turn.session_id' in batch_sqls[0]
         assert set(batch_map.keys()) == set(keys)
         assert batch_map[claimed_key][0] == 'supported'
         assert batch_map[claimed_key][1][-1][0] == 'done'
@@ -2292,7 +2285,7 @@ def test_mysql_v200_indexes_batch_case_embeddings_events_batch_and_l2_l1_warmup(
             event.remove(index_store.engine, 'before_cursor_execute', _spy_warm)
 
         assert warm_hits == cold_hits
-        assert not any('qa_index_postings' in s or 'qa_index_chunks' in s for s in warm_sqls)
+        assert not any('icc_ai_qa_posting' in s or 'icc_ai_qa_chunk' in s for s in warm_sqls)
 
         # 11.5 Verify MySQL inline unix_timestamp(now(6)) skips standalone SELECT UNIX_TIMESTAMP(NOW(6)) on idle polls.
         poll_sqls: list[str] = []

@@ -234,7 +234,7 @@ class DatabaseReader:
                 rows = conn.execute(stmt).mappings().all()
 
                 # Aggregate chunk stats ONLY for active/latest valid (document_id, version) pairs,
-                # avoiding full-table GROUP BY scans over historical superseded versions in qa_index_chunks.
+                # avoiding full-table GROUP BY scans over historical superseded versions in icc_ai_qa_chunk.
                 target_pairs: list[tuple[str, int]] = []
                 seen_pairs: set[tuple[str, int]] = set()
                 for row in rows:
@@ -494,7 +494,7 @@ class DatabaseReader:
                         )
 
                 if not items and self._has_table(conn, faq_head.name) and self._has_table(conn, faq_snapshots.name):
-                    etag = conn.scalar(select(faq_head.c.etag).order_by(faq_head.c.id.desc()).limit(1))
+                    etag = conn.scalar(select(faq_head.c.etag).order_by(faq_head.c.head_slot.desc()).limit(1))
                     if etag:
                         snap = conn.scalar(select(faq_snapshots.c.items).where(faq_snapshots.c.etag == etag))
                         if isinstance(snap, list):
@@ -562,7 +562,7 @@ class DatabaseReader:
 
                 if len(candidate_ids) < limit:
                     fallback_mids = conn.scalars(
-                        select(sop_meetings.c.id).order_by(sop_meetings.c.id.desc()).limit(limit)
+                        select(sop_meetings.c.meeting_code).order_by(sop_meetings.c.meeting_code.desc()).limit(limit)
                     ).all()
                     _add_candidates(fallback_mids, limit * 2)
 
@@ -595,23 +595,23 @@ class DatabaseReader:
 
                 meeting_rows = conn.execute(
                     select(
-                        sop_meetings.c.id,
+                        sop_meetings.c.meeting_code,
                         sop_meetings.c.state,
                         task_agg.c.task_max_ts,
                         task_agg.c.task_created_ts,
                         task_agg.c.task_started_ts,
                     )
-                    .where(sop_meetings.c.id.in_(candidate_ids))
-                    .outerjoin(seg_agg, seg_agg.c.meeting_id == sop_meetings.c.id)
-                    .outerjoin(task_agg, task_agg.c.meeting_id == sop_meetings.c.id)
-                    .order_by(sort_ts.desc(), sop_meetings.c.id.asc())
+                    .where(sop_meetings.c.meeting_code.in_(candidate_ids))
+                    .outerjoin(seg_agg, seg_agg.c.meeting_id == sop_meetings.c.meeting_code)
+                    .outerjoin(task_agg, task_agg.c.meeting_id == sop_meetings.c.meeting_code)
+                    .order_by(sort_ts.desc(), sop_meetings.c.meeting_code.asc())
                     .limit(limit)
                 ).mappings().all()
 
                 if not meeting_rows:
                     return {'connected': True, 'items': []}
 
-                meeting_ids = [row['id'] for row in meeting_rows]
+                meeting_ids = [row['meeting_code'] for row in meeting_rows]
 
                 seg_counts: dict[str, dict[str, int]] = {}
                 seg_bounds: dict[str, list[float]] = {}
@@ -651,7 +651,7 @@ class DatabaseReader:
 
                 items: list[dict[str, Any]] = []
                 for row in meeting_rows:
-                    mid = row['id']
+                    mid = row['meeting_code']
                     info = _extract_db_meeting_info(row['state'])
                     counts = seg_counts.get(mid, {})
                     selected_tasks = selected_by_meeting.get(
@@ -695,7 +695,7 @@ class DatabaseReader:
                 return None
 
             meeting_row = conn.execute(
-                select(sop_meetings).where(sop_meetings.c.id == meeting_id)
+                select(sop_meetings).where(sop_meetings.c.meeting_code == meeting_id)
             ).mappings().one_or_none()
             if meeting_row is None:
                 return None
@@ -731,7 +731,7 @@ class DatabaseReader:
 
             task_rows = conn.execute(
                 select(
-                    sop_tasks.c.id,
+                    sop_tasks.c.task_code,
                     sop_tasks.c.position,
                     sop_tasks.c.kind,
                     sop_tasks.c.phase_final,
@@ -961,7 +961,7 @@ class DatabaseReader:
                 ):
                     stmt = select(func.count()).select_from(sop_meetings)
                     if ex_sop and len(ex_sop) <= 500:
-                        stmt = stmt.where(~sop_meetings.c.id.in_(ex_sop))
+                        stmt = stmt.where(~sop_meetings.c.meeting_code.in_(ex_sop))
                     counts['sop'] = min(cap, int(conn.scalar(stmt) or 0))
                 if self._has_table(conn, qa_sessions.name) and self._has_table(conn, qa_turns.name):
                     stmt = select(func.count(func.distinct(qa_turns.c.session_id)))
@@ -1044,27 +1044,28 @@ def _sop_task_result_projection_cols(dialect: str | bool) -> list[Any]:
             ).label('fallback_result'),
         ]
 
+    t_res = f'{sop_tasks.name}.result'
     if resolved == 'mysql':
         return [
             literal_column(
-                "CASE WHEN sop_v07_tasks.result IS NOT NULL "
-                "AND JSON_TYPE(sop_v07_tasks.result) = 'OBJECT' "
-                "AND JSON_LENGTH(sop_v07_tasks.result) > 0 THEN 1 ELSE 0 END"
+                f"CASE WHEN {t_res} IS NOT NULL "
+                f"AND JSON_TYPE({t_res}) = 'OBJECT' "
+                f"AND JSON_LENGTH({t_res}) > 0 THEN 1 ELSE 0 END"
             ).label('has_result_obj'),
             literal_column(
                 "COALESCE("
-                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.final_sop_coverage.covered_rule_count')), 'null'), "
-                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.sop_coverage.covered_rule_count')), 'null'), "
-                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.sop_review.covered_rule_count')), 'null'), "
-                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.covered_rule_count')), 'null')"
+                f"NULLIF(JSON_UNQUOTE(JSON_EXTRACT({t_res}, '$.final_sop_coverage.covered_rule_count')), 'null'), "
+                f"NULLIF(JSON_UNQUOTE(JSON_EXTRACT({t_res}, '$.sop_coverage.covered_rule_count')), 'null'), "
+                f"NULLIF(JSON_UNQUOTE(JSON_EXTRACT({t_res}, '$.sop_review.covered_rule_count')), 'null'), "
+                f"NULLIF(JSON_UNQUOTE(JSON_EXTRACT({t_res}, '$.covered_rule_count')), 'null')"
                 ")"
             ).label('cov_covered'),
             literal_column(
                 "COALESCE("
-                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.final_sop_coverage.total_rule_count')), 'null'), "
-                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.sop_coverage.total_rule_count')), 'null'), "
-                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.sop_review.total_rule_count')), 'null'), "
-                "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.total_rule_count')), 'null')"
+                f"NULLIF(JSON_UNQUOTE(JSON_EXTRACT({t_res}, '$.final_sop_coverage.total_rule_count')), 'null'), "
+                f"NULLIF(JSON_UNQUOTE(JSON_EXTRACT({t_res}, '$.sop_coverage.total_rule_count')), 'null'), "
+                f"NULLIF(JSON_UNQUOTE(JSON_EXTRACT({t_res}, '$.sop_review.total_rule_count')), 'null'), "
+                f"NULLIF(JSON_UNQUOTE(JSON_EXTRACT({t_res}, '$.total_rule_count')), 'null')"
                 ")"
             ).label('cov_total'),
             literal_column("NULL").label('fallback_result'),
@@ -1074,24 +1075,24 @@ def _sop_task_result_projection_cols(dialect: str | bool) -> list[Any]:
     # every column on subquery.c (outer SELECT over ranked_sq preserves all projected columns).
     return [
         literal_column(
-            "CASE WHEN sop_v07_tasks.result IS NOT NULL "
-            "AND jsonb_typeof(sop_v07_tasks.result::jsonb) = 'object' "
-            "AND sop_v07_tasks.result::jsonb <> '{}'::jsonb THEN 1 ELSE 0 END"
+            f"CASE WHEN {t_res} IS NOT NULL "
+            f"AND jsonb_typeof({t_res}::jsonb) = 'object' "
+            f"AND {t_res}::jsonb <> '{{}}'::jsonb THEN 1 ELSE 0 END"
         ).label('has_result_obj'),
         literal_column(
             "COALESCE("
-            "sop_v07_tasks.result::jsonb -> 'final_sop_coverage' ->> 'covered_rule_count', "
-            "sop_v07_tasks.result::jsonb -> 'sop_coverage' ->> 'covered_rule_count', "
-            "sop_v07_tasks.result::jsonb -> 'sop_review' ->> 'covered_rule_count', "
-            "sop_v07_tasks.result::jsonb ->> 'covered_rule_count'"
+            f"{t_res}::jsonb -> 'final_sop_coverage' ->> 'covered_rule_count', "
+            f"{t_res}::jsonb -> 'sop_coverage' ->> 'covered_rule_count', "
+            f"{t_res}::jsonb -> 'sop_review' ->> 'covered_rule_count', "
+            f"{t_res}::jsonb ->> 'covered_rule_count'"
             ")"
         ).label('cov_covered'),
         literal_column(
             "COALESCE("
-            "sop_v07_tasks.result::jsonb -> 'final_sop_coverage' ->> 'total_rule_count', "
-            "sop_v07_tasks.result::jsonb -> 'sop_coverage' ->> 'total_rule_count', "
-            "sop_v07_tasks.result::jsonb -> 'sop_review' ->> 'total_rule_count', "
-            "sop_v07_tasks.result::jsonb ->> 'total_rule_count'"
+            f"{t_res}::jsonb -> 'final_sop_coverage' ->> 'total_rule_count', "
+            f"{t_res}::jsonb -> 'sop_coverage' ->> 'total_rule_count', "
+            f"{t_res}::jsonb -> 'sop_review' ->> 'total_rule_count', "
+            f"{t_res}::jsonb ->> 'total_rule_count'"
             ")"
         ).label('cov_total'),
         literal_column("NULL").label('fallback_result'),
@@ -1124,7 +1125,7 @@ def _build_sop_stage_query(
     )
     ranked_sq = (
         select(
-            sop_tasks.c.id,
+            sop_tasks.c.task_code,
             sop_tasks.c.meeting_id,
             sop_tasks.c.kind,
             sop_tasks.c.status,
@@ -1218,7 +1219,7 @@ def _serialize_projected_stage_task(row: Any) -> dict[str, Any]:
         result_summary = {'_present': True}
 
     task_dict: dict[str, Any] = {
-        'task_id': row['id'],
+        'task_id': row['task_code'],
         'kind': row['kind'],
         'status': row['status'],
         'processing_duration_ms': duration_ms,
@@ -1257,42 +1258,43 @@ def _qa_turn_done_projection_cols(dialect: str | bool) -> tuple[Any, Any]:
         ).label('done_sources')
         return done_status, done_sources
 
+    t_ev = f'{qa_turns.name}.events'
     if resolved == 'mysql':
         done_status = literal_column(
-            "CASE WHEN qa_turns.events IS NOT NULL "
-            "AND JSON_TYPE(qa_turns.events) = 'ARRAY' "
-            "AND JSON_LENGTH(qa_turns.events) > 0 "
-            "THEN CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(qa_turns.events, CONCAT('$[', JSON_LENGTH(qa_turns.events) - 1, '][0]'))) = 'done' "
-            "THEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT(qa_turns.events, CONCAT('$[', JSON_LENGTH(qa_turns.events) - 1, '][1].status'))), 'null') "
+            f"CASE WHEN {t_ev} IS NOT NULL "
+            f"AND JSON_TYPE({t_ev}) = 'ARRAY' "
+            f"AND JSON_LENGTH({t_ev}) > 0 "
+            f"THEN CASE WHEN JSON_UNQUOTE(JSON_EXTRACT({t_ev}, CONCAT('$[', JSON_LENGTH({t_ev}) - 1, '][0]'))) = 'done' "
+            f"THEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT({t_ev}, CONCAT('$[', JSON_LENGTH({t_ev}) - 1, '][1].status'))), 'null') "
             "ELSE NULL END "
             "ELSE NULL END"
         ).label('done_status')
         done_sources = literal_column(
-            "CASE WHEN qa_turns.events IS NOT NULL "
-            "AND JSON_TYPE(qa_turns.events) = 'ARRAY' "
-            "AND JSON_LENGTH(qa_turns.events) > 0 "
-            "THEN CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(qa_turns.events, CONCAT('$[', JSON_LENGTH(qa_turns.events) - 1, '][0]'))) = 'done' "
-            "AND JSON_TYPE(JSON_EXTRACT(qa_turns.events, CONCAT('$[', JSON_LENGTH(qa_turns.events) - 1, '][1].sources'))) = 'ARRAY' "
-            "THEN JSON_LENGTH(JSON_EXTRACT(qa_turns.events, CONCAT('$[', JSON_LENGTH(qa_turns.events) - 1, '][1].sources'))) "
+            f"CASE WHEN {t_ev} IS NOT NULL "
+            f"AND JSON_TYPE({t_ev}) = 'ARRAY' "
+            f"AND JSON_LENGTH({t_ev}) > 0 "
+            f"THEN CASE WHEN JSON_UNQUOTE(JSON_EXTRACT({t_ev}, CONCAT('$[', JSON_LENGTH({t_ev}) - 1, '][0]'))) = 'done' "
+            f"AND JSON_TYPE(JSON_EXTRACT({t_ev}, CONCAT('$[', JSON_LENGTH({t_ev}) - 1, '][1].sources'))) = 'ARRAY' "
+            f"THEN JSON_LENGTH(JSON_EXTRACT({t_ev}, CONCAT('$[', JSON_LENGTH({t_ev}) - 1, '][1].sources'))) "
             "ELSE 0 END "
             "ELSE 0 END"
         )
         return done_status, done_sources
 
     done_status = literal_column(
-        "CASE WHEN qa_turns.events IS NOT NULL "
-        "AND jsonb_typeof(qa_turns.events::jsonb) = 'array' "
-        "AND jsonb_array_length(qa_turns.events::jsonb) > 0 "
-        "AND (qa_turns.events::jsonb -> -1 ->> 0) = 'done' "
-        "THEN qa_turns.events::jsonb -> -1 -> 1 ->> 'status' ELSE NULL END"
+        f"CASE WHEN {t_ev} IS NOT NULL "
+        f"AND jsonb_typeof({t_ev}::jsonb) = 'array' "
+        f"AND jsonb_array_length({t_ev}::jsonb) > 0 "
+        f"AND ({t_ev}::jsonb -> -1 ->> 0) = 'done' "
+        f"THEN {t_ev}::jsonb -> -1 -> 1 ->> 'status' ELSE NULL END"
     ).label('done_status')
     done_sources = literal_column(
-        "CASE WHEN qa_turns.events IS NOT NULL "
-        "AND jsonb_typeof(qa_turns.events::jsonb) = 'array' "
-        "AND jsonb_array_length(qa_turns.events::jsonb) > 0 "
-        "AND (qa_turns.events::jsonb -> -1 ->> 0) = 'done' "
-        "AND jsonb_typeof(qa_turns.events::jsonb -> -1 -> 1 -> 'sources') = 'array' "
-        "THEN jsonb_array_length(qa_turns.events::jsonb -> -1 -> 1 -> 'sources') ELSE 0 END"
+        f"CASE WHEN {t_ev} IS NOT NULL "
+        f"AND jsonb_typeof({t_ev}::jsonb) = 'array' "
+        f"AND jsonb_array_length({t_ev}::jsonb) > 0 "
+        f"AND ({t_ev}::jsonb -> -1 ->> 0) = 'done' "
+        f"AND jsonb_typeof({t_ev}::jsonb -> -1 -> 1 -> 'sources') = 'array' "
+        f"THEN jsonb_array_length({t_ev}::jsonb -> -1 -> 1 -> 'sources') ELSE 0 END"
     )
     return done_status, done_sources
 
@@ -1318,55 +1320,57 @@ def _risk_summary_projection_cols(dialect: str | bool) -> tuple[Any, Any, Any, A
         ).label('reference_count')
         return comb, factor_cnt, point_cnt, ref_cnt
 
+    t_req = f'{risk_runs.name}.request_payload'
+    t_resp = f'{risk_runs.name}.response_payload'
     if resolved == 'mysql':
         comb = literal_column(
-            "CASE WHEN risk_interpretation_runs.request_payload IS NOT NULL "
-            "AND JSON_TYPE(risk_interpretation_runs.request_payload) = 'OBJECT' "
-            "THEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT(risk_interpretation_runs.request_payload, '$.rule.combination_logic')), 'null') "
+            f"CASE WHEN {t_req} IS NOT NULL "
+            f"AND JSON_TYPE({t_req}) = 'OBJECT' "
+            f"THEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT({t_req}, '$.rule.combination_logic')), 'null') "
             "ELSE NULL END"
         ).label('combination_logic')
         factor_cnt = literal_column(
-            "CASE WHEN risk_interpretation_runs.request_payload IS NOT NULL "
-            "AND JSON_TYPE(JSON_EXTRACT(risk_interpretation_runs.request_payload, '$.factors')) = 'ARRAY' "
-            "THEN JSON_LENGTH(JSON_EXTRACT(risk_interpretation_runs.request_payload, '$.factors')) "
+            f"CASE WHEN {t_req} IS NOT NULL "
+            f"AND JSON_TYPE(JSON_EXTRACT({t_req}, '$.factors')) = 'ARRAY' "
+            f"THEN JSON_LENGTH(JSON_EXTRACT({t_req}, '$.factors')) "
             "ELSE 0 END"
         ).label('factor_count')
         point_cnt = literal_column(
-            "CASE WHEN risk_interpretation_runs.response_payload IS NOT NULL "
-            "AND JSON_TYPE(JSON_EXTRACT(risk_interpretation_runs.response_payload, '$.briefing_points')) = 'ARRAY' "
-            "THEN JSON_LENGTH(JSON_EXTRACT(risk_interpretation_runs.response_payload, '$.briefing_points')) "
+            f"CASE WHEN {t_resp} IS NOT NULL "
+            f"AND JSON_TYPE(JSON_EXTRACT({t_resp}, '$.briefing_points')) = 'ARRAY' "
+            f"THEN JSON_LENGTH(JSON_EXTRACT({t_resp}, '$.briefing_points')) "
             "ELSE 0 END"
         ).label('point_count')
         ref_cnt = literal_column(
-            "CASE WHEN risk_interpretation_runs.response_payload IS NOT NULL "
-            "AND JSON_TYPE(JSON_EXTRACT(risk_interpretation_runs.response_payload, '$.references')) = 'ARRAY' "
-            "THEN JSON_LENGTH(JSON_EXTRACT(risk_interpretation_runs.response_payload, '$.references')) "
+            f"CASE WHEN {t_resp} IS NOT NULL "
+            f"AND JSON_TYPE(JSON_EXTRACT({t_resp}, '$.references')) = 'ARRAY' "
+            f"THEN JSON_LENGTH(JSON_EXTRACT({t_resp}, '$.references')) "
             "ELSE 0 END"
         ).label('reference_count')
         return comb, factor_cnt, point_cnt, ref_cnt
 
     comb = literal_column(
-        "CASE WHEN risk_interpretation_runs.request_payload IS NOT NULL "
-        "AND jsonb_typeof(risk_interpretation_runs.request_payload::jsonb) = 'object' "
-        "THEN risk_interpretation_runs.request_payload::jsonb -> 'rule' ->> 'combination_logic' "
+        f"CASE WHEN {t_req} IS NOT NULL "
+        f"AND jsonb_typeof({t_req}::jsonb) = 'object' "
+        f"THEN {t_req}::jsonb -> 'rule' ->> 'combination_logic' "
         "ELSE NULL END"
     ).label('combination_logic')
     factor_cnt = literal_column(
-        "CASE WHEN risk_interpretation_runs.request_payload IS NOT NULL "
-        "AND jsonb_typeof(risk_interpretation_runs.request_payload::jsonb -> 'factors') = 'array' "
-        "THEN jsonb_array_length(risk_interpretation_runs.request_payload::jsonb -> 'factors') "
+        f"CASE WHEN {t_req} IS NOT NULL "
+        f"AND jsonb_typeof({t_req}::jsonb -> 'factors') = 'array' "
+        f"THEN jsonb_array_length({t_req}::jsonb -> 'factors') "
         "ELSE 0 END"
     ).label('factor_count')
     point_cnt = literal_column(
-        "CASE WHEN risk_interpretation_runs.response_payload IS NOT NULL "
-        "AND jsonb_typeof(risk_interpretation_runs.response_payload::jsonb -> 'briefing_points') = 'array' "
-        "THEN jsonb_array_length(risk_interpretation_runs.response_payload::jsonb -> 'briefing_points') "
+        f"CASE WHEN {t_resp} IS NOT NULL "
+        f"AND jsonb_typeof({t_resp}::jsonb -> 'briefing_points') = 'array' "
+        f"THEN jsonb_array_length({t_resp}::jsonb -> 'briefing_points') "
         "ELSE 0 END"
     ).label('point_count')
     ref_cnt = literal_column(
-        "CASE WHEN risk_interpretation_runs.response_payload IS NOT NULL "
-        "AND jsonb_typeof(risk_interpretation_runs.response_payload::jsonb -> 'references') = 'array' "
-        "THEN jsonb_array_length(risk_interpretation_runs.response_payload::jsonb -> 'references') "
+        f"CASE WHEN {t_resp} IS NOT NULL "
+        f"AND jsonb_typeof({t_resp}::jsonb -> 'references') = 'array' "
+        f"THEN jsonb_array_length({t_resp}::jsonb -> 'references') "
         "ELSE 0 END"
     ).label('reference_count')
     return comb, factor_cnt, point_cnt, ref_cnt
@@ -1435,7 +1439,7 @@ def _serialize_db_task(row: Any) -> dict[str, Any]:
     ):
         duration_ms = max(0, round((float(ended_at) - float(started_at)) * 1000))
     task_dict: dict[str, Any] = {
-        'task_id': row['id'],
+        'task_id': row['task_code'],
         'kind': row['kind'],
         'status': row['status'],
         'processing_duration_ms': duration_ms,

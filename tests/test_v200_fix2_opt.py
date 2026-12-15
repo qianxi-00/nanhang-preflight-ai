@@ -247,7 +247,7 @@ def test_lexical_batch_shares_single_eligible_versions_and_epoch_prevents_stale_
         finally:
             event.remove(store.engine, 'before_cursor_execute', _capture)
         assert hits
-        eligible_sqls = [s for s in sql_statements if 'from qa_index_versions' in s]
+        eligible_sqls = [s for s in sql_statements if 'from icc_ai_qa_version' in s]
         assert len(eligible_sqls) == 1, f'Expected 1 _eligible_versions query, got {len(eligible_sqls)}'
 
         # Epoch guard: stale build snapshotted BEFORE rename invalidation must NEVER resurrect old display_name.

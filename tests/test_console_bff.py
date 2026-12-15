@@ -996,7 +996,7 @@ def test_readonly_db_reader_documents_chunks_and_faqs(tmp_path: Path):
         assert reader.check_health()['ok'] is True
         with pytest.raises(OperationalError):
             with reader._engine.begin() as conn:
-                conn.execute(text("DELETE FROM qa_index_documents"))
+                conn.execute(text("DELETE FROM icc_ai_qa_document"))
     finally:
         reader.close()
 
@@ -1298,7 +1298,7 @@ def _seed_sop_db(db_path: Path) -> str:
             # Meeting 1: full lifecycle (main + live supplement + final supplement + minutes)
             conn.execute(
                 insert(sop_v07_store.meetings).values(
-                    id='mtg-db-full',
+                    meeting_code='mtg-db-full',
                     snapshot_id='snap-full',
                     rules=rules,
                     state={
@@ -1348,7 +1348,7 @@ def _seed_sop_db(db_path: Path) -> str:
                 insert(sop_v07_store.tasks),
                 [
                     {
-                        'id': 'task-db-main-final',
+                        'task_code': 'task-db-main-final',
                         'meeting_id': 'mtg-db-full',
                         'position': 1,
                         'kind': 'main_final_review',
@@ -1363,7 +1363,7 @@ def _seed_sop_db(db_path: Path) -> str:
                         'result': {'covered_rule_count': 7, 'total_rule_count': 13, 'rules': []},
                     },
                     {
-                        'id': 'task-db-supp-live',
+                        'task_code': 'task-db-supp-live',
                         'meeting_id': 'mtg-db-full',
                         'position': 2,
                         'kind': 'supplement_review',
@@ -1378,7 +1378,7 @@ def _seed_sop_db(db_path: Path) -> str:
                         'result': {'covered_rule_count': 8, 'total_rule_count': 13, 'rules': []},
                     },
                     {
-                        'id': 'task-db-supp-final',
+                        'task_code': 'task-db-supp-final',
                         'meeting_id': 'mtg-db-full',
                         'position': 3,
                         'kind': 'supplement_review',
@@ -1393,7 +1393,7 @@ def _seed_sop_db(db_path: Path) -> str:
                         'result': {'covered_rule_count': 10, 'total_rule_count': 13, 'rules': []},
                     },
                     {
-                        'id': 'task-db-minutes',
+                        'task_code': 'task-db-minutes',
                         'meeting_id': 'mtg-db-full',
                         'position': 4,
                         'kind': 'minutes_generate',
@@ -1416,7 +1416,7 @@ def _seed_sop_db(db_path: Path) -> str:
             # Meeting 2: retry succeeded on main_final, all failed on supplement_final, no minutes
             conn.execute(
                 insert(sop_v07_store.meetings).values(
-                    id='mtg-db-retry',
+                    meeting_code='mtg-db-retry',
                     snapshot_id='snap-retry',
                     rules=rules,
                     state={
@@ -1444,7 +1444,7 @@ def _seed_sop_db(db_path: Path) -> str:
             )
             for task_row in (
                 {
-                    'id': 'task-retry-main-1',
+                    'task_code': 'task-retry-main-1',
                     'meeting_id': 'mtg-db-retry',
                     'position': 1,
                     'kind': 'main_final_review',
@@ -1459,7 +1459,7 @@ def _seed_sop_db(db_path: Path) -> str:
                     'result': {'covered_rule_count': 6, 'total_rule_count': 13, 'rules': []},
                 },
                 {
-                    'id': 'task-retry-main-2',
+                    'task_code': 'task-retry-main-2',
                     'meeting_id': 'mtg-db-retry',
                     'position': 2,
                     'kind': 'main_final_review',
@@ -1475,7 +1475,7 @@ def _seed_sop_db(db_path: Path) -> str:
                     'retryable': 0,
                 },
                 {
-                    'id': 'task-retry-supp-fail',
+                    'task_code': 'task-retry-supp-fail',
                     'meeting_id': 'mtg-db-retry',
                     'position': 3,
                     'kind': 'supplement_review',
@@ -1595,7 +1595,7 @@ def test_readonly_db_reader_sop_meetings_and_detail(tmp_path: Path):
     try:
         with pytest.raises(OperationalError):
             with reader._engine.begin() as conn:
-                conn.execute(text('DELETE FROM sop_v07_meetings'))
+                conn.execute(text('DELETE FROM icc_ai_sop_meeting'))
 
         listed = reader.list_sop_meetings()
         assert listed['connected'] is True
@@ -2102,7 +2102,7 @@ def test_qa_and_risk_history_bff_list_archive_detail_and_delete(tmp_path):
     sid = '11111111-1111-4111-8111-111111111111'
     with engine.begin() as conn:
         conn.execute(insert(qa_turn_store.faq_snapshots).values(etag='etag-test', items=[]))
-        conn.execute(insert(qa_turn_store.sessions).values(id=sid, position=1))
+        conn.execute(insert(qa_turn_store.sessions).values(session_code=sid, position=1))
         conn.execute(
             insert(qa_turn_store.turns).values(
                 session_id=sid,

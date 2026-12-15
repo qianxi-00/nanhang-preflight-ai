@@ -705,8 +705,8 @@ def test_mysql_shared_engine_roles_and_stale_index_upgrade(monkeypatch):
     upgrade_store = Store('mysql://u:p@127.0.0.1:3306/v200_idx_upgrade', role='worker')
     executed = []
     existing_indexes = {
-        'sop_v07_tasks': [{'name': 'ix_sop_v07_task_active_head', 'column_names': ['meeting_id', 'status', 'position']}],
-        'sop_v08_outbox': [{'name': 'ix_sop_v08_outbox_unconfirmed', 'column_names': ['meeting_id', 'status', 'event_seq']}],
+        'icc_ai_sop_task': [{'name': 'IDX_AI_SOP_TASK_HEAD', 'column_names': ['meeting_id', 'status', 'position']}],
+        'icc_ai_sop_outbox': [{'name': 'IDX_AI_SOP_OB_UNCONF', 'column_names': ['meeting_id', 'status', 'event_seq']}],
     }
 
     class FakeMySQLConn:
@@ -743,10 +743,10 @@ def test_mysql_shared_engine_roles_and_stale_index_upgrade(monkeypatch):
     try:
         upgrade_store.setup()
         assert executed == [
-            'DROP INDEX ix_sop_v07_task_active_head ON sop_v07_tasks',
-            'CREATE INDEX ix_sop_v07_task_active_head ON sop_v07_tasks (status, meeting_id, position)',
-            'DROP INDEX ix_sop_v08_outbox_unconfirmed ON sop_v08_outbox',
-            'CREATE INDEX ix_sop_v08_outbox_unconfirmed ON sop_v08_outbox (meeting_id, event_seq, status)',
+            'DROP INDEX IDX_AI_SOP_TASK_HEAD ON icc_ai_sop_task',
+            'CREATE INDEX IDX_AI_SOP_TASK_HEAD ON icc_ai_sop_task (status, meeting_id, position)',
+            'DROP INDEX IDX_AI_SOP_OB_UNCONF ON icc_ai_sop_outbox',
+            'CREATE INDEX IDX_AI_SOP_OB_UNCONF ON icc_ai_sop_outbox (meeting_id, event_seq, status)',
         ]
     finally:
         upgrade_store.close()

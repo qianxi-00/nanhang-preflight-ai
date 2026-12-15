@@ -1,9 +1,9 @@
 """Safe MySQL/PostgreSQL/SQLite pruning utility for test-environment history tables.
 
 Strictly deletes only old test run rows from:
-- SOP meetings (`sop_v07_meetings` and its child tables in FK-safe order)
-- QA sessions (`qa_turns` -> `qa_sessions`; NEVER touches FAQ or document index tables)
-- AI risk interpretation runs (`risk_interpretation_runs`)
+- SOP meetings (`icc_ai_sop_meeting` and its child tables in child-to-parent order)
+- QA sessions (`icc_ai_qa_turn` -> `icc_ai_qa_session`; NEVER touches FAQ or document index tables)
+- AI risk interpretation runs (`icc_ai_risk_run`)
 
 Defaults to dry-run mode; pass `--apply` to commit deletions in bounded short-transaction batches
 while strictly excluding active (`queued`/`running`) SOP meetings and QA sessions.
@@ -104,7 +104,7 @@ def prune_history(
                     .group_by(sop_segments.c.meeting_id)
                     .subquery()
                 )
-                join_src = join_src.outerjoin(seg_agg, seg_agg.c.meeting_id == sop_meetings.c.id)
+                join_src = join_src.outerjoin(seg_agg, seg_agg.c.meeting_id == sop_meetings.c.meeting_code)
                 ts_exprs.append(func.coalesce(seg_agg.c.seg_max_ts, 0.0))
             if has_sop_tasks:
                 task_max_col = func.coalesce(sop_tasks.c.ended_at, sop_tasks.c.started_at, sop_tasks.c.created_at)
@@ -118,7 +118,7 @@ def prune_history(
                     .group_by(sop_tasks.c.meeting_id)
                     .subquery()
                 )
-                join_src = join_src.outerjoin(task_agg, task_agg.c.meeting_id == sop_meetings.c.id)
+                join_src = join_src.outerjoin(task_agg, task_agg.c.meeting_id == sop_meetings.c.meeting_code)
                 t_a = func.coalesce(task_agg.c.task_max_ts, 0.0)
                 t_b = func.coalesce(task_agg.c.task_created_ts, 0.0)
                 t_c = func.coalesce(task_agg.c.task_started_ts, 0.0)
@@ -135,9 +135,9 @@ def prune_history(
             ordered = [
                 str(r[0])
                 for r in conn.execute(
-                    select(sop_meetings.c.id)
+                    select(sop_meetings.c.meeting_code)
                     .select_from(join_src)
-                    .order_by(sort_ts.desc(), sop_meetings.c.id.desc())
+                    .order_by(sort_ts.desc(), sop_meetings.c.meeting_code.desc())
                 ).all()
             ]
             candidate_keep = ordered[:keep_n]
@@ -169,9 +169,9 @@ def prune_history(
             ordered_sids = [
                 str(r[0])
                 for r in conn.execute(
-                    select(qa_sessions.c.id)
-                    .outerjoin(turn_agg, turn_agg.c.session_id == qa_sessions.c.id)
-                    .order_by(func.coalesce(turn_agg.c.max_ts, 0.0).desc(), qa_sessions.c.id.desc())
+                    select(qa_sessions.c.session_code)
+                    .outerjoin(turn_agg, turn_agg.c.session_id == qa_sessions.c.session_code)
+                    .order_by(func.coalesce(turn_agg.c.max_ts, 0.0).desc(), qa_sessions.c.session_code.desc())
                 ).all()
             ]
             candidate_keep = ordered_sids[:keep_n]
@@ -194,7 +194,7 @@ def prune_history(
 
     if sop_keep is not None:
         if sop_plan is None:
-            report['sop'] = {'skipped': 'table sop_v07_meetings not found'}
+            report['sop'] = {'skipped': f'table {sop_meetings.name} not found'}
         else:
             total_before, keep_ids, drop_ids, skipped_active = sop_plan
             deleted_rows: dict[str, int] = {}
@@ -226,14 +226,14 @@ def prune_history(
                             drop_task_ids = [
                                 str(r[0])
                                 for r in tx.execute(
-                                    select(sop_tasks.c.id).where(sop_tasks.c.meeting_id.in_(safe_batch))
+                                    select(sop_tasks.c.task_code).where(sop_tasks.c.meeting_id.in_(safe_batch))
                                 ).all()
                             ]
                         if drop_task_ids and has_sop_artifacts:
                             for task_chunk in _chunked(drop_task_ids, effective_batch):
                                 _add_count(
                                     deleted_rows,
-                                    'sop_v07_artifacts',
+                                    sop_artifacts.name,
                                     tx.execute(
                                         delete(sop_artifacts).where(sop_artifacts.c.task_id.in_(task_chunk))
                                     ).rowcount,
@@ -242,7 +242,7 @@ def prune_history(
                             for task_chunk in _chunked(drop_task_ids, effective_batch):
                                 _add_count(
                                     deleted_rows,
-                                    'sop_v07_attempts',
+                                    sop_attempts.name,
                                     tx.execute(
                                         delete(sop_attempts).where(sop_attempts.c.task_id.in_(task_chunk))
                                     ).rowcount,
@@ -250,19 +250,19 @@ def prune_history(
                         if has_sop_outbox:
                             _add_count(
                                 deleted_rows,
-                                'sop_v08_outbox',
+                                sop_outbox.name,
                                 tx.execute(delete(sop_outbox).where(sop_outbox.c.meeting_id.in_(safe_batch))).rowcount,
                             )
                         if has_sop_tasks:
                             _add_count(
                                 deleted_rows,
-                                'sop_v07_tasks',
+                                sop_tasks.name,
                                 tx.execute(delete(sop_tasks).where(sop_tasks.c.meeting_id.in_(safe_batch))).rowcount,
                             )
                         if has_sop_segments:
                             _add_count(
                                 deleted_rows,
-                                'sop_v07_segments',
+                                sop_segments.name,
                                 tx.execute(
                                     delete(sop_segments).where(sop_segments.c.meeting_id.in_(safe_batch))
                                 ).rowcount,
@@ -270,15 +270,15 @@ def prune_history(
                         if has_sop_batches:
                             _add_count(
                                 deleted_rows,
-                                'sop_v07_batches',
+                                sop_batches.name,
                                 tx.execute(
                                     delete(sop_batches).where(sop_batches.c.meeting_id.in_(safe_batch))
                                 ).rowcount,
                             )
                         _add_count(
                             deleted_rows,
-                            'sop_v07_meetings',
-                            tx.execute(delete(sop_meetings).where(sop_meetings.c.id.in_(safe_batch))).rowcount,
+                            sop_meetings.name,
+                            tx.execute(delete(sop_meetings).where(sop_meetings.c.meeting_code.in_(safe_batch))).rowcount,
                         )
 
             report['sop'] = {
@@ -316,13 +316,13 @@ def prune_history(
                             continue
                         _add_count(
                             deleted_qa,
-                            'qa_turns',
+                            qa_turns.name,
                             tx.execute(delete(qa_turns).where(qa_turns.c.session_id.in_(safe_batch))).rowcount,
                         )
                         _add_count(
                             deleted_qa,
-                            'qa_sessions',
-                            tx.execute(delete(qa_sessions).where(qa_sessions.c.id.in_(safe_batch))).rowcount,
+                            qa_sessions.name,
+                            tx.execute(delete(qa_sessions).where(qa_sessions.c.session_code.in_(safe_batch))).rowcount,
                         )
             report['qa'] = {
                 'before_sessions': total_before,
@@ -334,7 +334,7 @@ def prune_history(
 
     if risk_keep is not None:
         if risk_plan is None:
-            report['risk'] = {'skipped': 'table risk_interpretation_runs not found'}
+            report['risk'] = {'skipped': f'table {risk_runs.name} not found'}
         else:
             total_before, keep_runs, drop_runs = risk_plan
             deleted_risk = 0
@@ -348,7 +348,7 @@ def prune_history(
                 'before': total_before,
                 'keep': len(keep_runs),
                 'to_delete': len(drop_runs),
-                'deleted_rows': {'risk_interpretation_runs': deleted_risk} if apply else {},
+                'deleted_rows': {risk_runs.name: deleted_risk} if apply else {},
             }
 
     return report

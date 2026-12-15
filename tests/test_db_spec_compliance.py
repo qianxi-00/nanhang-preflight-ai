@@ -1,0 +1,227 @@
+"""Automated v2.1.0 database specification compliance gate for all 21 `icc_ai_*` tables."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+import re
+
+from sqlalchemy import BigInteger, Integer, String, TIMESTAMP, UniqueConstraint, create_engine, inspect
+from sqlalchemy.dialects import mysql
+from sqlalchemy.schema import CreateIndex, CreateTable
+
+from preflight_ai.platform import (
+    qa_index_store,
+    qa_sync_ledger,
+    qa_turn_store,
+    risk_store,
+    sop_v07_store,
+)
+from preflight_ai.platform.db_compat import AUDIT_COLUMN_NAMES
+
+EXPECTED_21_TABLES: frozenset[str] = frozenset(
+    {
+        # SOP (7)
+        'icc_ai_sop_meeting',
+        'icc_ai_sop_segment',
+        'icc_ai_sop_batch',
+        'icc_ai_sop_task',
+        'icc_ai_sop_artifact',
+        'icc_ai_sop_attempt',
+        'icc_ai_sop_outbox',
+        # QA (13)
+        'icc_ai_qa_document',
+        'icc_ai_qa_version',
+        'icc_ai_qa_chunk',
+        'icc_ai_qa_posting',
+        'icc_ai_qa_outbox',
+        'icc_ai_qa_faq_snapshot',
+        'icc_ai_qa_faq_head',
+        'icc_ai_qa_faq_current',
+        'icc_ai_qa_session',
+        'icc_ai_qa_index_snapshot',
+        'icc_ai_qa_turn',
+        'icc_ai_qa_sync_head',
+        'icc_ai_qa_sync_receipt',
+        # Risk (1)
+        'icc_ai_risk_run',
+    }
+)
+
+FORBIDDEN_PREFIXES: tuple[str, ...] = ('cabin', 'core', 'common', 'mobile', 'crew', 'qrtz', 'ads')
+_LOWER_SNAKE_RE = re.compile(r'^[a-z][a-z0-9_]*$')
+_CJK_RE = re.compile(r'[\u4e00-\u9fff]')
+
+
+def _collect_all_tables() -> dict[str, object]:
+    tables: dict[str, object] = {}
+    for mod in (sop_v07_store, qa_index_store, qa_turn_store, qa_sync_ledger, risk_store):
+        for name, tbl in mod.metadata.tables.items():
+            if name not in tables:
+                tables[name] = tbl
+    return tables
+
+
+def test_exactly_21_icc_ai_tables_with_naming_and_chinese_comments():
+    tables = _collect_all_tables()
+    assert len(tables) == 21
+    assert set(tables.keys()) == EXPECTED_21_TABLES
+
+    for name, tbl in sorted(tables.items()):
+        assert name.startswith('icc_ai_'), f'table {name} missing icc_ai_ prefix'
+        assert _LOWER_SNAKE_RE.fullmatch(name), f'table {name} must be lowercase snake_case'
+        for forbidden in FORBIDDEN_PREFIXES:
+            assert not name.startswith(forbidden), f'table {name} uses forbidden prefix {forbidden}'
+        assert isinstance(tbl.comment, str) and tbl.comment.strip(), f'table {name} missing comment'
+        assert _CJK_RE.search(tbl.comment), f'table {name} comment must contain Chinese: {tbl.comment!r}'
+
+
+def test_every_table_has_single_bigint_surrogate_pk_and_zero_bare_id_columns():
+    tables = _collect_all_tables()
+    for name, tbl in sorted(tables.items()):
+        pk_cols = list(tbl.primary_key.columns)
+        assert len(pk_cols) == 1, f'table {name} must have a single-column PK, got {[c.name for c in pk_cols]}'
+        pk_col = pk_cols[0]
+        assert pk_col.name.endswith('_id'), f'table {name} PK {pk_col.name!r} must end with _id'
+        assert pk_col.name != 'id', f'table {name} PK must not be bare id'
+        assert isinstance(pk_col.type, BigInteger), f'table {name} PK {pk_col.name} must be BigInteger'
+        assert pk_col.autoincrement is True, f'table {name} PK {pk_col.name} must enable autoincrement'
+        assert pk_col.nullable is False, f'table {name} PK {pk_col.name} must be NOT NULL'
+
+        for col in tbl.columns:
+            assert col.name != 'id', f'table {name} still contains bare column named id'
+            if isinstance(col.type, String):
+                assert col.name != 'id', f'table {name} contains VARCHAR column named id'
+
+
+def test_all_columns_naming_chinese_comments_audit_fields_and_no_timestamp():
+    tables = _collect_all_tables()
+    audit_set = set(AUDIT_COLUMN_NAMES)
+    for name, tbl in sorted(tables.items()):
+        col_names = {c.name for c in tbl.columns}
+        missing_audit = audit_set - col_names
+        assert not missing_audit, f'table {name} missing audit columns: {sorted(missing_audit)}'
+
+        for col in tbl.columns:
+            assert _LOWER_SNAKE_RE.fullmatch(col.name), f'{name}.{col.name} must be lowercase snake_case'
+            assert isinstance(col.comment, str) and col.comment.strip(), f'{name}.{col.name} missing comment'
+            assert _CJK_RE.search(col.comment), f'{name}.{col.name} comment must contain Chinese: {col.comment!r}'
+            assert not isinstance(col.type, TIMESTAMP), f'{name}.{col.name} must not use TIMESTAMP'
+            assert 'TIMESTAMP' not in type(col.type).__name__.upper(), f'{name}.{col.name} uses TIMESTAMP type'
+
+
+def test_all_indexes_unique_constraints_named_and_zero_foreign_keys():
+    tables = _collect_all_tables()
+    seen_index_names: set[str] = set()
+    seen_uk_names: set[str] = set()
+
+    for name, tbl in sorted(tables.items()):
+        assert len(tbl.foreign_keys) == 0, f'table {name} has physical ForeignKey(s): {tbl.foreign_keys}'
+        for cons in tbl.constraints:
+            assert cons.__class__.__name__ != 'ForeignKeyConstraint', (
+                f'table {name} has physical ForeignKeyConstraint: {cons}'
+            )
+            if isinstance(cons, UniqueConstraint):
+                assert cons.name, f'table {name} has unnamed UniqueConstraint on {[c.name for c in cons.columns]}'
+                assert cons.name.startswith('UK_AI_'), f'table {name} UK {cons.name!r} must start with UK_AI_'
+                assert len(cons.name) <= 64, f'table {name} UK {cons.name!r} exceeds 64 chars'
+                assert cons.name not in seen_uk_names, f'duplicate UK name {cons.name!r}'
+                seen_uk_names.add(cons.name)
+
+        for idx in tbl.indexes:
+            assert idx.name, f'table {name} has unnamed Index'
+            assert idx.name.startswith('IDX_AI_'), f'table {name} index {idx.name!r} must start with IDX_AI_'
+            assert len(idx.name) <= 64, f'table {name} index {idx.name!r} exceeds 64 chars'
+            assert idx.name not in seen_index_names, f'duplicate index name {idx.name!r}'
+            seen_index_names.add(idx.name)
+
+        # Every table must have at least one business UniqueConstraint (since surrogate PK replaced business PK).
+        uks = [c for c in tbl.constraints if isinstance(c, UniqueConstraint)]
+        assert len(uks) >= 1, f'table {name} must define at least one UK_AI_* business unique constraint'
+
+
+def test_compiled_mysql_oceanbase_ddl_compliance_for_all_21_tables():
+    mysql_dialect = mysql.dialect()
+    tables = _collect_all_tables()
+
+    for name, tbl in sorted(tables.items()):
+        ddl = str(CreateTable(tbl).compile(dialect=mysql_dialect))
+        assert 'BIGINT NOT NULL AUTO_INCREMENT' in ddl, f'{name} MySQL DDL missing BIGINT NOT NULL AUTO_INCREMENT:\n{ddl}'
+        assert 'DEFAULT CHARSET=utf8mb4' in ddl, f'{name} MySQL DDL missing DEFAULT CHARSET=utf8mb4:\n{ddl}'
+        assert 'COMMENT=' in ddl, f'{name} MySQL DDL missing table COMMENT=:\n{ddl}'
+        assert 'FOREIGN KEY' not in ddl.upper(), f'{name} MySQL DDL must not contain FOREIGN KEY:\n{ddl}'
+        ddl_no_cur_ts = re.sub(r'\bCURRENT_TIMESTAMP\b', '', ddl, flags=re.IGNORECASE)
+        assert not re.search(r'\bTIMESTAMP\b', ddl_no_cur_ts, re.IGNORECASE), (
+            f'{name} MySQL DDL must not use TIMESTAMP column type:\n{ddl}'
+        )
+        assert not re.search(r'\bVARCHAR\b(?!\s*\()', ddl, re.IGNORECASE), (
+            f'{name} MySQL DDL has bare VARCHAR without length:\n{ddl}'
+        )
+
+        for idx in tbl.indexes:
+            idx_ddl = str(CreateIndex(idx).compile(dialect=mysql_dialect))
+            assert idx.name in idx_ddl
+            assert 'IF NOT EXISTS' not in idx_ddl.upper()
+            assert ' WHERE ' not in idx_ddl.upper()
+
+
+def test_runtime_ensure_index_names_start_with_idx_ai_across_all_stores(tmp_path):
+    # 1. Static AST audit of every `ensure_index(...)` call in platform store modules.
+    store_files = [
+        Path('src/preflight_ai/platform/sop_v07_store.py'),
+        Path('src/preflight_ai/platform/qa_index_store.py'),
+        Path('src/preflight_ai/platform/qa_turn_store.py'),
+        Path('src/preflight_ai/platform/qa_sync_ledger.py'),
+        Path('src/preflight_ai/platform/risk_store.py'),
+    ]
+    checked_calls = 0
+    for path in store_files:
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func_name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, 'attr', '')
+                if func_name == 'ensure_index':
+                    assert len(node.args) >= 3, f'{path}:{node.lineno} ensure_index missing index_name arg'
+                    idx_arg = node.args[2]
+                    assert isinstance(idx_arg, ast.Constant) and isinstance(idx_arg.value, str), (
+                        f'{path}:{node.lineno} ensure_index index_name must be a constant string'
+                    )
+                    assert idx_arg.value.startswith('IDX_AI_'), (
+                        f'{path}:{node.lineno} runtime index {idx_arg.value!r} must start with IDX_AI_'
+                    )
+                    assert len(idx_arg.value) <= 64
+                    checked_calls += 1
+    assert checked_calls >= 7
+
+    # 2. Live initialization check: initialize all 4 stores on a fresh SQLite DB and verify all 21 tables & indexes.
+    db_file = tmp_path / 'spec_gate.sqlite'
+    dsn = f'sqlite:///{db_file.as_posix()}'
+    sop = sop_v07_store.Store(dsn)
+    turn = qa_turn_store.TurnStore(dsn)
+    idx_store = qa_index_store.IndexStore(dsn)
+    engine = create_engine(dsn)
+    risk = risk_store.RiskRunStore(engine, dedicated_pool=False)
+    try:
+        sop.setup()
+        turn.initialize()
+        turn.ensure_schema()
+        idx_store.initialize()
+        risk.setup()
+
+        with engine.connect() as conn:
+            insp = inspect(conn)
+            created_tables = set(insp.get_table_names())
+            assert created_tables == EXPECTED_21_TABLES
+            for tbl_name in sorted(created_tables):
+                assert insp.get_foreign_keys(tbl_name) == []
+                for idx in insp.get_indexes(tbl_name):
+                    idx_name = idx.get('name') or ''
+                    assert idx_name.startswith(('IDX_AI_', 'UK_AI_')), (
+                        f'runtime index {idx_name!r} on {tbl_name} violates IDX_AI_/UK_AI_ naming'
+                    )
+    finally:
+        risk.close()
+        idx_store.close()
+        turn.close()
+        sop.close()
+        engine.dispose()

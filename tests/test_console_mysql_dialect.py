@@ -125,7 +125,7 @@ def test_risk_store_setup_uses_schema_lock_and_ensure_index(tmp_path, monkeypatc
         store.setup()
         assert calls == [
             ('schema_lock', 'preflight_risk_schema', 1176505609),
-            ('ensure_index', 'risk_interpretation_runs', 'ix_risk_runs_rule_created', 'rule_id, created_at'),
+            ('ensure_index', 'icc_ai_risk_run', 'IDX_AI_RISK_RULE_TIME', 'rule_id, created_at'),
         ]
     finally:
         engine.dispose()
@@ -376,8 +376,8 @@ def test_db_reader_char_length_and_chunk_search_sql_across_three_dialects():
     mysql_sql = str(
         select(chunks.c.position).where(mysql_where).compile(dialect=mysql_d, compile_kwargs={'literal_binds': True})
     )
-    assert "concat('doc-1/v2/', CAST(qa_index_chunks.position + 1 AS CHAR(32)))" in mysql_sql
-    assert 'CAST(qa_index_chunks.locator AS CHAR)' in mysql_sql
+    assert "concat('doc-1/v2/', CAST(icc_ai_qa_chunk.position + 1 AS CHAR(32)))" in mysql_sql
+    assert 'CAST(icc_ai_qa_chunk.locator AS CHAR)' in mysql_sql
     assert 'AS VARCHAR' not in mysql_sql.upper()
     assert "'doc-1/v2/' +" not in mysql_sql
     assert "ESCAPE '/'" in mysql_sql
@@ -387,16 +387,16 @@ def test_db_reader_char_length_and_chunk_search_sql_across_three_dialects():
     pg_sql = str(
         select(chunks.c.position).where(pg_where).compile(dialect=pg_d, compile_kwargs={'literal_binds': True})
     )
-    assert "concat('doc-1/v2/', CAST(qa_index_chunks.position + 1 AS VARCHAR(32)))" in pg_sql
-    assert 'CAST(qa_index_chunks.locator AS TEXT)' in pg_sql
+    assert "concat('doc-1/v2/', CAST(icc_ai_qa_chunk.position + 1 AS VARCHAR(32)))" in pg_sql
+    assert 'CAST(icc_ai_qa_chunk.locator AS TEXT)' in pg_sql
     assert "ESCAPE '/'" in pg_sql
 
     sqlite_where = _build_chunk_search_where('doc-1', 'v2', 2, 'doc-1/v2/2%_x', dialect='sqlite')
     sqlite_sql = str(
         select(chunks.c.position).where(sqlite_where).compile(dialect=sqlite_d, compile_kwargs={'literal_binds': True})
     )
-    assert "'doc-1/v2/' || CAST(qa_index_chunks.position + 1 AS VARCHAR)" in sqlite_sql
-    assert 'CAST(qa_index_chunks.locator AS TEXT)' in sqlite_sql
+    assert "'doc-1/v2/' || CAST(icc_ai_qa_chunk.position + 1 AS VARCHAR)" in sqlite_sql
+    assert 'CAST(icc_ai_qa_chunk.locator AS TEXT)' in sqlite_sql
     assert 'concat(' not in sqlite_sql.lower()
     assert "ESCAPE '/'" in sqlite_sql
     assert "'%doc-1//v2//2/%/_x%'" in sqlite_sql
@@ -410,10 +410,10 @@ def test_db_reader_mysql_json_projections_compile_and_avoid_oceanbase_incompatib
     sop_cols = set(sop_stmt.selected_columns.keys())
     assert {'has_result_obj', 'cov_covered', 'cov_total', 'fallback_result', 'rn'}.issubset(sop_cols)
     sop_sql = str(sop_stmt.compile(dialect=mysql_d, compile_kwargs={'literal_binds': True}))
-    assert "JSON_TYPE(sop_v07_tasks.result) = 'OBJECT'" in sop_sql
-    assert 'JSON_LENGTH(sop_v07_tasks.result) > 0' in sop_sql
-    assert "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.final_sop_coverage.covered_rule_count')), 'null')" in sop_sql
-    assert "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(sop_v07_tasks.result, '$.total_rule_count')), 'null')" in sop_sql
+    assert "JSON_TYPE(icc_ai_sop_task.result) = 'OBJECT'" in sop_sql
+    assert 'JSON_LENGTH(icc_ai_sop_task.result) > 0' in sop_sql
+    assert "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(icc_ai_sop_task.result, '$.final_sop_coverage.covered_rule_count')), 'null')" in sop_sql
+    assert "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(icc_ai_sop_task.result, '$.total_rule_count')), 'null')" in sop_sql
     assert '::jsonb' not in sop_sql.lower()
     assert '$[last]' not in sop_sql
 
@@ -422,16 +422,16 @@ def test_db_reader_mysql_json_projections_compile_and_avoid_oceanbase_incompatib
     qa_cols = set(qa_stmt.selected_columns.keys())
     assert {'session_id', 'question', 'status', 'done_status', 'rn_asc', 'rn_desc'}.issubset(qa_cols)
     qa_sql = str(qa_stmt.compile(dialect=mysql_d, compile_kwargs={'literal_binds': True}))
-    assert "JSON_TYPE(qa_turns.events) = 'ARRAY'" in qa_sql
-    assert "CONCAT('$[', JSON_LENGTH(qa_turns.events) - 1, '][0]')" in qa_sql
-    assert "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(qa_turns.events, CONCAT('$[', JSON_LENGTH(qa_turns.events) - 1, '][1].status'))), 'null')" in qa_sql
+    assert "JSON_TYPE(icc_ai_qa_turn.events) = 'ARRAY'" in qa_sql
+    assert "CONCAT('$[', JSON_LENGTH(icc_ai_qa_turn.events) - 1, '][0]')" in qa_sql
+    assert "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(icc_ai_qa_turn.events, CONCAT('$[', JSON_LENGTH(icc_ai_qa_turn.events) - 1, '][1].status'))), 'null')" in qa_sql
     assert '$[last]' not in qa_sql
     assert '::jsonb' not in qa_sql.lower()
 
     src_stmt = select(qa_turns.c.session_id, func.coalesce(func.sum(done_sources_col), 0).label('source_count'))
     src_sql = str(src_stmt.compile(dialect=mysql_d, compile_kwargs={'literal_binds': True}))
-    assert "JSON_TYPE(JSON_EXTRACT(qa_turns.events, CONCAT('$[', JSON_LENGTH(qa_turns.events) - 1, '][1].sources'))) = 'ARRAY'" in src_sql
-    assert "JSON_LENGTH(JSON_EXTRACT(qa_turns.events, CONCAT('$[', JSON_LENGTH(qa_turns.events) - 1, '][1].sources')))" in src_sql
+    assert "JSON_TYPE(JSON_EXTRACT(icc_ai_qa_turn.events, CONCAT('$[', JSON_LENGTH(icc_ai_qa_turn.events) - 1, '][1].sources'))) = 'ARRAY'" in src_sql
+    assert "JSON_LENGTH(JSON_EXTRACT(icc_ai_qa_turn.events, CONCAT('$[', JSON_LENGTH(icc_ai_qa_turn.events) - 1, '][1].sources')))" in src_sql
     assert '$[last]' not in src_sql
     assert '::jsonb' not in src_sql.lower()
 
@@ -442,10 +442,10 @@ def test_db_reader_mysql_json_projections_compile_and_avoid_oceanbase_incompatib
         set(risk_stmt.selected_columns.keys())
     )
     risk_sql = str(risk_stmt.compile(dialect=mysql_d, compile_kwargs={'literal_binds': True}))
-    assert "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(risk_interpretation_runs.request_payload, '$.rule.combination_logic')), 'null')" in risk_sql
-    assert "JSON_TYPE(JSON_EXTRACT(risk_interpretation_runs.request_payload, '$.factors')) = 'ARRAY'" in risk_sql
-    assert "JSON_TYPE(JSON_EXTRACT(risk_interpretation_runs.response_payload, '$.briefing_points')) = 'ARRAY'" in risk_sql
-    assert "JSON_TYPE(JSON_EXTRACT(risk_interpretation_runs.response_payload, '$.references')) = 'ARRAY'" in risk_sql
+    assert "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(icc_ai_risk_run.request_payload, '$.rule.combination_logic')), 'null')" in risk_sql
+    assert "JSON_TYPE(JSON_EXTRACT(icc_ai_risk_run.request_payload, '$.factors')) = 'ARRAY'" in risk_sql
+    assert "JSON_TYPE(JSON_EXTRACT(icc_ai_risk_run.response_payload, '$.briefing_points')) = 'ARRAY'" in risk_sql
+    assert "JSON_TYPE(JSON_EXTRACT(icc_ai_risk_run.response_payload, '$.references')) = 'ARRAY'" in risk_sql
     assert '$[last]' not in risk_sql
     assert '::jsonb' not in risk_sql.lower()
 

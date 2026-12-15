@@ -22,7 +22,7 @@ def test_prune_history_dry_run_and_apply_preserves_latest_and_qa_knowledge(tmp_p
             mid = f'mtg-{i:02d}'
             tid = f'task-{i:02d}'
             conn.execute(
-                insert(sop_v07_store.meetings).values(id=mid, snapshot_id=f's-{i}', rules=[], state={})
+                insert(sop_v07_store.meetings).values(meeting_code=mid, snapshot_id=f's-{i}', rules=[], state={})
             )
             conn.execute(
                 insert(sop_v07_store.batches).values(
@@ -36,7 +36,7 @@ def test_prune_history_dry_run_and_apply_preserves_latest_and_qa_knowledge(tmp_p
             )
             conn.execute(
                 insert(sop_v07_store.tasks).values(
-                    id=tid,
+                    task_code=tid,
                     meeting_id=mid,
                     position=1,
                     kind='main_final_review',
@@ -52,7 +52,7 @@ def test_prune_history_dry_run_and_apply_preserves_latest_and_qa_knowledge(tmp_p
             conn.execute(insert(sop_v07_store.attempts).values(lease=f'lease-{i}', task_id=tid, started_at=1000.0 + i))
             conn.execute(
                 insert(sop_v07_store.outbox).values(
-                    id=f'ob-{i}', meeting_id=mid, task_id=tid, event_seq=1, body={}, status='sent', ready_at=1000.0 + i
+                    event_code=f'ob-{i}', meeting_id=mid, task_id=tid, event_seq=1, body={}, status='sent', ready_at=1000.0 + i
                 )
             )
 
@@ -61,7 +61,7 @@ def test_prune_history_dry_run_and_apply_preserves_latest_and_qa_knowledge(tmp_p
         conn.execute(insert(qa_turn_store.faq_current).values(faq_id='f1', content={'q': 'Q'}, enabled=True))
         for i in range(1, 4):
             sid = f'00000000-0000-4000-8000-00000000000{i}'
-            conn.execute(insert(qa_turn_store.sessions).values(id=sid, position=1))
+            conn.execute(insert(qa_turn_store.sessions).values(session_code=sid, position=1))
             conn.execute(
                 insert(qa_turn_store.turns).values(
                     session_id=sid,
@@ -100,20 +100,20 @@ def test_prune_history_dry_run_and_apply_preserves_latest_and_qa_knowledge(tmp_p
     assert dry['risk']['before'] == 4 and dry['risk']['to_delete'] == 2
 
     with engine.connect() as conn:
-        assert len(conn.execute(select(sop_v07_store.meetings.c.id)).all()) == 5
-        assert len(conn.execute(select(qa_turn_store.sessions.c.id)).all()) == 3
+        assert len(conn.execute(select(sop_v07_store.meetings.c.meeting_code)).all()) == 5
+        assert len(conn.execute(select(qa_turn_store.sessions.c.session_code)).all()) == 3
         assert len(conn.execute(select(risk_store.risk_runs.c.run_id)).all()) == 4
 
     # Apply prunes cleanly and keeps latest rows + preserves QA knowledge tables
     res = prune_history(engine, sop_keep=2, qa_keep=0, risk_keep=2, apply=True)
-    assert res['sop']['deleted_rows']['sop_v07_meetings'] == 3
-    assert res['qa']['deleted_rows']['qa_sessions'] == 3
-    assert res['risk']['deleted_rows']['risk_interpretation_runs'] == 2
+    assert res['sop']['deleted_rows']['icc_ai_sop_meeting'] == 3
+    assert res['qa']['deleted_rows']['icc_ai_qa_session'] == 3
+    assert res['risk']['deleted_rows']['icc_ai_risk_run'] == 2
 
     with engine.connect() as conn:
-        kept_mtgs = sorted(r[0] for r in conn.execute(select(sop_v07_store.meetings.c.id)).all())
+        kept_mtgs = sorted(r[0] for r in conn.execute(select(sop_v07_store.meetings.c.meeting_code)).all())
         assert kept_mtgs == ['mtg-04', 'mtg-05']
-        assert conn.execute(select(qa_turn_store.sessions.c.id)).all() == []
+        assert conn.execute(select(qa_turn_store.sessions.c.session_code)).all() == []
         assert conn.execute(select(qa_turn_store.turns.c.request_id)).all() == []
         # QA FAQ knowledge table is strictly untouched
         assert len(conn.execute(select(qa_turn_store.faq_current.c.faq_id)).all()) == 1
@@ -134,10 +134,10 @@ def test_prune_history_excludes_active_meetings_and_qa_sessions_and_batches(tmp_
         # 5 SOP meetings: mtg-01 (running) and mtg-02 (queued) are oldest yet ACTIVE; mtg-03..05 succeeded
         for i, st in [(1, 'running'), (2, 'queued'), (3, 'succeeded'), (4, 'succeeded'), (5, 'succeeded')]:
             mid = f'mtg-{i:02d}'
-            conn.execute(insert(sop_v07_store.meetings).values(id=mid, snapshot_id=f's-{i}', rules=[], state={}))
+            conn.execute(insert(sop_v07_store.meetings).values(meeting_code=mid, snapshot_id=f's-{i}', rules=[], state={}))
             conn.execute(
                 insert(sop_v07_store.tasks).values(
-                    id=f'task-{i:02d}',
+                    task_code=f'task-{i:02d}',
                     meeting_id=mid,
                     position=1,
                     kind='main_final_review',
@@ -153,7 +153,7 @@ def test_prune_history_excludes_active_meetings_and_qa_sessions_and_batches(tmp_
         # 5 QA sessions: oldest 3 are active (NULL in-flight, queued, running)
         for i, st in [(1, None), (2, 'queued'), (3, 'running'), (4, 'supported'), (5, 'supported')]:
             sid = f'00000000-0000-4000-8000-00000000001{i}'
-            conn.execute(insert(qa_turn_store.sessions).values(id=sid, position=1))
+            conn.execute(insert(qa_turn_store.sessions).values(session_code=sid, position=1))
             conn.execute(
                 insert(qa_turn_store.turns).values(
                     session_id=sid,
@@ -187,15 +187,15 @@ def test_prune_history_excludes_active_meetings_and_qa_sessions_and_batches(tmp_
 
     res = prune_history(engine, sop_keep=1, qa_keep=1, risk_keep=1, apply=True, batch_size=2)
     assert res['sop']['skipped_active'] == 2
-    assert res['sop']['deleted_rows']['sop_v07_meetings'] == 2
+    assert res['sop']['deleted_rows']['icc_ai_sop_meeting'] == 2
     assert res['qa']['skipped_active'] == 3
-    assert res['qa']['deleted_rows']['qa_sessions'] == 1
-    assert res['risk']['deleted_rows']['risk_interpretation_runs'] == 5
+    assert res['qa']['deleted_rows']['icc_ai_qa_session'] == 1
+    assert res['risk']['deleted_rows']['icc_ai_risk_run'] == 5
 
     with engine.connect() as conn:
-        kept_mtgs = sorted(r[0] for r in conn.execute(select(sop_v07_store.meetings.c.id)).all())
+        kept_mtgs = sorted(r[0] for r in conn.execute(select(sop_v07_store.meetings.c.meeting_code)).all())
         assert kept_mtgs == ['mtg-01', 'mtg-02', 'mtg-05']
-        kept_sids = sorted(r[0] for r in conn.execute(select(qa_turn_store.sessions.c.id)).all())
+        kept_sids = sorted(r[0] for r in conn.execute(select(qa_turn_store.sessions.c.session_code)).all())
         assert kept_sids == [
             '00000000-0000-4000-8000-000000000011',
             '00000000-0000-4000-8000-000000000012',
