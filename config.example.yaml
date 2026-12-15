@@ -123,7 +123,7 @@ qa:
 
 risk_interpretation:
   enabled: false                # 默认关闭；须显式开启（可在 .env 单独配 RISK_SERVICE_TOKEN 或留空共用 SERVICE_TOKEN）
-  record_history: true          # 联调/测试留痕开关：写入 risk_interpretation_runs 供回看与重试；生产如需无状态可设为 false
+  record_history: true          # 联调/测试留痕开关：写入 icc_ai_risk_run 供回看与重试；生产如需无状态可设为 false
   timeout_seconds: 30
   context_budget_bytes: 48000   # 32k 窗口 UTF-8 保守总输入预算
   fact_max_bytes: 44000         # 必选事实保留区上限（超限直返 422 INPUT_TOO_LARGE）

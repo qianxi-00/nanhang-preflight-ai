@@ -116,17 +116,17 @@ API 的 `api_access` 日志包含方法、路由模板、状态码、`request_id
 ```sql
 SELECT meeting_id, kind, status,
        ROUND(UNIX_TIMESTAMP() - created_at, 1) AS age_seconds
-FROM sop_v07_tasks WHERE status IN ('queued', 'running')
+FROM icc_ai_sop_task WHERE status IN ('queued', 'running')
 ORDER BY created_at LIMIT 50;
 
-SELECT status, COUNT(*) FROM sop_v08_outbox GROUP BY status;
+SELECT status, COUNT(*) FROM icc_ai_sop_outbox GROUP BY status;
 
 SELECT o.meeting_id, o.event_seq, o.status, o.last_error,
        ROUND(UNIX_TIMESTAMP() - t.ended_at, 1) AS unconfirmed_seconds
-FROM sop_v08_outbox o JOIN sop_v07_tasks t ON t.id = o.task_id
+FROM icc_ai_sop_outbox o JOIN icc_ai_sop_task t ON t.task_code = o.task_id
 WHERE o.status <> 'confirmed' ORDER BY t.ended_at LIMIT 50;
 
-SELECT outcome, COUNT(*) FROM sop_v07_attempts
+SELECT outcome, COUNT(*) FROM icc_ai_sop_attempt
 WHERE ended_at IS NOT NULL GROUP BY outcome ORDER BY COUNT(*) DESC;
 ```
 

@@ -73,9 +73,9 @@ flowchart TD
 
 | 概念 | 用途 |
 |---|---|
-| 操作版本 | 每次受理操作都推进，由 `qa_sync_heads.version` 记录，供排序和幂等 |
-| 最新内容版本 | `qa_index_documents.latest_version`。`create` 或新 URL 的 `update` 才创建新内容，绑定原件 URL 和解析用文件名 |
-| 当前检索版本 | `qa_index_documents.active_version`。只指向允许新轮使用的成功版本，可以暂时落后于最新内容版本 |
+| 操作版本 | 每次受理操作都推进，由 `icc_ai_qa_sync_head.version` 记录，供排序和幂等 |
+| 最新内容版本 | `icc_ai_qa_document.latest_version`。`create` 或新 URL 的 `update` 才创建新内容，绑定原件 URL 和解析用文件名 |
+| 当前检索版本 | `icc_ai_qa_document.active_version`。只指向允许新轮使用的成功版本，可以暂时落后于最新内容版本 |
 
 ```mermaid
 flowchart TD
@@ -235,18 +235,18 @@ flowchart TD
 
 ```mermaid
 erDiagram
-    qa_sync_heads ||..o{ qa_sync_receipts : "同资源类型和 ID 的操作历史"
-    qa_faq_head }o..o| qa_faq_snapshots : "指向发布快照"
-    qa_faq_current }o..o{ qa_faq_snapshots : "启用集合生成快照"
-    qa_sessions ||--o{ qa_turns : "包含轮次"
-    qa_faq_snapshots o|--o{ qa_turns : "冻结 FAQ ETag"
-    qa_index_documents ||--o{ qa_index_versions : "包含内容版本"
-    qa_index_versions ||--o{ qa_index_chunks : "包含切片"
-    qa_index_versions ||--o{ qa_index_outbox : "登记进度与终态"
-    qa_turns }o..o{ qa_index_versions : "inputs JSON 冻结引用范围"
+    icc_ai_qa_sync_head ||..o{ icc_ai_qa_sync_receipt : "同资源类型和 ID 的操作历史"
+    icc_ai_qa_faq_head }o..o| icc_ai_qa_faq_snapshot : "指向发布快照"
+    icc_ai_qa_faq_current }o..o{ icc_ai_qa_faq_snapshot : "启用集合生成快照"
+    icc_ai_qa_session ||..o{ icc_ai_qa_turn : "包含轮次"
+    icc_ai_qa_faq_snapshot o|..o{ icc_ai_qa_turn : "冻结 FAQ ETag"
+    icc_ai_qa_document ||..o{ icc_ai_qa_version : "包含内容版本"
+    icc_ai_qa_version ||..o{ icc_ai_qa_chunk : "包含切片"
+    icc_ai_qa_version ||..o{ icc_ai_qa_outbox : "登记进度与终态"
+    icc_ai_qa_turn }o..o{ icc_ai_qa_version : "inputs JSON 冻结引用范围"
 ```
 
-虚线表示逻辑关系，实线表示对应的 FK 关系。文档表保存 `latest_version`、`active_version` 与启停、删除状态。版本表保存原件、元数据、格式、解析状态、作业租约及向量参数。切片按 `(document_id, version, position)` 定位，证据 ID 形如 `document_id/v1/1`。`qa_turns` 以 `(session_id, request_id)` 唯一，`inputs` 冻结文档范围，`events` 保存帧序列。账本受理、索引完成和轮次终态分别在短事务内落库，外部调用由 Worker 在事务外执行。PostgreSQL 任务认领采用行锁和 `SKIP LOCKED`，SQLite 测试路径使用 `BEGIN IMMEDIATE` 串行写入。[账本表](../../../src/preflight_ai/platform/qa_sync_ledger.py#L10) · [轮次表](../../../src/preflight_ai/platform/qa_turn_store.py#L134) · [索引表](../../../src/preflight_ai/platform/qa_index_store.py#L22)
+所有表均采用统一 `icc_ai_*` 前缀、单列 `BIGINT AUTO_INCREMENT` 代理主键与 7 项通用审计列，按公司 OceanBase/MySQL 规范不建物理外键，表间关联由应用层事务锁与逻辑外键保障。文档表保存 `latest_version`、`active_version` 与启停、删除状态。版本表保存原件、元数据、格式、解析状态、作业租约及向量参数。切片按 `(document_id, version, position)` 定位，证据 ID 形如 `document_id/v1/1`。`icc_ai_qa_turn` 以 `(session_id, request_id)` 唯一，`inputs` 冻结文档范围，`events` 保存帧序列。账本受理、索引完成和轮次终态分别在短事务内落库，外部调用由 Worker 在事务外执行。MySQL/OceanBase 与 PostgreSQL 任务认领采用行锁和 `SKIP LOCKED`，SQLite 测试路径使用 `BEGIN IMMEDIATE` 串行写入。[账本表](../../../src/preflight_ai/platform/qa_sync_ledger.py#L10) · [轮次表](../../../src/preflight_ai/platform/qa_turn_store.py#L48) · [索引表](../../../src/preflight_ai/platform/qa_index_store.py#L59)
 
 新库先初始化 QA 表，再推全量并确认 FAQ 发布。旧库按 003 盘点、预演、执行及对账，保留历史帧、合法原件索引、在途任务和回调状态。迁移已受理操作可凭回执重发，历史版本水位用于阻止重用旧编号；退役文档也逐版本核对内容、状态、租约及版本集合。新业务推送、联想、新问答及 Worker 启动有数据库结构门禁，请求路径成功的检查缓存 10 秒，失败不缓存；已保存轮次可走原样重放路径。[结构门禁与迁移](../../../src/preflight_ai/platform/qa_migration.py) · [迁移步骤](migration-003.md)
 
@@ -256,7 +256,7 @@ erDiagram
 
 当前运行时默认采用本地无 OCR 解析器（PDF 用 `pymupdf`，DOCX 用标准库 XML 解析，无需依赖 WeKnora `QA_DOCREADER_ADDRESS`），应用侧由 Python 实现语义/结构切片、`jieba` + BM25 词项精排（含 `section`/`clause` 加权）、可选向量双路召回与重排、有限补查及严格引文校验。仓库现有 PostgreSQL 环境可带 `pgvector` 扩展，当前 QA 索引的物理列仍是 JSON 向量和文本词项。可选 Embedding 与 Reranker 只在获准的 dev 和测试环境使用。
 
-**升级迁移与存量重推提示：** 由于检索分词已从早期单字/双字切分升级为 `jieba` 分词与 `1,000` 字符硬上限切块，存量已部署环境升级后应通过业务接口重新推送既有文档，以刷新 `qa_index_chunks` 中的 `terms` 词项与 `1,000` 字符切片边界。
+**升级迁移与存量重推提示：** 由于检索分词已从早期单字/双字切分升级为 `jieba` 分词与 `600` 字符默认切块上限，存量已部署环境升级后应通过业务接口重新推送既有文档，以刷新 `icc_ai_qa_chunk` 中的 `terms` 词项与切片边界。
 
 **已知限制与合规提示：** `pymupdf` 采用 AGPL-3.0 双许可，对外商业或正式生产交付前须完成法务/商业授权核查或替换方案确认；若部署仍显式配置外部 `QA_DOCREADER_ADDRESS`，其远端 gRPC 路径的 Markdown 表格表头重复行为保持原样未改（仅本地 `_text_chunks` 的 `md` 解析路径支持表头重复）。向量索引（如 HNSW）及跨页表格重建为后续演进候选，采用前须用同组样本对照召回、引文、时延和调用成本。
 

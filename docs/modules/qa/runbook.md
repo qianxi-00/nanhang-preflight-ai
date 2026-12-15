@@ -6,7 +6,7 @@
 
 ## 0.8.0 运行配置（v2.0.0）
 
-沿用统一数据库和模型配置。内网生产部署统一见 [内网生产部署手册](../../deployment/intranet-production-deploy.md)（默认内嵌 MySQL 8.0.39，支持一键切换外接 OceanBase / MySQL 8.0）。集成部署在每套环境内共用 `DATABASE_URL`（推荐 `mysql+pymysql://...?charset=utf8mb4`），保持 `QA_DATABASE_URL` 未设置。数据库无需任何外部向量插件，默认走 MySQL/OceanBase 原生倒排索引（`qa_index_postings` + `jieba` BM25），可选热启用 Embedding 时以紧凑 `MEDIUMBLOB` 存储 float32 向量。
+沿用统一数据库和模型配置。内网生产部署统一见 [内网生产部署手册](../../deployment/intranet-production-deploy.md)（纯外接 OceanBase / MySQL 8.0）。集成部署在每套环境内共用 `DATABASE_URL`（推荐 `mysql+pymysql://...?charset=utf8mb4`），保持 `QA_DATABASE_URL` 未设置。数据库无需任何外部向量插件，默认走 MySQL/OceanBase 原生倒排索引（`icc_ai_qa_posting` + `jieba` BM25），可选热启用 Embedding 时以紧凑 `MEDIUMBLOB` 存储 float32 向量。
 
 | 配置来源 | 字段及用途 |
 |---|---|

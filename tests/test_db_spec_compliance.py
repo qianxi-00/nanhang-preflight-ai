@@ -320,3 +320,201 @@ def test_runtime_ensure_index_names_start_with_idx_ai_across_all_stores(tmp_path
         turn.close()
         sop.close()
         engine.dispose()
+
+
+def test_all_nullable_json_columns_use_none_as_null_and_store_sql_null(tmp_path):
+    """R3: Every nullable JSON column across all 21 tables must store SQL NULL rather than JSON 'null'."""
+    from sqlalchemy import JSON as SA_JSON, text
+
+    tables = _collect_all_tables()
+    nullable_json_cols: list[str] = []
+    for name, tbl in sorted(tables.items()):
+        for col in tbl.columns:
+            if isinstance(col.type, SA_JSON) and col.nullable:
+                nullable_json_cols.append(f'{name}.{col.name}')
+                assert getattr(col.type, 'none_as_null', False) is True, (
+                    f'{name}.{col.name} must use JSON(none_as_null=True)'
+                )
+    assert len(nullable_json_cols) >= 7
+
+    db_file = tmp_path / 'json_null.sqlite'
+    engine = create_engine(f'sqlite:///{db_file.as_posix()}')
+    r_store = risk_store.RiskRunStore(engine, dedicated_pool=False)
+    try:
+        r_store.setup()
+        run_id = r_store.record_run(
+            request_id='req-null-test',
+            rule_id='r-1',
+            rule_name='测试规则',
+            flight_no='CZ3101',
+            flight_date='2026-12-15',
+            status='failed',
+            http_status=502,
+            error_code='MODEL_UNAVAILABLE',
+            retryable=True,
+            request_payload=None,
+            response_payload=None,
+        )
+        with engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    'SELECT request_payload IS NULL, response_payload IS NULL '
+                    'FROM icc_ai_risk_run WHERE run_id = :rid'
+                ),
+                {'rid': run_id},
+            ).one()
+            assert tuple(row) == (1, 1)
+    finally:
+        r_store.close()
+        engine.dispose()
+
+
+def test_qa_turn_faq_etag_index_and_empty_head_submit_and_collect_race(tmp_path):
+    """R1, R2, R5: IDX_AI_QA_TURN_FAQ_ETAG index, empty faq_head guard, and concurrent-pin GC safety."""
+    from sqlalchemy import delete as sa_delete, insert as sa_insert, text
+
+    # R2: index defined on Table metadata and recreated by ensure_schema() on an existing DB.
+    turn_idx_names = {idx.name for idx in qa_turn_store.turns.indexes}
+    assert 'IDX_AI_QA_TURN_FAQ_ETAG' in turn_idx_names
+
+    db_file = tmp_path / 'qa_turn_r125.sqlite'
+    dsn = f'sqlite:///{db_file.as_posix()}'
+    turn = qa_turn_store.TurnStore(dsn)
+    idx_store = qa_index_store.IndexStore(dsn)
+    try:
+        turn.initialize()
+        idx_store.initialize()
+        with turn.engine.begin() as conn:
+            conn.execute(text('DROP INDEX IDX_AI_QA_TURN_FAQ_ETAG'))
+        with turn.engine.connect() as conn:
+            assert 'IDX_AI_QA_TURN_FAQ_ETAG' not in {i['name'] for i in inspect(conn).get_indexes('icc_ai_qa_turn')}
+        turn.ensure_schema()
+        with turn.engine.connect() as conn:
+            assert 'IDX_AI_QA_TURN_FAQ_ETAG' in {i['name'] for i in inspect(conn).get_indexes('icc_ai_qa_turn')}
+
+        # R1: Simulate a concurrent submit() committing a turn referencing 'push:old-pinned'
+        # right before _collect_snapshots() finishes locking candidate rows.
+        with turn.engine.begin() as conn:
+            conn.execute(
+                sa_insert(qa_turn_store.faq_snapshots),
+                [
+                    {'etag': 'push:cur', 'items': []},
+                    {'etag': 'push:old-pinned', 'items': []},
+                    {'etag': 'push:old-evict', 'items': []},
+                ],
+            )
+            conn.execute(
+                sa_insert(qa_turn_store.sessions).values(session_code='sess-race', position=1)
+            )
+            conn.execute(
+                sa_insert(qa_turn_store.turns).values(
+                    session_id='sess-race',
+                    request_id='req-done',
+                    question='已结束问答',
+                    position=1,
+                    status='faq_answered',
+                    created_at=100.0,
+                    deadline=200.0,
+                    faq_etag='push:old-evict',
+                    events=[],
+                )
+            )
+
+        with turn.engine.begin() as conn:
+            orig_execute = conn.execute
+            injected = False
+
+            def _intercept_execute(stmt, *args, **kwargs):
+                nonlocal injected
+                res = orig_execute(stmt, *args, **kwargs)
+                sql_str = str(stmt)
+                if (
+                    not injected
+                    and 'FROM icc_ai_qa_faq_snapshot' in sql_str
+                    and 'ORDER BY icc_ai_qa_faq_snapshot.etag' in sql_str
+                ):
+                    injected = True
+                    # Simulate concurrent submit() committing a turn pinning 'push:old-pinned'.
+                    orig_execute(
+                        sa_insert(qa_turn_store.turns).values(
+                            session_id='sess-race',
+                            request_id='req-concurrent',
+                            question='并发提问',
+                            position=2,
+                            status=None,
+                            created_at=150.0,
+                            deadline=250.0,
+                            faq_etag='push:old-pinned',
+                            events=[],
+                        )
+                    )
+                return res
+
+            conn.execute = _intercept_execute  # type: ignore[method-assign]
+            qa_turn_store._collect_snapshots(conn, 'push:cur', max_keep=1)
+            conn.execute = orig_execute  # type: ignore[method-assign]
+            assert injected is True
+
+            remaining_etags = {
+                row[0] for row in conn.execute(text('SELECT etag FROM icc_ai_qa_faq_snapshot')).all()
+            }
+            assert 'push:cur' in remaining_etags
+            assert 'push:old-pinned' in remaining_etags
+            assert 'push:old-evict' not in remaining_etags
+            cleared_done = conn.execute(
+                text("SELECT faq_etag FROM icc_ai_qa_turn WHERE request_id = 'req-done'")
+            ).scalar()
+            assert cleared_done is None
+
+        # R5: submit(..., scope_query=...) must not raise IndexError when icc_ai_qa_faq_head is empty.
+        with turn.engine.begin() as conn:
+            conn.execute(sa_delete(qa_turn_store.faq_head))
+        err = turn.submit(
+            'sess-empty-head',
+            'req-1',
+            '测试提问',
+            None,
+            30.0,
+            lambda rid: ('done', {'request_id': rid, 'status': 'failed'}),
+            scope_query=idx_store.snapshot_query,
+        )
+        assert err is None
+        with turn.engine.connect() as conn:
+            stored_etag = conn.execute(
+                text("SELECT faq_etag FROM icc_ai_qa_turn WHERE session_id = 'sess-empty-head'")
+            ).scalar()
+            assert stored_etag is None
+    finally:
+        idx_store.close()
+        turn.close()
+
+
+def test_r4_r7_r8_prune_replay_and_db_reader_guards(tmp_path):
+    """R4, R7, R8: prune parent FOR UPDATE lock, replay icc_ai_ prefix guard, db_reader versions check."""
+    from tools.test_console.db_reader import DatabaseReader
+
+    # R4: static + structural verification that prune_test_history locks parent tables FOR UPDATE.
+    prune_src = Path('tools/prune_test_history.py').read_text(encoding='utf-8')
+    assert 'select(sop_meetings.c.meeting_code)' in prune_src
+    assert 'select(qa_sessions.c.session_code)' in prune_src
+    assert prune_src.count('.with_for_update()') >= 2
+
+    # R7: real_meeting_replay checks icc_ai_ table prefix.
+    replay_src = Path('evals/integration/real_meeting_replay.py').read_text(encoding='utf-8')
+    assert "('icc_ai_', 'sop_', 'checkpoints', 'checkpoint_')" in replay_src
+
+    # R8: DatabaseReader.list_chunks(version='v1') returns None on partial DB lacking icc_ai_qa_version.
+    db_file = tmp_path / 'partial_chunks.sqlite'
+    dsn = f'sqlite:///{db_file.as_posix()}'
+    engine = create_engine(dsn)
+    try:
+        with engine.begin() as conn:
+            qa_index_store.documents.create(conn)
+            qa_index_store.chunks.create(conn)
+        reader = DatabaseReader(dsn)
+        try:
+            assert reader.list_chunks('doc-missing-ver', version='v1') is None
+        finally:
+            reader.close()
+    finally:
+        engine.dispose()

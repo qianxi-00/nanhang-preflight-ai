@@ -86,7 +86,7 @@ versions = Table(
         nullable=False,
         comment='索引处理状态（pending待处理/processing处理中/completed已完成/failed失败/superseded已取代/disabled已停用/deleting清理中）',
     ),
-    Column('error', JSON, nullable=True, comment='索引失败错误信息JSON'),
+    Column('error', JSON(none_as_null=True), nullable=True, comment='索引失败错误信息JSON'),
     Column('queued_at', EPOCH_FLOAT, nullable=False, comment='入队处理Unix时间戳(秒)'),
     Column('lease', String(32), nullable=True, comment='当前处理Worker租约UUID'),
     Column('lease_until', EPOCH_FLOAT, nullable=True, comment='Worker处理租约到期Unix时间戳(秒)'),

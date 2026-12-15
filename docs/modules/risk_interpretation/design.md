@@ -145,7 +145,7 @@ flowchart TD
 
 - `config.yaml`：
   - `model.capabilities.risk_interpretation`：`thinking: disabled`（可覆盖独立 `workflow_id` / `model_name`）
-  - `risk_interpretation` 配置节：`enabled: false`（默认关闭，须在 `config.yaml` 显式开启）、`record_history: true`（联调/测试调用留痕开关，开启时以最佳努力非阻断方式写入 `risk_interpretation_runs` 供测试台回看与报错重试，生产可设为 `false` 关闭）、`timeout_seconds: 30`、`context_budget_bytes: 48000`、`fact_max_bytes: 44000`、`knowledge_max_bytes: 24000`、`output_tokens: 2048`、`max_concurrency: 10`、`queue_wait_seconds: 3`、`validation_retries: 1`、`request_max_bytes: 262144`
+  - `risk_interpretation` 配置节：`enabled: false`（默认关闭，须在 `config.yaml` 显式开启）、`record_history: true`（联调/测试调用留痕开关，开启时以最佳努力非阻断方式写入 `icc_ai_risk_run` 供测试台回看与报错重试，生产可设为 `false` 关闭）、`timeout_seconds: 30`、`context_budget_bytes: 48000`、`fact_max_bytes: 44000`、`knowledge_max_bytes: 24000`、`output_tokens: 2048`、`max_concurrency: 10`、`queue_wait_seconds: 3`、`validation_retries: 1`、`request_max_bytes: 262144`
 - `.env`：可选 `RISK_SERVICE_TOKEN`（留空回退 `SERVICE_TOKEN`，可设为同值联调或设为独立值隔离）；可选 `HIAGENT_RISK_INTERPRETATION_API_KEY`（未设时回退 `HIAGENT_API_KEY`）
 
 ### 6.2 规划代码落点

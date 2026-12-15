@@ -309,7 +309,7 @@ flowchart LR
 
 ## 6. 持久化、恢复与数据保留
 
-算法 PostgreSQL 保存执行所需的输入副本、任务状态和结果。业务后端保存权威转写和正式归档。下图使用 `Store` 的 Python 表名。`meetings` 至 `artifacts` 等表沿用 `sop_v07_` 前缀，事件表为 `sop_v08_outbox`。[存储定义][src-store]
+算法库（OceanBase / MySQL 8.0，兼容 PostgreSQL）保存执行所需的输入副本、任务状态和结果；业务后端保存权威转写和正式归档。下图使用 `Store` 的逻辑表角色，物理表统一采用 `icc_ai_sop_*` 前缀（`icc_ai_sop_meeting`、`icc_ai_sop_segment`、`icc_ai_sop_batch`、`icc_ai_sop_task`、`icc_ai_sop_artifact`、`icc_ai_sop_attempt`、`icc_ai_sop_outbox`），不建物理外键、以应用层事务锁保障一致性。[存储定义][src-store]
 
 ```mermaid
 erDiagram
@@ -334,7 +334,7 @@ erDiagram
 | callback 不可达/重复/乱序 | outbox 按 meeting event_seq 重试原事件并串行交付；模型任务可继续。后端先去重、持久更新再 204。任务 GET 作为已知 ID 的补偿/排障读取。 |
 | callback 隔离/积压 | 接收方返回 `409`（幂等重复）视为送达确认；其他永久 4xx 记为 `quarantined`。隔离事件仅阻塞自身，不再永久阻塞同会议后续事件（跳过前序隔离事件时记录 `sender_skipping_quarantined_predecessor` WARNING 日志）。日志只记 event ID、meeting ID、HTTP 状态和投递状态，不读取或记录响应正文、任意错误 message、未知响应字段；响应流始终关闭。隔离为 `ERROR`。每 `5` 分钟检查一次，有隔离或最老未确认事件超过 `15` 分钟时记录 `delivery_backlog` ERROR 汇总，外部告警由日志采集配置。`--status` 查看积压，`--replay-meeting` 只把指定会议隔离事件放回待发，不重算、不改变 ID/序号/正文。数据库或 LISTEN 断线后按 `1–30` 秒退避重连。 |
 | 纪要/覆盖失败 | 不替换当前有效图二图三；错误码与 retryable 单独呈现，业务 `uncovered` 不误报为 API/模型失败。新纪要重试必须使用相同冻结输入或新明确版本。 |
-| 收尾任务可重试失败 | **`MAIN_FINAL`（120 秒，默认 `1` 次内部重跑，延迟 `5` 秒）、`SUPPLEMENT_FINAL`（300 秒，默认 `1` 次内部重跑）与 `minutes`（600 秒，默认 `1` 次内部重跑）**遇可重试错误（`TASK_LEASE_EXHAUSTED` 除外）时，`Queue._rerun` 先把任务放回 `queued`（`status` 由 `running` 回到 `queued`），不发布事件、不动阶段游标；重跑沿用同一任务 ID 和冻结计划，常规延迟分别由 `sop.main_final_rerun_delay_seconds`（默认 `5`）与 `minutes.final_rerun_delay_seconds`（默认 `30`）控制，校验类失败（`INVALID_EVIDENCE` / `MODEL_INVALID_OUTPUT` / `MODEL_OUTPUT_LIMIT` / `MODEL_CONFIGURATION_CHANGED`）快速退避（上限 `3` 秒），截止时间与调用预算重新计算。审查与纪要均按 `len(plan.reruns)` 作为 `retry_generation` 扰动工作键与提示词避免同输入死循环。次数上限分别由 `sop.main_final_reruns`（默认 `1`）与 `minutes.final_reruns`（默认 `1`，最大 `3`）控制，每次失败追加到 `plan.reruns`，各次执行记录在 `sop_v07_attempts`，`processing_duration_ms` 只计最后一次执行耗时。用完次数才发布失败终态；普通实时轮不重跑。若 `MAIN_FINAL` 最终仍以 `failed` 且 `retryable=true` 结束且 `main_baseline` 为空，后端重放主会最终批（不新增接口）将自动新建并排入一次新的 `MAIN_FINAL` 任务。 |
+| 收尾任务可重试失败 | **`MAIN_FINAL`（120 秒，默认 `1` 次内部重跑，延迟 `5` 秒）、`SUPPLEMENT_FINAL`（300 秒，默认 `1` 次内部重跑）与 `minutes`（600 秒，默认 `1` 次内部重跑）**遇可重试错误（`TASK_LEASE_EXHAUSTED` 除外）时，`Queue._rerun` 先把任务放回 `queued`（`status` 由 `running` 回到 `queued`），不发布事件、不动阶段游标；重跑沿用同一任务 ID 和冻结计划，常规延迟分别由 `sop.main_final_rerun_delay_seconds`（默认 `5`）与 `minutes.final_rerun_delay_seconds`（默认 `30`）控制，校验类失败（`INVALID_EVIDENCE` / `MODEL_INVALID_OUTPUT` / `MODEL_OUTPUT_LIMIT` / `MODEL_CONFIGURATION_CHANGED`）快速退避（上限 `3` 秒），截止时间与调用预算重新计算。审查与纪要均按 `len(plan.reruns)` 作为 `retry_generation` 扰动工作键与提示词避免同输入死循环。次数上限分别由 `sop.main_final_reruns`（默认 `1`）与 `minutes.final_reruns`（默认 `1`，最大 `3`）控制，每次失败追加到 `plan.reruns`，各次执行记录在 `icc_ai_sop_attempt`，`processing_duration_ms` 只计最后一次执行耗时。用完次数才发布失败终态；普通实时轮不重跑。若 `MAIN_FINAL` 最终仍以 `failed` 且 `retryable=true` 结束且 `main_baseline` 为空，后端重放主会最终批（不新增接口）将自动新建并排入一次新的 `MAIN_FINAL` 任务。 |
 | 数据清理 | 转写、提示/模型消息和业务证据只存于批准的数据边界；日志仅记录 ID、阶段、范围、耗时、token、计数与错误码。授权范围、留存、备份和删除期限上线前由双方确认；清理覆盖 checkpoint、暂存与 outbox 正文副本。 |
 
 ## 7. 接口与源码索引

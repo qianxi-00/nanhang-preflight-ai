@@ -20,7 +20,7 @@ from typing import Any, Iterable, TypeVar
 from sqlalchemy import case, create_engine, delete, func, inspect, or_, select
 from sqlalchemy.engine import Engine
 
-from preflight_ai.platform.db_compat import normalize_database_url, server_engine_kwargs
+from preflight_ai.platform.db_compat import is_server_dialect, normalize_database_url, server_engine_kwargs
 from preflight_ai.platform.qa_turn_store import sessions as qa_sessions, turns as qa_turns
 from preflight_ai.platform.risk_store import risk_runs
 from preflight_ai.platform.sop_v07_store import (
@@ -200,23 +200,34 @@ def prune_history(
             deleted_rows: dict[str, int] = {}
             if apply and drop_ids:
                 for batch_ids in _chunked(drop_ids, effective_batch):
+                    ordered_batch = sorted(batch_ids)
                     with engine.begin() as tx:
+                        # Lock parent meeting rows FOR UPDATE in deterministic order before checking active tasks
+                        # and deleting children, preventing concurrent ingest() from creating orphan child rows
+                        # after physical FK constraints were removed.
+                        if is_server_dialect(tx):
+                            tx.execute(
+                                select(sop_meetings.c.meeting_code)
+                                .where(sop_meetings.c.meeting_code.in_(ordered_batch))
+                                .order_by(sop_meetings.c.meeting_code)
+                                .with_for_update()
+                            ).all()
                         # Re-check active meetings inside the batch transaction to prevent TOCTOU races.
-                        safe_batch = batch_ids
+                        safe_batch = ordered_batch
                         if has_sop_tasks:
                             now_active = {
                                 str(r[0])
                                 for r in tx.execute(
                                     select(sop_tasks.c.meeting_id)
                                     .where(
-                                        sop_tasks.c.meeting_id.in_(batch_ids),
+                                        sop_tasks.c.meeting_id.in_(ordered_batch),
                                         sop_tasks.c.status.in_(_ACTIVE_STATUSES),
                                     )
                                     .distinct()
                                 ).all()
                             }
                             if now_active:
-                                safe_batch = [mid for mid in batch_ids if mid not in now_active]
+                                safe_batch = [mid for mid in ordered_batch if mid not in now_active]
                                 skipped_active += len(now_active)
                         if not safe_batch:
                             continue
@@ -297,19 +308,29 @@ def prune_history(
             deleted_qa: dict[str, int] = {}
             if apply and drop_sids:
                 for batch_sids in _chunked(drop_sids, effective_batch):
+                    ordered_sids = sorted(batch_sids)
                     with engine.begin() as tx:
+                        # Lock parent session rows FOR UPDATE before checking active turns and deleting children,
+                        # matching TurnStore.submit() lock order to prevent orphan turns without physical FKs.
+                        if is_server_dialect(tx):
+                            tx.execute(
+                                select(qa_sessions.c.session_code)
+                                .where(qa_sessions.c.session_code.in_(ordered_sids))
+                                .order_by(qa_sessions.c.session_code)
+                                .with_for_update()
+                            ).all()
                         now_active = {
                             str(r[0])
                             for r in tx.execute(
                                 select(qa_turns.c.session_id)
                                 .where(
-                                    qa_turns.c.session_id.in_(batch_sids),
+                                    qa_turns.c.session_id.in_(ordered_sids),
                                     or_(qa_turns.c.status.is_(None), qa_turns.c.status.in_(_ACTIVE_STATUSES)),
                                 )
                                 .distinct()
                             ).all()
                         }
-                        safe_batch = [sid for sid in batch_sids if sid not in now_active]
+                        safe_batch = [sid for sid in ordered_sids if sid not in now_active]
                         if now_active:
                             skipped_active += len(now_active)
                         if not safe_batch:

@@ -333,7 +333,11 @@ class DatabaseReader:
             with self._engine.connect() as conn:
                 if self._is_sqlite:
                     conn.exec_driver_sql('BEGIN')
-                if not (self._has_table(conn, documents.name) and self._has_table(conn, chunks.name)):
+                if not (
+                    self._has_table(conn, documents.name)
+                    and self._has_table(conn, chunks.name)
+                    and (not version or self._has_table(conn, versions.name))
+                ):
                     return None
 
                 if version:

@@ -25,6 +25,7 @@ from preflight_ai.platform.db_compat import (
     dialect_flags,
     ensure_index,
     insert_ignore,
+    is_server_dialect,
     normalize_database_url,
     release_shared_engine,
     schema_lock,
@@ -127,7 +128,9 @@ def _collect_snapshots(conn, *keep, recent_etags=(), max_keep: int = _FAQ_SNAPSH
     """Delete pushed snapshots not referenced by active head, unfinished turns, or the latest N snapshots.
 
     Legacy provider snapshots stay for the 003 audit. Finished turns referencing evicted snapshots have
-    their ``faq_etag`` cleared first so FK constraints never pin obsolete snapshots indefinitely.
+    their ``faq_etag`` cleared first, then candidate snapshot rows are locked ``FOR UPDATE`` in sorted
+    order before re-checking live ``faq_head`` / ``turns`` references so concurrent ``submit()`` pins
+    cannot be evicted under READ COMMITTED even without physical foreign-key constraints.
     """
     keep_explicit = [etag for etag in dict.fromkeys(keep) if etag is not None]
     limit = max(len(keep_explicit), int(max_keep))
@@ -166,21 +169,39 @@ def _collect_snapshots(conn, *keep, recent_etags=(), max_keep: int = _FAQ_SNAPSH
             else:
                 evict = candidates
             for offset in range(0, len(evict), 200):
-                batch = evict[offset:offset + 200]
+                batch = sorted(evict[offset:offset + 200])
+                # Clear finished turns BEFORE locking faq_snapshots so lock order stays turns -> faq_snapshots
+                # (matching submit(), avoiding deadlocks).
                 conn.execute(
                     update(turns)
                     .where(turns.c.status.is_not(None), turns.c.faq_etag.in_(batch))
                     .values(faq_etag=None)
                 )
-                conn.execute(
-                    faq_snapshots.delete().where(
-                        faq_snapshots.c.etag.in_(batch),
-                        ~exists().where(faq_head.c.etag == faq_snapshots.c.etag),
-                        ~exists().where(turns.c.faq_etag == faq_snapshots.c.etag),
-                    )
+                # Lock candidate snapshot rows FOR UPDATE in deterministic order so any in-flight submit()
+                # holding FOR SHARE commits first and new submit() calls cannot pin these rows mid-GC.
+                lock_stmt = (
+                    select(faq_snapshots.c.etag)
+                    .where(faq_snapshots.c.etag.in_(batch))
+                    .order_by(faq_snapshots.c.etag)
                 )
+                if is_server_dialect(conn):
+                    lock_stmt = lock_stmt.with_for_update()
+                lock_res = conn.execute(lock_stmt)
+                if lock_res is None or not hasattr(lock_res, 'scalars'):
+                    continue
+                locked = list(lock_res.scalars().all())
+                if not locked:
+                    continue
+                # Fresh READ COMMITTED queries see any turn committed by a concurrent submit() before lock acquisition.
+                head_res = conn.execute(select(faq_head.c.etag).where(faq_head.c.etag.in_(locked)))
+                turn_res = conn.execute(select(turns.c.faq_etag).where(turns.c.faq_etag.in_(locked)))
+                pinned_head = set(head_res.scalars().all()) if head_res is not None and hasattr(head_res, 'scalars') else set()
+                pinned_turns = set(turn_res.scalars().all()) if turn_res is not None and hasattr(turn_res, 'scalars') else set()
+                evictable = [tag for tag in locked if tag not in pinned_head and tag not in pinned_turns]
+                if evictable:
+                    conn.execute(faq_snapshots.delete().where(faq_snapshots.c.etag.in_(evictable)))
     except IntegrityError:
-        pass  # A concurrent turn pinned one of them. A later publish collects the rest.
+        pass  # Defensive guard if a legacy DB still carries FK constraints; a later publish collects the rest.
 
 
 def _apply_faq(
@@ -293,13 +314,14 @@ turns = Table(
     Column('lease', String(32), nullable=True, comment='当前执行Worker租约UUID'),
     Column('lease_until', EPOCH_FLOAT, nullable=True, comment='执行租约到期Unix时间戳(秒)'),
     Column('faq_etag', String(128), nullable=True, comment='本轮冻结的标准问答快照ETag'),
-    Column('inputs', JSON, nullable=True, comment='本轮冻结的检索输入与快照引用JSON'),
+    Column('inputs', JSON(none_as_null=True), nullable=True, comment='本轮冻结的检索输入与快照引用JSON'),
     Column('events', JSON, nullable=False, comment='SSE流式输出事件帧序列JSON'),
     *audit_columns(),
     UniqueConstraint('session_id', 'request_id', name='UK_AI_QA_TURN_KEY'),
     comment='算法智能问答轮次记录表',
 )
 Index('IDX_AI_QA_TURN_POS', turns.c.session_id, turns.c.position)
+Index('IDX_AI_QA_TURN_FAQ_ETAG', turns.c.faq_etag, turns.c.status)
 _SNAPSHOT_CACHE_MAX = 256
 _FAQ_CACHE_MAX = 8
 _EVENTS_BATCH_CHUNK = 200
@@ -418,6 +440,12 @@ class TurnStore:
             turns.name,
             'IDX_AI_QA_TURN_TIME',
             'created_at, session_id',
+        )
+        ensure_index(
+            conn,
+            turns.name,
+            'IDX_AI_QA_TURN_FAQ_ETAG',
+            'faq_etag, status',
         )
 
     def _supports_index_snapshots(self, conn) -> bool:
@@ -781,7 +809,7 @@ class TurnStore:
                     scope = scope_query().subquery()
                     rows = conn.execute(select(head.c.etag, scope.c.document_id, scope.c.version, scope.c.file_name)
                                         .select_from(head.outerjoin(scope, true())).order_by(scope.c.document_id)).all()
-                    etag = rows[0].etag
+                    etag = rows[0].etag if rows else None
                     inputs = {'scope': [list(row[1:]) for row in rows if row.document_id is not None] or None}
                 if etag is None:
                     break

@@ -406,7 +406,7 @@ def run(args):
                 if connection.scalar(text('SELECT current_schema()')) != target['schema']:
                     raise ValueError('Dedicated PostgreSQL schema must already exist')
                 existing = inspect(connection).get_table_names()
-                if any(name.startswith(('sop_', 'checkpoints', 'checkpoint_')) for name in existing):
+                if any(name.startswith(('icc_ai_', 'sop_', 'checkpoints', 'checkpoint_')) for name in existing):
                     raise ValueError('Require a fresh isolated schema; refusing to reuse prior run data')
             init_db(store)
             certificate, private_key = output / 'callback-cert.pem', output / 'callback-key.pem'

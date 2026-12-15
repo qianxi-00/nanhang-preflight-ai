@@ -120,7 +120,27 @@ CREATE TABLE `icc_ai_qa_document` (
 
 ---
 
-## 六、未验证项与下一步
+## 六、69 测试环境（`18117`/`18118`，`icc_collab_test`）无感平滑迁移与实测验收
 
-1. **69 测试环境（`18117`/`18118`、`icc_collab_test`）与内网离线包晋级**：本次严格限定于 69 开发环境，待业务与测试确认窗口后再在 69 测试环境执行停服迁移、21 表对账、`--verify-only --drop-old` 与实模压测，并视需要重新打包 `v2.1.0` 内网离线部署包。
+采用**在线预迁不可变大表 + 极短停服窗口迁移可变表 + 全量对账后清旧表**策略完成升级，期间测试环境外部请求（`192.168.16.89`）**零失败**（`status=200` 均平滑完成）：
+
+1. **配置与功能完整保留**：
+   - 新建发布目录 `/data/caoke/.nanhang-sop-v07/releases/d2af0ea/`，原样保留 12 月 14 日业务回调配置（`qa-release-api.env`、`qa-release-worker.env`、`sender-release.env`）；备份 `deploy.sh.bak-430be94` 与 `backups/db_reader.py.bak-430be94`。
+   - 测试控制台仅升级 `tools/test_console/db_reader.py` 适配 `icc_ai_*` 表，**完整保留 12 月 11 日已上线的测试台 ASR 功能**（`asr_client.py`、`parsers.py`、`server.py`、`web/*`）。
+2. **两阶段无感数据迁移（总计 `432,027` 行，21/21 零丢失）**：
+   - **在线预迁（0 停服，耗时 `45.90s`）**：在 `v2.0.2` 持续对外服务期间预建全部 21 张 `icc_ai_*` 表，并预迁不可变大表 `qa_index_chunks`（`1,852` 行，`3.48s`）与 `qa_index_postings`（`424,639` 行，`34.70s`）。
+   - **极短窗口原子切换**：先确认 `sop_active=0, qa_active=0` 后优雅停服业务容器（保持 `ingress` 运行）；复用已预迁的切片与倒排表，耗时 `16.17s` 迁移剩余 19 张表（完整捕获预迁期间业务新写入的 4 条 `qa_turns`：`22 -> 26`），完成 21/21 精确对账后启动 `nanhang-sop-primary:d2af0ea` 并 `nginx -s reload` 刷新上游解析。
+3. **实时接口、历史详情与日志核验**：
+   - `https://192.168.16.69:18117/healthz` 与 `/api/v1/qa/readiness` 均 **HTTP 200**（`ready=true`，`enabled_faq_count=7`，`active_doc_count=3`，`faq_etag` 保持一致）。
+   - `http://192.168.16.69:18118` 全部列表与 DB 实查详情接口（`/api/qa/library/faqs`、`documents`、`chunks`、`/api/sop/history` + `db:1058`、`/api/qa/history` + `db:92fccf87-...`、`/api/risk/history` + `db:risk-06dc32fb27294457`、`/api/history/counts`、首页 `has_asr_ui=True`）均 **HTTP 200**。
+   - 7 个业务/迁移容器日志 **0 Traceback、0 OceanBase SQL 错误**；69 开发环境（`28117`/`28118`）同步复核 **HTTP 200** 未受影响。
+4. **旧表清理与 `icc_collab_test` 合规审计**：
+   - `python -m tools.migrate_tables_to_icc_ai --verify-only --drop-old` 返回退出码 `0`，21/21 对账一致并按子表→父表顺序清理全部 21 张旧表。
+   - `information_schema` 全量审计结果：`icc_ai_* = 21`、旧 21 表残留 `0`、后端业务表 `135` 张完整无损、`313` 列全部小写+下划线且含中文注释、`40` 个索引全合规范（`UK_AI_*`/`IDX_AI_*`）、`0` 物理外键、**`violation_count = 0`**、总计 **`432,027`** 行数据完整留存。
+
+---
+
+## 七、未验证项与下一步
+
+1. **v2.1.0 内网离线部署包与 Git 版本晋级**：待确认后将 `APP_VERSION` 升至 `v2.1.0`，打包并交付 `v2.1.0` 应用精简内网离线包（含 `sql/drop_legacy_21_tables.sql`）至共享目录，并在本地合并 `dev -> test` 与打 `v2.1.0` 标签。
 2. **Git 推送与文档索引更新**：本次提交仅停留在本地 `dev` 分支，未推送远端；仓库内原有 12 月 11 日未提交文件（含 `docs/ai-work/README.md`）均原样保留未触碰，待合并清理后再同步更新索引。

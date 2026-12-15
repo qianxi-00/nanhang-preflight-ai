@@ -8,7 +8,7 @@ name: ${COMPOSE_PROJECT_NAME:-nanhang-preflight-ai}
 
 services:
   app:
-    image: ${APP_IMAGE:-nanhang-preflight-ai}:${APP_VERSION:-v2.0.0}
+    image: ${APP_IMAGE:-nanhang-preflight-ai}:${APP_VERSION:-v2.1.0}
     restart: unless-stopped
     stop_grace_period: 35s
     security_opt:

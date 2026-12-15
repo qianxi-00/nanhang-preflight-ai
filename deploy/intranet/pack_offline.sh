@@ -242,12 +242,19 @@ LOG_LEVEL=INFO
 # APP_PIDS_LIMIT=512
 
 # -------------------- 七、[可选] 业务后端异步回调配置（联调测试期可留空） -------
-# 业务后端接收 SOP/纪要结果的回调地址；留空时自动跳过推送进程且不报错
+# 1) SOP 审查 / 会议纪要结果回调（填完整接口 URL；留空时自动跳过推送进程且不报错）
 SOP_RESULT_URL=
-# 回调接口鉴权 Token（不可与上方 SERVICE_TOKEN 相同）
+# SOP 回调接口鉴权 Token（不可与上方 SERVICE_TOKEN 相同）
 SOP_RESULT_TOKEN=
 # 若 SOP_RESULT_URL 为内网 HTTP 地址，需将同一地址填入此项放行
 SOP_RESULT_ALLOW_HTTP_URLS=
+# 2) 智能问答文档状态回调与原件下载白名单（默认指向容器内测试台 http://127.0.0.1:18118，仅在联调真实后端时取消注释）：
+#    - QA_PROVIDER_BASE_URL 仅填协议+IP+端口（算法自动拼接 /api/v1/qa-provider/document-status，期望返回 HTTP 204）
+#    - QA_FILE_ORIGIN 为允许下载文档原件的源白名单（多个用英文逗号分隔）；注意算法仅向第一个源发送 QA_FILE_TOKEN
+# QA_PROVIDER_BASE_URL=http://10.x.x.x:8080
+# QA_PROVIDER_TOKEN=
+# QA_FILE_ORIGIN=http://10.x.x.x:8080
+# QA_FILE_TOKEN=
 
 # -------------------- 八、【可选】内网向量模型（Embedding）与重排序模型（Rerank）热接入 ----
 # 说明：
