@@ -478,3 +478,52 @@ def test_db_reader_projection_helpers_remain_backward_compatible_with_bool_is_sq
     assert '$[#-1][0]' in str(select(sq_qa_status).compile(dialect=sqlite_d, compile_kwargs={'literal_binds': True}))
     sq_risk = str(select(*_risk_summary_projection_cols(True)).compile(dialect=sqlite_d))
     assert 'json_extract' in sq_risk.lower()
+
+
+def test_db_reader_list_faqs_snapshot_fallback_reads_items_column(tmp_path):
+    """Regression: faq_snapshots.c['items'] must not resolve to ColumnCollection.items method."""
+    from preflight_ai.platform.qa_turn_store import TurnStore, faq_head, faq_snapshots
+
+    db_file = tmp_path / 'faq_snapshot_fallback.sqlite'
+    dsn = f'sqlite:///{db_file.as_posix()}'
+    store = TurnStore(dsn)
+    try:
+        store.initialize()
+        store.publish_faq()
+    finally:
+        store.close()
+
+    reader = DatabaseReader(dsn)
+    try:
+        empty_res = reader.list_faqs()
+        assert empty_res['connected'] is True
+        assert empty_res['total'] == 0
+        assert empty_res['items'] == []
+
+        with create_engine(dsn).begin() as conn:
+            conn.execute(
+                faq_snapshots.insert().values(
+                    etag='push:test-snap',
+                    items=[
+                        {
+                            'faq_id': 'faq-snap-1',
+                            'version': 'v1',
+                            'question': '航前检查要求',
+                            'answer': '按手册执行。',
+                            'category': '测试',
+                            'keywords': ['航前'],
+                        }
+                    ],
+                )
+            )
+            conn.execute(
+                faq_head.update().where(faq_head.c.head_slot == 2).values(etag='push:test-snap', revision=2)
+            )
+
+        res = reader.list_faqs()
+        assert res['connected'] is True
+        assert res['total'] == 1
+        assert res['items'][0]['faq_id'] == 'faq-snap-1'
+        assert res['items'][0]['question'] == '航前检查要求'
+    finally:
+        reader.close()

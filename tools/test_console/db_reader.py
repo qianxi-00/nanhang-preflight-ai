@@ -496,7 +496,7 @@ class DatabaseReader:
                 if not items and self._has_table(conn, faq_head.name) and self._has_table(conn, faq_snapshots.name):
                     etag = conn.scalar(select(faq_head.c.etag).order_by(faq_head.c.head_slot.desc()).limit(1))
                     if etag:
-                        snap = conn.scalar(select(faq_snapshots.c.items).where(faq_snapshots.c.etag == etag))
+                        snap = conn.scalar(select(faq_snapshots.c['items']).where(faq_snapshots.c.etag == etag))
                         if isinstance(snap, list):
                             for entry in snap:
                                 if not isinstance(entry, dict):
