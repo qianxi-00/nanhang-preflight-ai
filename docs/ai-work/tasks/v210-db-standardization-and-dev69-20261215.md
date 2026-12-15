@@ -140,7 +140,27 @@ CREATE TABLE `icc_ai_qa_document` (
 
 ---
 
-## 七、未验证项与下一步
+## 七、全仓对抗评审修复（R1–R8）、双环境滚动升级与 `v2.1.0` 内网包交付
 
-1. **v2.1.0 内网离线部署包与 Git 版本晋级**：待确认后将 `APP_VERSION` 升至 `v2.1.0`，打包并交付 `v2.1.0` 应用精简内网离线包（含 `sql/drop_legacy_21_tables.sql`）至共享目录，并在本地合并 `dev -> test` 与打 `v2.1.0` 标签。
-2. **Git 推送与文档索引更新**：本次提交仅停留在本地 `dev` 分支，未推送远端；仓库内原有 12 月 11 日未提交文件（含 `docs/ai-work/README.md`）均原样保留未触碰，待合并清理后再同步更新索引。
+1. **R1–R8 全部修复与回归测试（`dev @ 4b46a46`）**：
+   - **R1 (P1)**：`qa_turn_store._collect_snapshots()` 在清理已完成轮次后先按 `etag` 顺序 `FOR UPDATE` 锁定候选快照行，再于新 `READ COMMITTED` 读视图复核 `icc_ai_qa_faq_head` 与 `icc_ai_qa_turn` 引用，消除去物理外键后并发 `submit()` 钉住快照被误回收的竞态。
+   - **R2 (P2)**：为 `icc_ai_qa_turn` 增加 `IDX_AI_QA_TURN_FAQ_ETAG(faq_etag, status)` 并在 `TurnStore._ensure_schema_in_tx()` 自动补建，消除 FAQ 发布期间全表扫描。
+   - **R3 (P2)**：6 个可空 `JSON` 列（`icc_ai_qa_version.error`、`icc_ai_qa_turn.inputs`、`icc_ai_sop_task.{plan,result}`、`icc_ai_risk_run.{request_payload,response_payload}`）统一改为 `JSON(none_as_null=True)`，落库保持 SQL `NULL`。
+   - **R4 (P2)**：`tools/prune_test_history.py` 批次删除前在服务端方言上按排序键 `FOR UPDATE` 锁定父表行（`icc_ai_sop_meeting`/`icc_ai_qa_session`），避免并发写入产生孤儿行。
+   - **R5 (P2)**：`TurnStore.submit(scope_query=...)` 增加空 `icc_ai_qa_faq_head` 保护（`rows[0].etag if rows else None`）。
+   - **R6 (P2)**：原地修复未提交排障工具 `tools/bug_triage/server_diag.py` 的 `event.listen(engine, 'connect', safe_set_mysql_readonly)` 挂载方式（未纳入 `dev` 提交）。
+   - **R7 (P2)**：`evals/integration/real_meeting_replay.py` 空库防污染前缀校验补充 `'icc_ai_'`。
+   - **R8 (P3)**：`db_reader.list_chunks()` 补齐 `versions` 表存在性守卫；同步更新 `config.example.yaml`、模块设计文档旧表名及 `deploy/intranet/.env.example`（`APP_VERSION=v2.1.0` 与 QA 回调说明）。
+   - **自动化回归**：`tests/test_db_spec_compliance.py` 新增 3 项专项回归门禁，目标测试集 **`100 passed, 0 failed`** + `node tools/test_console/web_test.mjs` **`38/38 passed`**；`bash -n deploy/intranet/{deploy.sh,pack_offline.sh}` 通过。
+2. **69 开发 & 测试环境滚动升级（`nanhang-sop-primary:4b46a46`）**：
+   - 69 开发环境（`28117`/`28118`，`icc_collab_dev`）与 69 测试环境（`18117`/`18118`，`icc_collab_test`，耗时 `38s`）均已完成滚动升级，所有容器 `Up (healthy)`，`/healthz` 与 `/api/v1/qa/readiness` 均 **HTTP 200**，两库均自动补齐 `IDX_AI_QA_TURN_FAQ_ETAG`（`total_ai_indexes = 41`）。
+3. **`v2.1.0` 内网离线部署包与 3 分片压缩包交付（Share 目录）**：
+   - 完整开箱目录：`\\192.168.16.99\Share\南航航前协作-内网部署包-v2.1.0\`（应用精简镜像 `nanhang-preflight-ai:v2.1.0` `312.96 MiB`、内置 `sql/drop_legacy_21_tables.sql`、`SHA256SUMS.txt` **11/11 PASS**、`.env` 已静默预填内网生产 OceanBase 与 HiAgent 配置且 `APP_VERSION=v2.1.0`）。
+   - 3 分片二级压缩包：`\\192.168.16.99\Share\南航航前协作-内网部署包-v2.1.0-分片压缩包\`（`分片1of3.zip` `38.12 MiB`、`分片2of3.zip` `38.20 MiB`、`分片3of3.zip` `37.95 MiB` + `SPLIT_SHA256SUMS.txt` + `合并恢复说明.txt`，合并 `.tar.gz` `114.95 MiB`，SHA-256 `2d9963e431c7a89cf68fccbf331d872f99e243f4f278877dff4b741be8cd3124`，全字节回环解压与 `deploy.sh 0755` / `.env 0600` 权限校验 **PASS**）。
+
+---
+
+## 八、未验证项与下一步
+
+1. **内网生产部署**：运维按分片目录内 `合并恢复说明.txt` 合并解压，若从 `v2.0.2` 升级且旧库数据不需保留，停旧服务后先在 OceanBase 执行 `sql/drop_legacy_21_tables.sql` 清理旧 21 张算法表，再执行 `bash deploy.sh load && bash deploy.sh check && bash deploy.sh up`。
+2. **Git 推送与文档索引更新**：本地已合并 `dev -> test` 并打 `v2.1.0` 标签（未推送远端，待确认后推送）；仓库内原有 12 月 11 日未提交文件（含 `docs/ai-work/README.md` 与 `tools/bug_triage/`）均原样保留未触碰。
