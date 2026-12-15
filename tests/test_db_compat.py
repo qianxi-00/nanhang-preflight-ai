@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from decimal import Decimal
 import logging
+import re
 from time import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine, inspect, select
+from sqlalchemy import Column, Integer, MetaData, String, Table, UniqueConstraint, create_engine, inspect, select, text
 from sqlalchemy.dialects import mysql as mysql_dialect
 from sqlalchemy.dialects import postgresql as pg_dialect
 from sqlalchemy.dialects import sqlite as sqlite_dialect
@@ -17,11 +19,16 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.schema import CreateTable
 
+from preflight_ai.platform import db_compat
 from preflight_ai.platform.db_compat import (
+    AUDIT_COLUMN_NAMES,
     EPOCH_FLOAT,
     LONG_TEXT,
+    PK_BIGINT,
+    audit_columns,
     char_length_expr,
     db_now,
+    deleted_column,
     dialect_flags,
     ensure_index,
     insert_ignore,
@@ -32,6 +39,7 @@ from preflight_ai.platform.db_compat import (
     schema_lock,
     server_engine_kwargs,
     supports_skip_locked,
+    surrogate_pk,
 )
 
 
@@ -489,3 +497,176 @@ def test_supports_skip_locked_and_oceanbase_index_reflection():
     assert idx_map == {'ix_sop_v07_task_active_head': ('status', 'meeting_id', 'position')}
     ensure_index(live_ob_conn, 'sop_v07_tasks', 'ix_sop_v07_task_active_head', 'status, meeting_id, position')
     assert ob_exec.call_count == 2  # only information_schema queries; zero CREATE INDEX issued
+
+
+def test_standardization_helpers_exports_and_multi_dialect_ddl():
+    for symbol in ('PK_BIGINT', 'AUDIT_COLUMN_NAMES', 'surrogate_pk', 'deleted_column', 'audit_columns'):
+        assert symbol in db_compat.__all__
+
+    assert AUDIT_COLUMN_NAMES == (
+        'creator_staff_num',
+        'creator_staff_name',
+        'create_time',
+        'update_staff_num',
+        'update_staff_name',
+        'update_time',
+        'deleted',
+    )
+    assert PK_BIGINT.compile(dialect=mysql_dialect.dialect()) == 'BIGINT'
+    assert PK_BIGINT.compile(dialect=pg_dialect.dialect()) == 'BIGINT'
+    assert PK_BIGINT.compile(dialect=sqlite_dialect.dialect()) == 'INTEGER'
+
+    meta = MetaData()
+    tbl = Table(
+        'icc_ai_demo_item',
+        meta,
+        surrogate_pk('demo_item_id', '演示记录主键ID'),
+        Column('item_code', String(64), nullable=False, comment='演示业务编码'),
+        Column('label', String(64), nullable=False, default='', server_default=text("''"), comment='标签说明'),
+        *audit_columns(),
+        UniqueConstraint('item_code', name='UK_AI_DEMO_ITEM_CODE'),
+        comment='中文表注释',
+    )
+    # Second table using include_deleted=False + deleted_column() ensures fresh Column instances per call
+    tbl_custom_del = Table(
+        'icc_ai_demo_doc',
+        meta,
+        surrogate_pk('demo_doc_id', '演示文档主键ID'),
+        Column('doc_code', String(64), nullable=False, comment='文档编码'),
+        *audit_columns(include_deleted=False),
+        deleted_column('删除标记：0未删除/1已删除（逻辑删除）'),
+        UniqueConstraint('doc_code', name='UK_AI_DEMO_DOC_CODE'),
+        comment='算法表(含charset)说明',
+    )
+    assert tuple(c.name for c in tbl.columns)[-7:] == AUDIT_COLUMN_NAMES
+    assert tuple(c.name for c in tbl_custom_del.columns)[-7:] == AUDIT_COLUMN_NAMES
+
+    # MySQL / OceanBase DDL (default, MySQL 8.0 with _support_default_function, and OceanBase 4.2.1.11)
+    my_default = mysql_dialect.dialect()
+    my_80 = mysql_dialect.dialect()
+    my_80.server_version_info = (8, 0, 39)
+    my_80._support_default_function = True
+    my_ob = mysql_dialect.dialect()
+    my_ob.server_version_info = (5, 7, 25, 2, 1, 11)
+
+    for dialect in (my_default, my_80, my_ob):
+        my_ddl = str(CreateTable(tbl).compile(dialect=dialect))
+        assert "demo_item_id BIGINT NOT NULL AUTO_INCREMENT COMMENT '演示记录主键ID'" in my_ddl
+        assert "item_code VARCHAR(64) NOT NULL COMMENT '演示业务编码'" in my_ddl
+        assert (
+            "creator_staff_num VARCHAR(50) NOT NULL DEFAULT 'system' COMMENT '创建人员工号（算法服务默认system）'"
+            in my_ddl
+        )
+        assert "creator_staff_name VARCHAR(50) NOT NULL DEFAULT '算法服务' COMMENT '创建人姓名（算法服务默认）'" in my_ddl
+        assert "create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间'" in my_ddl
+        assert (
+            "update_staff_num VARCHAR(50) NOT NULL DEFAULT 'system' COMMENT '更新人员工号（算法服务默认system）'"
+            in my_ddl
+        )
+        assert "update_staff_name VARCHAR(50) NOT NULL DEFAULT '算法服务' COMMENT '更新人姓名（算法服务默认）'" in my_ddl
+        assert (
+            "update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间'"
+            in my_ddl
+        )
+        assert "deleted BOOL NOT NULL DEFAULT false COMMENT '删除标记：0未删除/1已删除'" in my_ddl
+        assert 'PRIMARY KEY (demo_item_id)' in my_ddl
+        assert 'CONSTRAINT `UK_AI_DEMO_ITEM_CODE` UNIQUE (item_code)' in my_ddl
+        assert ") DEFAULT CHARSET=utf8mb4 COMMENT='中文表注释'" in my_ddl
+        # Zero TIMESTAMP column types (only CURRENT_TIMESTAMP expression allowed)
+        assert not re.search(r'(?<!CURRENT_)TIMESTAMP', my_ddl, re.IGNORECASE), my_ddl
+
+    # Table whose comment contains both ')' and 'charset' still gets DEFAULT CHARSET=utf8mb4
+    my_custom_ddl = str(CreateTable(tbl_custom_del).compile(dialect=my_default))
+    assert ") DEFAULT CHARSET=utf8mb4 COMMENT='算法表(含charset)说明'" in my_custom_ddl
+    assert "deleted BOOL NOT NULL DEFAULT false COMMENT '删除标记：0未删除/1已删除（逻辑删除）'" in my_custom_ddl
+
+    # PostgreSQL DDL: BIGSERIAL, no ON UPDATE CURRENT_TIMESTAMP, BOOLEAN DEFAULT false
+    pg_ddl = str(CreateTable(tbl).compile(dialect=pg_dialect.dialect()))
+    assert 'demo_item_id BIGSERIAL NOT NULL' in pg_ddl
+    assert 'ON UPDATE' not in pg_ddl.upper()
+    assert 'update_time TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL' in pg_ddl
+    assert 'deleted BOOLEAN DEFAULT false NOT NULL' in pg_ddl
+    assert 'CHARSET' not in pg_ddl.upper()
+
+    # SQLite DDL: INTEGER PK, DATETIME DEFAULT CURRENT_TIMESTAMP (no ON UPDATE), BOOLEAN DEFAULT 0
+    sq_ddl = str(CreateTable(tbl).compile(dialect=sqlite_dialect.dialect()))
+    assert 'demo_item_id INTEGER NOT NULL' in sq_ddl
+    assert 'PRIMARY KEY (demo_item_id)' in sq_ddl
+    assert 'ON UPDATE' not in sq_ddl.upper()
+    assert 'create_time DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL' in sq_ddl
+    assert 'update_time DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL' in sq_ddl
+    assert 'deleted BOOLEAN DEFAULT 0 NOT NULL' in sq_ddl
+
+
+def test_surrogate_pk_audit_columns_and_insert_ignore_sqlite_roundtrip():
+    meta = MetaData()
+    tbl = Table(
+        'icc_ai_demo_roundtrip',
+        meta,
+        surrogate_pk('demo_rt_id', '演示往返主键ID'),
+        Column('item_code', String(64), nullable=False, comment='业务编码'),
+        Column('label', String(64), nullable=False, default='init', server_default=text("'init'"), comment='状态标签'),
+        *audit_columns(),
+        UniqueConstraint('item_code', name='UK_AI_DEMO_RT_CODE'),
+        comment='往返测试表',
+    )
+
+    eng = create_engine('sqlite:///:memory:')
+    try:
+        meta.create_all(eng)
+        with eng.begin() as conn:
+            # 1. SQLAlchemy insert triggers Python defaults (naive local datetime + system defaults + autoincrement PK)
+            conn.execute(tbl.insert().values(item_code='k1', label='v1'))
+            # 2. Raw SQL insert exercises DB-level server_default on all 7 audit columns
+            conn.execute(text("INSERT INTO icc_ai_demo_roundtrip (item_code) VALUES ('k2')"))
+
+            row1 = conn.execute(select(tbl).where(tbl.c.item_code == 'k1')).mappings().one()
+            row2 = conn.execute(select(tbl).where(tbl.c.item_code == 'k2')).mappings().one()
+
+            assert row1['demo_rt_id'] == 1
+            assert row2['demo_rt_id'] == 2
+            for row in (row1, row2):
+                assert row['creator_staff_num'] == 'system'
+                assert row['creator_staff_name'] == '算法服务'
+                assert row['update_staff_num'] == 'system'
+                assert row['update_staff_name'] == '算法服务'
+                assert isinstance(row['create_time'], datetime) and row['create_time'].tzinfo is None
+                assert isinstance(row['update_time'], datetime) and row['update_time'].tzinfo is None
+                assert row['deleted'] is False
+
+            # 3. UPDATE triggers Python onupdate=_local_now on update_time while keeping create_time unchanged
+            past = datetime(2020, 1, 1, 0, 0, 0)
+            conn.execute(
+                tbl.update().where(tbl.c.item_code == 'k1').values(create_time=past, update_time=past)
+            )
+            conn.execute(tbl.update().where(tbl.c.item_code == 'k1').values(label='v1-updated'))
+            updated = conn.execute(select(tbl).where(tbl.c.item_code == 'k1')).mappings().one()
+            assert updated['label'] == 'v1-updated'
+            assert updated['create_time'] == past
+            assert updated['update_time'] > past + timedelta(days=365)
+            assert updated['update_time'].tzinfo is None
+
+            # 4. insert_ignore with surrogate_pk + named UniqueConstraint ignores duplicates & inserts new rows
+            conn.execute(
+                insert_ignore(conn, tbl, {'item_code': 'k1', 'label': 'dup-ignored'}, index_elements=['item_code'])
+            )
+            conn.execute(
+                insert_ignore(conn, tbl, {'item_code': 'k2', 'label': 'dup-no-idx'})
+            )
+            conn.execute(
+                insert_ignore(conn, tbl, {'item_code': 'k3', 'label': 'v3'}, index_elements=['item_code'])
+            )
+
+            all_rows = {
+                r['item_code']: r
+                for r in conn.execute(select(tbl).order_by(tbl.c.demo_rt_id)).mappings().all()
+            }
+            assert set(all_rows) == {'k1', 'k2', 'k3'}
+            assert all_rows['k1']['label'] == 'v1-updated'
+            assert all_rows['k2']['label'] == 'init'
+            assert all_rows['k3']['demo_rt_id'] == 3
+            assert all_rows['k3']['label'] == 'v3'
+            assert all_rows['k3']['creator_staff_num'] == 'system'
+            assert all_rows['k3']['deleted'] is False
+    finally:
+        eng.dispose()

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 import json
 import logging
 import re
@@ -12,20 +13,43 @@ from threading import Lock
 from time import time
 from typing import Any
 
-from sqlalchemy import Float, LargeBinary, Text, create_engine, extract, func, inspect, select, text
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    Integer,
+    LargeBinary,
+    String,
+    Text,
+    create_engine,
+    extract,
+    false,
+    func,
+    inspect,
+    select,
+    text,
+)
 from sqlalchemy.dialects.mysql import DOUBLE, MEDIUMBLOB, MEDIUMTEXT, insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Engine, URL, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.schema import CreateTable
+from sqlalchemy.schema import CreateColumn, CreateTable, DefaultClause
+from sqlalchemy.sql.elements import ClauseElement
 
 
 __all__ = [
     'EPOCH_FLOAT',
     'LONG_TEXT',
     'LONG_BLOB',
+    'PK_BIGINT',
+    'AUDIT_COLUMN_NAMES',
+    'surrogate_pk',
+    'deleted_column',
+    'audit_columns',
     'ROLE_POOL_QUOTAS',
     'compact_json_serializer',
     'db_error_types',
@@ -53,6 +77,18 @@ EPOCH_FLOAT = Float().with_variant(DOUBLE(asdecimal=False), 'mysql')
 LONG_TEXT = Text().with_variant(MEDIUMTEXT(), 'mysql')
 # 16 MiB MEDIUMBLOB on MySQL/OceanBase to store compact float32 vectors without 64 KiB BLOB truncation.
 LONG_BLOB = LargeBinary().with_variant(MEDIUMBLOB(), 'mysql')
+# 64-bit auto-increment surrogate primary key (BIGINT AUTO_INCREMENT on MySQL/OB, BIGSERIAL on PG, INTEGER on SQLite).
+PK_BIGINT = BigInteger().with_variant(Integer(), 'sqlite')
+
+AUDIT_COLUMN_NAMES: tuple[str, ...] = (
+    'creator_staff_num',
+    'creator_staff_name',
+    'create_time',
+    'update_staff_num',
+    'update_staff_name',
+    'update_time',
+    'deleted',
+)
 
 ROLE_POOL_QUOTAS: dict[str, tuple[int, int]] = {
     'default': (6, 6),
@@ -65,6 +101,109 @@ ROLE_POOL_QUOTAS: dict[str, tuple[int, int]] = {
 }
 
 _IDENT_RE = re.compile(r'^[A-Za-z0-9_]+$')
+_SQL_SINGLE_QUOTED_RE = re.compile(r"'(?:''|\\.|[^'])*'")
+
+
+def _local_now() -> datetime:
+    """Return naive local wall-clock datetime so MySQL/OceanBase DATETIME stores local time without tz errors."""
+    return datetime.now()
+
+
+class _CurrentTimestampOnUpdate(ClauseElement):
+    """Dialect-aware CURRENT_TIMESTAMP server default with MySQL/OceanBase ON UPDATE support."""
+
+
+@compiles(_CurrentTimestampOnUpdate)
+def _compile_current_timestamp_on_update_default(element: Any, compiler: Any, **kw: Any) -> str:
+    return 'CURRENT_TIMESTAMP'
+
+
+@compiles(_CurrentTimestampOnUpdate, 'mysql')
+def _compile_current_timestamp_on_update_mysql(element: Any, compiler: Any, **kw: Any) -> str:
+    return 'CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'
+
+
+def surrogate_pk(name: str, comment: str) -> Column[Any]:
+    """Build a standard single-column BIGINT auto-increment surrogate primary key."""
+    return Column(name, PK_BIGINT, primary_key=True, autoincrement=True, nullable=False, comment=comment)
+
+
+def deleted_column(comment: str = '删除标记：0未删除/1已删除') -> Column[Any]:
+    """Build the standard logical-delete flag column (TINYINT(1)/BOOLEAN NOT NULL DEFAULT 0/false)."""
+    return Column('deleted', Boolean, nullable=False, default=False, server_default=false(), comment=comment)
+
+
+def audit_columns(*, include_deleted: bool = True) -> tuple[Column[Any], ...]:
+    """Build the standard audit and logical-delete columns shared by all icc_ai_* tables."""
+    cols: list[Column[Any]] = [
+        Column(
+            'creator_staff_num',
+            String(50),
+            nullable=False,
+            default='system',
+            server_default=text("'system'"),
+            comment='创建人员工号（算法服务默认system）',
+        ),
+        Column(
+            'creator_staff_name',
+            String(50),
+            nullable=False,
+            default='算法服务',
+            server_default=text("'算法服务'"),
+            comment='创建人姓名（算法服务默认）',
+        ),
+        Column(
+            'create_time',
+            DateTime,
+            nullable=False,
+            default=_local_now,
+            server_default=func.current_timestamp(),
+            comment='创建时间',
+        ),
+        Column(
+            'update_staff_num',
+            String(50),
+            nullable=False,
+            default='system',
+            server_default=text("'system'"),
+            comment='更新人员工号（算法服务默认system）',
+        ),
+        Column(
+            'update_staff_name',
+            String(50),
+            nullable=False,
+            default='算法服务',
+            server_default=text("'算法服务'"),
+            comment='更新人姓名（算法服务默认）',
+        ),
+        Column(
+            'update_time',
+            DateTime,
+            nullable=False,
+            default=_local_now,
+            onupdate=_local_now,
+            server_default=DefaultClause(_CurrentTimestampOnUpdate()),
+            comment='更新时间',
+        ),
+    ]
+    if include_deleted:
+        cols.append(deleted_column())
+    return tuple(cols)
+
+
+@compiles(CreateColumn, 'mysql')
+def _compile_mysql_create_column_canonical_comment(element: CreateColumn, compiler: Any, **kw: Any) -> str | None:
+    """Place MySQL/OceanBase column COMMENT after AUTO_INCREMENT / DEFAULT for canonical DDL."""
+    ddl = compiler.visit_create_column(element, **kw)
+    if ddl is None:
+        return None
+    column = element.element
+    if column.comment is None or column.constraints:
+        return ddl
+    marker = ' COMMENT ' + compiler.sql_compiler.render_literal_value(column.comment, String())
+    if marker in ddl and not ddl.endswith(marker):
+        ddl = ddl.replace(marker, '', 1) + marker
+    return ddl
 
 
 @compiles(CreateTable, 'mysql')
@@ -78,15 +217,22 @@ def _compile_mysql_create_table_utf8mb4(element: CreateTable, compiler: Any, **k
         for opt in ('charset', 'default_charset', 'character_set', 'default_character_set')
     ):
         return ddl
-    tail_idx = ddl.rfind(')')
-    tail_upper = ddl[tail_idx:].upper() if tail_idx != -1 else ddl.upper()
+    post_opts = compiler.post_create_table(table) if table is not None else ''
+    stripped = ddl.rstrip()
+    suffix = ddl[len(stripped):]
+    semi = ';' if stripped.endswith(';') else ''
+    if semi:
+        stripped = stripped[:-1]
+    if post_opts and stripped.endswith(post_opts):
+        unquoted_opts = _SQL_SINGLE_QUOTED_RE.sub('', post_opts).upper()
+        if 'CHARSET' in unquoted_opts or 'CHARACTER SET' in unquoted_opts:
+            return ddl
+        prefix = stripped[: len(stripped) - len(post_opts)]
+        return f'{prefix} DEFAULT CHARSET=utf8mb4 {post_opts}{semi}{suffix}'
+    tail_idx = stripped.rfind(')')
+    tail_upper = _SQL_SINGLE_QUOTED_RE.sub('', stripped[tail_idx:] if tail_idx != -1 else stripped).upper()
     if 'CHARSET' not in tail_upper and 'CHARACTER SET' not in tail_upper:
-        stripped = ddl.rstrip()
-        suffix = ddl[len(stripped):]
-        if stripped.endswith(';'):
-            ddl = f'{stripped[:-1]} DEFAULT CHARSET=utf8mb4;{suffix}'
-        else:
-            ddl = f'{stripped} DEFAULT CHARSET=utf8mb4{suffix}'
+        return f'{stripped} DEFAULT CHARSET=utf8mb4{semi}{suffix}'
     return ddl
 
 
