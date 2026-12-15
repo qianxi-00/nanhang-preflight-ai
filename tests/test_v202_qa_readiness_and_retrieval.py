@@ -597,9 +597,9 @@ def test_q13_overlong_query_token_stays_on_inverted_index_without_full_scan(tmp_
         finally:
             event.remove(store.engine, 'before_cursor_execute', cap)
         assert len(hits) == 1 and long_token in hits[0]['quote']
-        assert any('from qa_index_postings' in s for s in sql_seen)
+        assert any('from icc_ai_qa_posting' in s for s in sql_seen)
         # Chunk fetch must be narrow PK lookup (IN (...)), not full version scan!
-        chunk_sqls = [s for s in sql_seen if 'from qa_index_chunks' in s]
+        chunk_sqls = [s for s in sql_seen if 'from icc_ai_qa_chunk' in s]
         assert chunk_sqls and all('position' in s for s in chunk_sqls)
     finally:
         store.close()
@@ -887,14 +887,14 @@ def test_qa_p0_1_stage_chunks_and_batched_delete_cas_fence_prevents_overwrite(tm
         assert ok_a is False
         assert worker_b_finished[0] is True
 
-        # Verify strict lock order in batch 1: UPDATE qa_index_versions precedes DELETE qa_index_postings -> DELETE qa_index_chunks.
-        first_postings_del = next(i for i, s in enumerate(sql_events) if s.startswith('DELETE FROM QA_INDEX_POSTINGS'))
-        first_chunks_del = next(i for i, s in enumerate(sql_events) if s.startswith('DELETE FROM QA_INDEX_CHUNKS'))
+        # Verify strict lock order in batch 1: UPDATE icc_ai_qa_version precedes DELETE icc_ai_qa_posting -> DELETE icc_ai_qa_chunk.
+        first_postings_del = next(i for i, s in enumerate(sql_events) if s.startswith('DELETE FROM ICC_AI_QA_POSTING'))
+        first_chunks_del = next(i for i, s in enumerate(sql_events) if s.startswith('DELETE FROM ICC_AI_QA_CHUNK'))
         prior_ver_updates = [
             i for i, s in enumerate(sql_events[:first_postings_del])
-            if s.startswith('UPDATE QA_INDEX_VERSIONS') and 'LEASE_UNTIL' in s
+            if s.startswith('UPDATE ICC_AI_QA_VERSION') and 'LEASE_UNTIL' in s
         ]
-        assert prior_ver_updates, 'CAS UPDATE on qa_index_versions did not precede batch deletes!'
+        assert prior_ver_updates, 'CAS UPDATE on icc_ai_qa_version did not precede batch deletes!'
         assert first_postings_del < first_chunks_del
 
         # Stale Worker A now retries _stage_chunks AND _delete_version_rows_batched with its dead lease -> MUST return False & touch ZERO rows!
@@ -1196,7 +1196,7 @@ def test_qa_p1_3_smaller_batches_batched_backfill_and_bounded_lex_cache(tmp_path
         # Wipe postings and reset postings_ready=FALSE to trigger upgrade backfill.
         with store.engine.begin() as conn:
             conn.execute(postings_table.delete())
-            conn.execute(text("UPDATE qa_index_versions SET postings_ready = FALSE WHERE document_id = 'doc-bf'"))
+            conn.execute(text("UPDATE icc_ai_qa_version SET postings_ready = FALSE WHERE document_id = 'doc-bf'"))
 
         orig_tx = store._transaction
         tx_counter = [0]
@@ -1216,7 +1216,7 @@ def test_qa_p1_3_smaller_batches_batched_backfill_and_bounded_lex_cache(tmp_path
         # 1 DDL tx + 1 list-missing tx + 3 batched backfill txs (100 + 100 + 50) = 5 txs!
         assert tx_counter[0] >= 5
         with store.engine.connect() as conn:
-            ready = conn.scalar(text("SELECT postings_ready FROM qa_index_versions WHERE document_id = 'doc-bf'"))
+            ready = conn.scalar(text("SELECT postings_ready FROM icc_ai_qa_version WHERE document_id = 'doc-bf'"))
             assert bool(ready) is True
         # Cold L2 search finds chunks from batch 1, batch 2, and batch 3!
         with store._cache_lock:
@@ -1300,7 +1300,7 @@ def test_qa_p2_2_sync_item_create_and_ensure_fresh_faq_ready_self_heal(tmp_path)
 
         # 2. Same for update on a disabled FAQ when head2.etag is NULL (e.g. after begin_faq_sync on legacy DB).
         with store.engine.begin() as conn:
-            conn.execute(faq_head.update().where(faq_head.c.id == 2).values(etag=None))
+            conn.execute(faq_head.update().where(faq_head.c.head_slot == 2).values(etag=None))
         assert store.sync_item({
             'faq_id': 'f-create', 'version': 'v2', 'operation': 'update',
             'question': '修订未启用问题？', 'answer': '修订答案。',
@@ -1668,7 +1668,7 @@ def test_qa_r2_p3_2_caps_lazy_recheck_and_gc_deadlock_1213_retry(tmp_path, monke
                 attempts[0] += 1
                 if attempts[0] <= 2:
                     raise OperationalError(
-                        'DELETE FROM qa_index_postings',
+                        'DELETE FROM icc_ai_qa_posting',
                         {},
                         Exception(1213, 'Deadlock found when trying to get lock; try restarting transaction'),
                     )

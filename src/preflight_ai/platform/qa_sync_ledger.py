@@ -5,9 +5,14 @@ import re
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
-from sqlalchemy import JSON, Column, Integer, MetaData, String, Table, func, select
+from sqlalchemy import JSON, Column, Integer, MetaData, String, Table, UniqueConstraint, func, select, text
 
-from preflight_ai.platform.db_compat import compact_json_serializer, insert_ignore
+from preflight_ai.platform.db_compat import (
+    audit_columns,
+    compact_json_serializer,
+    insert_ignore,
+    surrogate_pk,
+)
 
 
 log = logging.getLogger(__name__)
@@ -18,14 +23,31 @@ WORKER_WAKE_CHANNEL = 'qa_worker_wake'
 
 metadata = MetaData()
 heads = Table(
-    'qa_sync_heads', metadata,
-    Column('kind', String(16), primary_key=True), Column('resource_id', String(128), primary_key=True),
-    Column('version', Integer, nullable=False), Column('operation', String(16)),
+    'icc_ai_qa_sync_head', metadata,
+    surrogate_pk('qa_sync_head_id', '同步版本头主键ID'),
+    Column('kind', String(16), nullable=False, comment='同步资源类型（faq标准问答/document知识文档）'),
+    Column('resource_id', String(128), nullable=False, comment='外部资源唯一标识（faq_id或document_id）'),
+    Column('version', Integer, nullable=False, default=0, server_default=text('0'), comment='当前已生效同步版本号'),
+    Column(
+        'operation',
+        String(16),
+        nullable=True,
+        comment='最近一次同步操作类型（create新增/update更新/enable启用/disable停用/delete删除/seed迁移水印）',
+    ),
+    *audit_columns(),
+    UniqueConstraint('kind', 'resource_id', name='UK_AI_QA_SHEAD_KEY'),
+    comment='算法问答知识同步版本头表',
 )
 receipts = Table(
-    'qa_sync_receipts', metadata,
-    Column('kind', String(16), primary_key=True), Column('resource_id', String(128), primary_key=True),
-    Column('version', Integer, primary_key=True), Column('payload', JSON, nullable=False),
+    'icc_ai_qa_sync_receipt', metadata,
+    surrogate_pk('qa_sync_receipt_id', '同步幂等回执主键ID'),
+    Column('kind', String(16), nullable=False, comment='同步资源类型（faq标准问答/document知识文档）'),
+    Column('resource_id', String(128), nullable=False, comment='外部资源唯一标识（faq_id或document_id）'),
+    Column('version', Integer, nullable=False, comment='已处理的同步版本号'),
+    Column('payload', JSON, nullable=False, comment='原始同步请求体JSON（用于幂等重放比对）'),
+    *audit_columns(),
+    UniqueConstraint('kind', 'resource_id', 'version', name='UK_AI_QA_SRCPT_KEY'),
+    comment='算法问答知识同步幂等回执表',
 )
 
 
@@ -56,7 +78,9 @@ def apply_item(conn, item, kind, apply, *, validate_new=None):
     key = {'kind': kind, 'resource_id': resource_id}
     # With a unique head even the first concurrent create has a row to lock.
     if version == 1 and operation == 'create':
-        conn.execute(insert_ignore(conn, heads, {**key, 'version': 0}))
+        conn.execute(insert_ignore(
+            conn, heads, {**key, 'version': 0}, index_elements=[heads.c.kind, heads.c.resource_id],
+        ))
     head = conn.execute(select(heads).filter_by(**key).with_for_update()).mappings().one_or_none()
     current = head['version'] if head else 0
     if version <= current:

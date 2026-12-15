@@ -32,28 +32,28 @@ def test_incomplete_schema_rejects_new_work_and_history_still_replays(tmp_path, 
         turns.store.initialize()
         knowledge.store.initialize()
         with closing(sqlite3.connect(path)) as db:
-            db.execute('INSERT INTO qa_faq_snapshots(etag,items) VALUES (?,?)', ('"old"', '[]'))
-            db.execute('UPDATE qa_faq_head SET etag=? WHERE id=1', ('"old"',))
-            db.execute('INSERT INTO qa_sessions (id,position) VALUES (?,1)', (ASK['session_id'],))
-            db.execute('INSERT INTO qa_turns (session_id,request_id,question,position,status,created_at,deadline,events) '
+            db.execute('INSERT INTO icc_ai_qa_faq_snapshot(etag,items) VALUES (?,?)', ('"old"', '[]'))
+            db.execute('UPDATE icc_ai_qa_faq_head SET etag=? WHERE head_slot=1', ('"old"',))
+            db.execute('INSERT INTO icc_ai_qa_session (session_code,position) VALUES (?,1)', (ASK['session_id'],))
+            db.execute('INSERT INTO icc_ai_qa_turn (session_id,request_id,question,position,status,created_at,deadline,events) '
                        'VALUES (?,?,?,1,\'faq_answered\',1,2,?)',
                        (ASK['session_id'], ASK['request_id'], json.dumps(ASK['question']), json.dumps(FRAMES)))
             if schema == 'legacy':
-                db.executescript('DROP TABLE qa_sync_heads; DROP TABLE qa_sync_receipts; DROP TABLE qa_faq_current;')
+                db.executescript('DROP TABLE icc_ai_qa_sync_head; DROP TABLE icc_ai_qa_sync_receipt; DROP TABLE icc_ai_qa_faq_current;')
             if schema in ('legacy', 'only-faq-upgraded'):
                 db.executescript('''
-                    ALTER TABLE qa_index_documents DROP COLUMN enabled;
-                    ALTER TABLE qa_index_documents DROP COLUMN deleted;
-                    ALTER TABLE qa_index_versions DROP COLUMN category;
-                    ALTER TABLE qa_index_versions DROP COLUMN display_name;
-                    ALTER TABLE qa_index_versions DROP COLUMN actual_format;
-                    DROP TABLE qa_index_outbox;
-                    CREATE TABLE qa_index_outbox (document_id VARCHAR, version INTEGER, payload JSON NOT NULL,
+                    ALTER TABLE icc_ai_qa_document DROP COLUMN enabled;
+                    ALTER TABLE icc_ai_qa_document DROP COLUMN deleted;
+                    ALTER TABLE icc_ai_qa_version DROP COLUMN category;
+                    ALTER TABLE icc_ai_qa_version DROP COLUMN display_name;
+                    ALTER TABLE icc_ai_qa_version DROP COLUMN actual_format;
+                    DROP TABLE icc_ai_qa_outbox;
+                    CREATE TABLE icc_ai_qa_outbox (document_id VARCHAR, version INTEGER, payload JSON NOT NULL,
                         ready_at FLOAT, attempts INTEGER NOT NULL, lease VARCHAR, lease_until FLOAT,
                         PRIMARY KEY (document_id, version));
                 ''')
             else:
-                db.execute('DROP TABLE qa_index_chunks')
+                db.execute('DROP TABLE icc_ai_qa_chunk')
             db.commit()
             before = list(db.iterdump())
             with TestClient(create_qa_app(settings, turns, knowledge), headers={'Authorization': 'Bearer gate-api'}) as api:

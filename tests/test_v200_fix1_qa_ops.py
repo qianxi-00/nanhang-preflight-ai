@@ -665,7 +665,7 @@ def test_p1_5_p2_1_p2_3_partial_embedding_safety_byte_batching_and_4xx_abort(tmp
         upd_sqls: list[str] = []
 
         def cap_upd(conn, cursor, statement, parameters, context, executemany):
-            if statement.lower().startswith('update qa_index_chunks'):
+            if statement.lower().startswith('update icc_ai_qa_chunk'):
                 upd_sqls.append(statement)
 
         event.listen(store.engine, 'before_cursor_execute', cap_upd)

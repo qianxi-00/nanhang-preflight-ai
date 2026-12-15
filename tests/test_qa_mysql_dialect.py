@@ -48,20 +48,21 @@ def test_all_qa_tables_compile_valid_mysql_ddl():
     dialect = mysql_dialect.dialect()
     tables = _all_qa_tables()
     expected_tables = {
-        'qa_sync_heads',
-        'qa_sync_receipts',
-        'qa_faq_snapshots',
-        'qa_faq_head',
-        'qa_faq_current',
-        'qa_sessions',
-        'qa_index_snapshots',
-        'qa_turns',
-        'qa_index_documents',
-        'qa_index_versions',
-        'qa_index_chunks',
-        'qa_index_outbox',
+        'icc_ai_qa_sync_head',
+        'icc_ai_qa_sync_receipt',
+        'icc_ai_qa_faq_snapshot',
+        'icc_ai_qa_faq_head',
+        'icc_ai_qa_faq_current',
+        'icc_ai_qa_session',
+        'icc_ai_qa_index_snapshot',
+        'icc_ai_qa_turn',
+        'icc_ai_qa_document',
+        'icc_ai_qa_version',
+        'icc_ai_qa_chunk',
+        'icc_ai_qa_posting',
+        'icc_ai_qa_outbox',
     }
-    assert expected_tables <= set(tables)
+    assert set(tables) == expected_tables
 
     ddls = {}
     for name, table in tables.items():
@@ -70,27 +71,37 @@ def test_all_qa_tables_compile_valid_mysql_ddl():
         # MySQL/OceanBase rejects unsized VARCHAR and loses epoch precision on 32-bit FLOAT.
         assert not re.search(r'\bVARCHAR\b(?!\s*\()', ddl), f'unsized VARCHAR in {name}:\n{ddl}'
         assert not re.search(r'\bFLOAT\b', ddl), f'32-bit FLOAT in {name}:\n{ddl}'
+        assert 'FOREIGN KEY' not in ddl.upper(), f'physical FK in {name}:\n{ddl}'
+        assert not re.search(r'(?<!CURRENT_)\bTIMESTAMP\b', ddl.upper()), f'TIMESTAMP type in {name}:\n{ddl}'
+        assert 'DEFAULT CHARSET=utf8mb4' in ddl, f'missing utf8mb4 in {name}:\n{ddl}'
+        assert 'COMMENT=' in ddl, f'missing table comment in {name}:\n{ddl}'
         for idx in table.indexes:
             idx_ddl = str(CreateIndex(idx).compile(dialect=dialect))
             assert 'IF NOT EXISTS' not in idx_ddl
             assert ' WHERE ' not in idx_ddl.upper()
 
-    assert 'etag VARCHAR(128) NOT NULL' in ddls['qa_faq_snapshots']
-    assert 'etag VARCHAR(128)' in ddls['qa_faq_head']
-    assert 'faq_etag VARCHAR(128)' in ddls['qa_turns']
-    assert 'created_at DOUBLE NOT NULL' in ddls['qa_turns']
-    assert 'deadline DOUBLE NOT NULL' in ddls['qa_turns']
-    assert 'lease_until DOUBLE' in ddls['qa_turns']
+    assert 'etag VARCHAR(128) NOT NULL' in ddls['icc_ai_qa_faq_snapshot']
+    assert 'head_slot INTEGER NOT NULL' in ddls['icc_ai_qa_faq_head']
+    assert 'etag VARCHAR(128)' in ddls['icc_ai_qa_faq_head']
+    assert 'session_code VARCHAR(36) NOT NULL' in ddls['icc_ai_qa_session']
+    assert 'faq_etag VARCHAR(128)' in ddls['icc_ai_qa_turn']
+    assert 'created_at DOUBLE NOT NULL' in ddls['icc_ai_qa_turn']
+    assert 'deadline DOUBLE NOT NULL' in ddls['icc_ai_qa_turn']
+    assert 'lease_until DOUBLE' in ddls['icc_ai_qa_turn']
 
-    assert 'embedding_id VARCHAR(512)' in ddls['qa_index_versions']
-    assert 'queued_at DOUBLE NOT NULL' in ddls['qa_index_versions']
-    assert 'lease_until DOUBLE' in ddls['qa_index_versions']
-    assert 'quote MEDIUMTEXT NOT NULL' in ddls['qa_index_chunks']
-    assert 'terms MEDIUMTEXT NOT NULL' in ddls['qa_index_chunks']
-    assert 'term VARCHAR(64) COLLATE utf8mb4_bin NOT NULL' in ddls['qa_index_postings']
-    assert 'ready_at DOUBLE' in ddls['qa_index_outbox']
-    assert 'lease_until DOUBLE' in ddls['qa_index_outbox']
-    # Redundant prefix indexes removed in v2.0.0.
+    assert 'embedding_id VARCHAR(512)' in ddls['icc_ai_qa_version']
+    assert 'queued_at DOUBLE NOT NULL' in ddls['icc_ai_qa_version']
+    assert 'lease_until DOUBLE' in ddls['icc_ai_qa_version']
+    assert 'chunk_count INTEGER' in ddls['icc_ai_qa_version']
+    assert 'total_chars INTEGER' in ddls['icc_ai_qa_version']
+    assert 'postings_ready BOOL NOT NULL DEFAULT false' in ddls['icc_ai_qa_version']
+    assert 'updated_at DOUBLE' in ddls['icc_ai_qa_version']
+    assert 'quote MEDIUMTEXT NOT NULL' in ddls['icc_ai_qa_chunk']
+    assert 'terms MEDIUMTEXT NOT NULL' in ddls['icc_ai_qa_chunk']
+    assert 'term VARCHAR(64) COLLATE utf8mb4_bin NOT NULL' in ddls['icc_ai_qa_posting']
+    assert 'ready_at DOUBLE' in ddls['icc_ai_qa_outbox']
+    assert 'lease_until DOUBLE' in ddls['icc_ai_qa_outbox']
+    # Redundant prefix indexes remain absent on static Table definitions.
     assert 'ix_qa_index_versions_queue' not in {idx.name for idx in qa_index_store.versions.indexes}
     assert 'ix_qa_index_outbox_ready' not in {idx.name for idx in qa_index_store.outbox.indexes}
 
@@ -164,7 +175,7 @@ def test_sync_ledger_apply_item_mysql_uses_insert_ignore():
     def execute(stmt, *args, **kwargs):
         sql = _compile_mysql(stmt)
         executed.append(sql)
-        if sql.startswith('SELECT qa_sync_heads.'):
+        if sql.startswith('SELECT icc_ai_qa_sync_head.'):
             return FakeResult({'kind': 'faq', 'resource_id': 'f1', 'version': 0, 'operation': None})
         return FakeResult()
 
@@ -176,7 +187,7 @@ def test_sync_ledger_apply_item_mysql_uses_insert_ignore():
     res = qa_sync_ledger.apply_item(fake_conn, item, 'faq', lambda c, it, prev: applied.append(it))
     assert res == {'faq_id': 'f1', 'version': 'v1', 'result': 'ok'}
     assert len(applied) == 1
-    assert executed[0].startswith('INSERT IGNORE INTO qa_sync_heads')
+    assert executed[0].startswith('INSERT IGNORE INTO icc_ai_qa_sync_head')
     assert 'ON CONFLICT' not in executed[0]
     assert 'FOR UPDATE' in executed[1]
 
@@ -200,9 +211,9 @@ def test_apply_faq_update_has_no_returning_on_mysql():
         def execute(self, stmt, *args, **kwargs):
             sql = _compile_mysql(stmt)
             executed.append(sql)
-            if sql.startswith('SELECT qa_faq_head.etag'):
+            if sql.startswith('SELECT icc_ai_qa_faq_head.etag'):
                 return FakeResult('push:prev')
-            if sql.startswith('SELECT qa_faq_current.enabled'):
+            if sql.startswith('SELECT icc_ai_qa_faq_current.enabled'):
                 return FakeResult(self.enabled_value)
             return FakeResult()
 
@@ -217,10 +228,10 @@ def test_apply_faq_update_has_no_returning_on_mysql():
     item = {'faq_id': 'f1', 'version': 'v2', 'operation': 'update', 'question': 'q2', 'answer': 'a2'}
     _apply_faq(FakeConn(enabled_value=True), item, None, publish=True)
 
-    assert any(sql.startswith('INSERT IGNORE INTO qa_faq_head') for sql in executed)
-    assert any(sql.startswith('UPDATE qa_faq_current SET content=') for sql in executed)
-    assert any(sql.startswith('SELECT qa_faq_current.enabled') for sql in executed)
-    assert any(sql.startswith('INSERT IGNORE INTO qa_faq_snapshots') for sql in executed)
+    assert any(sql.startswith('INSERT IGNORE INTO icc_ai_qa_faq_head') for sql in executed)
+    assert any(sql.startswith('UPDATE icc_ai_qa_faq_current SET content=') for sql in executed)
+    assert any(sql.startswith('SELECT icc_ai_qa_faq_current.enabled') for sql in executed)
+    assert any(sql.startswith('INSERT IGNORE INTO icc_ai_qa_faq_snapshot') for sql in executed)
     assert all('RETURNING' not in sql.upper() for sql in executed)
     assert all('ON CONFLICT' not in sql.upper() for sql in executed)
 
@@ -236,8 +247,8 @@ def test_turn_store_mysql_sql_helpers_submit_initialize_and_events():
     )
     _ensure_push_head(fake_conn)
     _publish_faq(fake_conn, None)
-    assert seen_sql[0].startswith('INSERT IGNORE INTO qa_faq_head')
-    assert any(s.startswith('INSERT IGNORE INTO qa_faq_snapshots') for s in seen_sql)
+    assert seen_sql[0].startswith('INSERT IGNORE INTO icc_ai_qa_faq_head')
+    assert any(s.startswith('INSERT IGNORE INTO icc_ai_qa_faq_snapshot') for s in seen_sql)
     assert all('ON CONFLICT' not in s.upper() for s in seen_sql)
 
     # Verify TurnStore._store_inputs, _ensure_schema_in_tx, submit(), and events() on MySQL
@@ -253,7 +264,7 @@ def test_turn_store_mysql_sql_helpers_submit_initialize_and_events():
         )
         pinned = store._store_inputs(tx_conn, {'scope': [['d1', 1, 'a.pdf']]})
         assert 'snapshot_id' in pinned
-        assert stored_sql[0].startswith('INSERT IGNORE INTO qa_index_snapshots')
+        assert stored_sql[0].startswith('INSERT IGNORE INTO icc_ai_qa_index_snapshot')
 
         # Verify _ensure_schema_in_tx creates MySQL-safe indexes (no IF NOT EXISTS, no WHERE)
         idx_sql = []
@@ -266,8 +277,8 @@ def test_turn_store_mysql_sql_helpers_submit_initialize_and_events():
         with patch('preflight_ai.platform.db_compat.inspect', return_value=insp):
             store._ensure_schema_in_tx(idx_conn)
         assert idx_sql == [
-            'CREATE INDEX ix_qa_turns_active_queue ON qa_turns (status, deadline, lease_until, created_at)',
-            'CREATE INDEX ix_qa_turns_created_session ON qa_turns (created_at, session_id)',
+            'CREATE INDEX IDX_AI_QA_TURN_QUEUE ON icc_ai_qa_turn (status, deadline, lease_until, created_at)',
+            'CREATE INDEX IDX_AI_QA_TURN_TIME ON icc_ai_qa_turn (created_at, session_id)',
         ]
 
         # Verify initialize() runs schema_lock + metadata.create_all + MySQL indexes + INSERT IGNORE faq_head
@@ -300,11 +311,11 @@ def test_turn_store_mysql_sql_helpers_submit_initialize_and_events():
         assert create_all_called == [init_conn]
         assert any('GET_LOCK' in s for s, _ in init_scalars)
         assert any('RELEASE_LOCK' in s for s, _ in init_scalars)
-        assert init_sql[-1].startswith('INSERT IGNORE INTO qa_faq_head')
+        assert init_sql[-1].startswith('INSERT IGNORE INTO icc_ai_qa_faq_head')
         assert all('ON CONFLICT' not in s.upper() for s in init_sql)
         assert all('IF NOT EXISTS' not in s for s in init_sql)
 
-        # Verify submit() uses INSERT IGNORE for qa_sessions and LOCK IN SHARE MODE (not KEY SHARE)
+        # Verify submit() uses INSERT IGNORE for icc_ai_qa_session and LOCK IN SHARE MODE (not KEY SHARE)
         submit_sql = []
 
         class SubmitConn:
@@ -320,13 +331,13 @@ def test_turn_store_mysql_sql_helpers_submit_initialize_and_events():
                 submit_sql.append(sql)
                 if 'UNIX_TIMESTAMP(NOW(6))' in sql:
                     return Decimal('1700000000.500000')
-                if 'qa_sessions.position' in sql:
+                if 'icc_ai_qa_session.position' in sql:
                     return 0
-                if 'qa_turns.question' in sql:
+                if 'icc_ai_qa_turn.question' in sql:
                     return None
-                if 'qa_faq_head.etag' in sql:
+                if 'icc_ai_qa_faq_head.etag' in sql:
                     return 'push:abc'
-                if 'qa_faq_snapshots.etag' in sql:
+                if 'icc_ai_qa_faq_snapshot.etag' in sql:
                     return 'push:abc'
                 return None
 
@@ -339,8 +350,8 @@ def test_turn_store_mysql_sql_helpers_submit_initialize_and_events():
         store._transaction = fake_tx
         err = store.submit('s1', 'r1', '问题', {'scope': None}, 30, lambda rid: ('done', {'status': 'timeout'}))
         assert err is None
-        assert any(s.startswith('INSERT IGNORE INTO qa_sessions') for s in submit_sql)
-        pin_queries = [s for s in submit_sql if 'FROM qa_faq_snapshots' in s]
+        assert any(s.startswith('INSERT IGNORE INTO icc_ai_qa_session') for s in submit_sql)
+        pin_queries = [s for s in submit_sql if 'FROM icc_ai_qa_faq_snapshot' in s]
         assert len(pin_queries) == 1
         assert 'LOCK IN SHARE MODE' in pin_queries[0]
         assert 'KEY SHARE' not in pin_queries[0]
@@ -395,7 +406,7 @@ def test_index_store_mysql_sql_compilation_ensure_schema_and_char_length():
             )[1],
         )
         store._document(fake_conn, 'd1', create=True)
-        assert doc_sql[0].startswith('INSERT IGNORE INTO qa_index_documents')
+        assert doc_sql[0].startswith('INSERT IGNORE INTO icc_ai_qa_document')
         assert 'ON CONFLICT' not in doc_sql[0]
 
         notice_sql = []
@@ -404,7 +415,7 @@ def test_index_store_mysql_sql_compilation_ensure_schema_and_char_length():
             execute=lambda stmt, *a, **kw: notice_sql.append(_compile_mysql(stmt)),
         )
         store._queue_notice(notice_conn, {'document_id': 'd1', 'version': 1}, 'completed', 1700000000.5)
-        assert notice_sql[0].startswith('INSERT IGNORE INTO qa_index_outbox')
+        assert notice_sql[0].startswith('INSERT IGNORE INTO icc_ai_qa_outbox')
         assert 'ON CONFLICT' not in notice_sql[0]
 
         # ensure_schema() on MySQL: schema_lock + MySQL indexes + CHAR_LENGTH backfill + postings backfill outside lock
@@ -427,15 +438,15 @@ def test_index_store_mysql_sql_compilation_ensure_schema_and_char_length():
             def execute(self, stmt, params=None):
                 sql = _compile_mysql(stmt) if hasattr(stmt, 'compile') else str(stmt)
                 schema_sql.append((sql, params))
-                if sql.startswith('INSERT IGNORE INTO qa_index_postings'):
+                if sql.startswith('INSERT IGNORE INTO icc_ai_qa_posting'):
                     timeline.append('INSERT_POSTINGS')
-                if sql.startswith('SELECT document_id, version FROM qa_index_versions'):
+                if sql.startswith('SELECT document_id, version FROM icc_ai_qa_version'):
                     return SimpleNamespace(all=lambda: [('d1', 1)])
-                if sql.startswith('SELECT qa_index_versions.status, postings_ready'):
+                if sql.startswith('SELECT icc_ai_qa_version.status, icc_ai_qa_version.postings_ready'):
                     return SimpleNamespace(first=lambda: ('completed', False))
                 if sql.startswith('SELECT COUNT(*)'):
                     return SimpleNamespace(one=lambda: (2, 18))
-                if 'FROM qa_index_chunks' in sql and 'qa_index_chunks.terms' in sql:
+                if 'FROM icc_ai_qa_chunk' in sql and 'icc_ai_qa_chunk.terms' in sql:
                     return SimpleNamespace(
                         mappings=lambda: SimpleNamespace(
                             all=lambda: [
@@ -475,13 +486,13 @@ def test_index_store_mysql_sql_compilation_ensure_schema_and_char_length():
         assert timeline.index('RELEASE_LOCK') < timeline.index('INSERT_POSTINGS')
         assert tx_count[0] == 3  # 1: DDL under schema_lock, 2: list missing versions, 3: per-version postings backfill
         sql_texts = [s for s, _ in schema_sql]
-        assert 'CREATE INDEX ix_qa_index_versions_active_queue ON qa_index_versions (status, queued_at, lease_until)' in sql_texts
-        assert 'CREATE INDEX ix_qa_index_outbox_pending ON qa_index_outbox (ready_at, lease_until)' in sql_texts
-        assert 'CREATE INDEX ix_qa_index_postings_doc_ver ON qa_index_postings (document_id, version)' in sql_texts
-        assert 'ALTER TABLE qa_index_versions ADD COLUMN postings_ready BOOLEAN' in sql_texts
-        assert 'ALTER TABLE qa_index_chunks ADD COLUMN embedding_blob MEDIUMBLOB' in sql_texts
+        assert 'CREATE INDEX IDX_AI_QA_VER_QUEUE ON icc_ai_qa_version (status, lease_until, queued_at)' in sql_texts
+        assert 'CREATE INDEX IDX_AI_QA_OB_PEND ON icc_ai_qa_outbox (ready_at, lease_until)' in sql_texts
+        assert 'CREATE INDEX IDX_AI_QA_POST_DOC_VER ON icc_ai_qa_posting (document_id, version)' in sql_texts
+        assert 'ALTER TABLE icc_ai_qa_version ADD COLUMN postings_ready BOOLEAN' in sql_texts
+        assert 'ALTER TABLE icc_ai_qa_chunk ADD COLUMN embedding_blob MEDIUMBLOB' in sql_texts
         assert any('FOR UPDATE' in s and 'postings_ready' in s for s in sql_texts)
-        assert any(s.startswith('INSERT IGNORE INTO qa_index_postings') for s in sql_texts)
+        assert any(s.startswith('INSERT IGNORE INTO icc_ai_qa_posting') for s in sql_texts)
         assert any('CHAR_LENGTH(quote)' in s for s in sql_texts)
         assert not any(re.search(r'(?<!CHAR_)LENGTH\(quote\)', s) for s in sql_texts)
         assert all('IF NOT EXISTS' not in s for s in sql_texts)
@@ -506,7 +517,7 @@ def test_index_store_mysql_sql_compilation_ensure_schema_and_char_length():
         assert store.lexical([['d1', 1]], ['foo bar'], 5) == []
         assert len(lex_sql) == 1
         assert 'NOT LIKE' not in lex_sql[0]
-        assert 'qa_index_versions' in lex_sql[0]
+        assert 'icc_ai_qa_version' in lex_sql[0]
     finally:
         store.close()
 
@@ -526,12 +537,12 @@ def test_index_store_ensure_schema_ignores_mysql_1060_duplicate_column_race():
             def execute(self, stmt, params=None):
                 sql = str(stmt)
                 if (
-                    sql.startswith('ALTER TABLE qa_index_versions ADD COLUMN')
-                    or sql.startswith('ALTER TABLE qa_index_chunks ADD COLUMN')
+                    sql.startswith('ALTER TABLE icc_ai_qa_version ADD COLUMN')
+                    or sql.startswith('ALTER TABLE icc_ai_qa_chunk ADD COLUMN')
                 ):
                     altered.append(sql)
                     raise OperationalError(sql, {}, Exception(1060, "Duplicate column name"))
-                if sql.startswith('SELECT document_id, version FROM qa_index_versions'):
+                if sql.startswith('SELECT document_id, version FROM icc_ai_qa_version'):
                     return SimpleNamespace(all=lambda: [])
                 return SimpleNamespace()
 
@@ -541,9 +552,9 @@ def test_index_store_ensure_schema_ignores_mysql_1060_duplicate_column_race():
 
         insp = MagicMock()
         insp.get_indexes.return_value = [
-            {'name': 'ix_qa_index_versions_active_queue'},
-            {'name': 'ix_qa_index_outbox_pending'},
-            {'name': 'ix_qa_index_postings_doc_ver'},
+            {'name': 'IDX_AI_QA_VER_QUEUE'},
+            {'name': 'IDX_AI_QA_OB_PEND'},
+            {'name': 'IDX_AI_QA_POST_DOC_VER'},
         ]
         insp.get_columns.return_value = [{'name': 'document_id'}, {'name': 'version'}]
 
@@ -555,18 +566,18 @@ def test_index_store_ensure_schema_ignores_mysql_1060_duplicate_column_race():
             store.ensure_schema()
 
         assert altered == [
-            'ALTER TABLE qa_index_versions ADD COLUMN chunk_count INTEGER',
-            'ALTER TABLE qa_index_versions ADD COLUMN total_chars INTEGER',
-            'ALTER TABLE qa_index_versions ADD COLUMN postings_ready BOOLEAN',
-            'ALTER TABLE qa_index_versions ADD COLUMN updated_at DOUBLE',
-            'ALTER TABLE qa_index_chunks ADD COLUMN embedding_blob MEDIUMBLOB',
+            'ALTER TABLE icc_ai_qa_version ADD COLUMN chunk_count INTEGER',
+            'ALTER TABLE icc_ai_qa_version ADD COLUMN total_chars INTEGER',
+            'ALTER TABLE icc_ai_qa_version ADD COLUMN postings_ready BOOLEAN',
+            'ALTER TABLE icc_ai_qa_version ADD COLUMN updated_at DOUBLE',
+            'ALTER TABLE icc_ai_qa_chunk ADD COLUMN embedding_blob MEDIUMBLOB',
         ]
 
         # Non-1060 MySQL error must still propagate.
         class DeniedConn(RaceConn):
             def execute(self, stmt, params=None):
                 sql = str(stmt)
-                if sql.startswith('ALTER TABLE qa_index_versions ADD COLUMN'):
+                if sql.startswith('ALTER TABLE icc_ai_qa_version ADD COLUMN'):
                     raise OperationalError(sql, {}, Exception(1142, 'ALTER command denied'))
                 return SimpleNamespace(all=lambda: [])
 
@@ -708,3 +719,112 @@ def test_index_store_cache_deepcopy_and_post_commit_invalidation(tmp_path):
         assert events == ['tx_enter', 'tx_exit', ('invalidate', 'doc-1', 1)]
     finally:
         store.close()
+
+
+def test_v210_qa_13_tables_standardization_migration_and_no_fk_guards(tmp_path):
+    from sqlalchemy import BigInteger, UniqueConstraint, func, text
+
+    from preflight_ai.platform import qa_migration
+    from preflight_ai.platform.db_compat import AUDIT_COLUMN_NAMES, insert_ignore
+
+    tables = _all_qa_tables()
+    expected = {
+        'icc_ai_qa_document': ('算法问答知识文档主表', 'qa_doc_id', {'UK_AI_QA_DOC_UID': ('document_id',)}, set()),
+        'icc_ai_qa_version': ('算法问答知识文档版本表', 'qa_version_id', {'UK_AI_QA_VER_KEY': ('document_id', 'version')}, set()),
+        'icc_ai_qa_chunk': ('算法问答知识文档切片表', 'qa_chunk_id', {'UK_AI_QA_CHK_KEY': ('document_id', 'version', 'position')}, set()),
+        'icc_ai_qa_posting': ('算法问答关键词倒排索引表', 'qa_posting_id', {'UK_AI_QA_POST_KEY': ('term', 'document_id', 'version', 'position')}, {'IDX_AI_QA_POST_DOC_VER'}),
+        'icc_ai_qa_outbox': ('算法问答文档状态回调发件箱表', 'qa_outbox_id', {'UK_AI_QA_OB_KEY': ('document_id', 'version', 'status')}, set()),
+        'icc_ai_qa_faq_snapshot': ('算法问答标准问答快照表', 'qa_faq_snap_id', {'UK_AI_QA_FAQ_ETAG': ('etag',)}, set()),
+        'icc_ai_qa_faq_head': ('算法问答标准问答生效头指针表', 'qa_faq_head_id', {'UK_AI_QA_FAQ_SLOT': ('head_slot',)}, set()),
+        'icc_ai_qa_faq_current': ('算法问答标准问答当前生效表', 'qa_faq_item_id', {'UK_AI_QA_FAQ_UID': ('faq_id',)}, set()),
+        'icc_ai_qa_session': ('算法智能问答会话主表', 'qa_session_id', {'UK_AI_QA_SES_CODE': ('session_code',)}, set()),
+        'icc_ai_qa_index_snapshot': ('算法问答轮次冻结文档范围快照表', 'qa_idx_snap_id', {'UK_AI_QA_ISNAP_UID': ('snapshot_id',)}, set()),
+        'icc_ai_qa_turn': ('算法智能问答轮次记录表', 'qa_turn_id', {'UK_AI_QA_TURN_KEY': ('session_id', 'request_id')}, {'IDX_AI_QA_TURN_POS'}),
+        'icc_ai_qa_sync_head': ('算法问答知识同步版本头表', 'qa_sync_head_id', {'UK_AI_QA_SHEAD_KEY': ('kind', 'resource_id')}, set()),
+        'icc_ai_qa_sync_receipt': ('算法问答知识同步幂等回执表', 'qa_sync_receipt_id', {'UK_AI_QA_SRCPT_KEY': ('kind', 'resource_id', 'version')}, set()),
+    }
+    assert set(tables) == set(expected)
+    cjk_re = re.compile(r'[\u4e00-\u9fff]')
+    for name, (comment, pk_name, uks, idxs) in expected.items():
+        tbl = tables[name]
+        assert tbl.comment == comment
+        assert not tbl.foreign_keys and not tbl.foreign_key_constraints
+        pks = list(tbl.primary_key.columns)
+        assert [c.name for c in pks] == [pk_name]
+        assert isinstance(pks[0].type, BigInteger) and pks[0].autoincrement is True
+        col_names = [c.name for c in tbl.columns]
+        assert len(col_names) == len(set(col_names))
+        assert 'id' not in col_names
+        assert set(AUDIT_COLUMN_NAMES) <= set(col_names)
+        for col in tbl.columns:
+            assert col.comment and cjk_re.search(col.comment), f'{name}.{col.name} missing Chinese comment'
+        actual_uks = {
+            c.name: tuple(col.name for col in c.columns)
+            for c in tbl.constraints
+            if isinstance(c, UniqueConstraint)
+        }
+        assert actual_uks == uks
+        assert {idx.name for idx in tbl.indexes} == idxs
+
+    # Verify check_runtime_schema, insert_ignore with UKs, and _collect_snapshots without physical FKs on SQLite.
+    dsn = f'sqlite:///{(tmp_path / "v210_qa.db").as_posix()}'
+    turn_store = TurnStore(dsn, initialize=True, faq_snapshot_keep=2)
+    index_store = IndexStore(dsn, initialize=True)
+    try:
+        qa_migration.check_runtime_schema(turn_store.engine, require_initialized=True)
+        with turn_store.engine.begin() as conn:
+            # Duplicate insert_ignore against named UKs succeeds silently without inserting duplicates.
+            for _ in range(2):
+                conn.execute(insert_ignore(
+                    conn, qa_turn_store.sessions, {'session_code': 'sess-dup', 'position': 0},
+                    index_elements=[qa_turn_store.sessions.c.session_code],
+                ))
+                conn.execute(insert_ignore(
+                    conn, qa_sync_ledger.heads, {'kind': 'faq', 'resource_id': 'f-dup', 'version': 0},
+                    index_elements=[qa_sync_ledger.heads.c.kind, qa_sync_ledger.heads.c.resource_id],
+                ))
+            assert conn.scalar(select(func.count()).select_from(qa_turn_store.sessions)) == 1
+            assert conn.scalar(select(func.count()).select_from(qa_sync_ledger.heads)) == 1
+
+            # _collect_snapshots preserves pinned snapshot (unfinished turn) even without physical FK.
+            conn.execute(faq_snapshots.insert(), [
+                {'etag': 'push:pinned', 'items': []},
+                {'etag': 'push:stale', 'items': []},
+                {'etag': 'push:current', 'items': []},
+            ])
+            conn.execute(
+                qa_turn_store.faq_head.update()
+                .where(qa_turn_store.faq_head.c.head_slot == 1)
+                .values(etag='push:current')
+            )
+            conn.execute(turns.insert().values(
+                session_id='sess-dup',
+                request_id='req-active',
+                question='测试',
+                position=1,
+                status=None,
+                created_at=100.0,
+                deadline=200.0,
+                faq_etag='push:pinned',
+                events=[],
+            ))
+            qa_turn_store._collect_snapshots(conn, 'push:current', max_keep=1)
+            remaining = set(conn.scalars(select(faq_snapshots.c.etag)).all())
+            assert 'push:pinned' in remaining
+            assert 'push:current' in remaining
+            assert 'push:stale' not in remaining
+
+        # Dropping a required unique constraint must fail check_runtime_schema.
+        with turn_store.engine.begin() as conn:
+            conn.execute(text('DROP TABLE icc_ai_qa_sync_receipt'))
+            conn.execute(text(
+                'CREATE TABLE icc_ai_qa_sync_receipt ('
+                'qa_sync_receipt_id INTEGER PRIMARY KEY AUTOINCREMENT, '
+                'kind VARCHAR(16) NOT NULL, resource_id VARCHAR(128) NOT NULL, '
+                'version INTEGER NOT NULL, payload JSON NOT NULL)'
+            ))
+        with pytest.raises(ValueError, match='QA schema mismatch'):
+            qa_migration.check_runtime_schema(turn_store.engine, require_initialized=True)
+    finally:
+        index_store.close()
+        turn_store.close()

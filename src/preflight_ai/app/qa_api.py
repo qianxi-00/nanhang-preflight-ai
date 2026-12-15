@@ -352,6 +352,7 @@ class TurnStreamHub:
                         log.warning(
                             'qa_turn_hub_fetch_error error=%s active=%d consecutive_failures=%d transient=%s',
                             type(exc).__name__, len(keys), consecutive_batch_errors, is_transient,
+                            exc_info=not is_transient,
                         )
                         if consecutive_batch_errors >= _HUB_MAX_CONSECUTIVE_ERRORS:
                             for key in keys:
@@ -433,6 +434,7 @@ class TurnStreamHub:
                     log.warning(
                         'qa_turn_hub_loop_error error=%s active=%d consecutive_failures=%d transient=%s',
                         type(exc).__name__, self.active_streams, consecutive_batch_errors, is_transient,
+                        exc_info=not is_transient,
                     )
                     if consecutive_batch_errors >= _HUB_MAX_CONSECUTIVE_ERRORS:
                         for bucket in list(self._subscribers.values()):
@@ -547,7 +549,7 @@ def create_qa_app(settings, turns, knowledge):
 
     @app.exception_handler(SQLAlchemyError)
     async def database_error(request, exc):
-        log.warning('qa_storage_error path=%s error=%s', request.url.path, type(exc).__name__)
+        log.warning('qa_storage_error path=%s error=%s', request.url.path, type(exc).__name__, exc_info=True)
         return _problem(503, 'SERVICE_UNAVAILABLE')
 
     async def json_body(request: Request):

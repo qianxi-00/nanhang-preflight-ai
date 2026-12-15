@@ -234,10 +234,10 @@ def test_version_vacuum_fix_superseded_cleanup_and_outbox_dead_letter(tmp_path):
         assert qa.sync_item({'document_id': 'd', 'operation': 'enable', 'version': 'v5'})['result'] == 'ok'
         assert qa.snapshot() == [['d', 1, 'a.txt']]
 
-        # Check precomputed chunk_count & total_chars on qa_index_versions.
+        # Check precomputed chunk_count & total_chars on icc_ai_qa_version.
         with store.engine.connect() as conn:
             row = conn.execute(text(
-                "SELECT chunk_count, total_chars FROM qa_index_versions WHERE document_id='d' AND version=1"
+                "SELECT chunk_count, total_chars FROM icc_ai_qa_version WHERE document_id='d' AND version=1"
             )).one()
         assert row == (1, len('alpha checklist'))
 
@@ -541,11 +541,11 @@ def test_immutable_vector_and_lexical_cache_and_concurrent_embed_batches(tmp_pat
         hits1 = qa.search(scope, '锂电池应急处置')
         assert len(hits1) == 10
 
-        # Second search must hit in-memory caches with ZERO qa_index_chunks SQL queries!
+        # Second search must hit in-memory caches with ZERO icc_ai_qa_chunk SQL queries!
         chunk_queries = []
 
         def capture(conn, cursor, statement, parameters, context, executemany):
-            if 'qa_index_chunks' in statement:
+            if 'icc_ai_qa_chunk' in statement:
                 chunk_queries.append(statement)
 
         event.listen(store.engine, 'before_cursor_execute', capture)
@@ -629,11 +629,11 @@ def test_numpy_none_stdlib_fallback_matches_vector_search_and_faq_cosine(tmp_pat
         assert hits_stdlib == hits_np
         assert hits_stdlib[0]['quote'] == '客舱锂电池失火处置'
 
-        # Verify cache hit on stdlib path performs zero DB queries on qa_index_chunks.
+        # Verify cache hit on stdlib path performs zero DB queries on icc_ai_qa_chunk.
         chunk_queries = []
 
         def capture(conn, cursor, statement, parameters, context, executemany):
-            if 'qa_index_chunks' in statement:
+            if 'icc_ai_qa_chunk' in statement:
                 chunk_queries.append(statement)
 
         event.listen(store.engine, 'before_cursor_execute', capture)

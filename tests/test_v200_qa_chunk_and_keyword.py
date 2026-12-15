@@ -545,7 +545,7 @@ def test_l1_cold_start_warmup_l2_clause_force_include_and_batch_set_embeddings(t
         # P0-4: L1 cache entries must NOT retain bulky _cjk_positions dictionaries.
         assert all('_cjk_positions' not in row for row in store._lex_cache[('big', 1)]['rows'])
 
-        # Query #2 hits warm L1 with ZERO SQL queries against qa_index_chunks or qa_index_postings!
+        # Query #2 hits warm L1 with ZERO SQL queries against icc_ai_qa_chunk or icc_ai_qa_posting!
         warm_sql: list[str] = []
 
         def cap_warm(conn, cursor, statement, parameters, context, executemany):
@@ -557,7 +557,7 @@ def test_l1_cold_start_warmup_l2_clause_force_include_and_batch_set_embeddings(t
         finally:
             event.remove(store.engine, 'before_cursor_execute', cap_warm)
         assert hits2 == hits1
-        assert all('qa_index_chunks' not in s and 'qa_index_postings' not in s for s in warm_sql)
+        assert all('icc_ai_qa_chunk' not in s and 'icc_ai_qa_posting' not in s for s in warm_sql)
 
         # Batch CASE WHEN set_embeddings(): 260 rows must issue 3 chunk UPDATE statements (NOT 260!).
         vectors = [(i, [1.0, 0.0, float(i % 7), 0.5]) for i in range(260)]
@@ -565,7 +565,7 @@ def test_l1_cold_start_warmup_l2_clause_force_include_and_batch_set_embeddings(t
 
         def cap_upd(conn, cursor, statement, parameters, context, executemany):
             low = statement.lower()
-            if low.startswith('update qa_index_chunks'):
+            if low.startswith('update icc_ai_qa_chunk'):
                 update_sqls.append(statement)
 
         event.listen(store.engine, 'before_cursor_execute', cap_upd)
@@ -586,12 +586,12 @@ def test_l1_cold_start_warmup_l2_clause_force_include_and_batch_set_embeddings(t
         assert len(blob_count) == 260
         assert all(isinstance(b, bytes) and len(b) == 16 for b in blob_count)
 
-        # Singleflight vector_search concurrency check: 4 cold threads trigger only 1 qa_index_chunks SELECT!
+        # Singleflight vector_search concurrency check: 4 cold threads trigger only 1 icc_ai_qa_chunk SELECT!
         vec_chunk_selects: list[str] = []
 
         def cap_vec(conn, cursor, statement, parameters, context, executemany):
             low = statement.lower()
-            if 'from qa_index_chunks' in low:
+            if 'from icc_ai_qa_chunk' in low:
                 vec_chunk_selects.append(low)
 
         barrier = Barrier(4, timeout=5)

@@ -220,8 +220,14 @@ def _loop(stop, interval, step, name, *, wake=None, poll=None, fallback_interval
         except Exception as exc:
             failures += 1
             delay = max(interval, min(60, 2 ** min(failures - 1, 6)))
-            log.warning('qa_worker step=%s error=%s consecutive_failures=%s retry_in=%s',
-                        name, type(exc).__name__, failures, delay)
+            log.warning(
+                'qa_worker step=%s error=%s consecutive_failures=%s retry_in=%s',
+                name,
+                type(exc).__name__,
+                failures,
+                delay,
+                exc_info=not isinstance(exc, (TimeoutError, ConnectionError, OSError)),
+            )
             stop.wait(delay)
         else:
             failures = 0
@@ -264,7 +270,7 @@ def _dispatch_loop(
             if on_processed is not None:
                 on_processed()
         except Exception as exc:
-            log.warning('qa_worker step=%s worker_error=%s', name, type(exc).__name__)
+            log.warning('qa_worker step=%s worker_error=%s', name, type(exc).__name__, exc_info=True)
         finally:
             slots.release()
             slot_freed.set()
@@ -288,8 +294,14 @@ def _dispatch_loop(
                 slots.release()
                 failures += 1
                 delay = max(poll.initial, min(60, 2 ** min(failures - 1, 6)))
-                log.warning('qa_worker step=%s error=%s consecutive_failures=%s retry_in=%s',
-                            name, type(exc).__name__, failures, delay)
+                log.warning(
+                    'qa_worker step=%s error=%s consecutive_failures=%s retry_in=%s',
+                    name,
+                    type(exc).__name__,
+                    failures,
+                    delay,
+                    exc_info=not isinstance(exc, (TimeoutError, ConnectionError, OSError)),
+                )
                 stop.wait(delay)
                 continue
 

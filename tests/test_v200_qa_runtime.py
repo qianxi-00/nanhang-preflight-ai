@@ -131,7 +131,7 @@ def test_qa_services_api_services_engine_sharing_and_300s_schema_cache(tmp_path)
 def test_turn_store_drops_redundant_index_and_claim_has_no_filesort_expression():
     index_names = {idx.name for idx in turns_table.indexes}
     assert 'ix_qa_turns_queue' not in index_names
-    assert 'ix_qa_turns_session_position' in index_names
+    assert 'IDX_AI_QA_TURN_POS' in index_names
 
     # Verify TurnStore.claim() compiles cleanly on MySQL without `(deadline > now)` expression ordering.
     captured_sql = []
@@ -160,9 +160,9 @@ def test_turn_store_drops_redundant_index_and_claim_has_no_filesort_expression()
 
     assert len(captured_sql) == 1
     sql = captured_sql[0]
-    assert 'ORDER BY qa_turns.deadline' in sql
+    assert 'ORDER BY icc_ai_qa_turn.deadline' in sql
     assert 'deadline >' not in sql
-    assert 'qa_turns.lease_until IS NULL OR qa_turns.lease_until <=' in sql
+    assert 'icc_ai_qa_turn.lease_until IS NULL OR icc_ai_qa_turn.lease_until <=' in sql
     assert 'FOR UPDATE SKIP LOCKED' in sql
 
 
@@ -197,7 +197,7 @@ def test_turn_store_inputs_uses_faq_cache_and_events_batch_is_single_narrow_quer
         try:
             faqs2, hist2 = store.inputs(c2, history_limit=4)
             assert faqs2 == [FAQ] and hist2 == []
-            assert not any('qa_faq_snapshots' in s for s in sql_log)
+            assert not any('icc_ai_qa_faq_snapshot' in s for s in sql_log)
 
             # Finish turn 0 so batch contains mixed done + pending rows.
             store.finish(c1, qa_turns._faq_answer(c1['request_id'], FAQ))
@@ -222,7 +222,7 @@ def test_turn_store_inputs_uses_faq_cache_and_events_batch_is_single_narrow_quer
                 turns_table.c.session_id, turns_table.c.request_id, turns_table.c.status, turns_table.c.events,
             ).where(qa_turn_store.tuple_(turns_table.c.session_id, turns_table.c.request_id).in_(keys[:2]))
             compiled = str(stmt.compile(dialect=dialect_mod.dialect()))
-            assert '(qa_turns.session_id, qa_turns.request_id) IN' in compiled
+            assert '(icc_ai_qa_turn.session_id, icc_ai_qa_turn.request_id) IN' in compiled
     finally:
         store.close()
 

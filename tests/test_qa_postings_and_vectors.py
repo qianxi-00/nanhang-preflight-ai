@@ -78,18 +78,22 @@ def test_postings_and_embedding_blob_ddl_compilation_across_dialects(tmp_path):
 
     # Primary key ordering and InnoDB/OceanBase utf8mb4 key-length compliance (<= 3072 B).
     pk_cols = [c.name for c in postings.primary_key.columns]
-    assert pk_cols == ['term', 'document_id', 'version', 'position']
+    assert pk_cols == ['qa_posting_id']
+    uk_cols = [c.name for c in next(c for c in postings.constraints if c.name == 'UK_AI_QA_POST_KEY').columns]
+    assert uk_cols == ['term', 'document_id', 'version', 'position']
     assert postings.c.term.type.length == 64
     assert postings.c.document_id.type.length == 128
     # utf8mb4 max 4 bytes/char + 2 * 4-byte INT = 776 bytes << 3072 bytes InnoDB/OceanBase limit.
-    innodb_pk_bytes = (postings.c.term.type.length + postings.c.document_id.type.length) * 4 + 4 + 4
-    assert innodb_pk_bytes == 776 <= 3072
+    innodb_uk_bytes = (postings.c.term.type.length + postings.c.document_id.type.length) * 4 + 4 + 4
+    assert innodb_uk_bytes == 776 <= 3072
 
     for name, dialect in dialects.items():
         postings_ddl = str(CreateTable(postings).compile(dialect=dialect))
         chunks_ddl = str(CreateTable(chunks).compile(dialect=dialect))
-        assert 'qa_index_postings' in postings_ddl
-        assert 'PRIMARY KEY (term, document_id, version, position)' in postings_ddl
+        assert 'icc_ai_qa_posting' in postings_ddl
+        assert 'PRIMARY KEY (qa_posting_id)' in postings_ddl
+        assert 'UK_AI_QA_POST_KEY' in postings_ddl
+        assert 'UNIQUE (term, document_id, version, position)' in postings_ddl
         if name == 'mysql':
             assert not re.search(r'\bVARCHAR\b(?!\s*\()', postings_ddl)
             assert 'embedding_blob MEDIUMBLOB' in chunks_ddl
@@ -97,13 +101,13 @@ def test_postings_and_embedding_blob_ddl_compilation_across_dialects(tmp_path):
                 idx_ddl = str(CreateIndex(idx).compile(dialect=dialect))
                 assert 'IF NOT EXISTS' not in idx_ddl
                 assert ' WHERE ' not in idx_ddl.upper()
-                assert 'ix_qa_index_postings_doc_ver' in idx_ddl
+                assert 'IDX_AI_QA_POST_DOC_VER' in idx_ddl
         elif name == 'postgresql':
             assert 'embedding_blob BYTEA' in chunks_ddl
         else:
             assert 'embedding_blob BLOB' in chunks_ddl
 
-    # check_runtime_schema must remain 100% happy with qa_index_postings, postings_ready, and embedding_blob.
+    # check_runtime_schema must remain 100% happy with icc_ai_qa_posting, postings_ready, and embedding_blob.
     dsn = f'sqlite:///{(tmp_path / "runtime_check.db").as_posix()}'
     turn_store = qa_turn_store.TurnStore(dsn, initialize=True)
     index_store = IndexStore(dsn, initialize=True)
@@ -111,9 +115,9 @@ def test_postings_and_embedding_blob_ddl_compilation_across_dialects(tmp_path):
         qa_migration.check_runtime_schema(index_store.engine, require_initialized=True)
         with index_store.engine.connect() as conn:
             insp = inspect(conn)
-            assert insp.has_table('qa_index_postings')
-            assert 'postings_ready' in {c['name'] for c in insp.get_columns('qa_index_versions')}
-            assert 'embedding_blob' in {c['name'] for c in insp.get_columns('qa_index_chunks')}
+            assert insp.has_table('icc_ai_qa_posting')
+            assert 'postings_ready' in {c['name'] for c in insp.get_columns('icc_ai_qa_version')}
+            assert 'embedding_blob' in {c['name'] for c in insp.get_columns('icc_ai_qa_chunk')}
     finally:
         index_store.close()
         turn_store.close()
@@ -166,7 +170,7 @@ def test_ingest_builds_postings_across_batches_and_prewarms_lex_cache(tmp_path):
         with store.engine.connect() as conn:
             posting_count = conn.scalar(select(func.count()).select_from(postings))
             ready_val = conn.scalar(text(
-                "SELECT postings_ready FROM qa_index_versions WHERE document_id = 'doc-big' AND version = 1"
+                "SELECT postings_ready FROM icc_ai_qa_version WHERE document_id = 'doc-big' AND version = 1"
             ))
         assert posting_count > 1000
         assert bool(ready_val) is True
@@ -185,7 +189,7 @@ def test_ingest_builds_postings_across_batches_and_prewarms_lex_cache(tmp_path):
             event.remove(store.engine, 'before_cursor_execute', capture)
 
         assert hits and hits[0]['position'] == 42
-        assert all('qa_index_chunks' not in sql and 'qa_index_postings' not in sql for sql in executed)
+        assert all('icc_ai_qa_chunk' not in sql and 'icc_ai_qa_posting' not in sql for sql in executed)
     finally:
         store.close()
 
@@ -287,9 +291,9 @@ def test_l2_postings_cold_search_matches_l1_exact_ranking_and_avoids_full_scan(t
                 event.remove(store.engine, 'before_cursor_execute', capture)
 
             assert l2_hits == l1_hits, f'L1/L2 mismatch for query {query!r}'
-            # L2 must have queried qa_index_postings.
-            assert any('from qa_index_postings' in sql for sql in sql_log)
-            chunk_sqls = [sql for sql in sql_log if 'from qa_index_chunks' in sql]
+            # L2 must have queried icc_ai_qa_posting.
+            assert any('from icc_ai_qa_posting' in sql for sql in sql_log)
+            chunk_sqls = [sql for sql in sql_log if 'from icc_ai_qa_chunk' in sql]
             if l2_hits:
                 assert len(chunk_sqls) >= 1
                 # Cold L2 hit schedules async background L1 warm-up so subsequent queries make 0 chunk/posting queries.
@@ -306,7 +310,7 @@ def test_l2_postings_cold_search_matches_l1_exact_ranking_and_avoids_full_scan(t
                 finally:
                     event.remove(store.engine, 'before_cursor_execute', capture_warm)
                 assert warm_hits == l2_hits
-                assert all('qa_index_chunks' not in s and 'qa_index_postings' not in s for s in warm_sql)
+                assert all('icc_ai_qa_chunk' not in s and 'icc_ai_qa_posting' not in s for s in warm_sql)
             else:
                 assert chunk_sqls == []
                 store._get_lexical_versions(scope)
@@ -368,7 +372,7 @@ def test_l2_fallback_when_overlong_term_or_unready_version(tmp_path):
 
         # Cold cache + postings_ready = 0 must also fall back cleanly.
         with store.engine.begin() as conn:
-            conn.execute(text("UPDATE qa_index_versions SET postings_ready = FALSE WHERE document_id = 'doc-fb'"))
+            conn.execute(text("UPDATE icc_ai_qa_version SET postings_ready = FALSE WHERE document_id = 'doc-fb'"))
         with store._cache_lock:
             store._lex_cache.clear()
             store._lex_cache_chunks = 0
@@ -435,7 +439,7 @@ def test_supersede_delete_and_failure_leave_zero_orphan_postings(tmp_path):
         assert counts('doc-leg', 1)[1] > 0
         # Simulate disabled_through advancing while version still holds lease -> finish() hits legacy_disabled branch.
         with store.engine.begin() as conn:
-            conn.execute(text("UPDATE qa_index_documents SET disabled_through = 1 WHERE document_id = 'doc-leg'"))
+            conn.execute(text("UPDATE icc_ai_qa_document SET disabled_through = 1 WHERE document_id = 'doc-leg'"))
         assert store.finish(claim4, records=rec, actual_format='pdf') is False
         assert counts('doc-leg', 1) == (0, 0)
     finally:
@@ -451,8 +455,9 @@ def test_legacy_db_ensure_schema_creates_and_backfills_postings_idempotently(tmp
     try:
         with legacy_engine.begin() as conn:
             conn.exec_driver_sql('''
-                CREATE TABLE qa_index_documents (
-                    document_id VARCHAR(128) PRIMARY KEY,
+                CREATE TABLE icc_ai_qa_document (
+                    qa_doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_id VARCHAR(128) NOT NULL UNIQUE,
                     latest_version INTEGER NOT NULL,
                     disabled_through INTEGER NOT NULL,
                     active_version INTEGER,
@@ -461,7 +466,8 @@ def test_legacy_db_ensure_schema_creates_and_backfills_postings_idempotently(tmp
                 )
             ''')
             conn.exec_driver_sql('''
-                CREATE TABLE qa_index_versions (
+                CREATE TABLE icc_ai_qa_version (
+                    qa_version_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     document_id VARCHAR(128) NOT NULL,
                     version INTEGER NOT NULL,
                     body JSON NOT NULL,
@@ -475,11 +481,12 @@ def test_legacy_db_ensure_schema_creates_and_backfills_postings_idempotently(tmp
                     lease_until FLOAT,
                     embedding_id VARCHAR(512),
                     dimensions INTEGER,
-                    PRIMARY KEY (document_id, version)
+                    UNIQUE (document_id, version)
                 )
             ''')
             conn.exec_driver_sql('''
-                CREATE TABLE qa_index_chunks (
+                CREATE TABLE icc_ai_qa_chunk (
+                    qa_chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     document_id VARCHAR(128) NOT NULL,
                     version INTEGER NOT NULL,
                     position INTEGER NOT NULL,
@@ -487,11 +494,12 @@ def test_legacy_db_ensure_schema_creates_and_backfills_postings_idempotently(tmp
                     locator JSON NOT NULL,
                     terms TEXT NOT NULL,
                     embedding JSON,
-                    PRIMARY KEY (document_id, version, position)
+                    UNIQUE (document_id, version, position)
                 )
             ''')
             conn.exec_driver_sql('''
-                CREATE TABLE qa_index_outbox (
+                CREATE TABLE icc_ai_qa_outbox (
+                    qa_outbox_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     document_id VARCHAR(128) NOT NULL,
                     version INTEGER NOT NULL,
                     status VARCHAR(16) NOT NULL,
@@ -500,24 +508,31 @@ def test_legacy_db_ensure_schema_creates_and_backfills_postings_idempotently(tmp
                     attempts INTEGER NOT NULL,
                     lease VARCHAR(32),
                     lease_until FLOAT,
-                    PRIMARY KEY (document_id, version, status)
+                    UNIQUE (document_id, version, status)
                 )
             ''')
             conn.exec_driver_sql(
-                "INSERT INTO qa_index_documents VALUES ('legacy-doc', 2, 0, 1, 1, 0)"
+                "INSERT INTO icc_ai_qa_document "
+                "(document_id, latest_version, disabled_through, active_version, enabled, deleted) "
+                "VALUES ('legacy-doc', 2, 0, 1, 1, 0)"
             )
             conn.exec_driver_sql(
-                "INSERT INTO qa_index_versions VALUES "
+                "INSERT INTO icc_ai_qa_version "
+                "(document_id, version, body, display_name, category, actual_format, status, error, "
+                "queued_at, lease, lease_until, embedding_id, dimensions) VALUES "
                 "('legacy-doc', 1, '{\"file_name\":\"old.pdf\",\"file_url\":\"https://files.example/old.pdf\"}', "
                 "'old.pdf', '手册', 'pdf', 'completed', NULL, 100.0, NULL, NULL, 'legacy-emb', 4)"
             )
             conn.exec_driver_sql(
-                "INSERT INTO qa_index_versions VALUES "
+                "INSERT INTO icc_ai_qa_version "
+                "(document_id, version, body, display_name, category, actual_format, status, error, "
+                "queued_at, lease, lease_until, embedding_id, dimensions) VALUES "
                 "('legacy-doc', 2, '{\"file_name\":\"bad.pdf\",\"file_url\":\"https://files.example/bad.pdf\"}', "
                 "'bad.pdf', '手册', 'pdf', 'failed', NULL, 200.0, NULL, NULL, NULL, NULL)"
             )
             conn.exec_driver_sql(
-                "INSERT INTO qa_index_chunks VALUES "
+                "INSERT INTO icc_ai_qa_chunk "
+                "(document_id, version, position, quote, locator, terms, embedding) VALUES "
                 "('legacy-doc', 1, 0, '旧库锂电池应急处置规程', "
                 "'{\"format\":\"pdf\",\"page\":1,\"section\":\"锂电池\"}', "
                 "' 锂电池 应急 处置 规程 ', '[0.8, 0.6, 0.0, 0.0]')"
@@ -537,14 +552,14 @@ def test_legacy_db_ensure_schema_creates_and_backfills_postings_idempotently(tmp
         store.ensure_schema()
         with store.engine.connect() as conn:
             insp = inspect(conn)
-            assert insp.has_table('qa_index_postings')
-            assert 'postings_ready' in {c['name'] for c in insp.get_columns('qa_index_versions')}
-            assert 'embedding_blob' in {c['name'] for c in insp.get_columns('qa_index_chunks')}
+            assert insp.has_table('icc_ai_qa_posting')
+            assert 'postings_ready' in {c['name'] for c in insp.get_columns('icc_ai_qa_version')}
+            assert 'embedding_blob' in {c['name'] for c in insp.get_columns('icc_ai_qa_chunk')}
             ready_v1 = conn.scalar(text(
-                "SELECT postings_ready FROM qa_index_versions WHERE document_id='legacy-doc' AND version=1"
+                "SELECT postings_ready FROM icc_ai_qa_version WHERE document_id='legacy-doc' AND version=1"
             ))
             ready_v2 = conn.scalar(text(
-                "SELECT postings_ready FROM qa_index_versions WHERE document_id='legacy-doc' AND version=2"
+                "SELECT postings_ready FROM icc_ai_qa_version WHERE document_id='legacy-doc' AND version=2"
             ))
             p_v1 = conn.scalar(
                 select(func.count()).select_from(postings)
@@ -649,7 +664,7 @@ def test_embedding_blob_compact_write_vector_search_vectors_set_embeddings_and_l
                 .order_by(chunks.c.position)
             ).all()
             sql_null_flags = conn.execute(text(
-                "SELECT (embedding IS NULL) FROM qa_index_chunks WHERE document_id = 'vec-doc' AND version = 1"
+                "SELECT (embedding IS NULL) FROM icc_ai_qa_chunk WHERE document_id = 'vec-doc' AND version = 1"
             )).scalars().all()
         assert len(raw_rows) == 3
         assert all(int(flag) == 1 for flag in sql_null_flags)

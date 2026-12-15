@@ -23,9 +23,9 @@ except ImportError:
 
 _dot = getattr(math, 'sumprod', lambda a, b: sum(x * y for x, y in zip(a, b)))
 from sqlalchemy import (
-    JSON, Boolean, Column, ForeignKey, ForeignKeyConstraint, Index, Integer, MetaData,
-    String, Table, Text, bindparam, case, column, create_engine, event, false, func,
-    insert, inspect, literal_column, or_, select, text, true, tuple_, update,
+    JSON, Boolean, Column, Index, Integer, MetaData, String, Table, Text,
+    UniqueConstraint, bindparam, case, create_engine, event, false, func,
+    insert, inspect, or_, select, text, true, tuple_, update,
 )
 from sqlalchemy.dialects.mysql import VARCHAR as MYSQL_VARCHAR
 from sqlalchemy.engine import make_url
@@ -37,7 +37,9 @@ from preflight_ai.platform.db_compat import (
     EPOCH_FLOAT,
     LONG_BLOB,
     LONG_TEXT,
+    audit_columns,
     db_now,
+    deleted_column,
     dialect_flags,
     ensure_index,
     insert_ignore,
@@ -48,6 +50,7 @@ from preflight_ai.platform.db_compat import (
     server_engine_kwargs,
     shared_server_engine,
     supports_skip_locked,
+    surrogate_pk,
 )
 from preflight_ai.platform.qa_sync_ledger import WORKER_WAKE_CHANNEL, pg_notify
 from preflight_ai.platform.wakeup import TOPIC_QA_WORK, notify_wakeup
@@ -56,75 +59,108 @@ from preflight_ai.platform.wakeup import TOPIC_QA_WORK, notify_wakeup
 metadata = MetaData()
 qa_sync_ledger.prepare(metadata)
 documents = Table(
-    'qa_index_documents', metadata,
-    Column('document_id', String(128), primary_key=True),
-    Column('latest_version', Integer, nullable=False),
-    Column('disabled_through', Integer, nullable=False),
-    Column('active_version', Integer),
-    Column('enabled', Boolean, nullable=False, server_default=true()),
-    Column('deleted', Boolean, nullable=False, server_default=false()),
+    'icc_ai_qa_document', metadata,
+    surrogate_pk('qa_doc_id', '知识文档主键ID'),
+    Column('document_id', String(128), nullable=False, comment='外部业务文档唯一标识'),
+    Column('latest_version', Integer, nullable=False, comment='最新已同步版本号'),
+    Column('disabled_through', Integer, nullable=False, default=0, server_default=text('0'), comment='历史停用截止版本号（旧协议兼容）'),
+    Column('active_version', Integer, nullable=True, comment='当前检索生效版本号（未生效为NULL）'),
+    Column('enabled', Boolean, nullable=False, default=True, server_default=true(), comment='启用状态：0停用/1启用'),
+    *audit_columns(include_deleted=False),
+    deleted_column('删除标记：0未删除/1已删除'),
+    UniqueConstraint('document_id', name='UK_AI_QA_DOC_UID'),
+    comment='算法问答知识文档主表',
 )
 versions = Table(
-    'qa_index_versions', metadata,
-    Column('document_id', ForeignKey(documents.c.document_id), primary_key=True),
-    Column('version', Integer, primary_key=True),
-    Column('body', JSON, nullable=False),  # Immutable original name, URL and optional legacy digest.
-    Column('display_name', Text),
-    Column('category', Text),
-    Column('actual_format', String(8)),
-    Column('status', String(16), nullable=False),
-    Column('error', JSON),
-    Column('queued_at', EPOCH_FLOAT, nullable=False),
-    Column('lease', String(32)),
-    Column('lease_until', EPOCH_FLOAT),
-    Column('embedding_id', String(512)),
-    Column('dimensions', Integer),
+    'icc_ai_qa_version', metadata,
+    surrogate_pk('qa_version_id', '文档版本主键ID'),
+    Column('document_id', String(128), nullable=False, comment='关联知识文档业务标识'),
+    Column('version', Integer, nullable=False, comment='文档递增版本号'),
+    Column('body', JSON, nullable=False, comment='文档原始元数据JSON（文件名、原件URL等）'),
+    Column('display_name', Text, nullable=True, comment='文档展示文件名'),
+    Column('category', Text, nullable=True, comment='文档业务分类名称'),
+    Column('actual_format', String(8), nullable=True, comment='原件探测实际格式（pdf/docx/doc/md/txt）'),
+    Column(
+        'status',
+        String(16),
+        nullable=False,
+        comment='索引处理状态（pending待处理/processing处理中/completed已完成/failed失败/superseded已取代/disabled已停用/deleting清理中）',
+    ),
+    Column('error', JSON, nullable=True, comment='索引失败错误信息JSON'),
+    Column('queued_at', EPOCH_FLOAT, nullable=False, comment='入队处理Unix时间戳(秒)'),
+    Column('lease', String(32), nullable=True, comment='当前处理Worker租约UUID'),
+    Column('lease_until', EPOCH_FLOAT, nullable=True, comment='Worker处理租约到期Unix时间戳(秒)'),
+    Column('embedding_id', String(512), nullable=True, comment='向量化模型配置标识'),
+    Column('dimensions', Integer, nullable=True, comment='向量维度数'),
+    Column('chunk_count', Integer, nullable=True, comment='文档切片总数'),
+    Column('total_chars', Integer, nullable=True, comment='切片累计总字符数'),
+    Column('postings_ready', Boolean, nullable=False, default=False, server_default=false(), comment='倒排索引就绪标记：0未就绪/1已就绪'),
+    Column('updated_at', EPOCH_FLOAT, nullable=True, comment='状态最后更新Unix时间戳(秒)'),
+    *audit_columns(),
+    UniqueConstraint('document_id', 'version', name='UK_AI_QA_VER_KEY'),
+    comment='算法问答知识文档版本表',
 )
 chunks = Table(
-    'qa_index_chunks', metadata,
-    Column('document_id', String(128), primary_key=True),
-    Column('version', Integer, primary_key=True),
-    Column('position', Integer, primary_key=True),
-    Column('quote', LONG_TEXT, nullable=False),
-    Column('locator', JSON, nullable=False),
-    Column('terms', LONG_TEXT, nullable=False),
-    Column('embedding', JSON(none_as_null=True)),
-    Column('embedding_blob', LONG_BLOB),
-    ForeignKeyConstraint(['document_id', 'version'], [versions.c.document_id, versions.c.version]),
+    'icc_ai_qa_chunk', metadata,
+    surrogate_pk('qa_chunk_id', '文档切片主键ID'),
+    Column('document_id', String(128), nullable=False, comment='关联知识文档业务标识'),
+    Column('version', Integer, nullable=False, comment='关联文档版本号'),
+    Column('position', Integer, nullable=False, comment='切片在文档内的顺序序号（从0开始）'),
+    Column('quote', LONG_TEXT, nullable=False, comment='切片原文正文内容'),
+    Column('locator', JSON, nullable=False, comment='切片出处定位信息JSON（页码、章节、条款等）'),
+    Column('terms', LONG_TEXT, nullable=False, comment='切片分词与检索词项串'),
+    Column('embedding', JSON(none_as_null=True), nullable=True, comment='切片向量JSON数组（pgvector兼容保留）'),
+    Column('embedding_blob', LONG_BLOB, nullable=True, comment='切片紧凑float32二进制向量数据'),
+    *audit_columns(),
+    UniqueConstraint('document_id', 'version', 'position', name='UK_AI_QA_CHK_KEY'),
+    comment='算法问答知识文档切片表',
 )
 postings = Table(
-    'qa_index_postings', metadata,
+    'icc_ai_qa_posting', metadata,
+    surrogate_pk('qa_posting_id', '倒排记录主键ID'),
     Column(
         'term',
         String(64).with_variant(MYSQL_VARCHAR(64, collation='utf8mb4_bin'), 'mysql'),
-        primary_key=True,
+        nullable=False,
+        comment='倒排检索词项（MySQL二进制校对区分大小写）',
     ),
-    Column('document_id', String(128), primary_key=True),
-    Column('version', Integer, primary_key=True),
-    Column('position', Integer, primary_key=True),
-    Column('tf', Integer, nullable=False, default=1),
-    Column('in_section', Boolean, nullable=False, server_default=false()),
+    Column('document_id', String(128), nullable=False, comment='关联知识文档业务标识'),
+    Column('version', Integer, nullable=False, comment='关联文档版本号'),
+    Column('position', Integer, nullable=False, comment='关联切片顺序序号'),
+    Column('tf', Integer, nullable=False, default=1, server_default=text('1'), comment='词项在当前切片中的词频TF'),
+    Column('in_section', Boolean, nullable=False, default=False, server_default=false(), comment='词项是否命中章节标题：0否/1是'),
+    *audit_columns(),
+    UniqueConstraint('term', 'document_id', 'version', 'position', name='UK_AI_QA_POST_KEY'),
+    comment='算法问答关键词倒排索引表',
 )
-Index('ix_qa_index_postings_doc_ver', postings.c.document_id, postings.c.version)
+Index('IDX_AI_QA_POST_DOC_VER', postings.c.document_id, postings.c.version)
 outbox = Table(
-    'qa_index_outbox', metadata,
-    Column('document_id', String(128), primary_key=True),
-    Column('version', Integer, primary_key=True),
-    Column('status', String(16), primary_key=True),
-    Column('payload', JSON, nullable=False),
-    Column('ready_at', EPOCH_FLOAT),
-    Column('attempts', Integer, nullable=False),
-    Column('lease', String(32)),
-    Column('lease_until', EPOCH_FLOAT),
-    ForeignKeyConstraint(['document_id', 'version'], [versions.c.document_id, versions.c.version]),
+    'icc_ai_qa_outbox', metadata,
+    surrogate_pk('qa_outbox_id', '文档回调发件箱主键ID'),
+    Column('document_id', String(128), nullable=False, comment='关联知识文档业务标识'),
+    Column('version', Integer, nullable=False, comment='关联文档版本号'),
+    Column('status', String(16), nullable=False, comment='回调通知状态（processing处理中/completed已完成/failed失败）'),
+    Column('payload', JSON, nullable=False, comment='回调通知请求体JSON'),
+    Column('ready_at', EPOCH_FLOAT, nullable=True, comment='下次可发送Unix时间戳(秒)，NULL表示已送达或终止'),
+    Column('attempts', Integer, nullable=False, default=0, server_default=text('0'), comment='累计投递尝试次数'),
+    Column('lease', String(32), nullable=True, comment='当前发送Worker租约UUID'),
+    Column('lease_until', EPOCH_FLOAT, nullable=True, comment='发送租约到期Unix时间戳(秒)'),
+    *audit_columns(),
+    UniqueConstraint('document_id', 'version', 'status', name='UK_AI_QA_OB_KEY'),
+    comment='算法问答文档状态回调发件箱表',
 )
+
+_VER_DOC_ON = versions.c.document_id == documents.c.document_id
+_CHK_VER_ON = (chunks.c.document_id == versions.c.document_id) & (chunks.c.version == versions.c.version)
+_POSTING_UK = (postings.c.term, postings.c.document_id, postings.c.version, postings.c.position)
+_OUTBOX_UK = (outbox.c.document_id, outbox.c.version, outbox.c.status)
 
 
 def active_scope_query(*, include_workbench: bool = False):
     """Composable so a turn freezes document titles and the active FAQ set in one read."""
     del include_workbench
     title = func.coalesce(versions.c.display_name, versions.c.body['file_name'].as_string()).label('file_name')
-    return select(versions.c.document_id, versions.c.version, title).join(documents).where(
+    return select(versions.c.document_id, versions.c.version, title).join(documents, _VER_DOC_ON).where(
         documents.c.active_version == versions.c.version, documents.c.enabled, ~documents.c.deleted,
     ).order_by(versions.c.document_id)
 
@@ -840,7 +876,7 @@ def _replace_postings(conn, document_id: str, version: int, records) -> None:
     for offset in range(0, len(posting_rows), _POSTING_INSERT_BATCH):
         batch = posting_rows[offset:offset + _POSTING_INSERT_BATCH]
         if batch:
-            conn.execute(insert_ignore(conn, postings, batch))
+            conn.execute(insert_ignore(conn, postings, batch, index_elements=_POSTING_UK))
 
 
 def _set_sqlite_busy_timeout(dbapi_conn, _record):
@@ -915,7 +951,16 @@ def _key(table, document_id, version):
 
 
 def _version_key(table, row):
-    return [col == row[col.name] for col in table.primary_key.columns]
+    pk_cols = list(table.primary_key.columns)
+    if pk_cols and all(col.name in row and row[col.name] is not None for col in pk_cols):
+        return [col == row[col.name] for col in pk_cols]
+    if table is outbox:
+        return [
+            outbox.c.document_id == row['document_id'],
+            outbox.c.version == row['version'],
+            outbox.c.status == row['status'],
+        ]
+    return [table.c.document_id == row['document_id'], table.c.version == row['version']]
 
 
 def _is_mysql_duplicate_column_error(exc: Exception) -> bool:
@@ -1070,15 +1115,15 @@ class IndexStore:
                 ensure_index(
                     conn,
                     versions.name,
-                    'ix_qa_index_versions_active_queue',
-                    'queued_at, lease_until',
+                    'IDX_AI_QA_VER_QUEUE',
+                    'status, lease_until, queued_at',
                     where_sql="status IN ('pending', 'processing')",
-                    mysql_columns_sql='status, queued_at, lease_until',
+                    mysql_columns_sql='status, lease_until, queued_at',
                 )
                 ensure_index(
                     conn,
                     outbox.name,
-                    'ix_qa_index_outbox_pending',
+                    'IDX_AI_QA_OB_PEND',
                     'ready_at, lease_until',
                     where_sql='ready_at IS NOT NULL',
                     mysql_columns_sql='ready_at, lease_until',
@@ -1093,7 +1138,7 @@ class IndexStore:
                 ensure_index(
                     conn,
                     postings.name,
-                    'ix_qa_index_postings_doc_ver',
+                    'IDX_AI_QA_POST_DOC_VER',
                     'document_id, version',
                 )
                 ver_cols = {c['name'] for c in insp.get_columns(versions.name)}
@@ -1106,7 +1151,7 @@ class IndexStore:
                 ):
                     if col_name not in ver_cols:
                         try:
-                            conn.execute(text(f'ALTER TABLE qa_index_versions ADD COLUMN {col_name} {col_type}'))
+                            conn.execute(text(f'ALTER TABLE {versions.name} ADD COLUMN {col_name} {col_type}'))
                         except SQLAlchemyError as exc:
                             if not (self.mysql and _is_mysql_duplicate_column_error(exc)):
                                 raise
@@ -1114,17 +1159,17 @@ class IndexStore:
                 blob_type = 'MEDIUMBLOB' if self.mysql else ('BYTEA' if self.postgres else 'BLOB')
                 if 'embedding_blob' not in chunk_cols:
                     try:
-                        conn.execute(text(f'ALTER TABLE qa_index_chunks ADD COLUMN embedding_blob {blob_type}'))
+                        conn.execute(text(f'ALTER TABLE {chunks.name} ADD COLUMN embedding_blob {blob_type}'))
                     except SQLAlchemyError as exc:
                         if not (self.mysql and _is_mysql_duplicate_column_error(exc)):
                             raise
                 if self.postgres:
                     conn.execute(text(
-                        'UPDATE qa_index_versions v '
+                        f'UPDATE {versions.name} v '
                         'SET chunk_count = COALESCE(s.cnt, 0), total_chars = COALESCE(s.chars, 0) '
                         'FROM ('
                         '  SELECT document_id, version, COUNT(*) AS cnt, COALESCE(SUM(LENGTH(quote)), 0) AS chars '
-                        '  FROM qa_index_chunks GROUP BY document_id, version'
+                        f'  FROM {chunks.name} GROUP BY document_id, version'
                         ') s '
                         'WHERE v.document_id = s.document_id AND v.version = s.version '
                         "AND v.status = 'completed' AND (v.chunk_count IS NULL OR v.total_chars IS NULL)"
@@ -1132,16 +1177,16 @@ class IndexStore:
                 else:
                     len_fn = 'CHAR_LENGTH' if self.mysql else 'LENGTH'
                     missing_stats = conn.execute(text(
-                        'SELECT document_id, version FROM qa_index_versions '
+                        f'SELECT document_id, version FROM {versions.name} '
                         "WHERE status = 'completed' AND (chunk_count IS NULL OR total_chars IS NULL)"
                     )).all()
                     for doc_id, ver in missing_stats:
                         row = conn.execute(text(
-                            f'SELECT COUNT(*), COALESCE(SUM({len_fn}(quote)), 0) FROM qa_index_chunks '
+                            f'SELECT COUNT(*), COALESCE(SUM({len_fn}(quote)), 0) FROM {chunks.name} '
                             'WHERE document_id = :d AND version = :v'
                         ), {'d': doc_id, 'v': ver}).one()
                         conn.execute(text(
-                            'UPDATE qa_index_versions SET chunk_count = :c, total_chars = :t '
+                            f'UPDATE {versions.name} SET chunk_count = :c, total_chars = :t '
                             'WHERE document_id = :d AND version = :v'
                         ), {'c': int(row[0]), 't': int(row[1]), 'd': doc_id, 'v': ver})
 
@@ -1163,13 +1208,13 @@ class IndexStore:
                                 ext_installed = False
                     if ext_installed:
                         if 'embedding_vec' not in chunk_cols:
-                            conn.execute(text('ALTER TABLE qa_index_chunks ADD COLUMN embedding_vec vector'))
+                            conn.execute(text(f'ALTER TABLE {chunks.name} ADD COLUMN embedding_vec vector'))
                         has_pgvector = True
 
         # Per-version idempotent batched backfill of persistent inverted-index postings outside schema_lock.
         with self._transaction() as conn:
             missing_postings = conn.execute(text(
-                'SELECT document_id, version FROM qa_index_versions '
+                f'SELECT document_id, version FROM {versions.name} '
                 "WHERE status = 'completed' AND (postings_ready IS NULL OR postings_ready = FALSE)"
             )).all()
         backfill_batch = _STAGE_COMMIT_BATCH
@@ -1178,8 +1223,7 @@ class IndexStore:
             while True:
                 with self._transaction() as conn:
                     ver_row = conn.execute(
-                        select(versions.c.status, column('postings_ready'))
-                        .select_from(versions)
+                        select(versions.c.status, versions.c.postings_ready)
                         .where(*_key(versions, doc_id, ver))
                         .with_for_update()
                     ).first()
@@ -1219,10 +1263,10 @@ class IndexStore:
                         for offset in range(0, len(posting_rows), _POSTING_INSERT_BATCH):
                             pbatch = posting_rows[offset:offset + _POSTING_INSERT_BATCH]
                             if pbatch:
-                                conn.execute(insert_ignore(conn, postings, pbatch))
+                                conn.execute(insert_ignore(conn, postings, pbatch, index_elements=_POSTING_UK))
                     if not has_more:
                         conn.execute(text(
-                            'UPDATE qa_index_versions SET postings_ready = TRUE '
+                            f'UPDATE {versions.name} SET postings_ready = TRUE '
                             'WHERE document_id = :d AND version = :v'
                         ), {'d': doc_id, 'v': ver})
                         break
@@ -1232,9 +1276,9 @@ class IndexStore:
             while True:
                 with self._transaction() as conn:
                     res = conn.execute(text(
-                        "UPDATE qa_index_chunks SET embedding_vec = (embedding::text)::vector "
+                        f'UPDATE {chunks.name} SET embedding_vec = (embedding::text)::vector '
                         'WHERE ctid IN ('
-                        '  SELECT ctid FROM qa_index_chunks '
+                        f'  SELECT ctid FROM {chunks.name} '
                         "  WHERE (CASE WHEN embedding IS NOT NULL AND json_typeof(embedding::json) = 'array' "
                         '         THEN json_array_length(embedding::json) ELSE 0 END) > 0 '
                         '  AND embedding_vec IS NULL LIMIT 1000'
@@ -1390,7 +1434,7 @@ class IndexStore:
                         chunks.c.quote, chunks.c.locator, versions.c.body,
                         versions.c.display_name, chunks.c.terms,
                     )
-                    .join(versions)
+                    .join(versions, _CHK_VER_ON)
                     .where(*_key(chunks, key[0], key[1]), versions.c.status == 'completed')
                     .order_by(chunks.c.position)
                 )
@@ -1419,7 +1463,7 @@ class IndexStore:
             try:
                 self._warm_one_lexical_version(key, protected_keys=scope_keys)
             except Exception as exc:
-                _log.debug('qa_lex_warmup_error key=%s error=%s', key, type(exc).__name__)
+                _log.debug('qa_lex_warmup_error key=%s error=%s', key, type(exc).__name__, exc_info=True)
                 if self._lex_warm_stop.is_set():
                     return
 
@@ -1432,10 +1476,10 @@ class IndexStore:
             caps = self._caps(conn)
             cols = [versions.c.document_id, versions.c.version]
             if caps.get('stats'):
-                cols.append(column('chunk_count'))
+                cols.append(versions.c.chunk_count)
             q = (
                 select(*cols)
-                .select_from(versions.join(documents))
+                .select_from(versions.join(documents, _VER_DOC_ON))
                 .where(
                     documents.c.active_version == versions.c.version,
                     documents.c.enabled,
@@ -1468,7 +1512,7 @@ class IndexStore:
                 if self._warm_one_lexical_version(key, stop=stop, protected_keys=active_set):
                     warmed += 1
             except Exception as exc:
-                _log.debug('qa_startup_lex_warmup_error key=%s error=%s', key, type(exc).__name__)
+                _log.debug('qa_startup_lex_warmup_error key=%s error=%s', key, type(exc).__name__, exc_info=True)
                 continue
             with self._cache_lock:
                 active_cached_chunks = sum(
@@ -1663,10 +1707,11 @@ class IndexStore:
                 if operation == 'delete':
                     self._supersede(conn, document_id, head['latest_version'])
                 if self._caps(conn).get('updated_at'):
-                    conn.execute(text(
-                        'UPDATE qa_index_versions SET updated_at = :u '
-                        'WHERE document_id = :d AND version = :v'
-                    ), {'u': self._now(conn), 'd': document_id, 'v': head['latest_version']})
+                    conn.execute(
+                        update(versions)
+                        .where(*_key(versions, document_id, head['latest_version']))
+                        .values(updated_at=self._now(conn))
+                    )
                 return
             if item['file_url'] == latest['body']['file_url']:
                 original_format = latest['body']['file_name'].rsplit('.', 1)[-1].lower()
@@ -1698,10 +1743,7 @@ class IndexStore:
         if res.rowcount:
             caps = self._caps(conn)
             if caps.get('updated_at'):
-                conn.execute(text(
-                    'UPDATE qa_index_versions SET updated_at = :u '
-                    'WHERE document_id = :d AND version = :v'
-                ), {'u': self._now(conn), 'd': document_id, 'v': version})
+                conn.execute(update(versions).where(*key).values(updated_at=self._now(conn)))
             if caps.get('postings'):
                 conn.execute(postings.delete().where(*_key(postings, document_id, version)))
             conn.execute(chunks.delete().where(*_key(chunks, document_id, version)))
@@ -1744,10 +1786,11 @@ class IndexStore:
                 versions.c.status == 'processing',
             ).values(status='disabled', lease=None, lease_until=None))
             if self._caps(conn).get('updated_at'):
-                conn.execute(text(
-                    'UPDATE qa_index_versions SET updated_at = :u '
-                    'WHERE document_id = :d AND version = :v'
-                ), {'u': self._now(conn), 'd': document_id, 'v': head['latest_version']})
+                conn.execute(
+                    update(versions)
+                    .where(*_key(versions, document_id, head['latest_version']))
+                    .values(updated_at=self._now(conn))
+                )
 
     def _claim(self, table, ready, order, lease_seconds):
         woke_callback = False
@@ -1826,6 +1869,7 @@ class IndexStore:
                 'ready_at': now,
                 'attempts': 0,
             },
+            index_elements=_OUTBOX_UK,
         ))
         pg_notify(conn, WORKER_WAKE_CHANNEL, 'callback')
 
@@ -2037,10 +2081,10 @@ class IndexStore:
                     for offset in range(0, len(posting_rows), _POSTING_INSERT_BATCH):
                         pbatch = posting_rows[offset:offset + _POSTING_INSERT_BATCH]
                         if pbatch:
-                            conn.execute(insert_ignore(conn, postings, pbatch))
+                            conn.execute(insert_ignore(conn, postings, pbatch, index_elements=_POSTING_UK))
                 if self.postgres and caps.get('pgvector'):
                     conn.execute(text(
-                        'UPDATE qa_index_chunks SET embedding_vec = (embedding::text)::vector '
+                        f'UPDATE {chunks.name} SET embedding_vec = (embedding::text)::vector '
                         'WHERE document_id = :d AND version = :v '
                         'AND position >= :lo AND position < :hi '
                         "AND (CASE WHEN embedding IS NOT NULL AND json_typeof(embedding::json) = 'array' "
@@ -2081,13 +2125,14 @@ class IndexStore:
             has_postings = bool(caps.get('postings'))
             legacy_disabled = row['category'] is None and version <= head['disabled_through']
             if head['deleted'] or version != head['latest_version'] or legacy_disabled:
-                conn.execute(update(versions).where(*_version_key(versions, row)).values(
-                    status='disabled' if legacy_disabled else 'superseded', lease=None, lease_until=None))
+                stale_values = {
+                    'status': 'disabled' if legacy_disabled else 'superseded',
+                    'lease': None,
+                    'lease_until': None,
+                }
                 if caps.get('updated_at'):
-                    conn.execute(text(
-                        'UPDATE qa_index_versions SET updated_at = :u '
-                        'WHERE document_id = :d AND version = :v'
-                    ), {'u': now, 'd': document_id, 'v': version})
+                    stale_values['updated_at'] = now
+                conn.execute(update(versions).where(*_version_key(versions, row)).values(**stale_values))
                 if has_postings:
                     conn.execute(postings.delete().where(*_key(postings, document_id, version)))
                 conn.execute(chunks.delete().where(*_key(chunks, document_id, version)))
@@ -2114,26 +2159,23 @@ class IndexStore:
                     if has_postings:
                         conn.execute(postings.delete().where(*_key(postings, document_id, version)))
                     conn.execute(chunks.delete().where(*_key(chunks, document_id, version)))
-                conn.execute(update(versions).where(*_version_key(versions, row)).values(
-                    status=status, error=error, lease=None, lease_until=None,
-                    embedding_id=embedding_id, dimensions=dimensions, actual_format=actual_format,
-                ))
-                extra_sets: list[str] = []
-                extra_params: dict = {'d': document_id, 'v': version}
+                ver_values = {
+                    'status': status,
+                    'error': error,
+                    'lease': None,
+                    'lease_until': None,
+                    'embedding_id': embedding_id,
+                    'dimensions': dimensions,
+                    'actual_format': actual_format,
+                }
                 if caps.get('updated_at'):
-                    extra_sets.append('updated_at = :u')
-                    extra_params['u'] = now
+                    ver_values['updated_at'] = now
                 if not error and caps.get('stats'):
-                    extra_sets.append('chunk_count = :c, total_chars = :t')
-                    extra_params['c'] = len(records)
-                    extra_params['t'] = sum(len(r['quote']) for r in records)
+                    ver_values['chunk_count'] = len(records)
+                    ver_values['total_chars'] = sum(len(r['quote']) for r in records)
                 if not error and has_postings:
-                    extra_sets.append('postings_ready = TRUE')
-                if extra_sets:
-                    conn.execute(text(
-                        f"UPDATE qa_index_versions SET {', '.join(extra_sets)} "
-                        'WHERE document_id = :d AND version = :v'
-                    ), extra_params)
+                    ver_values['postings_ready'] = True
+                conn.execute(update(versions).where(*_version_key(versions, row)).values(**ver_values))
                 self._queue_notice(conn, row, status, now, error)
                 woke_callback = True
                 version_body = row['body']
@@ -2222,12 +2264,12 @@ class IndexStore:
                     newer_v.c.version > versions.c.version,
                 )
                 ver_ts = (
-                    func.coalesce(literal_column('qa_index_versions.updated_at'), versions.c.queued_at)
+                    func.coalesce(versions.c.updated_at, versions.c.queued_at)
                     if has_updated_at
                     else versions.c.queued_at
                 )
                 latest_ts = (
-                    func.coalesce(literal_column('latest_v.updated_at'), latest_v.c.queued_at)
+                    func.coalesce(latest_v.c.updated_at, latest_v.c.queued_at)
                     if has_updated_at
                     else latest_v.c.queued_at
                 )
@@ -2277,7 +2319,7 @@ class IndexStore:
                     continue
                 ver_cols = [versions.c.status, versions.c.queued_at]
                 if has_updated_at:
-                    ver_cols.append(literal_column('qa_index_versions.updated_at').label('updated_at'))
+                    ver_cols.append(versions.c.updated_at)
                 ver_row = conn.execute(
                     select(*ver_cols)
                     .select_from(versions)
@@ -2311,7 +2353,7 @@ class IndexStore:
                         continue
                     latest_cols = [versions.c.queued_at]
                     if has_updated_at:
-                        latest_cols.append(literal_column('qa_index_versions.updated_at').label('updated_at'))
+                        latest_cols.append(versions.c.updated_at)
                     latest_row = conn.execute(
                         select(*latest_cols)
                         .select_from(versions)
@@ -2454,7 +2496,7 @@ class IndexStore:
 
     def _scoped_chunks(self, scope):
         return select(chunks.c.document_id, chunks.c.version, chunks.c.position, chunks.c.quote,
-                      chunks.c.locator, versions.c.body).join(versions).where(*self._scoped_filter(scope))
+                      chunks.c.locator, versions.c.body).join(versions, _CHK_VER_ON).where(*self._scoped_filter(scope))
 
     def _eligible_versions(self, conn, scope, *, embedding_id=None, dimensions=None):
         query = select(versions.c.document_id, versions.c.version).where(
@@ -2491,7 +2533,7 @@ class IndexStore:
                             chunks.c.quote, chunks.c.locator, versions.c.body,
                             versions.c.display_name, chunks.c.terms,
                         )
-                        .join(versions)
+                        .join(versions, _CHK_VER_ON)
                         .where(tuple_(chunks.c.document_id, chunks.c.version).in_(still_missing))
                         .order_by(chunks.c.document_id, chunks.c.version, chunks.c.position)
                     )
@@ -2609,11 +2651,10 @@ class IndexStore:
                 select(
                     versions.c.document_id,
                     versions.c.version,
-                    column('chunk_count'),
-                    column('total_chars'),
-                    column('postings_ready'),
+                    versions.c.chunk_count,
+                    versions.c.total_chars,
+                    versions.c.postings_ready,
                 )
-                .select_from(versions)
                 .where(tuple_(versions.c.document_id, versions.c.version).in_(scope_batch))
             )
             ver_rows.extend(conn.execute(ver_q).mappings().all())
@@ -2801,7 +2842,7 @@ class IndexStore:
                     chunks.c.quote, chunks.c.locator, versions.c.body,
                     versions.c.display_name, chunks.c.terms,
                 )
-                .join(versions)
+                .join(versions, _CHK_VER_ON)
                 .where(tuple_(chunks.c.document_id, chunks.c.version, chunks.c.position).in_(key_batch))
             )
             for r in conn.execute(chunk_q).mappings():
@@ -3061,7 +3102,7 @@ class IndexStore:
                             chunks.c.document_id, chunks.c.version, chunks.c.position,
                             chunks.c.quote, chunks.c.locator, versions.c.body,
                         )
-                        .join(versions)
+                        .join(versions, _CHK_VER_ON)
                         .where(
                             tuple_(chunks.c.document_id, chunks.c.version, chunks.c.position).in_(batch),
                             versions.c.status == 'completed',
@@ -3174,7 +3215,7 @@ class IndexStore:
                             select_cols.append(chunks.c.embedding_blob)
                         q = (
                             select(*select_cols)
-                            .join(versions)
+                            .join(versions, _CHK_VER_ON)
                             .where(
                                 tuple_(chunks.c.document_id, chunks.c.version).in_(still_missing),
                                 versions.c.embedding_id == embedding_id,
@@ -3340,7 +3381,7 @@ class IndexStore:
 
     @staticmethod
     def _embedding_backlog_query(embedding_id):
-        return select(versions.c.document_id).join(documents).where(
+        return select(versions.c.document_id).join(documents, _VER_DOC_ON).where(
             versions.c.status == 'completed', ~documents.c.deleted,
             or_(versions.c.version == documents.c.active_version, versions.c.version == documents.c.latest_version),
             or_(versions.c.embedding_id.is_(None), versions.c.embedding_id != embedding_id),
@@ -3357,7 +3398,7 @@ class IndexStore:
         title = func.coalesce(versions.c.display_name, versions.c.body['file_name'].as_string())
         query = (
             select(chunks.c.position, chunks.c.quote, chunks.c.locator, title)
-            .join(versions)
+            .join(versions, _CHK_VER_ON)
             .where(*_key(chunks, document_id, version))
             .order_by(chunks.c.position)
         )
@@ -3418,7 +3459,7 @@ class IndexStore:
                 )
             if self.postgres and caps.get('pgvector'):
                 conn.execute(text(
-                    'UPDATE qa_index_chunks SET embedding_vec = (embedding::text)::vector '
+                    f'UPDATE {chunks.name} SET embedding_vec = (embedding::text)::vector '
                     'WHERE document_id = :d AND version = :v '
                     "AND (CASE WHEN embedding IS NOT NULL AND json_typeof(embedding::json) = 'array' "
                     '     THEN json_array_length(embedding::json) ELSE 0 END) > 0'

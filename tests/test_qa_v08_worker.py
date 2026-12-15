@@ -78,10 +78,16 @@ def test_worker_init_db_leaves_legacy_schema_for_explicit_migration(tmp_path, mo
     monkeypatch.setenv('QA_DATABASE_URL', 'sqlite:///' + database.as_posix())
     monkeypatch.setattr(sys, 'argv', ['qa_worker', '--init-db'])
     with closing(sqlite3.connect(database)) as conn:
-        conn.execute('CREATE TABLE qa_faq_head (id INTEGER PRIMARY KEY, etag VARCHAR, revision INTEGER NOT NULL)')
+        conn.execute(
+            'CREATE TABLE icc_ai_qa_faq_head '
+            '(qa_faq_head_id INTEGER PRIMARY KEY AUTOINCREMENT, head_slot INTEGER NOT NULL UNIQUE, '
+            'etag VARCHAR(128), revision INTEGER NOT NULL)'
+        )
         with pytest.raises(ValueError, match='QA schema mismatch'):
             main()
-        assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [('qa_faq_head',)]
+        tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+        assert 'icc_ai_qa_faq_head' in tables
+        assert 'icc_ai_qa_faq_current' not in tables
 
 
 def test_worker_requires_an_initialized_database_to_serve(tmp_path, monkeypatch):

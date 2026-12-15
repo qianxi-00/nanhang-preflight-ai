@@ -174,7 +174,7 @@ def test_snapshot_collection_cannot_remove_a_snapshot_between_read_and_pin(datab
 
         def publish_twice(conn, cursor, statement, parameters, context, executemany):
             if (interleaved or not statement.lstrip().startswith('SELECT')
-                    or 'qa_faq_head.etag' not in statement or 'qa_faq_snapshots' in statement):
+                    or 'icc_ai_qa_faq_head.etag' not in statement or 'icc_ai_qa_faq_snapshot' in statement):
                 return
             interleaved.append(True)
             # Publish 6 versions (> recent-5 GC retention) so the initial v2 snapshot is actually collected.
@@ -221,7 +221,7 @@ def test_postgres_gc_waits_for_the_turn_snapshot_reference(database, turns):
             assert release.wait(5)
 
     def record_collection(conn, cursor, statement, parameters, context, executemany):
-        if updating == ['v4'] and statement.startswith('DELETE FROM qa_faq_snapshots'):
+        if updating == ['v4'] and statement.startswith('DELETE FROM icc_ai_qa_faq_snapshot'):
             collecting.set()
 
     def publish():

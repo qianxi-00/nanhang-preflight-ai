@@ -9,8 +9,9 @@ from time import time
 from uuid import uuid4
 
 from sqlalchemy import (
-    JSON, Boolean, Column, ForeignKey, Index, Integer, MetaData, String, Table,
-    create_engine, event, exists, extract, func, inspect, literal_column, or_, select, true, tuple_, update,
+    JSON, Boolean, Column, Index, Integer, MetaData, String, Table, UniqueConstraint,
+    create_engine, event, exists, extract, false, func, inspect, literal_column, or_,
+    select, text, true, tuple_, update,
 )
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -19,6 +20,7 @@ from sqlalchemy.pool import StaticPool
 from preflight_ai.platform import qa_sync_ledger
 from preflight_ai.platform.db_compat import (
     EPOCH_FLOAT,
+    audit_columns,
     db_now,
     dialect_flags,
     ensure_index,
@@ -28,6 +30,7 @@ from preflight_ai.platform.db_compat import (
     schema_lock,
     shared_server_engine,
     supports_skip_locked,
+    surrogate_pk,
 )
 from preflight_ai.platform.qa_sync_ledger import TURN_EVENTS_CHANNEL, WORKER_WAKE_CHANNEL, pg_notify
 from preflight_ai.platform.wakeup import TOPIC_QA_TURN_EVENT, TOPIC_QA_WORK, notify_wakeup
@@ -45,18 +48,34 @@ class LeaseLost(Exception):
 metadata = MetaData()
 qa_sync_ledger.prepare(metadata)
 faq_snapshots = Table(
-    'qa_faq_snapshots', metadata,
-    Column('etag', String(128), primary_key=True), Column('items', JSON, nullable=False),
+    'icc_ai_qa_faq_snapshot', metadata,
+    surrogate_pk('qa_faq_snap_id', '标准问答快照主键ID'),
+    Column('etag', String(128), nullable=False, comment='标准问答快照内容指纹ETag'),
+    Column('items', JSON, nullable=False, comment='生效标准问答条目列表JSON'),
+    *audit_columns(),
+    UniqueConstraint('etag', name='UK_AI_QA_FAQ_ETAG'),
+    comment='算法问答标准问答快照表',
 )
 faq_head = Table(
-    'qa_faq_head', metadata,
-    Column('id', Integer, primary_key=True), Column('etag', String(128)),
-    Column('revision', Integer, nullable=False),
+    'icc_ai_qa_faq_head', metadata,
+    surrogate_pk('qa_faq_head_id', '标准问答头指针主键ID'),
+    Column('head_slot', Integer, nullable=False, comment='头指针槽位号：1历史拉取/2推送生效'),
+    Column('etag', String(128), nullable=True, comment='当前生效标准问答快照ETag'),
+    Column('revision', Integer, nullable=False, default=0, server_default=text('0'), comment='头指针乐观锁递增版本号'),
+    *audit_columns(),
+    UniqueConstraint('head_slot', name='UK_AI_QA_FAQ_SLOT'),
+    comment='算法问答标准问答生效头指针表',
 )
 
 faq_current = Table(
-    'qa_faq_current', metadata, Column('faq_id', String(128), primary_key=True),
-    Column('content', JSON, nullable=False), Column('enabled', Boolean, nullable=False),
+    'icc_ai_qa_faq_current', metadata,
+    surrogate_pk('qa_faq_item_id', '标准问答条目主键ID'),
+    Column('faq_id', String(128), nullable=False, comment='标准问答外部业务唯一标识'),
+    Column('content', JSON, nullable=False, comment='标准问答内容JSON（问题、答案、分类、关键词）'),
+    Column('enabled', Boolean, nullable=False, default=False, server_default=false(), comment='启用状态：0停用/1启用'),
+    *audit_columns(),
+    UniqueConstraint('faq_id', name='UK_AI_QA_FAQ_UID'),
+    comment='算法问答标准问答当前生效表',
 )
 # Head 1 belongs to the legacy provider. Once present, head 2 is authoritative,
 # including its NULL ETag while the pushed inventory is being reconciled.
@@ -64,7 +83,7 @@ _PUSH_HEAD = 2
 
 
 def _active_head(*columns):
-    return select(*columns).order_by(faq_head.c.id.desc()).limit(1)
+    return select(*columns).order_by(faq_head.c.head_slot.desc()).limit(1)
 
 
 def begin_faq_sync(conn):
@@ -74,12 +93,14 @@ def begin_faq_sync(conn):
 
 
 def _ensure_push_head(conn):
-    conn.execute(insert_ignore(conn, faq_head, {'id': _PUSH_HEAD, 'revision': 0}))
+    conn.execute(insert_ignore(
+        conn, faq_head, {'head_slot': _PUSH_HEAD, 'revision': 0}, index_elements=[faq_head.c.head_slot],
+    ))
 
 
 def _lock_push_head(conn):
     _ensure_push_head(conn)
-    return conn.execute(select(faq_head.c.etag).where(faq_head.c.id == _PUSH_HEAD).with_for_update()).scalar_one()
+    return conn.execute(select(faq_head.c.etag).where(faq_head.c.head_slot == _PUSH_HEAD).with_for_update()).scalar_one()
 
 
 def _publish_faq(conn, previous_etag, *, recent_etags=(), max_keep: int = _FAQ_SNAPSHOT_KEEP_RECENT):
@@ -93,9 +114,11 @@ def _publish_faq(conn, previous_etag, *, recent_etags=(), max_keep: int = _FAQ_S
     # Unquoted internal keys cannot collide with the provider's strong ETags.
     etag = 'push:' + sha256(data).hexdigest()
     # Always ensure the snapshot row exists so manually deleted snapshot rows self-heal even when etag is unchanged.
-    conn.execute(insert_ignore(conn, faq_snapshots, {'etag': etag, 'items': items}))
+    conn.execute(insert_ignore(
+        conn, faq_snapshots, {'etag': etag, 'items': items}, index_elements=[faq_snapshots.c.etag],
+    ))
     if etag != previous_etag:
-        conn.execute(update(faq_head).where(faq_head.c.id == _PUSH_HEAD).values(etag=etag, revision=faq_head.c.revision + 1))
+        conn.execute(update(faq_head).where(faq_head.c.head_slot == _PUSH_HEAD).values(etag=etag, revision=faq_head.c.revision + 1))
         _collect_snapshots(conn, etag, previous_etag, recent_etags=recent_etags, max_keep=max_keep)
     return etag, items
 
@@ -173,7 +196,7 @@ def _apply_faq(
 ):
     # Different resource IDs can both change the single published snapshot.
     # When publishing immediately, lock the push head before mutating; for deferred batches (publish=False),
-    # sync_batch locks qa_sync_heads in sorted faq_id order first and locks push head once at batch end.
+    # sync_batch locks icc_ai_qa_sync_head in sorted faq_id order first and locks push head once at batch end.
     etag = _lock_push_head(conn) if publish else None
     if hasattr(conn, 'info') and isinstance(conn.info, dict):
         conn.info['qa_faq_touched'] = True
@@ -235,25 +258,48 @@ def complete_faq_sync(conn, *, recent_etags=(), max_keep: int = _FAQ_SNAPSHOT_KE
 
 
 sessions = Table(
-    'qa_sessions', metadata, Column('id', String(36), primary_key=True),
-    Column('position', Integer, nullable=False),
+    'icc_ai_qa_session', metadata,
+    surrogate_pk('qa_session_id', '问答会话主键ID'),
+    Column('session_code', String(36), nullable=False, comment='业务会话UUID标识'),
+    Column('position', Integer, nullable=False, default=0, server_default=text('0'), comment='会话当前最新轮次序号'),
+    *audit_columns(),
+    UniqueConstraint('session_code', name='UK_AI_QA_SES_CODE'),
+    comment='算法智能问答会话主表',
 )
 index_snapshots = Table(
-    'qa_index_snapshots', metadata,
-    Column('snapshot_id', String(64), primary_key=True),
-    Column('scope', JSON, nullable=False),
+    'icc_ai_qa_index_snapshot', metadata,
+    surrogate_pk('qa_idx_snap_id', '文档范围快照主键ID'),
+    Column('snapshot_id', String(64), nullable=False, comment='冻结文档范围快照SHA256标识'),
+    Column('scope', JSON, nullable=False, comment='冻结的有效文档版本范围列表JSON'),
+    *audit_columns(),
+    UniqueConstraint('snapshot_id', name='UK_AI_QA_ISNAP_UID'),
+    comment='算法问答轮次冻结文档范围快照表',
 )
 turns = Table(
-    'qa_turns', metadata,
-    Column('session_id', ForeignKey(sessions.c.id), primary_key=True),
-    Column('request_id', String(128), primary_key=True),
-    Column('question', JSON, nullable=False), Column('position', Integer, nullable=False),
-    Column('status', String(24)), Column('created_at', EPOCH_FLOAT, nullable=False),
-    Column('deadline', EPOCH_FLOAT, nullable=False), Column('lease', String(32)), Column('lease_until', EPOCH_FLOAT),
-    Column('faq_etag', ForeignKey(faq_snapshots.c.etag)), Column('inputs', JSON),
-    Column('events', JSON, nullable=False),
+    'icc_ai_qa_turn', metadata,
+    surrogate_pk('qa_turn_id', '问答轮次主键ID'),
+    Column('session_id', String(36), nullable=False, comment='所属问答会话UUID标识'),
+    Column('request_id', String(128), nullable=False, comment='单轮请求幂等唯一标识'),
+    Column('question', JSON, nullable=False, comment='用户提问原始文本JSON'),
+    Column('position', Integer, nullable=False, comment='轮次在会话内的顺序序号（从1开始）'),
+    Column(
+        'status',
+        String(24),
+        nullable=True,
+        comment='轮次终态（NULL处理中/faq_answered标准问答命中/supported有依据回答/partially_supported部分覆盖/unsupported无依据/failed失败）',
+    ),
+    Column('created_at', EPOCH_FLOAT, nullable=False, comment='轮次创建Unix时间戳(秒)'),
+    Column('deadline', EPOCH_FLOAT, nullable=False, comment='轮次超时截止Unix时间戳(秒)'),
+    Column('lease', String(32), nullable=True, comment='当前执行Worker租约UUID'),
+    Column('lease_until', EPOCH_FLOAT, nullable=True, comment='执行租约到期Unix时间戳(秒)'),
+    Column('faq_etag', String(128), nullable=True, comment='本轮冻结的标准问答快照ETag'),
+    Column('inputs', JSON, nullable=True, comment='本轮冻结的检索输入与快照引用JSON'),
+    Column('events', JSON, nullable=False, comment='SSE流式输出事件帧序列JSON'),
+    *audit_columns(),
+    UniqueConstraint('session_id', 'request_id', name='UK_AI_QA_TURN_KEY'),
+    comment='算法智能问答轮次记录表',
 )
-Index('ix_qa_turns_session_position', turns.c.session_id, turns.c.position)
+Index('IDX_AI_QA_TURN_POS', turns.c.session_id, turns.c.position)
 _SNAPSHOT_CACHE_MAX = 256
 _FAQ_CACHE_MAX = 8
 _EVENTS_BATCH_CHUNK = 200
@@ -345,11 +391,13 @@ class TurnStore:
             with schema_lock(conn, 'preflight_qa_turn_schema', 1176505607):
                 metadata.create_all(conn)
                 self._ensure_schema_in_tx(conn)
-                conn.execute(insert_ignore(conn, faq_head, {'id': 1, 'revision': 0}))
+                conn.execute(insert_ignore(
+                    conn, faq_head, {'head_slot': 1, 'revision': 0}, index_elements=[faq_head.c.head_slot],
+                ))
         self._has_index_snapshots = True
 
     def ensure_schema(self):
-        """Idempotently create qa_index_snapshots and hot indexes on existing initialized DBs."""
+        """Idempotently create icc_ai_qa_index_snapshot and hot indexes on existing initialized DBs."""
         with self._transaction() as conn:
             with schema_lock(conn, 'preflight_qa_turn_schema', 1176505607):
                 index_snapshots.create(conn, checkfirst=True)
@@ -360,7 +408,7 @@ class TurnStore:
         ensure_index(
             conn,
             turns.name,
-            'ix_qa_turns_active_queue',
+            'IDX_AI_QA_TURN_QUEUE',
             'deadline, lease_until, created_at',
             where_sql='status IS NULL',
             mysql_columns_sql='status, deadline, lease_until, created_at',
@@ -368,7 +416,7 @@ class TurnStore:
         ensure_index(
             conn,
             turns.name,
-            'ix_qa_turns_created_session',
+            'IDX_AI_QA_TURN_TIME',
             'created_at, session_id',
         )
 
@@ -390,7 +438,10 @@ class TurnStore:
             return inputs
         scope = inputs['scope']
         snapshot_id = sha256(qa_sync_ledger.json_text(scope).encode('utf-8')).hexdigest()
-        conn.execute(insert_ignore(conn, index_snapshots, {'snapshot_id': snapshot_id, 'scope': scope}))
+        conn.execute(insert_ignore(
+            conn, index_snapshots, {'snapshot_id': snapshot_id, 'scope': scope},
+            index_elements=[index_snapshots.c.snapshot_id],
+        ))
         self._cache_snapshot(snapshot_id, scope)
         extra = {k: v for k, v in inputs.items() if k != 'scope'}
         return extra | {'snapshot_id': snapshot_id}
@@ -453,7 +504,7 @@ class TurnStore:
             try:
                 hook(etag, items)
             except Exception as exc:
-                log.warning('qa_faq_publish_hook_error error=%s', type(exc).__name__)
+                log.warning('qa_faq_publish_hook_error error=%s', type(exc).__name__, exc_info=True)
 
     def sync_item(self, item, *, publish=True):
         recent = self._recent_etags_snapshot()
@@ -494,7 +545,7 @@ class TurnStore:
                 hasattr(conn, 'info') and isinstance(conn.info, dict)
             ) else False
             row = conn.execute(
-                select(faq_head.c.etag).where(faq_head.c.id == _PUSH_HEAD).with_for_update()
+                select(faq_head.c.etag).where(faq_head.c.head_slot == _PUSH_HEAD).with_for_update()
             ).one_or_none()
             if row is None and touched and not self.legacy_cutover:
                 etag = _lock_push_head(conn)
@@ -515,7 +566,7 @@ class TurnStore:
         published = None
         with self._transaction() as conn:
             row = conn.execute(
-                select(faq_head.c.etag).where(faq_head.c.id == _PUSH_HEAD).with_for_update()
+                select(faq_head.c.etag).where(faq_head.c.head_slot == _PUSH_HEAD).with_for_update()
             ).one_or_none()
             if row is None and not self.legacy_cutover:
                 etag = _lock_push_head(conn)
@@ -600,7 +651,7 @@ class TurnStore:
     def replace_faq(self, revision, etag, items):
         with self._transaction() as conn:
             head = conn.execute(_active_head(faq_head).with_for_update()).mappings().one()
-            if head['id'] == _PUSH_HEAD or head['revision'] != revision:
+            if head['head_slot'] == _PUSH_HEAD or head['revision'] != revision:
                 return False
             original = conn.scalar(select(faq_snapshots.c['items']).where(faq_snapshots.c.etag == etag))
             if original is None:
@@ -609,7 +660,7 @@ class TurnStore:
                 raise ValueError('FAQ content changed without a new ETag')
             if head['etag'] == etag:
                 return False
-            conn.execute(update(faq_head).where(faq_head.c.id == 1).values(etag=etag, revision=revision + 1))
+            conn.execute(update(faq_head).where(faq_head.c.head_slot == 1).values(etag=etag, revision=revision + 1))
         self._record_published_faq(etag, items)
         return True
 
@@ -704,8 +755,11 @@ class TurnStore:
         created = False
         timed_out_key = None
         with self._transaction() as conn:
-            conn.execute(insert_ignore(conn, sessions, {'id': session_id, 'position': 0}))
-            session = sessions.c.id == session_id
+            conn.execute(insert_ignore(
+                conn, sessions, {'session_code': session_id, 'position': 0},
+                index_elements=[sessions.c.session_code],
+            ))
+            session = sessions.c.session_code == session_id
             position = conn.scalar(select(sessions.c.position).where(session).with_for_update())
             existing = conn.scalar(select(turns.c.question).where(self._key(session_id, request_id)))
             if existing is not None:
@@ -763,7 +817,7 @@ class TurnStore:
         timed_out_key = None
         inline_mysql_now = self.mysql and type(self)._now is TurnStore._now and '_now' not in self.__dict__
         with self._transaction() as conn:
-            # Walk ix_qa_turns_active_queue in pure index order (status, deadline, lease_until) without filesort.
+            # Walk IDX_AI_QA_TURN_QUEUE in pure index order (status, deadline, lease_until) without filesort.
             # Expired turns (deadline <= now) naturally sort ahead of live turns (deadline > now).
             if inline_mysql_now:
                 now_expr = func.unix_timestamp(func.now(6))
