@@ -956,26 +956,254 @@ def test_risk_store_setup_creates_composite_index_on_existing_table(tmp_path):
 
     db_file = tmp_path / 'legacy_risk.sqlite'
     engine = create_engine(f'sqlite:///{db_file.as_posix()}')
-    # Simulate a pre-existing table created before ix_risk_runs_rule_created existed
+    # Simulate a pre-existing icc_ai_risk_run table created before IDX_AI_RISK_RULE_TIME existed
     with engine.begin() as conn:
         conn.execute(
             text(
-                'CREATE TABLE risk_interpretation_runs ('
-                'run_id VARCHAR(64) PRIMARY KEY, request_id VARCHAR(128) NOT NULL, '
+                'CREATE TABLE icc_ai_risk_run ('
+                'risk_run_id INTEGER PRIMARY KEY AUTOINCREMENT, '
+                'run_id VARCHAR(64) NOT NULL UNIQUE, request_id VARCHAR(128) NOT NULL, '
                 'rule_id VARCHAR(128) NOT NULL, rule_name VARCHAR(200) NOT NULL, '
                 'flight_no VARCHAR(64) NOT NULL, flight_date VARCHAR(32) NOT NULL, '
                 'status VARCHAR(16) NOT NULL, http_status INTEGER NOT NULL, '
                 'error_code VARCHAR(64), retryable BOOLEAN, knowledge_truncated BOOLEAN NOT NULL, '
                 'processing_duration_ms INTEGER, request_payload JSON, response_payload JSON, '
-                'created_at FLOAT NOT NULL)'
+                'created_at FLOAT NOT NULL, '
+                "creator_staff_num VARCHAR(50) NOT NULL DEFAULT 'system', "
+                "creator_staff_name VARCHAR(50) NOT NULL DEFAULT '算法服务', "
+                'create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, '
+                "update_staff_num VARCHAR(50) NOT NULL DEFAULT 'system', "
+                "update_staff_name VARCHAR(50) NOT NULL DEFAULT '算法服务', "
+                'update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, '
+                'deleted BOOLEAN NOT NULL DEFAULT 0)'
             )
         )
     store = RiskRunStore(engine)
     store.setup()
     store.setup()  # idempotent
-    idx_names = {idx['name'] for idx in inspect(engine).get_indexes('risk_interpretation_runs')}
-    assert 'ix_risk_runs_rule_created' in idx_names
+    idx_names = {idx['name'] for idx in inspect(engine).get_indexes('icc_ai_risk_run')}
+    assert 'IDX_AI_RISK_RULE_TIME' in idx_names
     engine.dispose()
+
+
+def test_risk_store_icc_ai_standard_schema_ddl_roundtrip_and_exc_logging(tmp_path, caplog):
+    from datetime import datetime
+    import re
+    from sqlalchemy import UniqueConstraint, create_engine, select
+    from sqlalchemy.dialects import mysql as mysql_dialect
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.schema import CreateTable
+
+    from preflight_ai.platform.db_compat import AUDIT_COLUMN_NAMES
+    from preflight_ai.platform.risk_store import RiskRunStore, risk_runs
+
+    # 1. Table metadata compliance (icc_ai_risk_run, BIGINT surrogate PK, UK/IDX naming, Chinese comments, 0 FKs)
+    assert risk_runs.name == 'icc_ai_risk_run'
+    assert risk_runs.comment == '算法AI风险解读留痕表'
+    assert len(risk_runs.foreign_keys) == 0
+
+    pk_cols = list(risk_runs.primary_key.columns)
+    assert [c.name for c in pk_cols] == ['risk_run_id']
+    assert pk_cols[0].autoincrement is True
+
+    uk_map = {
+        c.name: tuple(col.name for col in c.columns)
+        for c in risk_runs.constraints
+        if isinstance(c, UniqueConstraint)
+    }
+    assert uk_map == {'UK_AI_RISK_RUN_UID': ('run_id',)}
+
+    idx_map = {idx.name: tuple(col.name for col in idx.columns) for idx in risk_runs.indexes}
+    assert idx_map == {
+        'IDX_AI_RISK_REQ': ('request_id',),
+        'IDX_AI_RISK_RULE_TIME': ('rule_id', 'created_at'),
+        'IDX_AI_RISK_TIME': ('created_at',),
+    }
+    assert all(not name.startswith('ix_') for name in idx_map)
+
+    assert tuple(c.name for c in risk_runs.columns)[-7:] == AUDIT_COLUMN_NAMES
+    for col in risk_runs.columns:
+        assert col.comment and re.search(r'[\u4e00-\u9fff]', col.comment), f'missing Chinese comment on {col.name}'
+    assert 'succeeded成功' in (risk_runs.c.status.comment or '')
+    assert 'failed失败' in (risk_runs.c.status.comment or '')
+
+    # 2. MySQL / OceanBase compiled DDL checks
+    my_ddl = str(CreateTable(risk_runs).compile(dialect=mysql_dialect.dialect()))
+    assert "risk_run_id BIGINT NOT NULL AUTO_INCREMENT COMMENT '风险解读留痕主键ID'" in my_ddl
+    assert 'CONSTRAINT `UK_AI_RISK_RUN_UID` UNIQUE (run_id)' in my_ddl
+    assert ") DEFAULT CHARSET=utf8mb4 COMMENT='算法AI风险解读留痕表'" in my_ddl
+    assert not re.search(r'(?<!CURRENT_)TIMESTAMP', my_ddl, re.IGNORECASE), my_ddl
+
+    # 3. Runtime SQLite roundtrip: record_run, record_runs_batch, audit defaults, UK uniqueness, prune_old_runs
+    db_file = tmp_path / 'risk_std.sqlite'
+    engine = create_engine(f'sqlite:///{db_file.as_posix()}')
+    store = RiskRunStore(engine)
+    store.setup()
+
+    r1 = store.record_run(
+        run_id='risk-fixed-01',
+        request_id='req-1',
+        rule_id='rule-1',
+        rule_name='规则一',
+        flight_no='SYN1001',
+        flight_date='2026-12-15',
+        status='succeeded',
+        http_status=200,
+        created_at=1000.0,
+    )
+    assert r1 == 'risk-fixed-01'
+    with pytest.raises(IntegrityError):
+        store.record_run(
+            run_id='risk-fixed-01',
+            request_id='req-dup',
+            rule_id='rule-1',
+            rule_name='规则一',
+            flight_no='SYN1001',
+            flight_date='2026-12-15',
+            status='succeeded',
+            http_status=200,
+            created_at=1001.0,
+        )
+
+    batch_ids = store.record_runs_batch(
+        [
+            {
+                'request_id': 'req-2',
+                'rule_id': 'rule-1',
+                'rule_name': '规则一',
+                'flight_no': 'SYN1002',
+                'flight_date': '2026-12-15',
+                'status': 'succeeded',
+                'http_status': 200,
+                'created_at': time.time(),
+            },
+            {
+                'request_id': 'req-3',
+                'rule_id': 'rule-2',
+                'rule_name': '规则二',
+                'flight_no': 'SYN1003',
+                'flight_date': '2026-12-15',
+                'status': 'failed',
+                'http_status': 502,
+                'error_code': 'MODEL_CALL_FAILED',
+                'retryable': True,
+                'created_at': time.time() + 1.0,
+            },
+        ]
+    )
+    assert len(batch_ids) == 2
+
+    with engine.connect() as conn:
+        all_rows = conn.execute(select(risk_runs).order_by(risk_runs.c.risk_run_id.asc())).mappings().all()
+    assert len(all_rows) == 3
+    assert [r['risk_run_id'] for r in all_rows] == [1, 2, 3]
+    for row in all_rows:
+        assert row['creator_staff_num'] == 'system'
+        assert row['creator_staff_name'] == '算法服务'
+        assert row['update_staff_num'] == 'system'
+        assert row['update_staff_name'] == '算法服务'
+        assert isinstance(row['create_time'], datetime)
+        assert isinstance(row['update_time'], datetime)
+        assert row['deleted'] is False
+
+    pruned = store.prune_old_runs(retention_days=30, max_rows=1)
+    assert pruned == 2
+    with engine.connect() as conn:
+        remaining = conn.execute(select(risk_runs.c.request_id)).scalars().all()
+    assert remaining == ['req-3']
+    engine.dispose()
+
+    # 4. Unexpected exceptions in RiskInterpretationService log full stacktrace (exc_info)
+    class ExplodingStore:
+        def record_runs_batch(self, _items):
+            raise RuntimeError('simulated batch failure')
+
+    def exploding_model(*_a, **_kw):
+        raise ValueError('unexpected model crash')
+
+    svc = RiskInterpretationService(_settings(), model=exploding_model, run_store=ExplodingStore())
+    req = RiskInterpretRequest.model_validate(_sample_request_dict(with_knowledge=False))
+    with caplog.at_level(logging.WARNING, logger='preflight.risk'):
+        with pytest.raises(RiskServiceError) as exc_info:
+            asyncio.run(svc.interpret(req))
+        assert exc_info.value.code == 'MODEL_CALL_FAILED'
+        svc._flush_audit_batch_sync([{'request_id': 'req-err'}])
+
+    model_err_recs = [r for r in caplog.records if 'risk_model_unexpected_error' in r.getMessage()]
+    batch_err_recs = [r for r in caplog.records if 'risk_history_batch_write_failed' in r.getMessage()]
+    assert model_err_recs and model_err_recs[0].exc_info is not None
+    assert batch_err_recs and batch_err_recs[0].exc_info is not None
+
+
+def test_drop_legacy_21_tables_sql_and_deploy_doc_v210_section():
+    import re
+
+    sql_path = REPO_ROOT / 'deploy' / 'intranet' / 'sql' / 'drop_legacy_21_tables.sql'
+    raw = sql_path.read_bytes()
+    assert b'\r' not in raw, 'drop_legacy_21_tables.sql must use pure LF line endings'
+    sql_text = raw.decode('utf-8')
+    assert 'SELECT *' not in sql_text.upper()
+    assert 'sop_primary' not in sql_text.lower()
+    assert 'dify' not in sql_text.lower()
+
+    expected_legacy = {
+        'sop_v07_meetings',
+        'sop_v07_segments',
+        'sop_v07_batches',
+        'sop_v07_tasks',
+        'sop_v07_artifacts',
+        'sop_v07_attempts',
+        'sop_v08_outbox',
+        'qa_index_documents',
+        'qa_index_versions',
+        'qa_index_chunks',
+        'qa_index_postings',
+        'qa_index_outbox',
+        'qa_faq_snapshots',
+        'qa_faq_head',
+        'qa_faq_current',
+        'qa_sessions',
+        'qa_index_snapshots',
+        'qa_turns',
+        'qa_sync_heads',
+        'qa_sync_receipts',
+        'risk_interpretation_runs',
+    }
+    dropped = re.findall(r'DROP TABLE IF EXISTS `([a-z0-9_]+)`;', sql_text)
+    assert len(dropped) == 21
+    assert set(dropped) == expected_legacy
+
+    # Verify strict child -> parent FK drop order
+    pos = {name: idx for idx, name in enumerate(dropped)}
+    fk_edges = [
+        ('sop_v08_outbox', 'sop_v07_tasks'),
+        ('sop_v08_outbox', 'sop_v07_meetings'),
+        ('sop_v07_attempts', 'sop_v07_tasks'),
+        ('sop_v07_artifacts', 'sop_v07_tasks'),
+        ('sop_v07_tasks', 'sop_v07_meetings'),
+        ('sop_v07_batches', 'sop_v07_meetings'),
+        ('sop_v07_segments', 'sop_v07_meetings'),
+        ('qa_index_chunks', 'qa_index_versions'),
+        ('qa_index_outbox', 'qa_index_versions'),
+        ('qa_index_versions', 'qa_index_documents'),
+        ('qa_turns', 'qa_sessions'),
+        ('qa_turns', 'qa_faq_snapshots'),
+    ]
+    for child, parent in fk_edges:
+        assert pos[child] < pos[parent], f'FK child {child} must be dropped before parent {parent}'
+
+    assert "table_name LIKE 'icc_ai_%'" in sql_text
+    assert 'COUNT(*) AS icc_ai_table_count' in sql_text
+
+    doc_text = (REPO_ROOT / 'docs' / 'deployment' / 'intranet-production-deploy.md').read_text(encoding='utf-8')
+    assert 'drop_legacy_21_tables.sql' in doc_text
+    assert 'python -m tools.migrate_tables_to_icc_ai' in doc_text
+    assert '--drop-old' in doc_text
+    assert 'ccpwicc' in doc_text
+    assert 'icc_ai_risk_run' in doc_text
+    assert 'icc_ai_sop_meeting' in doc_text
+    assert 'icc_ai_qa_document' in doc_text
+    assert './deploy.sh' not in doc_text
 
 
 def test_risk_singleflight_leader_cancel_preserves_follower_and_invalid_dict_retries():

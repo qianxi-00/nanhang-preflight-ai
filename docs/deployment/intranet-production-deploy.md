@@ -253,6 +253,98 @@ cd /opt/nanhang-preflight-ai-v2.0.0-offline && bash deploy.sh down
 cd /opt/旧v1.0.x部署目录 && docker compose up -d
 ```
 
+### 5.3 从 `v2.0.2` 旧表升级至 `v2.1.0` 规范表（`icc_ai_*`）与 21 张标准表清单
+
+自 `v2.1.0` 起，算法侧全部 **21 张数据库表**已完成数据库规范全面整改，满足与 Java 业务后端共享同一 OceanBase / MySQL 8.0 库时的 DBA 纳管要求（对外 REST / SSE / Webhook 接口契约保持 100% 兼容）：
+
+- **统一表前缀**：全部采用 `icc_ai_<模块>_<实体>`（全小写下划线），与业务后端现有 `icc_*` 表零冲突且按字母序完整聚拢。
+- **单列 `BIGINT` 代理主键**：全部 21 张表均新增单列 `BIGINT AUTO_INCREMENT PRIMARY KEY`（命名 `<业务名>_id`，无裸 `id` 主键，无 `VARCHAR` 类型的 `id` 列）。
+- **7 个通用审计字段**：全部 21 张表统一包含 `creator_staff_num`、`creator_staff_name`、`create_time`、`update_staff_num`、`update_staff_name`、`update_time`、`deleted`（时间字段统一为 `DATETIME`，**0 个 `TIMESTAMP` 列**；算法服务操作人默认 `'system'` / `'算法服务'`）。
+- **完整中文注释与标准索引**：全部 21 张表及全部列均含中文 `COMMENT`；唯一约束统一命名为 `UK_AI_*`，普通索引统一命名为 `IDX_AI_*`；**物理外键数 = `0`**。
+
+#### 5.3.1 21 张标准化算法表清单（`icc_ai_*`）
+
+| # | 模块 | 旧表名（v2.0.2） | 新表名（v2.1.0） | 中文表注释 | `BIGINT` 主键 | 唯一约束（`UK_AI_*`）与普通索引（`IDX_AI_*`） |
+|---|---|---|---|---|---|---|
+| 1 | SOP/纪要 | `sop_v07_meetings` | `icc_ai_sop_meeting` | 算法SOP协作会议主表 | `sop_meeting_id` | `UK_AI_SOP_MTG_CODE` |
+| 2 | SOP/纪要 | `sop_v07_segments` | `icc_ai_sop_segment` | 算法SOP会议转写分句表 | `sop_segment_id` | `UK_AI_SOP_SEG_ADDR`、`UK_AI_SOP_SEG_UID` |
+| 3 | SOP/纪要 | `sop_v07_batches` | `icc_ai_sop_batch` | 算法SOP转写批次幂等表 | `sop_batch_id` | `UK_AI_SOP_BATCH_KEY` |
+| 4 | SOP/纪要 | `sop_v07_tasks` | `icc_ai_sop_task` | 算法SOP审查与纪要任务表 | `sop_task_id` | `UK_AI_SOP_TASK_CODE`、`UK_AI_SOP_TASK_POS`、`IDX_AI_SOP_TASK_READY`、`IDX_AI_SOP_TASK_LEASE`、`IDX_AI_SOP_TASK_HEAD` |
+| 5 | SOP/纪要 | `sop_v07_artifacts` | `icc_ai_sop_artifact` | 算法SOP任务中间产物缓存表 | `sop_artifact_id` | `UK_AI_SOP_ART_KEY` |
+| 6 | SOP/纪要 | `sop_v07_attempts` | `icc_ai_sop_attempt` | 算法SOP任务执行租约尝试表 | `sop_attempt_id` | `UK_AI_SOP_ATT_LEASE`、`IDX_AI_SOP_ATT_TASK` |
+| 7 | SOP/纪要 | `sop_v08_outbox` | `icc_ai_sop_outbox` | 算法SOP与纪要结果回调发件箱表 | `sop_outbox_id` | `UK_AI_SOP_OB_CODE`、`UK_AI_SOP_OB_TASK`、`UK_AI_SOP_OB_SEQ`、`IDX_AI_SOP_OB_READY`、`IDX_AI_SOP_OB_UNCONF` |
+| 8 | 智能问答 | `qa_index_documents` | `icc_ai_qa_document` | 算法问答知识文档主表 | `qa_doc_id` | `UK_AI_QA_DOC_UID` |
+| 9 | 智能问答 | `qa_index_versions` | `icc_ai_qa_version` | 算法问答知识文档版本表 | `qa_version_id` | `UK_AI_QA_VER_KEY`、`IDX_AI_QA_VER_QUEUE` |
+| 10 | 智能问答 | `qa_index_chunks` | `icc_ai_qa_chunk` | 算法问答知识文档切片表 | `qa_chunk_id` | `UK_AI_QA_CHK_KEY` |
+| 11 | 智能问答 | `qa_index_postings` | `icc_ai_qa_posting` | 算法问答关键词倒排索引表 | `qa_posting_id` | `UK_AI_QA_POST_KEY`、`IDX_AI_QA_POST_DOC_VER` |
+| 12 | 智能问答 | `qa_index_outbox` | `icc_ai_qa_outbox` | 算法问答文档状态回调发件箱表 | `qa_outbox_id` | `UK_AI_QA_OB_KEY`、`IDX_AI_QA_OB_PEND` |
+| 13 | 智能问答 | `qa_faq_snapshots` | `icc_ai_qa_faq_snapshot` | 算法问答标准问答快照表 | `qa_faq_snap_id` | `UK_AI_QA_FAQ_ETAG` |
+| 14 | 智能问答 | `qa_faq_head` | `icc_ai_qa_faq_head` | 算法问答标准问答生效头指针表 | `qa_faq_head_id` | `UK_AI_QA_FAQ_SLOT` |
+| 15 | 智能问答 | `qa_faq_current` | `icc_ai_qa_faq_current` | 算法问答标准问答当前生效表 | `qa_faq_item_id` | `UK_AI_QA_FAQ_UID` |
+| 16 | 智能问答 | `qa_sessions` | `icc_ai_qa_session` | 算法智能问答会话主表 | `qa_session_id` | `UK_AI_QA_SES_CODE` |
+| 17 | 智能问答 | `qa_index_snapshots` | `icc_ai_qa_index_snapshot` | 算法问答轮次冻结文档范围快照表 | `qa_idx_snap_id` | `UK_AI_QA_ISNAP_UID` |
+| 18 | 智能问答 | `qa_turns` | `icc_ai_qa_turn` | 算法智能问答轮次记录表 | `qa_turn_id` | `UK_AI_QA_TURN_KEY`、`IDX_AI_QA_TURN_POS`、`IDX_AI_QA_TURN_QUEUE`、`IDX_AI_QA_TURN_TIME` |
+| 19 | 智能问答 | `qa_sync_heads` | `icc_ai_qa_sync_head` | 算法问答知识同步版本头表 | `qa_sync_head_id` | `UK_AI_QA_SHEAD_KEY` |
+| 20 | 智能问答 | `qa_sync_receipts` | `icc_ai_qa_sync_receipt` | 算法问答知识同步幂等回执表 | `qa_sync_receipt_id` | `UK_AI_QA_SRCPT_KEY` |
+| 21 | 风险解读 | `risk_interpretation_runs` | `icc_ai_risk_run` | 算法AI风险解读留痕表 | `risk_run_id` | `UK_AI_RISK_RUN_UID`、`IDX_AI_RISK_REQ`、`IDX_AI_RISK_RULE_TIME`、`IDX_AI_RISK_TIME` |
+
+> **7 个通用审计字段标准定义（全 21 张表统一包含）**：`creator_staff_num VARCHAR(50) NOT NULL DEFAULT 'system'`、`creator_staff_name VARCHAR(50) NOT NULL DEFAULT '算法服务'`、`create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP`、`update_staff_num VARCHAR(50) NOT NULL DEFAULT 'system'`、`update_staff_name VARCHAR(50) NOT NULL DEFAULT '算法服务'`、`update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`、`deleted TINYINT(1) NOT NULL DEFAULT 0`（`0未删除/1已删除`）。
+
+#### 5.3.2 内网生产库（`ccpwicc`，无需迁移旧数据）清表重建流程
+
+内网生产库如无需保留 `v2.0.2` 联调期旧数据，可直接按以下 4 步清理旧表并由 `v2.1.0` 全自动建齐 21 张 `icc_ai_*` 规范表（全程绝不触碰 Java 业务后端任何 `icc_*` 表）：
+
+```bash
+# 步骤 1：停止旧版 v2.0.2 算法容器（绝不加 -v，保留宿主机 .env 与 ${DATA_DIR}/console）
+cd /opt/nanhang-preflight-ai-现有部署目录
+bash deploy.sh --no-mkdir down
+
+# 步骤 2：在目标 OceanBase / MySQL 库（如 ccpwicc）执行旧表清理脚本
+#         脚本位置：deploy/intranet/sql/drop_legacy_21_tables.sql
+#         1) 先执行第 1 步只读 SELECT，确认仅命中 21 张无前缀旧算法表（不涉及任何 icc_* 业务表）；
+#         2) 执行第 2 步按外键子表->父表严格排序的 21 条 DROP TABLE IF EXISTS；
+#         3) 执行第 3.1 步复核 SELECT，确认旧表残留为 0 行。
+
+# 步骤 3：按第 5.1 节同步并启动 v2.1.0 应用容器（保留原 .env，容器启动自动幂等建齐 21 张 icc_ai_* 表）
+bash deploy.sh --no-mkdir upgrade --sync-config /tmp/nanhang-preflight-ai-v2.1.0-offline v2.1.0
+
+# 步骤 4：执行 drop_legacy_21_tables.sql 第 3.2 步核验 SQL（预期 COUNT(*) = 21），并按第 4.2 节探活验收
+bash deploy.sh status
+```
+
+核验新版 21 张规范表的参考 SQL（亦已包含在 `deploy/intranet/sql/drop_legacy_21_tables.sql` 第 3.2 步）：
+```sql
+SELECT COUNT(*) AS icc_ai_table_count
+FROM information_schema.tables
+WHERE table_schema = DATABASE()
+  AND table_name LIKE 'icc_ai_%';
+-- 预期返回：21
+```
+
+> **提示**：清理重建完成后，请通过业务后端或测试控制台重新同步知识手册与 FAQ，使知识库按 600 字切片重新入库。
+
+#### 5.3.3 开发 / 测试环境（需保留既有数据）无损迁移流程
+
+若目标库（如开发库或测试库）已录入大量知识手册、FAQ、历史会话或标杆数据需要保留，**切勿先删旧表**，请使用平台内置的幂等分批迁移工具 `tools.migrate_tables_to_icc_ai`：
+
+```bash
+# 步骤 1：先由 DBA 完成目标库快照备份，并停止旧版算法容器防止迁移期间写入
+bash deploy.sh --no-mkdir down
+
+# 步骤 2：在 v2.1.0 环境中预演并执行幂等迁移（自动建齐 21 张 icc_ai_* 表、分批迁移并逐表核对行数；默认不删旧表）
+python -m tools.migrate_tables_to_icc_ai --dry-run
+python -m tools.migrate_tables_to_icc_ai
+python -m tools.migrate_tables_to_icc_ai --verify-only
+
+# 步骤 3：启动 v2.1.0 算法容器，核对 /healthz、API 与测试控制台读写正常
+bash deploy.sh --no-mkdir up
+bash deploy.sh status
+
+# 步骤 4：确认 21 表行数对账 100% 一致且业务验收通过后，再显式清理旧 21 张表
+python -m tools.migrate_tables_to_icc_ai --drop-old
+# （也可改由 DBA 在客户端执行 deploy/intranet/sql/drop_legacy_21_tables.sql 完成清理与 COUNT(*)=21 复核）
+```
+
 ---
 
 ## 6. 彻底清理旧 PostgreSQL / 旧版内置 MySQL 容器、镜像、数据目录与残留配置
@@ -386,7 +478,7 @@ bash deploy.sh --no-mkdir down
 
 ### 9.1 零代码热接入内网 Embedding 与 Rerank 模型（默认关闭）
 
-- **默认状态**：内网交付包模板中 `QA_EMBEDDING_*` 与 `QA_RERANK_*` **默认全部注释关闭**，智能问答直接使用 OceanBase / MySQL 原生持久化倒排索引表（`qa_index_postings`）执行 BM25 纯关键词检索，无外部向量库依赖。
+- **默认状态**：内网交付包模板中 `QA_EMBEDDING_*` 与 `QA_RERANK_*` **默认全部注释关闭**，智能问答直接使用 OceanBase / MySQL 原生持久化倒排索引表（`icc_ai_qa_posting`，v2.0.2 原 `qa_index_postings`）执行 BM25 纯关键词检索，无外部向量库依赖。
 - **按需零外部向量库即插即用**：
   1. 在 `.env` 中取消注释并配置内网 OpenAI 兼容 `/v1/embeddings` 与/或 `/v1/rerank` 接口：
      ```ini
@@ -406,7 +498,7 @@ bash deploy.sh --no-mkdir down
      ```
   2. 执行 `bash deploy.sh --no-mkdir restart` 重启 `app` 容器即自动开启「BM25 + 向量」混合检索（配 Rerank 则精排，未配则自动走 RRF 融合）。
 - **紧凑 `MEDIUMBLOB` 存储与自动后台补算**：
-  - 在 OceanBase / MySQL 中，向量以 IEEE-754 float32 二进制紧凑存入 `qa_index_chunks.embedding_blob`（`MEDIUMBLOB`，较 JSON 省约 5 倍存储空间），由内置 `numpy` 矩阵快速计算余弦相似度。
+  - 在 OceanBase / MySQL 中，向量以 IEEE-754 float32 二进制紧凑存入 `icc_ai_qa_chunk.embedding_blob`（v2.0.2 原 `qa_index_chunks.embedding_blob`，`MEDIUMBLOB`，较 JSON 省约 5 倍存储空间），由内置 `numpy` 矩阵快速计算余弦相似度。
   - 开启向量模型后，新入库手册即时生成向量；同时 `qa-worker` 会在空闲时段自动在后台逐本为历史存量手册补算向量（无需手工重导入），可通过 `grep qa_embedding_backfill_done ${LOG_DIR}/qa-worker.log` 观察进度。
 - **内网自签 HTTPS CA 证书**：若模型网关使用自签证书，可将 CA 证书文件放到宿主机 `${DATA_DIR}/console/certs/ca.pem`（容器内映射路径 `/var/lib/test-console/certs/ca.pem`，确保 UID `10001` 可读），并在 `.env` 中设置 `QA_EMBEDDING_CA_FILE=/var/lib/test-console/certs/ca.pem` 与/或 `QA_RERANK_CA_FILE=/var/lib/test-console/certs/ca.pem`。
 - **故障优雅降级**：Embedding 与 Rerank 均内置默认 3 次指数退避重试；若模型服务短暂异常，系统会自动降级回纯关键词检索或跳过重排，不阻塞前台问答。

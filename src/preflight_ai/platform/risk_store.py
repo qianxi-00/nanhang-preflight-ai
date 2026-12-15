@@ -16,45 +16,69 @@ from sqlalchemy import (
     MetaData,
     String,
     Table,
+    UniqueConstraint,
     delete,
+    false,
     insert,
     select,
+    text,
 )
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import QueuePool
 
 from preflight_ai.platform.db_compat import (
     EPOCH_FLOAT,
+    audit_columns,
     ensure_index,
     release_shared_engine,
     schema_lock,
     shared_server_engine,
+    surrogate_pk,
 )
 
 
 metadata = MetaData()
 
 risk_runs = Table(
-    'risk_interpretation_runs',
+    'icc_ai_risk_run',
     metadata,
-    Column('run_id', String(64), primary_key=True),
-    Column('request_id', String(128), nullable=False, index=True),
-    Column('rule_id', String(128), nullable=False, index=True),
-    Column('rule_name', String(200), nullable=False, default=''),
-    Column('flight_no', String(64), nullable=False, default=''),
-    Column('flight_date', String(32), nullable=False, default=''),
-    Column('status', String(16), nullable=False),
-    Column('http_status', Integer, nullable=False),
-    Column('error_code', String(64), nullable=True),
-    Column('retryable', Boolean, nullable=True),
-    Column('knowledge_truncated', Boolean, nullable=False, default=False),
-    Column('processing_duration_ms', Integer, nullable=True),
-    Column('request_payload', JSON, nullable=True),
-    Column('response_payload', JSON, nullable=True),
-    Column('created_at', EPOCH_FLOAT, nullable=False),
+    surrogate_pk('risk_run_id', '风险解读留痕主键ID'),
+    Column('run_id', String(64), nullable=False, comment='风险解读运行唯一标识'),
+    Column('request_id', String(128), nullable=False, comment='请求追踪ID'),
+    Column('rule_id', String(128), nullable=False, comment='风险规则ID'),
+    Column('rule_name', String(200), nullable=False, default='', server_default=text("''"), comment='风险规则名称'),
+    Column('flight_no', String(64), nullable=False, default='', server_default=text("''"), comment='航班号'),
+    Column(
+        'flight_date',
+        String(32),
+        nullable=False,
+        default='',
+        server_default=text("''"),
+        comment='航班日期（YYYY-MM-DD）',
+    ),
+    Column('status', String(16), nullable=False, comment='执行状态：succeeded成功/failed失败'),
+    Column('http_status', Integer, nullable=False, comment='HTTP响应状态码'),
+    Column('error_code', String(64), nullable=True, comment='失败错误码'),
+    Column('retryable', Boolean, nullable=True, comment='错误是否可重试：0不可重试/1可重试'),
+    Column(
+        'knowledge_truncated',
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+        comment='关联知识是否截断：0未截断/1已截断',
+    ),
+    Column('processing_duration_ms', Integer, nullable=True, comment='处理耗时（毫秒）'),
+    Column('request_payload', JSON, nullable=True, comment='请求原文快照JSON'),
+    Column('response_payload', JSON, nullable=True, comment='响应结果快照JSON'),
+    Column('created_at', EPOCH_FLOAT, nullable=False, comment='运行记录创建时间戳（秒）'),
+    *audit_columns(),
+    UniqueConstraint('run_id', name='UK_AI_RISK_RUN_UID'),
+    comment='算法AI风险解读留痕表',
 )
-Index('ix_risk_runs_created_at', risk_runs.c.created_at)
-Index('ix_risk_runs_rule_created', risk_runs.c.rule_id, risk_runs.c.created_at)
+Index('IDX_AI_RISK_REQ', risk_runs.c.request_id)
+Index('IDX_AI_RISK_RULE_TIME', risk_runs.c.rule_id, risk_runs.c.created_at)
+Index('IDX_AI_RISK_TIME', risk_runs.c.created_at)
 
 
 def _prepare_row(
@@ -124,7 +148,7 @@ class RiskRunStore:
         with self.engine.begin() as conn:
             with schema_lock(conn, 'preflight_risk_schema', 1176505609):
                 metadata.create_all(conn)
-                ensure_index(conn, risk_runs.name, 'ix_risk_runs_rule_created', 'rule_id, created_at')
+                ensure_index(conn, risk_runs.name, 'IDX_AI_RISK_RULE_TIME', 'rule_id, created_at')
 
     def close(self) -> None:
         with self._close_lock:

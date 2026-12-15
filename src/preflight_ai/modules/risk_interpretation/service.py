@@ -268,6 +268,7 @@ class RiskInterpretationService:
                 'risk_history_batch_write_failed batch_size=%d error_type=%s',
                 len(batch),
                 type(exc).__name__,
+                exc_info=True,
             )
             return
 
@@ -284,7 +285,7 @@ class RiskInterpretationService:
                     max_rows=self._audit_max_rows,
                 )
             except Exception as exc:
-                log.warning('risk_history_prune_failed error_type=%s', type(exc).__name__)
+                log.warning('risk_history_prune_failed error_type=%s', type(exc).__name__, exc_info=True)
 
     async def _audit_writer_loop(self, queue: asyncio.Queue[tuple[dict[str, Any], int] | None]) -> None:
         batch: list[dict[str, Any]] = []
@@ -436,8 +437,8 @@ class RiskInterpretationService:
             except TimeoutError:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning('risk_history_flush_failed error_type=%s', type(exc).__name__, exc_info=True)
         self._audit_task = None
         self._audit_queue = None
         self._audit_queue_bytes = 0
@@ -602,6 +603,12 @@ class RiskInterpretationService:
         except RiskServiceError:
             raise
         except Exception as exc:
+            log.error(
+                'risk_model_unexpected_error key=%s error_type=%s',
+                sanitize_log_value(key),
+                type(exc).__name__,
+                exc_info=True,
+            )
             raise RiskServiceError(
                 502,
                 'MODEL_CALL_FAILED',
