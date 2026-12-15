@@ -5,6 +5,7 @@
 !src/
 !src/**
 !tools/prune_test_history.py
+!tools/migrate_tables_to_icc_ai.py
 !tools/test_console/
 !tools/test_console/**
 !docs/静态SOP.json

@@ -507,6 +507,8 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
 
     dockerfile_text = (REPO_ROOT / 'Dockerfile').read_text(encoding='utf-8')
     assert 'COPY tools/migrate_tables_to_icc_ai.py ./tools/migrate_tables_to_icc_ai.py' in dockerfile_text
+    dockerignore_lines = (REPO_ROOT / '.dockerignore').read_text(encoding='utf-8').splitlines()
+    assert '!tools/migrate_tables_to_icc_ai.py' in dockerignore_lines
 
     env_text = env_example.read_text(encoding='utf-8')
     assert 'DB_MODE' not in env_text
