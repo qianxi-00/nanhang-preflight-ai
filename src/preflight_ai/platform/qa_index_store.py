@@ -1099,16 +1099,16 @@ class IndexStore:
                 self._load_locks[lock_key] = lock
             return lock
 
-    def initialize(self):
+    def initialize(self, *, backfill_postings: bool = True):
         if self.sqlite and not self._in_memory_sqlite:
             with self.engine.connect() as conn:
                 conn.exec_driver_sql('PRAGMA journal_mode=WAL')
         with self._transaction() as conn:
             with schema_lock(conn, 'preflight_qa_index_schema', 1176505608):
                 metadata.create_all(conn)
-        self.ensure_schema()
+        self.ensure_schema(backfill_postings=backfill_postings)
 
-    def ensure_schema(self):
+    def ensure_schema(self, *, backfill_postings: bool = True):
         """Idempotently add postings, embedding_blob, stats columns, hot indexes, and optional pgvector."""
         with self._transaction() as conn:
             with schema_lock(conn, 'preflight_qa_index_schema', 1176505608):
@@ -1212,65 +1212,66 @@ class IndexStore:
                         has_pgvector = True
 
         # Per-version idempotent batched backfill of persistent inverted-index postings outside schema_lock.
-        with self._transaction() as conn:
-            missing_postings = conn.execute(text(
-                f'SELECT document_id, version FROM {versions.name} '
-                "WHERE status = 'completed' AND (postings_ready IS NULL OR postings_ready = FALSE)"
-            )).all()
-        backfill_batch = _STAGE_COMMIT_BATCH
-        for doc_id, ver in missing_postings:
-            last_pos = -1
-            while True:
-                with self._transaction() as conn:
-                    ver_row = conn.execute(
-                        select(versions.c.status, versions.c.postings_ready)
-                        .where(*_key(versions, doc_id, ver))
-                        .with_for_update()
-                    ).first()
-                    if ver_row is None or ver_row[0] != 'completed' or bool(ver_row[1]):
-                        break
-                    chunk_stmt = (
-                        select(chunks.c.position, chunks.c.quote, chunks.c.locator, chunks.c.terms)
-                        .where(*_key(chunks, doc_id, ver))
-                        .order_by(chunks.c.position)
-                        .limit(backfill_batch + 1)
-                    )
-                    if last_pos >= 0:
-                        chunk_stmt = chunk_stmt.where(chunks.c.position > last_pos)
-                    fetched = conn.execute(chunk_stmt).mappings().all()
-                    has_more = len(fetched) > backfill_batch
-                    batch_chunks = fetched[:backfill_batch]
-                    if last_pos < 0 and not has_more:
-                        conn.execute(postings.delete().where(*_key(postings, doc_id, ver)))
-                    elif last_pos < 0 and has_more:
-                        hi_pos = int(batch_chunks[-1]['position'])
-                        conn.execute(postings.delete().where(
-                            *_key(postings, doc_id, ver), postings.c.position <= hi_pos,
-                        ))
-                    elif has_more:
-                        hi_pos = int(batch_chunks[-1]['position'])
-                        conn.execute(postings.delete().where(
-                            *_key(postings, doc_id, ver),
-                            postings.c.position > last_pos,
-                            postings.c.position <= hi_pos,
-                        ))
-                    else:
-                        conn.execute(postings.delete().where(
-                            *_key(postings, doc_id, ver), postings.c.position > last_pos,
-                        ))
-                    if batch_chunks:
-                        posting_rows = _build_posting_rows(doc_id, ver, batch_chunks)
-                        for offset in range(0, len(posting_rows), _POSTING_INSERT_BATCH):
-                            pbatch = posting_rows[offset:offset + _POSTING_INSERT_BATCH]
-                            if pbatch:
-                                conn.execute(insert_ignore(conn, postings, pbatch, index_elements=_POSTING_UK))
-                    if not has_more:
-                        conn.execute(text(
-                            f'UPDATE {versions.name} SET postings_ready = TRUE '
-                            'WHERE document_id = :d AND version = :v'
-                        ), {'d': doc_id, 'v': ver})
-                        break
-                    last_pos = int(batch_chunks[-1]['position'])
+        if backfill_postings:
+            with self._transaction() as conn:
+                missing_postings = conn.execute(text(
+                    f'SELECT document_id, version FROM {versions.name} '
+                    "WHERE status = 'completed' AND (postings_ready IS NULL OR postings_ready = FALSE)"
+                )).all()
+            backfill_batch = _STAGE_COMMIT_BATCH
+            for doc_id, ver in missing_postings:
+                last_pos = -1
+                while True:
+                    with self._transaction() as conn:
+                        ver_row = conn.execute(
+                            select(versions.c.status, versions.c.postings_ready)
+                            .where(*_key(versions, doc_id, ver))
+                            .with_for_update()
+                        ).first()
+                        if ver_row is None or ver_row[0] != 'completed' or bool(ver_row[1]):
+                            break
+                        chunk_stmt = (
+                            select(chunks.c.position, chunks.c.quote, chunks.c.locator, chunks.c.terms)
+                            .where(*_key(chunks, doc_id, ver))
+                            .order_by(chunks.c.position)
+                            .limit(backfill_batch + 1)
+                        )
+                        if last_pos >= 0:
+                            chunk_stmt = chunk_stmt.where(chunks.c.position > last_pos)
+                        fetched = conn.execute(chunk_stmt).mappings().all()
+                        has_more = len(fetched) > backfill_batch
+                        batch_chunks = fetched[:backfill_batch]
+                        if last_pos < 0 and not has_more:
+                            conn.execute(postings.delete().where(*_key(postings, doc_id, ver)))
+                        elif last_pos < 0 and has_more:
+                            hi_pos = int(batch_chunks[-1]['position'])
+                            conn.execute(postings.delete().where(
+                                *_key(postings, doc_id, ver), postings.c.position <= hi_pos,
+                            ))
+                        elif has_more:
+                            hi_pos = int(batch_chunks[-1]['position'])
+                            conn.execute(postings.delete().where(
+                                *_key(postings, doc_id, ver),
+                                postings.c.position > last_pos,
+                                postings.c.position <= hi_pos,
+                            ))
+                        else:
+                            conn.execute(postings.delete().where(
+                                *_key(postings, doc_id, ver), postings.c.position > last_pos,
+                            ))
+                        if batch_chunks:
+                            posting_rows = _build_posting_rows(doc_id, ver, batch_chunks)
+                            for offset in range(0, len(posting_rows), _POSTING_INSERT_BATCH):
+                                pbatch = posting_rows[offset:offset + _POSTING_INSERT_BATCH]
+                                if pbatch:
+                                    conn.execute(insert_ignore(conn, postings, pbatch, index_elements=_POSTING_UK))
+                        if not has_more:
+                            conn.execute(text(
+                                f'UPDATE {versions.name} SET postings_ready = TRUE '
+                                'WHERE document_id = :d AND version = :v'
+                            ), {'d': doc_id, 'v': ver})
+                            break
+                        last_pos = int(batch_chunks[-1]['position'])
 
         if self.postgres and has_pgvector:
             while True:

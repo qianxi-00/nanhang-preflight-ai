@@ -502,6 +502,11 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
     assert 'REPLACE_WITH_YOUR_HIAGENT_API_KEY' in pack_text
     assert 'REPLACE_WITH_DB_PASSWORD' in pack_text
     assert ':2881/' in pack_text
+    assert 'cp "${SCRIPT_DIR}/sql/drop_legacy_21_tables.sql" "${STAGE_DIR}/sql/drop_legacy_21_tables.sql"' in pack_text
+    assert 'sql/drop_legacy_21_tables.sql' in pack_text.split('hash_files=(', 1)[1].split(')', 1)[0]
+
+    dockerfile_text = (REPO_ROOT / 'Dockerfile').read_text(encoding='utf-8')
+    assert 'COPY tools/migrate_tables_to_icc_ai.py ./tools/migrate_tables_to_icc_ai.py' in dockerfile_text
 
     env_text = env_example.read_text(encoding='utf-8')
     assert 'DB_MODE' not in env_text
@@ -531,6 +536,8 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
     assert '%24' in doc_text and '单引号' in doc_text
     assert 'CREATE DATABASE IF NOT EXISTS preflight' in doc_text
     assert 'GRANT SELECT, INSERT, UPDATE, DELETE' in doc_text
+    assert 'sql/drop_legacy_21_tables.sql' in doc_text
+    assert '--verify-only --drop-old' in doc_text
 
     # Ensure zero legacy sop_primary module references or dify mentions across deploy/
     for deploy_file in (REPO_ROOT / 'deploy').rglob('*'):

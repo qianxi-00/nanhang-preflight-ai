@@ -300,7 +300,7 @@ cd /opt/nanhang-preflight-ai-现有部署目录
 bash deploy.sh --no-mkdir down
 
 # 步骤 2：在目标 OceanBase / MySQL 库（如 ccpwicc）执行旧表清理脚本
-#         脚本位置：deploy/intranet/sql/drop_legacy_21_tables.sql
+#         脚本位置：离线交付包内 sql/drop_legacy_21_tables.sql（源码仓库 deploy/intranet/sql/drop_legacy_21_tables.sql）
 #         1) 先执行第 1 步只读 SELECT，确认仅命中 21 张无前缀旧算法表（不涉及任何 icc_* 业务表）；
 #         2) 执行第 2 步按外键子表->父表严格排序的 21 条 DROP TABLE IF EXISTS；
 #         3) 执行第 3.1 步复核 SELECT，确认旧表残留为 0 行。
@@ -312,7 +312,7 @@ bash deploy.sh --no-mkdir upgrade --sync-config /tmp/nanhang-preflight-ai-v2.1.0
 bash deploy.sh status
 ```
 
-核验新版 21 张规范表的参考 SQL（亦已包含在 `deploy/intranet/sql/drop_legacy_21_tables.sql` 第 3.2 步）：
+核验新版 21 张规范表的参考 SQL（亦已包含在离线包 `sql/drop_legacy_21_tables.sql` / 源码仓库 `deploy/intranet/sql/drop_legacy_21_tables.sql` 第 3.2 步）：
 ```sql
 SELECT COUNT(*) AS icc_ai_table_count
 FROM information_schema.tables
@@ -325,25 +325,34 @@ WHERE table_schema = DATABASE()
 
 #### 5.3.3 开发 / 测试环境（需保留既有数据）无损迁移流程
 
-若目标库（如开发库或测试库）已录入大量知识手册、FAQ、历史会话或标杆数据需要保留，**切勿先删旧表**，请使用平台内置的幂等分批迁移工具 `tools.migrate_tables_to_icc_ai`：
+若目标库（如开发库或测试库）已录入大量知识手册、FAQ、历史会话或标杆数据需要保留，**切勿先删旧表**，请严格按“停服 -> 迁移与对账 -> 二选一清理旧表”顺序执行（内置工具 `tools.migrate_tables_to_icc_ai` 已打包进 `v2.1.0` 应用镜像）：
 
 ```bash
 # 步骤 1：先由 DBA 完成目标库快照备份，并停止旧版算法容器防止迁移期间写入
 bash deploy.sh --no-mkdir down
 
-# 步骤 2：在 v2.1.0 环境中预演并执行幂等迁移（自动建齐 21 张 icc_ai_* 表、分批迁移并逐表核对行数；默认不删旧表）
+# 步骤 2：保持停服状态，在 v2.1.0 环境中预演、执行幂等迁移并核对 21/21 行数完全一致（默认不删旧表）
+# （容器部署目录可直接执行：
+#   docker compose --env-file .env -f docker-compose.yaml run --rm --no-deps --entrypoint python app -m tools.migrate_tables_to_icc_ai ...）
 python -m tools.migrate_tables_to_icc_ai --dry-run
 python -m tools.migrate_tables_to_icc_ai
 python -m tools.migrate_tables_to_icc_ai --verify-only
 
-# 步骤 3：启动 v2.1.0 算法容器，核对 /healthz、API 与测试控制台读写正常
+# 步骤 3（方式 A — 停服状态下删旧表后再启服，推荐）：
+#   确认上方 --verify-only 返回 all_matched=true 后，趁库无新写入立即清理旧 21 张表，再启动 v2.1.0：
+python -m tools.migrate_tables_to_icc_ai --verify-only --drop-old
 bash deploy.sh --no-mkdir up
 bash deploy.sh status
 
-# 步骤 4：确认 21 表行数对账 100% 一致且业务验收通过后，再显式清理旧 21 张表
-python -m tools.migrate_tables_to_icc_ai --drop-old
-# （也可改由 DBA 在客户端执行 deploy/intranet/sql/drop_legacy_21_tables.sql 完成清理与 COUNT(*)=21 复核）
+# 步骤 3（方式 B — 若需先启服验收、待 v2.1.0 写入新数据后再删旧表）：
+#   1) 先启动 v2.1.0 并核对 /healthz、API 与测试控制台读写正常：
+bash deploy.sh --no-mkdir up
+bash deploy.sh status
+#   2) 业务验收通过后，由 DBA 执行离线交付包内 sql/drop_legacy_21_tables.sql
+#      （源码仓库路径 deploy/intranet/sql/drop_legacy_21_tables.sql）清理旧 21 张表并复核 COUNT(*)=21。
 ```
+
+> **⚠️ 严禁在 v2.1.0 启服写入新数据后重跑 `--drop-old`**：一旦 `v2.1.0` 容器启动并产生新数据（含自动初始化 FAQ 快照），**严禁再执行 `python -m tools.migrate_tables_to_icc_ai --drop-old`**；此时新表行数已合法高于冻结的旧表，对账将拒绝删表且不应再对线上库重放迁移，请改用离线包内 `sql/drop_legacy_21_tables.sql`（源码仓库 `deploy/intranet/sql/drop_legacy_21_tables.sql`）清理旧表。
 
 ---
 

@@ -12,6 +12,7 @@ ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONPATH="/app"
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 COPY tools/prune_test_history.py ./tools/prune_test_history.py
+COPY tools/migrate_tables_to_icc_ai.py ./tools/migrate_tables_to_icc_ai.py
 COPY tools/test_console ./tools/test_console
 RUN rm -f /app/tools/test_console/web_test.mjs
 COPY docs/静态SOP.json ./docs/静态SOP.json

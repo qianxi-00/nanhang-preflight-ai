@@ -6,7 +6,18 @@ import ast
 from pathlib import Path
 import re
 
-from sqlalchemy import BigInteger, Integer, String, TIMESTAMP, UniqueConstraint, create_engine, inspect
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    Float,
+    Integer,
+    String,
+    TIMESTAMP,
+    UniqueConstraint,
+    create_engine,
+    inspect,
+)
 from sqlalchemy.dialects import mysql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
@@ -51,6 +62,42 @@ EXPECTED_21_TABLES: frozenset[str] = frozenset(
 FORBIDDEN_PREFIXES: tuple[str, ...] = ('cabin', 'core', 'common', 'mobile', 'crew', 'qrtz', 'ads')
 _LOWER_SNAKE_RE = re.compile(r'^[a-z][a-z0-9_]*$')
 _CJK_RE = re.compile(r'[\u4e00-\u9fff]')
+_INNODB_UTF8MB4_MAX_INDEX_BYTES = 3072
+
+
+def _column_utf8mb4_index_bytes(col) -> int:
+    """Compute conservative MySQL/OceanBase InnoDB utf8mb4 index key byte length for a column."""
+    col_type = col.type
+    null_byte = 1 if col.nullable else 0
+    if isinstance(col_type, String):
+        assert col_type.length is not None and col_type.length > 0, (
+            f'indexed VARCHAR column {col.table.name}.{col.name} must define explicit length'
+        )
+        data_bytes = 4 * int(col_type.length)
+        len_prefix = 1 if data_bytes <= 255 else 2
+        return data_bytes + len_prefix + null_byte
+    if isinstance(col_type, Boolean):
+        return 1 + null_byte
+    if isinstance(col_type, BigInteger):
+        return 8 + null_byte
+    if isinstance(col_type, Integer):
+        return 4 + null_byte
+    if isinstance(col_type, Float):
+        return 8 + null_byte
+    if isinstance(col_type, DateTime):
+        return 8 + null_byte
+    raise AssertionError(f'unsupported indexed column type on {col.table.name}.{col.name}: {col_type!r}')
+
+
+def _parse_index_col_names(columns_sql: str) -> list[str]:
+    names: list[str] = []
+    for part in columns_sql.split(','):
+        token = part.strip().split()[0].strip('`"')
+        if '(' in token:
+            token = token.split('(', 1)[0]
+        assert token, f'empty column token in index columns_sql: {columns_sql!r}'
+        names.append(token)
+    return names
 
 
 def _collect_all_tables() -> dict[str, object]:
@@ -102,6 +149,21 @@ def test_all_columns_naming_chinese_comments_audit_fields_and_no_timestamp():
         missing_audit = audit_set - col_names
         assert not missing_audit, f'table {name} missing audit columns: {sorted(missing_audit)}'
 
+        # Assert exact types and NOT NULL on all 7 audit columns across all 21 tables.
+        for staff_col in ('creator_staff_num', 'creator_staff_name', 'update_staff_num', 'update_staff_name'):
+            col = tbl.c[staff_col]
+            assert isinstance(col.type, String) and col.type.length == 50, (
+                f'{name}.{staff_col} must be String(50), got {col.type!r}'
+            )
+            assert col.nullable is False, f'{name}.{staff_col} must be NOT NULL'
+        for time_col in ('create_time', 'update_time'):
+            col = tbl.c[time_col]
+            assert isinstance(col.type, DateTime), f'{name}.{time_col} must be DateTime, got {col.type!r}'
+            assert col.nullable is False, f'{name}.{time_col} must be NOT NULL'
+        del_col = tbl.c['deleted']
+        assert isinstance(del_col.type, Boolean), f'{name}.deleted must be Boolean, got {del_col.type!r}'
+        assert del_col.nullable is False, f'{name}.deleted must be NOT NULL'
+
         for col in tbl.columns:
             assert _LOWER_SNAKE_RE.fullmatch(col.name), f'{name}.{col.name} must be lowercase snake_case'
             assert isinstance(col.comment, str) and col.comment.strip(), f'{name}.{col.name} missing comment'
@@ -127,6 +189,10 @@ def test_all_indexes_unique_constraints_named_and_zero_foreign_keys():
                 assert len(cons.name) <= 64, f'table {name} UK {cons.name!r} exceeds 64 chars'
                 assert cons.name not in seen_uk_names, f'duplicate UK name {cons.name!r}'
                 seen_uk_names.add(cons.name)
+                key_bytes = sum(_column_utf8mb4_index_bytes(c) for c in cons.columns)
+                assert key_bytes <= _INNODB_UTF8MB4_MAX_INDEX_BYTES, (
+                    f'{name}.{cons.name} utf8mb4 key length {key_bytes}B exceeds {_INNODB_UTF8MB4_MAX_INDEX_BYTES}B'
+                )
 
         for idx in tbl.indexes:
             assert idx.name, f'table {name} has unnamed Index'
@@ -134,6 +200,10 @@ def test_all_indexes_unique_constraints_named_and_zero_foreign_keys():
             assert len(idx.name) <= 64, f'table {name} index {idx.name!r} exceeds 64 chars'
             assert idx.name not in seen_index_names, f'duplicate index name {idx.name!r}'
             seen_index_names.add(idx.name)
+            key_bytes = sum(_column_utf8mb4_index_bytes(c) for c in idx.columns)
+            assert key_bytes <= _INNODB_UTF8MB4_MAX_INDEX_BYTES, (
+                f'{name}.{idx.name} utf8mb4 key length {key_bytes}B exceeds {_INNODB_UTF8MB4_MAX_INDEX_BYTES}B'
+            )
 
         # Every table must have at least one business UniqueConstraint (since surrogate PK replaced business PK).
         uks = [c for c in tbl.constraints if isinstance(c, UniqueConstraint)]
@@ -167,29 +237,54 @@ def test_compiled_mysql_oceanbase_ddl_compliance_for_all_21_tables():
 
 def test_runtime_ensure_index_names_start_with_idx_ai_across_all_stores(tmp_path):
     # 1. Static AST audit of every `ensure_index(...)` call in platform store modules.
-    store_files = [
-        Path('src/preflight_ai/platform/sop_v07_store.py'),
-        Path('src/preflight_ai/platform/qa_index_store.py'),
-        Path('src/preflight_ai/platform/qa_turn_store.py'),
-        Path('src/preflight_ai/platform/qa_sync_ledger.py'),
-        Path('src/preflight_ai/platform/risk_store.py'),
+    store_modules = [
+        (Path('src/preflight_ai/platform/sop_v07_store.py'), sop_v07_store),
+        (Path('src/preflight_ai/platform/qa_index_store.py'), qa_index_store),
+        (Path('src/preflight_ai/platform/qa_turn_store.py'), qa_turn_store),
+        (Path('src/preflight_ai/platform/qa_sync_ledger.py'), qa_sync_ledger),
+        (Path('src/preflight_ai/platform/risk_store.py'), risk_store),
     ]
+    all_tables = _collect_all_tables()
     checked_calls = 0
-    for path in store_files:
+    for path, mod in store_modules:
         tree = ast.parse(path.read_text(encoding='utf-8'))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 func_name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, 'attr', '')
                 if func_name == 'ensure_index':
-                    assert len(node.args) >= 3, f'{path}:{node.lineno} ensure_index missing index_name arg'
+                    assert len(node.args) >= 4, f'{path}:{node.lineno} ensure_index missing table/index/columns args'
+                    tbl_arg = node.args[1]
+                    if isinstance(tbl_arg, ast.Attribute) and tbl_arg.attr == 'name' and isinstance(tbl_arg.value, ast.Name):
+                        tbl_obj = getattr(mod, tbl_arg.value.id)
+                    elif isinstance(tbl_arg, ast.Constant) and isinstance(tbl_arg.value, str):
+                        tbl_obj = all_tables[tbl_arg.value]
+                    else:
+                        raise AssertionError(f'{path}:{node.lineno} unrecognized ensure_index table arg: {ast.dump(tbl_arg)}')
+
                     idx_arg = node.args[2]
                     assert isinstance(idx_arg, ast.Constant) and isinstance(idx_arg.value, str), (
                         f'{path}:{node.lineno} ensure_index index_name must be a constant string'
                     )
-                    assert idx_arg.value.startswith('IDX_AI_'), (
-                        f'{path}:{node.lineno} runtime index {idx_arg.value!r} must start with IDX_AI_'
+                    idx_name = idx_arg.value
+                    assert idx_name.startswith('IDX_AI_'), (
+                        f'{path}:{node.lineno} runtime index {idx_name!r} must start with IDX_AI_'
                     )
-                    assert len(idx_arg.value) <= 64
+                    assert len(idx_name) <= 64
+
+                    cols_arg = node.args[3]
+                    assert isinstance(cols_arg, ast.Constant) and isinstance(cols_arg.value, str)
+                    col_specs_to_check = [cols_arg.value]
+                    for kw in node.keywords:
+                        if kw.arg == 'mysql_columns_sql':
+                            assert isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)
+                            col_specs_to_check.append(kw.value.value)
+                    for cols_sql in col_specs_to_check:
+                        col_names = _parse_index_col_names(cols_sql)
+                        key_bytes = sum(_column_utf8mb4_index_bytes(tbl_obj.c[cname]) for cname in col_names)
+                        assert key_bytes <= _INNODB_UTF8MB4_MAX_INDEX_BYTES, (
+                            f'{path}:{node.lineno} runtime index {tbl_obj.name}.{idx_name} ({cols_sql}) '
+                            f'utf8mb4 key length {key_bytes}B exceeds {_INNODB_UTF8MB4_MAX_INDEX_BYTES}B'
+                        )
                     checked_calls += 1
     assert checked_calls >= 7
 

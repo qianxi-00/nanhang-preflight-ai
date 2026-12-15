@@ -943,3 +943,209 @@ def test_mysql_postings_fast_path_uses_50_chunk_batches():
     ]
     assert 'FROM qa_index_postings' in inserts[0][0]
     assert 'WHERE document_id = :d AND version = :v AND position >= :p0 AND position < :p1' in inserts[0][0]
+
+
+def test_reconcile_faq_head_never_overwrites_live_slot2_or_populated_slot1(tmp_path: Path, capsys):
+    """F1 regression: _reconcile_faq_head only overwrites empty slot-1 placeholder, never live slot-2/slot-1."""
+    db_file = tmp_path / 'migrate_f1.sqlite'
+    dsn = f'sqlite:///{db_file.as_posix()}'
+    engine = create_engine(dsn)
+    try:
+        legacy_tables = _create_legacy_21_tables(engine, include_optional_version_cols=True, include_backend_table=False)
+        _seed_legacy_data(engine, legacy_tables, include_optional_version_cols=True)
+    finally:
+        engine.dispose()
+
+    # Initial migration populates slot 1 (overwriting TurnStore.initialize placeholder) and inserts slot 2.
+    assert migrate_tables_to_icc_ai.main(['--database-url', dsn]) == 0
+    capsys.readouterr()
+
+    # Simulate live v2.1.0 updates advancing head_slot=2 and head_slot=1 after cutover.
+    live_engine = create_engine(dsn)
+    try:
+        with live_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE icc_ai_qa_faq_head SET etag = 'push:LIVE_NEW', revision = 99 WHERE head_slot = 2"
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE icc_ai_qa_faq_head SET etag = '\"live-slot1\"', revision = 10 WHERE head_slot = 1"
+                )
+            )
+    finally:
+        live_engine.dispose()
+
+    # Re-running migration MUST NOT roll back live head_slot=2 or populated head_slot=1.
+    assert migrate_tables_to_icc_ai.main(['--database-url', dsn]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report['all_matched'] is True
+
+    check_engine = create_engine(dsn)
+    try:
+        with check_engine.connect() as conn:
+            heads = {
+                r['head_slot']: (r['etag'], r['revision'])
+                for r in conn.execute(select(qa_turn_store.faq_head)).mappings().all()
+            }
+            assert heads == {1: ('"live-slot1"', 10), 2: ('push:LIVE_NEW', 99)}
+    finally:
+        check_engine.dispose()
+
+
+def test_double_migration_with_postings_ready_false_stays_idempotent(tmp_path: Path, capsys):
+    """F2 regression: migration re-run with postings_ready=False never triggers postings backfill mismatch."""
+    db_file = tmp_path / 'migrate_f2.sqlite'
+    dsn = f'sqlite:///{db_file.as_posix()}'
+    engine = create_engine(dsn)
+    try:
+        legacy_tables = _create_legacy_21_tables(engine, include_optional_version_cols=False, include_backend_table=False)
+        _seed_legacy_data(engine, legacy_tables, include_optional_version_cols=False)
+    finally:
+        engine.dispose()
+
+    # Run 1 migrates completed version with postings_ready=False and 3 legacy postings.
+    assert migrate_tables_to_icc_ai.main(['--database-url', dsn]) == 0
+    rep1 = json.loads(capsys.readouterr().out)
+    assert rep1['all_matched'] is True
+    post1 = next(t for t in rep1['tables'] if t['old_table'] == 'qa_index_postings')
+    assert post1['old_count'] == 3 and post1['new_count'] == 3
+
+    # Run 2 (crash-resume / idempotent re-run) MUST keep all_matched=True without backfilling postings.
+    assert migrate_tables_to_icc_ai.main(['--database-url', dsn]) == 0
+    rep2 = json.loads(capsys.readouterr().out)
+    assert rep2['all_matched'] is True
+    post2 = next(t for t in rep2['tables'] if t['old_table'] == 'qa_index_postings')
+    assert post2['old_count'] == 3 and post2['new_count'] == 3 and post2['inserted'] == 0
+
+    check_engine = create_engine(dsn)
+    try:
+        with check_engine.connect() as conn:
+            pr = conn.scalar(
+                select(qa_index_store.versions.c.postings_ready).where(
+                    qa_index_store.versions.c.document_id == 'doc-active',
+                    qa_index_store.versions.c.version == 1,
+                )
+            )
+            assert pr is False
+    finally:
+        check_engine.dispose()
+
+    # --drop-old while stopped must now succeed cleanly.
+    assert migrate_tables_to_icc_ai.main(['--database-url', dsn, '--verify-only', '--drop-old']) == 0
+    rep_drop = json.loads(capsys.readouterr().out)
+    assert rep_drop['all_matched'] is True
+    assert rep_drop['dropped_tables'] == list(migrate_tables_to_icc_ai.LEGACY_DROP_ORDER)
+
+    # Normal runtime IndexStore.initialize() (default backfill_postings=True) still backfills as expected.
+    runtime_store = qa_index_store.IndexStore(dsn)
+    try:
+        runtime_store.initialize()
+        with runtime_store.engine.connect() as conn:
+            pr_after = conn.scalar(
+                select(qa_index_store.versions.c.postings_ready).where(
+                    qa_index_store.versions.c.document_id == 'doc-active',
+                    qa_index_store.versions.c.version == 1,
+                )
+            )
+            assert pr_after is True
+    finally:
+        runtime_store.close()
+
+
+def test_nullable_json_columns_preserve_sql_null_not_json_literal_null(tmp_path: Path, capsys):
+    """F4 regression: all 6 nullable JSON columns migrate SQL NULL as SQL NULL, never JSON literal 'null'."""
+    from sqlalchemy.dialects import mysql
+
+    db_file = tmp_path / 'migrate_f4.sqlite'
+    dsn = f'sqlite:///{db_file.as_posix()}'
+    engine = create_engine(dsn)
+    try:
+        legacy_tables = _create_legacy_21_tables(engine, include_optional_version_cols=True, include_backend_table=False)
+        _seed_legacy_data(engine, legacy_tables, include_optional_version_cols=True)
+        # Seed additional rows whose nullable JSON columns are SQL NULL (use raw SQL NULL so SQLite stores NULL).
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    'INSERT INTO sop_v07_tasks '
+                    '(id, meeting_id, position, kind, phase, phase_final, target, status, '
+                    'ready_at, created_at, recoveries, plan, result, calls, tokens) '
+                    "VALUES ('task-null-json', 'mtg-01', 3, 'main_final_review', 'main', 0, 1, 'queued', "
+                    '1700000030.0, 1700000030.0, 0, NULL, NULL, 0, 0)'
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE qa_index_versions SET error = NULL WHERE document_id = 'doc-active' AND version = 1"
+                )
+            )
+            conn.execute(
+                text(
+                    'INSERT INTO qa_turns '
+                    '(session_id, request_id, question, position, status, created_at, deadline, inputs, events) '
+                    "VALUES ('11111111-2222-4333-8444-555555555555', 'req-qa-null', '\"测试空inputs\"', 2, NULL, "
+                    "1700002010.0, 1700002130.0, NULL, '[]')"
+                )
+            )
+            conn.execute(
+                text(
+                    'INSERT INTO risk_interpretation_runs '
+                    '(run_id, request_id, rule_id, rule_name, flight_no, flight_date, status, http_status, '
+                    'knowledge_truncated, request_payload, response_payload, created_at) '
+                    "VALUES ('risk-null-json', 'req-risk-null', 'RULE-NULL', '空载荷测试', 'SYN3009', '2026-12-15', "
+                    "'failed', 500, 0, NULL, NULL, 1700003010.0)"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    assert migrate_tables_to_icc_ai.main(['--database-url', dsn]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report['all_matched'] is True
+
+    check_engine = create_engine(dsn)
+    try:
+        with check_engine.connect() as conn:
+            # Verify raw SQLite storage type is 'null' (SQL NULL), NOT 'text' ('null').
+            checks = [
+                ("SELECT typeof(plan), typeof(result) FROM icc_ai_sop_task WHERE task_code = 'task-null-json'", ('null', 'null')),
+                ("SELECT typeof(error) FROM icc_ai_qa_version WHERE document_id = 'doc-active' AND version = 1", ('null',)),
+                ("SELECT typeof(embedding) FROM icc_ai_qa_chunk WHERE document_id = 'doc-active' AND position = 1", ('null',)),
+                ("SELECT typeof(inputs) FROM icc_ai_qa_turn WHERE request_id = 'req-qa-null'", ('null',)),
+                (
+                    "SELECT typeof(request_payload), typeof(response_payload) FROM icc_ai_risk_run WHERE run_id = 'risk-null-json'",
+                    ('null', 'null'),
+                ),
+            ]
+            for sql, expected in checks:
+                got = tuple(conn.execute(text(sql)).one())
+                assert got == expected, f'{sql} returned {got!r}, expected {expected!r}'
+
+            # Non-null JSON values in the same tables still migrate cleanly without double-encoding.
+            non_null_plan = conn.scalar(
+                select(sop_v07_store.tasks.c.plan).where(sop_v07_store.tasks.c.task_code == 'task-01')
+            )
+            assert non_null_plan == {'model': 'test-model'}
+    finally:
+        check_engine.dispose()
+
+    # Verify MySQL bind processor on write-side Table view also preserves SQL NULL for all 6 columns.
+    mysql_dialect = mysql.dialect()
+    expected_nullable_json = {
+        'sop_v07_tasks': ('plan', 'result'),
+        'qa_index_versions': ('error',),
+        'qa_turns': ('inputs',),
+        'risk_interpretation_runs': ('request_payload', 'response_payload'),
+    }
+    specs_by_old = {s.old_name: s for s in migrate_tables_to_icc_ai.TABLE_SPECS}
+    for old_name, cols in expected_nullable_json.items():
+        write_tbl = migrate_tables_to_icc_ai._build_target_write_table(specs_by_old[old_name])
+        for col_name in cols:
+            bp = write_tbl.c[col_name].type.bind_processor(mysql_dialect)
+            assert (bp(None) if bp is not None else None) is None, (
+                f'MySQL bind_processor for {write_tbl.name}.{col_name} must emit SQL NULL for None'
+            )
+
+    # F5 hardening assertions: qa_faq_snapshots stmt_batch_cap lowered to 2.
+    assert specs_by_old['qa_faq_snapshots'].stmt_batch_cap == 2

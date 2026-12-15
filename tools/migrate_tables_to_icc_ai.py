@@ -23,7 +23,7 @@ import os
 import sys
 from typing import Any
 
-from sqlalchemy import Column, MetaData, Table, create_engine, delete, inspect, select, text, update
+from sqlalchemy import JSON, Column, MetaData, Table, create_engine, delete, inspect, select, text, update
 from sqlalchemy.engine import Engine
 
 from preflight_ai.platform import qa_index_store, qa_sync_ledger, qa_turn_store, risk_store, sop_v07_store
@@ -146,7 +146,7 @@ TABLE_SPECS: tuple[TableMigrationSpec, ...] = (
         qa_turn_store.faq_snapshots,
         ('etag',),
         {},
-        stmt_batch_cap=20,
+        stmt_batch_cap=2,
     ),
     TableMigrationSpec(
         'qa_faq_head',
@@ -288,14 +288,12 @@ def _initialize_new_tables(engine: Engine, database_url: str) -> None:
     turn_store = qa_turn_store.TurnStore(database_url=database_url, engine=engine)
     try:
         turn_store.initialize()
-        turn_store.ensure_schema()
     finally:
         turn_store.close()
 
     index_store = qa_index_store.IndexStore(database_url=database_url, engine=engine)
     try:
-        index_store.initialize()
-        index_store.ensure_schema()
+        index_store.initialize(backfill_postings=False)
     finally:
         index_store.close()
 
@@ -313,7 +311,7 @@ def _existing_tables(engine: Engine) -> set[str]:
 
 def _table_columns(engine: Engine, table_name: str) -> set[str]:
     with engine.connect() as conn:
-        return {str(col['name']) for col in inspect(conn).get_columns(table_name)}
+        return {str(col['name']).lower() for col in inspect(conn).get_columns(table_name)}
 
 
 def _count_rows(engine: Engine, table_name: str) -> int:
@@ -353,6 +351,34 @@ def _build_legacy_table_handle(spec: TableMigrationSpec, old_cols: set[str]) -> 
 
     legacy_tbl = Table(spec.old_name, temp_meta, *select_cols)
     return legacy_tbl, col_mapping
+
+
+def _build_target_write_table(spec: TableMigrationSpec) -> Table:
+    """Build a write-side Table view with `JSON(none_as_null=True)` on nullable JSON columns.
+
+    Ensures SQL `NULL` values in nullable JSON columns (`plan`, `result`, `error`, `inputs`,
+    `request_payload`, `response_payload`) migrate losslessly as SQL `NULL` rather than JSON `'null'`.
+    """
+    needs_override = any(
+        isinstance(col.type, JSON) and col.nullable and not getattr(col.type, 'none_as_null', False)
+        for col in spec.new_table.columns
+    )
+    if not needs_override:
+        return spec.new_table
+
+    temp_meta = MetaData()
+    cols: list[Column[Any]] = []
+    for col in spec.new_table.columns:
+        col_type = JSON(none_as_null=True) if (isinstance(col.type, JSON) and col.nullable) else col.type
+        cols.append(
+            Column(
+                col.name,
+                col_type,
+                primary_key=col.primary_key,
+                nullable=col.nullable,
+            )
+        )
+    return Table(spec.new_table.name, temp_meta, *cols)
 
 
 def _prepare_target_rows(
@@ -489,11 +515,16 @@ def _reconcile_faq_head(
             )
             if res.rowcount and res.rowcount > 0:
                 inserted += int(res.rowcount)
-            else:
-                # Update seeded placeholder (or keep values in sync idempotently on re-run).
+            elif int(row['head_slot']) == 1:
+                # Only overwrite the empty slot-1 placeholder seeded by TurnStore.initialize();
+                # never overwrite an already populated slot-1 or live slot-2 head pointer.
                 conn.execute(
                     update(faq_head)
-                    .where(faq_head.c.head_slot == row['head_slot'])
+                    .where(
+                        faq_head.c.head_slot == 1,
+                        faq_head.c.etag.is_(None),
+                        faq_head.c.revision == 0,
+                    )
                     .values(
                         etag=row['etag'],
                         revision=row['revision'],
@@ -523,15 +554,16 @@ def _migrate_table_batched(
     batch_size: int,
 ) -> int:
     legacy_tbl, col_mapping = _build_legacy_table_handle(spec, old_cols)
+    target_tbl = _build_target_write_table(spec)
     reverse_renames = {new_name: old_name for old_name, new_name in spec.column_renames.items()}
     order_cols = [
         legacy_tbl.c[reverse_renames.get(uk_col, uk_col)]
         for uk_col in spec.unique_cols
         if reverse_renames.get(uk_col, uk_col) in legacy_tbl.c
     ]
-    index_elements = [spec.new_table.c[uk_col] for uk_col in spec.unique_cols]
+    index_elements = [target_tbl.c[uk_col] for uk_col in spec.unique_cols]
 
-    num_insert_cols = max(1, len(spec.new_table.columns) - len(spec.new_table.primary_key.columns))
+    num_insert_cols = max(1, len(target_tbl.columns) - len(target_tbl.primary_key.columns))
     stmt_cap = min(batch_size, spec.stmt_batch_cap)
     if engine.dialect.name == 'sqlite':
         # Stay safely below SQLite's bind-parameter limit (SQLITE_MAX_VARIABLE_NUMBER=999 on older builds).
@@ -554,7 +586,7 @@ def _migrate_table_batched(
             for start in range(0, len(rows), stmt_cap):
                 chunk = rows[start : start + stmt_cap]
                 res = conn.execute(
-                    insert_ignore(conn, spec.new_table, chunk, index_elements=index_elements)
+                    insert_ignore(conn, target_tbl, chunk, index_elements=index_elements)
                 )
                 if res.rowcount and res.rowcount > 0:
                     total_inserted += int(res.rowcount)

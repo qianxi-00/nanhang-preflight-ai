@@ -136,7 +136,7 @@ fi
 
 STAGE_DIR="${OUT_DIR}/${BUNDLE_NAME}"
 rm -rf "$STAGE_DIR"
-mkdir -p "${STAGE_DIR}/images" "${STAGE_DIR}/docs"
+mkdir -p "${STAGE_DIR}/images" "${STAGE_DIR}/docs" "${STAGE_DIR}/sql"
 
 echo "=== 1. 构建一体化应用镜像 ${APP_IMAGE}:${VERSION} ==="
 docker build -t "${APP_IMAGE}:${VERSION}" -f "${REPO_ROOT}/Dockerfile" "$REPO_ROOT"
@@ -151,6 +151,7 @@ cp "${SCRIPT_DIR}/config.prod.yaml" "${STAGE_DIR}/config.prod.yaml"
 cp "${SCRIPT_DIR}/.env.example" "${STAGE_DIR}/.env.example"
 cp "${SCRIPT_DIR}/deploy.sh" "${STAGE_DIR}/deploy.sh"
 chmod 0755 "${STAGE_DIR}/deploy.sh"
+cp "${SCRIPT_DIR}/sql/drop_legacy_21_tables.sql" "${STAGE_DIR}/sql/drop_legacy_21_tables.sql"
 if [[ -f "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" ]]; then
   cp "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" "${STAGE_DIR}/docs/intranet-production-deploy.md"
   cp "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" "${STAGE_DIR}/DEPLOY_README.md"
@@ -334,7 +335,7 @@ EOF
 echo "=== 4. 生成校验和并输出产物 ==="
 (
   cd "$STAGE_DIR"
-  hash_files=(images/*.tar docker-compose.yaml config.prod.yaml .env.example deploy.sh README.txt)
+  hash_files=(images/*.tar docker-compose.yaml config.prod.yaml .env.example deploy.sh sql/drop_legacy_21_tables.sql README.txt)
   [[ -f DEPLOY_README.md ]] && hash_files+=(DEPLOY_README.md)
   while IFS= read -r docf; do
     hash_files+=("${docf#./}")
