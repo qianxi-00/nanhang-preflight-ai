@@ -113,6 +113,21 @@ def test_configure_logging_writes_rotating_redacted_file(tmp_path):
             root._preflight_log_key = prev_key
 
 
+def test_logging_formatter_and_containers_pin_asia_shanghai():
+    from preflight_ai.platform.logging_setup import _make_formatter
+
+    formatter = _make_formatter()
+    rec = logging.LogRecord('preflight.tz', logging.INFO, __file__, 1, 'hello', (), None)
+    rec.created = 0.0
+    rec.msecs = 0.0
+    assert formatter.format(rec).startswith('1970-01-01 08:00:00.000 ')
+
+    dockerfile = (REPO_ROOT / 'Dockerfile').read_text(encoding='utf-8')
+    assert 'TZ=Asia/Shanghai' in dockerfile
+    ingress_compose = (REPO_ROOT / 'deploy' / 'compose.ingress.yaml').read_text(encoding='utf-8')
+    assert 'Asia/Shanghai' in ingress_compose
+
+
 def test_config_prod_yaml_loads_hiagent_lexical_qa_and_unified_token():
     cfg_path = REPO_ROOT / 'deploy' / 'intranet' / 'config.prod.yaml'
     settings = Settings(

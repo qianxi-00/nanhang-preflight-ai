@@ -12,6 +12,7 @@ services:
       - path: ${HIAGENT_MOCK_ENV_FILE:-../.runtime/hiagent-mock.env}
         format: raw
     environment:
+      TZ: ${TZ:-Asia/Shanghai}
       UPSTREAM_BASE_URL: ${UPSTREAM_BASE_URL:-https://api.deepseek.com/v1}
       UPSTREAM_TIMEOUT_SECONDS: ${UPSTREAM_TIMEOUT_SECONDS:-300}
       HIAGENT_MOCK_ENABLED_MAX_TOKENS: ${HIAGENT_MOCK_ENABLED_MAX_TOKENS:-32768}

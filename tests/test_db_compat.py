@@ -179,7 +179,13 @@ def test_server_engine_kwargs():
         'pool_timeout': 15,
         'pool_recycle': 1800,
         'isolation_level': 'READ COMMITTED',
-        'connect_args': {'connect_timeout': 6, 'read_timeout': 30, 'write_timeout': 30, 'charset': 'utf8mb4'},
+        'connect_args': {
+            'connect_timeout': 6,
+            'read_timeout': 30,
+            'write_timeout': 30,
+            'charset': 'utf8mb4',
+            'init_command': "SET time_zone = '+08:00'",
+        },
     }
     assert my['isolation_level'] == 'READ COMMITTED'
 
@@ -670,3 +676,12 @@ def test_surrogate_pk_audit_columns_and_insert_ignore_sqlite_roundtrip():
             assert all_rows['k3']['deleted'] is False
     finally:
         eng.dispose()
+
+
+def test_beijing_now_is_naive_utc_plus_8():
+    from preflight_ai.platform.db_compat import BEIJING_TZ, beijing_now
+
+    expected = datetime.now(BEIJING_TZ).replace(tzinfo=None)
+    actual = beijing_now()
+    assert actual.tzinfo is None
+    assert abs((actual - expected).total_seconds()) < 5.0

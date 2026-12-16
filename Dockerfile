@@ -8,7 +8,7 @@ COPY src ./src
 RUN uv sync --frozen --no-dev --no-editable
 
 FROM python:3.12-slim AS runtime
-ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONPATH="/app"
+ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONPATH="/app" TZ=Asia/Shanghai
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 COPY tools/prune_test_history.py ./tools/prune_test_history.py

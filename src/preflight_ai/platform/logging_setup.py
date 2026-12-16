@@ -2,16 +2,31 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import re
+import time
 
 
 _DEFAULT_FORMAT = '%(asctime)s.%(msecs)03d %(levelname)s [%(processName)s:%(threadName)s] %(name)s %(message)s'
 _DEFAULT_DATEFMT = '%Y-%m-%d %H:%M:%S'
+_BEIJING_TZ = timezone(timedelta(hours=8))
 _NOISY_LOGGERS = ('httpx', 'httpcore', 'openai', 'urllib3', 'multipart')
+
+
+def _beijing_timetuple(timestamp: float | None = None) -> time.struct_time:
+    """Always format log timestamps in Asia/Shanghai (UTC+8), even if container TZ is unset."""
+    ts = time.time() if timestamp is None else timestamp
+    return datetime.fromtimestamp(ts, _BEIJING_TZ).timetuple()
+
+
+def _make_formatter() -> logging.Formatter:
+    formatter = logging.Formatter(_DEFAULT_FORMAT, datefmt=_DEFAULT_DATEFMT)
+    formatter.converter = _beijing_timetuple
+    return formatter
 
 _BEARER_RE = re.compile(r'(?i)\b(Bearer|Apikey)\s+([^\s,;\]}"\']+)')
 _AUTH_SCHEME_RE = re.compile(r'(?i)\b(Authorization\s*[:=]\s*)(?:Basic|Digest|Token)\s+([^\s,;\]}"\']+)')
@@ -121,7 +136,7 @@ def configure_logging(
                 except Exception:
                     pass
 
-    formatter = logging.Formatter(_DEFAULT_FORMAT, datefmt=_DEFAULT_DATEFMT)
+    formatter = _make_formatter()
     redact_filter = SecretRedactFilter()
 
     stream_handler = logging.StreamHandler()
@@ -177,7 +192,7 @@ def configure_api_logging(service: str = 'api') -> None:
     if os.environ.get('LOG_DIR', '').strip() or os.environ.get('LOG_LEVEL', '').strip():
         configure_logging(service)
         return
-    formatter = logging.Formatter(_DEFAULT_FORMAT, datefmt=_DEFAULT_DATEFMT)
+    formatter = _make_formatter()
     redact_filter = SecretRedactFilter()
     for name in ('sop.v07.api', 'preflight'):
         logger = logging.getLogger(name)

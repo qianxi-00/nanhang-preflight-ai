@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
@@ -47,6 +47,8 @@ __all__ = [
     'LONG_BLOB',
     'PK_BIGINT',
     'AUDIT_COLUMN_NAMES',
+    'BEIJING_TZ',
+    'beijing_now',
     'surrogate_pk',
     'deleted_column',
     'audit_columns',
@@ -104,9 +106,16 @@ _IDENT_RE = re.compile(r'^[A-Za-z0-9_]+$')
 _SQL_SINGLE_QUOTED_RE = re.compile(r"'(?:''|\\.|[^'])*'")
 
 
+BEIJING_TZ = timezone(timedelta(hours=8))
+
+
+def beijing_now() -> datetime:
+    """Return naive Asia/Shanghai (UTC+8) wall-clock datetime for MySQL/OceanBase DATETIME columns."""
+    return datetime.now(BEIJING_TZ).replace(tzinfo=None)
+
+
 def _local_now() -> datetime:
-    """Return naive local wall-clock datetime so MySQL/OceanBase DATETIME stores local time without tz errors."""
-    return datetime.now()
+    return beijing_now()
 
 
 class _CurrentTimestampOnUpdate(ClauseElement):
@@ -334,6 +343,7 @@ def server_engine_kwargs(
                 'read_timeout': read_timeout,
                 'write_timeout': write_timeout,
                 'charset': 'utf8mb4',
+                'init_command': "SET time_zone = '+08:00'",
             },
         )
     return kwargs

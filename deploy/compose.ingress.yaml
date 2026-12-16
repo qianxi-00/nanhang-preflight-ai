@@ -14,6 +14,8 @@ services:
   ingress:
     image: ${SOP_INGRESS_IMAGE:-nginx:1.27-alpine}
     restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - './ingress.nginx.conf:/etc/nginx/nginx.conf:ro'
       - '${SOP_V07_RUNTIME_DIR:-../.runtime}/tls:/run/tls:ro'

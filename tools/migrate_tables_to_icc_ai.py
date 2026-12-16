@@ -29,6 +29,7 @@ from sqlalchemy.engine import Engine
 from preflight_ai.platform import qa_index_store, qa_sync_ledger, qa_turn_store, risk_store, sop_v07_store
 from preflight_ai.platform.db_compat import (
     AUDIT_COLUMN_NAMES,
+    beijing_now,
     compact_json_serializer,
     ensure_index,
     insert_ignore,
@@ -627,7 +628,7 @@ def migrate_database(
         else engine.url.render_as_string(hide_password=False)
     )
     dialect = engine.dialect.name
-    now = datetime.now()
+    now = beijing_now()
 
     mode = 'dry_run' if dry_run else ('verify_only' if verify_only else 'migrate')
     inserted_by_table: dict[str, int] = {}

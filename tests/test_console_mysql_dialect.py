@@ -179,7 +179,13 @@ def test_allinone_wait_for_database_normalizes_mysql_oceanbase_and_postgres_urls
         'pool_timeout': 15,
         'pool_recycle': 1800,
         'isolation_level': 'READ COMMITTED',
-        'connect_args': {'connect_timeout': 5, 'read_timeout': 30, 'write_timeout': 30, 'charset': 'utf8mb4'},
+        'connect_args': {
+            'connect_timeout': 5,
+            'read_timeout': 30,
+            'write_timeout': 30,
+            'charset': 'utf8mb4',
+            'init_command': "SET time_zone = '+08:00'",
+        },
     }
     assert seen_calls[1][1] == {
         'pool_pre_ping': True,
@@ -242,6 +248,7 @@ def test_prune_test_history_url_normalization_and_cli_engine_kwargs(tmp_path, mo
         'read_timeout': 30,
         'write_timeout': 30,
         'charset': 'utf8mb4',
+        'init_command': "SET time_zone = '+08:00'",
     }
     assert captured['disposed'] is True
 
