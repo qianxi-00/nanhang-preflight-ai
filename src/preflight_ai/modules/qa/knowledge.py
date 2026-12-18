@@ -20,6 +20,13 @@ from zipfile import ZipFile
 import jieba
 from sqlalchemy.exc import SQLAlchemyError
 
+from preflight_ai.modules.qa.text_utils import (
+    DEFAULT_QA_SYNONYMS,
+    extract_num_unit_pairs,
+    is_pure_num_unit_query,
+    merge_qa_synonyms,
+    num_unit_match_pattern,
+)
 from preflight_ai.platform.qa_docreader import (
     ParseError, _DOCX_XML_MAX_BYTES, _DOCX_XML_MAX_RATIO, check_docx_archive,
     decode_text_bytes, read_zip_member_bounded,
@@ -95,58 +102,6 @@ _HEADER_WEIGHT = 0.30
 _SYNONYM_WEIGHT = 0.75
 _SOFT_DOMAIN_WEIGHT = 0.25
 _BIGRAM_GLUE_CHARS = frozenset('的了和与及或在是有为于以对把被从由将向到之中上下内等这那其该吗呢吧啊呀哦嘛么')
-DEFAULT_QA_SYNONYMS: dict[str, tuple[str, ...]] = {
-    '充电宝': ('移动电源', '备用锂电池', '锂电池'),
-    '移动电源': ('充电宝', '备用锂电池'),
-    '灭火瓶': ('灭火器', '手提式灭火瓶', '海伦灭火瓶'),
-    '灭火器': ('灭火瓶', '手提式灭火瓶', '海伦灭火瓶'),
-    '酒测': ('酒精测试', '酒精检测', '饮酒检测'),
-    '酒精测试': ('酒测', '酒精检测'),
-    '酒精检测': ('酒测', '酒精测试'),
-    '氧气瓶': ('手提式氧气瓶', '便携式氧气瓶'),
-    '手提式氧气瓶': ('氧气瓶', '便携式氧气瓶'),
-    '便携式氧气瓶': ('氧气瓶', '手提式氧气瓶'),
-    '应急门': ('应急出口', '紧急出口'),
-    '应急出口': ('应急门', '紧急出口'),
-    '滑梯': ('充气滑梯', '应急滑梯', '逃生滑梯'),
-    '充气滑梯': ('滑梯', '应急滑梯'),
-    '应急滑梯': ('滑梯', '充气滑梯'),
-    '防烟面罩': ('防烟呼吸器', 'pbe'),
-    '防烟呼吸器': ('防烟面罩', 'pbe'),
-    'pbe': ('防烟面罩', '防烟呼吸器'),
-    '除颤仪': ('aed', '自动体外除颤器'),
-    'aed': ('除颤仪', '自动体外除颤器'),
-    '无陪儿童': ('无人陪伴儿童', 'um'),
-    '无人陪伴儿童': ('无陪儿童', 'um'),
-    'um': ('无陪儿童', '无人陪伴儿童'),
-    '登机证': ('空勤登机证',),
-    '空勤登机证': ('登机证',),
-    '体检证': ('体检合格证',),
-    '体检合格证': ('体检证',),
-    '训练证': ('训练合格证',),
-    '训练合格证': ('训练证',),
-    '重度颠簸': ('严重颠簸', '颠簸'),
-    '严重颠簸': ('重度颠簸', '颠簸'),
-    '释压': ('客舱释压', '座舱释压', '失压'),
-    '失压': ('释压', '客舱释压', '座舱释压'),
-    'ped': ('便携式电子设备', '电子设备'),
-    '便携式电子设备': ('ped', '电子设备'),
-    'mel': ('最低设备清单',),
-    '最低设备清单': ('mel',),
-    'elt': ('应急定位发射机',),
-    '应急定位发射机': ('elt',),
-    '预位': ('滑梯预位', '舱门预位'),
-    '解除预位': ('滑梯解除预位', '撤除预位'),
-    '撤除预位': ('解除预位', '滑梯解除预位'),
-    '复诵': ('口述复诵', '交叉核对', '交叉检查'),
-    '航前会': ('航前协作会', '航前准备会', '航前协作'),
-    '急救箱': ('应急医疗箱', 'fak', 'emk'),
-    '应急医疗箱': ('急救箱', 'emk'),
-    'emk': ('应急医疗箱', '急救箱'),
-    '卫生防疫包': ('upk', '防疫包'),
-    '防疫包': ('卫生防疫包', 'upk'),
-    'upk': ('卫生防疫包', '防疫包'),
-}
 _TOKENIZER_LOCK = Lock()
 _TOKENIZER = None
 _ERROR_MESSAGES = {
@@ -453,31 +408,6 @@ def _cjk_bigrams(text: str) -> list[str]:
                 seen.add(tok)
                 out.append(tok)
     return out
-
-
-def merge_qa_synonyms(custom: dict[str, list[str]] | None = None) -> dict[str, tuple[str, ...]]:
-    """Merge built-in aviation synonyms with optional config-provided `qa.synonyms`."""
-    merged: dict[str, list[str]] = {k: list(v) for k, v in DEFAULT_QA_SYNONYMS.items()}
-    if isinstance(custom, dict):
-        for raw_key, raw_vals in custom.items():
-            if not isinstance(raw_key, str) or not raw_key.strip() or not isinstance(raw_vals, (list, tuple, set)):
-                continue
-            key = normalize('NFKC', raw_key).casefold().strip()
-            vals = [
-                normalize('NFKC', v).casefold().strip()
-                for v in raw_vals
-                if isinstance(v, str) and v.strip()
-            ]
-            if not key or not vals:
-                continue
-            bucket = merged.setdefault(key, [])
-            for v in vals:
-                if v != key and v not in bucket:
-                    bucket.append(v)
-                rev = merged.setdefault(v, [])
-                if key != v and key not in rev:
-                    rev.append(key)
-    return {k: tuple(v) for k, v in merged.items()}
 
 
 @lru_cache(maxsize=512)
@@ -1262,6 +1192,7 @@ class Knowledge:
         *,
         top_k: int,
         multi_doc: bool,
+        backfill_neighbors: bool = True,
     ) -> list[tuple]:
         """Pure-lexical cross-manual quota (>=2 slots if dominant doc >70% and other doc >=0.35*top1) + neighbor backfill."""
         selected = list(keys[:top_k])
@@ -1331,7 +1262,7 @@ class Knowledge:
                                     break
 
         # 2. Fill any remaining empty slots (< top_k) via same-parent-clause / position±1 section neighbors.
-        if len(selected) < top_k:
+        if backfill_neighbors and len(selected) < top_k:
             neighbor_fn = getattr(self.store, 'section_neighbors', None)
             if callable(neighbor_fn):
                 selected_set = set(selected)
@@ -1405,7 +1336,12 @@ class Knowledge:
                     )
         elif not use_vec:
             keys = self._diversify_and_backfill_lexical(
-                keys, pure_lex_rows, found, top_k=top_k, multi_doc=len(scope) > 1,
+                keys,
+                pure_lex_rows,
+                found,
+                top_k=top_k,
+                multi_doc=len(scope) > 1,
+                backfill_neighbors=not is_pure_num_unit_query(query),
             )
         return [_evidence(found[key], titles) for key in keys]
 

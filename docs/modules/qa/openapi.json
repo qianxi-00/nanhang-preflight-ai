@@ -1361,7 +1361,14 @@
                 "sources": {
                   "minItems": 1,
                   "items": {
-                    "$ref": "#/components/schemas/DocumentSource"
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/FaqSource"
+                      },
+                      {
+                        "$ref": "#/components/schemas/DocumentSource"
+                      }
+                    ]
                   }
                 }
               }

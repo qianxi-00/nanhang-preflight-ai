@@ -116,9 +116,9 @@
 
 | `done.status` | 响应说明 |
 |---|---|
-| `faq_answered` | 线上语义明确命中，返回标准答案原文及一条 FAQ 来源 |
-| `supported` | 有充分依据，返回带实际引文的完整答案 |
-| `partially_supported` | 返回有依据的内容、实际引文及未覆盖项 |
+| `faq_answered` | 线上整问语义明确命中，原样返回标准答案及一条 FAQ 来源 |
+| `supported` | 有充分依据，返回带实际引文的完整答案（来源可为文档 `type=document`、启用标准 QA 正文 `type=faq` 或二者组合） |
+| `partially_supported` | 返回有依据的内容、实际引文及未覆盖项（来源可为文档、标准 QA 正文或二者组合） |
 | `unsupported` | 已完成判断且无知识支撑，固定回复「不好意思，无法回复您的问题」 |
 | `failed` | 返回失败提示及错误对象，来源和未覆盖项为空 |
 

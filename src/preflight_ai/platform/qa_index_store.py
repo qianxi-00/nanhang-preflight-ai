@@ -472,6 +472,16 @@ def _bm25_rank(
         else:
             clause_refs = tuple(word for word, _ in active_terms if _CLAUSE_REF.fullmatch(word))
 
+    from preflight_ai.modules.qa.text_utils import (
+        extract_num_unit_pairs, is_pure_num_unit_query, num_unit_match_pattern,
+    )
+    # ponytail: exact num+unit matching runs inside _bm25_rank over candidate rows; if corpus exceeds 10k chunks with >450 co-occurring rows, add dedicated `nu:` postings.
+    num_unit_specs = [
+        (num, unit, num_unit_match_pattern(num, unit))
+        for num, unit in (extract_num_unit_pairs(norm_query) if norm_query else ())
+    ]
+    pure_num_unit = bool(num_unit_specs) and is_pure_num_unit_query(norm_query)
+
     # Build adjacent primary concept pairs for exact phrase & proximity (<= 20 chars) boosting.
     primary_words = [spec[0] for spec in primary_specs if not spec[0].startswith(_OVERLONG_NGRAM_PREFIX)]
     concept_words = [
@@ -485,7 +495,7 @@ def _bm25_rank(
     phrase_pairs = []
     for i in range(len(primary_words) - 1):
         w1, w2 = primary_words[i], primary_words[i + 1]
-        if len(w1) < 2 or len(w2) < 2 or w1 in w2 or w2 in w1:
+        if (len(w1) < 2 and not w1.isdigit()) or len(w2) < 2 or w1 in w2 or w2 in w1:
             continue
         if float(weights_map.get(w1, 1.0)) < 0.5 or float(weights_map.get(w2, 1.0)) < 0.5:
             continue
@@ -494,7 +504,7 @@ def _bm25_rank(
         phrase_pairs.append((w1, is_cjk1, pat1, w2, is_cjk2, pat2, min(idf_by_word[w1], idf_by_word[w2])))
 
     has_header_specs = bool(header_specs)
-    scored: list[tuple[float, dict, str, set[str]]] = []
+    scored_raw: list[tuple[float, dict, str, set[str], bool]] = []
     for row in rows:
         quote = row['quote']
         norm_quote = row.get('_norm_quote')
@@ -680,8 +690,19 @@ def _bm25_rank(
                 elif any(ref.startswith(num + '.') for num in clause_nums):
                     score += 1.5
 
-        scored.append((score, row, norm_quote, matched_primaries))
+        matched_num_unit = False
+        if num_unit_specs:
+            for _num, _unit, nu_pat in num_unit_specs:
+                if nu_pat.search(norm_quote):
+                    score += 12.0
+                    matched_num_unit = True
 
+        scored_raw.append((score, row, norm_quote, matched_primaries, matched_num_unit))
+
+    if pure_num_unit and any(item[4] for item in scored_raw):
+        scored = [item[:4] for item in scored_raw if item[4]]
+    else:
+        scored = [item[:4] for item in scored_raw]
     scored.sort(key=_rank_sort_key)
 
     # Proximity & adjacent phrase boost: pure-C span lookup (zero jieba!) with exact upper-bound pruning.

@@ -230,3 +230,26 @@ def test_sse_examples_keep_answers_citations_and_markdown_consistent():
         assert streams[name][-1]['data'] in markdown_examples
     assert streams['partial'][-1]['data']['request_id'] == first['request_id']
     assert streams['faq'][-1]['data']['request_id'] == follow_up['request_id']
+
+
+def test_supported_and_partially_supported_done_schema_accepts_faq_and_mixed_sources():
+    contract = load_contract()
+    done_validator = validator(contract, contract['components']['schemas']['Done'])
+    faq_src = {'type': 'faq', 'faq_id': 'faq-demo', 'version': 'v3'}
+    doc_src = {
+        'type': 'document', 'document_id': 'doc-demo', 'version': 'v1', 'title': '手册.pdf',
+        'format': 'pdf', 'page': 2, 'quote': '进入演示记录页即可查看。',
+        'preview_url': 'http://files.example.com:8080/qa/doc-demo/v1.pdf',
+    }
+    done_validator.validate({
+        'request_id': 'ask-faq-ev', 'status': 'supported', 'answer': '补充会议时效为 1 小时。[1]',
+        'sources': [faq_src], 'uncovered': [],
+    })
+    done_validator.validate({
+        'request_id': 'ask-mixed', 'status': 'partially_supported', 'answer': '结论一。[1]\n\n结论二。[2]\n\n资料未覆盖：其余细节。',
+        'sources': [doc_src, faq_src], 'uncovered': ['其余细节'],
+    })
+    assert not done_validator.is_valid({
+        'request_id': 'ask-bad-faq-ans', 'status': 'faq_answered', 'answer': '标准答案。',
+        'sources': [doc_src], 'uncovered': [],
+    })

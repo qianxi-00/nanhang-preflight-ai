@@ -350,9 +350,10 @@ def test_followup_history_is_successful_same_session_only_and_supplement_uses_pi
         if operation == 'rewrite':
             return schema(query='演示记录如何查看及导出')
         assert operation == 'answer'
-        if len(payload['evidence']) == 1:
+        doc_evidence = [item for item in payload['evidence'] if not item['chunk_id'].startswith('faq:')]
+        if len(doc_evidence) == 1:
             return schema(paragraphs=[], uncovered=[], search_query='演示记录支持导出')
-        assert payload['evidence'] == [
+        assert doc_evidence == [
             {'chunk_id': item['chunk_id'], 'quote': qa_turns._contextual_quote(item)} for item in (EVIDENCE, second)
         ]
         return schema(paragraphs=[{
