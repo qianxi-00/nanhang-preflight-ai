@@ -199,6 +199,7 @@ services:
       CONSOLE_UPLOAD_DIR: ${CONSOLE_UPLOAD_DIR:-/var/lib/test-console/uploads}
       CONSOLE_HISTORY_DIR: ${CONSOLE_HISTORY_DIR:-/var/lib/test-console/history}
       CONSOLE_STATIC_SOP_PATH: /app/docs/静态SOP.json
+      CONSOLE_ASR_BASE_URL: ${CONSOLE_ASR_BASE_URL:-http://192.168.16.105:18080}
       CONSOLE_RISK_TOKEN:
     volumes:
       - '../tools/test_console:/app/tools/test_console:ro'

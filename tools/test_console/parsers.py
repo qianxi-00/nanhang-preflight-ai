@@ -202,6 +202,76 @@ def _convert_time_value(key: str | None, value: Any, *, ambiguous_is_seconds: bo
     return int(round(value))
 
 
+def _resolve_yuyi_speaker(item: dict[str, Any]) -> str | None:
+    match_status = item.get('SpeakerMatchStatus')
+    speaker_name = item.get('SpeakerName')
+    if (
+        isinstance(match_status, str)
+        and match_status.strip().lower() == 'matched'
+        and isinstance(speaker_name, str)
+        and speaker_name.strip()
+    ):
+        return speaker_name.strip()
+    speaker_id = item.get('SpeakerId')
+    if isinstance(speaker_id, str) and speaker_id.strip().isdigit():
+        return f'Speaker{speaker_id.strip()}'
+    return _normalize_speaker(speaker_id)
+
+
+def parse_yuyi_asr_result_detail(
+    result_detail: list[dict[str, Any]],
+    *,
+    start_seq: int = 1,
+) -> dict[str, Any]:
+    """Parse gz-yuyi-asr `ResultDetail` items into SOP 0.8 transcript segments."""
+    if start_seq < 1:
+        raise ValueError('start_seq must be >= 1')
+    if not isinstance(result_detail, list):
+        raise ValueError('result_detail must be a list')
+
+    segments: list[dict[str, Any]] = []
+    seq = start_seq
+    for item in result_detail:
+        if not isinstance(item, dict):
+            continue
+        raw_text = item.get('FinalSentence')
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            continue
+        speaker_id = _resolve_yuyi_speaker(item)
+        start_ms = _convert_time_value('start_ms', item.get('StartMs'), ambiguous_is_seconds=False)
+        end_ms = _convert_time_value('end_ms', item.get('EndMs'), ambiguous_is_seconds=False)
+        segments.append(_build_segment(seq, raw_text, speaker_id, start_ms, end_ms))
+        seq += 1
+
+    return {
+        'format': 'yuyi_asr',
+        'count': len(segments),
+        'segments': segments,
+        'transcript_text': format_segments_as_text(segments),
+    }
+
+
+def _extract_yuyi_result_detail(decoded: Any) -> list[dict[str, Any]] | None:
+    if isinstance(decoded, list):
+        dicts = [item for item in decoded if isinstance(item, dict)]
+        if dicts and any('FinalSentence' in item for item in dicts):
+            return dicts
+        return None
+    if not isinstance(decoded, dict):
+        return None
+    response = decoded.get('Response')
+    if isinstance(response, dict):
+        data = response.get('Data')
+        if isinstance(data, dict) and isinstance(data.get('ResultDetail'), list):
+            return [item for item in data['ResultDetail'] if isinstance(item, dict)]
+    data = decoded.get('Data')
+    if isinstance(data, dict) and isinstance(data.get('ResultDetail'), list):
+        return [item for item in data['ResultDetail'] if isinstance(item, dict)]
+    if isinstance(decoded.get('ResultDetail'), list):
+        return [item for item in decoded['ResultDetail'] if isinstance(item, dict)]
+    return None
+
+
 def _parse_json_transcript(text: str, start_seq: int) -> dict[str, Any] | None:
     stripped = text.strip()
     if not stripped or stripped[0] not in '[{':
@@ -210,6 +280,9 @@ def _parse_json_transcript(text: str, start_seq: int) -> dict[str, Any] | None:
         decoded = json.loads(stripped)
     except ValueError:
         return None
+    yuyi_detail = _extract_yuyi_result_detail(decoded)
+    if yuyi_detail is not None:
+        return parse_yuyi_asr_result_detail(yuyi_detail, start_seq=start_seq)
     items = _extract_json_items(decoded)
     if items is None:
         return None

@@ -31,6 +31,15 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 import yaml
 
+from .asr_client import (
+    ALLOWED_AUDIO_EXTENSIONS,
+    AsrClientError,
+    cancel_asr_task,
+    create_asr_upload_task,
+    get_asr_task_status,
+    normalize_asr_base_url,
+    probe_asr_health,
+)
 from .db_reader import DEFAULT_CHUNK_MAX_CHARS, DatabaseReader
 from .history_store import (
     HistoryStore,
@@ -48,6 +57,7 @@ from .storage import (
     DEFAULT_MAX_UPLOAD_BYTES,
     UploadError,
     UploadStorage,
+    extract_extension,
     parse_multipart_request,
     sanitize_display_filename,
 )
@@ -415,6 +425,8 @@ class ConsoleConfig:
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
     hiagent_mock_url: str = ''
     hiagent_mock_api_key: str = ''
+    asr_base_url: str = ''
+    asr_hotword_id: str = ''
     access_password: str = ''
     static_sop_path: str = ''
     web_dir: str = ''
@@ -430,6 +442,11 @@ class ConsoleConfig:
         else:
             resolved = Path(self.history_dir)
         object.__setattr__(self, 'history_dir', resolved)
+        if self.asr_base_url:
+            try:
+                object.__setattr__(self, 'asr_base_url', normalize_asr_base_url(self.asr_base_url))
+            except ValueError:
+                pass
 
     @property
     def effective_qa_token(self) -> str:
@@ -493,6 +510,8 @@ class ConsoleConfig:
             max_upload_bytes=max_upload_bytes,
             hiagent_mock_url=os.environ.get('CONSOLE_HIAGENT_MOCK_URL', '').strip(),
             hiagent_mock_api_key=os.environ.get('CONSOLE_HIAGENT_MOCK_API_KEY', '').strip(),
+            asr_base_url=os.environ.get('CONSOLE_ASR_BASE_URL', '').strip(),
+            asr_hotword_id=os.environ.get('CONSOLE_ASR_HOTWORD_ID', '').strip(),
             access_password=os.environ.get('CONSOLE_ACCESS_PASSWORD', '').strip(),
             static_sop_path=os.environ.get('CONSOLE_STATIC_SOP_PATH', '').strip(),
             history_dir=history_dir,
@@ -618,6 +637,15 @@ def create_app(
         except ValueError:
             hiagent_url = cfg.hiagent_mock_url.rstrip('/')
 
+    asr_url = ''
+    asr_config_error = ''
+    if cfg.asr_base_url:
+        try:
+            asr_url = normalize_asr_base_url(cfg.asr_base_url)
+        except ValueError as exc:
+            asr_config_error = str(exc)
+            log.warning('ignoring invalid CONSOLE_ASR_BASE_URL: %s', exc)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         client_verified = httpx.AsyncClient(
@@ -696,6 +724,29 @@ def create_app(
 
     def _http_client(verify_tls: bool) -> httpx.AsyncClient:
         return app.state.client_verified if verify_tls else app.state.client_insecure
+
+    def _origin_of(url: str) -> str:
+        parts = urlsplit(url)
+        if not parts.scheme or not parts.hostname:
+            return ''
+        host = f'[{parts.hostname}]' if ':' in parts.hostname else parts.hostname
+        suffix = f':{parts.port}' if parts.port is not None else ''
+        return f'{parts.scheme}://{host}{suffix}'
+
+    default_asr_origin = _origin_of(asr_url) if asr_url else ''
+
+    def _resolve_asr_url(request: Request) -> str:
+        override_asr = request.headers.get('x-target-asr-url', '').strip()
+        if override_asr:
+            normalized = normalize_asr_base_url(override_asr)
+            origin = _origin_of(normalized)
+            validate_target_origin(
+                origin,
+                allowed_origins=allowed_origins_tuple,
+                default_origin=default_asr_origin,
+            )
+            return normalized
+        return asr_url
 
     def _resolve_target(request: Request) -> TargetContext:
         override_url = request.headers.get('x-target-url', '').strip()
@@ -858,6 +909,8 @@ def create_app(
                 'has_file_host': bool(default_file_origin),
                 'file_host_origin': default_file_origin if expose_internal else '',
                 'has_hiagent_mock': bool(hiagent_url),
+                'has_asr': bool(asr_url),
+                'asr_base_url': asr_url if expose_internal else '',
                 'qa_chunk_max_chars': cfg.qa_chunk_max_chars,
             },
         }
@@ -972,12 +1025,25 @@ def create_app(
                     'detail': f'连接失败（{type(exc).__name__}）',
                 }
 
-        api_health, db_health, hiagent_health = await asyncio.gather(
+        async def _check_asr() -> dict[str, Any]:
+            try:
+                effective_asr_url = _resolve_asr_url(request)
+            except ValueError as exc:
+                return {'ok': False, 'latency_ms': None, 'detail': f'ASR 地址无效：{exc}'}
+            if not effective_asr_url:
+                detail = f'ASR 配置无效（{asr_config_error}）' if asr_config_error else '未配置公司 ASR 服务地址（可在上方设置或配置 CONSOLE_ASR_BASE_URL）'
+                return {'ok': False, 'latency_ms': None, 'detail': detail}
+            res = await probe_asr_health(_http_client(True), effective_asr_url)
+            res['url'] = effective_asr_url
+            return res
+
+        api_health, db_health, hiagent_health, asr_health = await asyncio.gather(
             _check_api(),
             _check_db(),
             _check_hiagent(),
+            _check_asr(),
         )
-        return {'api': api_health, 'db': db_health, 'hiagent_mock': hiagent_health}
+        return {'api': api_health, 'db': db_health, 'hiagent_mock': hiagent_health, 'asr': asr_health}
 
     @app.get('/api/hiagent/logs')
     async def api_hiagent_logs(
@@ -1113,6 +1179,104 @@ def create_app(
             result = await run_in_threadpool(parse_transcript, text_content, start_seq=start_seq)
         except ValueError as exc:
             return _problem(422, 'INVALID_TRANSCRIPT', str(exc))
+        return JSONResponse(result)
+
+    @app.post('/api/sop/asr/tasks')
+    async def api_sop_asr_create_task(request: Request) -> Response:
+        try:
+            effective_asr_url = _resolve_asr_url(request)
+        except ValueError as exc:
+            return _problem(400, 'INVALID_ASR_URL', str(exc))
+        if not effective_asr_url:
+            return _problem(503, 'ASR_UNCONFIGURED', '未配置公司 ASR 服务地址（请在右上角环境设置填写，或配置 CONSOLE_ASR_BASE_URL）。')
+        try:
+            async with parse_multipart_request(
+                request,
+                staging_dir=storage.root,
+                max_file_bytes=storage.max_upload_bytes,
+                file_field_name=None,
+            ) as parsed:
+                if parsed.file is None:
+                    return _problem(422, 'MISSING_AUDIO_FILE', '请上传会议音频文件。')
+                ext = extract_extension(parsed.file.filename)
+                if ext not in ALLOWED_AUDIO_EXTENSIONS:
+                    supported = ', '.join(sorted(ALLOWED_AUDIO_EXTENSIONS))
+                    return _problem(422, 'UNSUPPORTED_AUDIO_FORMAT', f'不支持的音频格式，仅支持：{supported}。')
+                if parsed.file.size <= 0:
+                    return _problem(422, 'EMPTY_AUDIO', '上传的音频文件为空。')
+                if 'start_seq' in parsed.fields and parsed.fields['start_seq'].strip():
+                    try:
+                        parsed_seq = int(parsed.fields['start_seq'].strip())
+                    except ValueError:
+                        return _problem(422, 'INVALID_START_SEQ', 'start_seq 须为正整数。')
+                    if parsed_seq < 1:
+                        return _problem(422, 'INVALID_START_SEQ', 'start_seq 须为正整数。')
+                hotword_id = parsed.fields.get('hotword_id', '').strip() or cfg.asr_hotword_id
+                display_name = sanitize_display_filename(None, parsed.file.filename, ext)
+                audio_bytes = await run_in_threadpool(parsed.file.temp_path.read_bytes)
+        except UploadError as exc:
+            return _problem(exc.status_code, exc.code, exc.message)
+
+        try:
+            created = await create_asr_upload_task(
+                _http_client(True),
+                effective_asr_url,
+                audio_bytes,
+                display_name,
+                hotword_id=hotword_id,
+            )
+        except AsrClientError as exc:
+            return _problem(exc.status_code, exc.code, exc.message)
+
+        return JSONResponse(
+            {
+                'task_id': created['task_id'],
+                'filename': display_name,
+                'bytes': created['bytes'],
+                'status': 'processing',
+            },
+            status_code=202,
+        )
+
+    @app.get('/api/sop/asr/tasks/{task_id}')
+    async def api_sop_asr_get_task(
+        task_id: int,
+        request: Request,
+        start_seq: int = Query(1, ge=1),
+    ) -> Response:
+        if task_id < 1:
+            return _problem(422, 'INVALID_TASK_ID', 'task_id 须为正整数。')
+        try:
+            effective_asr_url = _resolve_asr_url(request)
+        except ValueError as exc:
+            return _problem(400, 'INVALID_ASR_URL', str(exc))
+        if not effective_asr_url:
+            return _problem(503, 'ASR_UNCONFIGURED', '未配置公司 ASR 服务地址（请在右上角环境设置填写，或配置 CONSOLE_ASR_BASE_URL）。')
+        try:
+            result = await get_asr_task_status(
+                _http_client(True),
+                effective_asr_url,
+                task_id,
+                start_seq=start_seq,
+            )
+        except AsrClientError as exc:
+            return _problem(exc.status_code, exc.code, exc.message)
+        return JSONResponse(result)
+
+    @app.post('/api/sop/asr/tasks/{task_id}/cancel')
+    async def api_sop_asr_cancel_task(task_id: int, request: Request) -> Response:
+        if task_id < 1:
+            return _problem(422, 'INVALID_TASK_ID', 'task_id 须为正整数。')
+        try:
+            effective_asr_url = _resolve_asr_url(request)
+        except ValueError as exc:
+            return _problem(400, 'INVALID_ASR_URL', str(exc))
+        if not effective_asr_url:
+            return _problem(503, 'ASR_UNCONFIGURED', '未配置公司 ASR 服务地址（请在右上角环境设置填写，或配置 CONSOLE_ASR_BASE_URL）。')
+        try:
+            result = await cancel_asr_task(_http_client(True), effective_asr_url, task_id)
+        except AsrClientError as exc:
+            return _problem(exc.status_code, exc.code, exc.message)
         return JSONResponse(result)
 
     @app.post('/api/sop/meetings/start')

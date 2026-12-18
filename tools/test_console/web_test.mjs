@@ -19,7 +19,9 @@ import {
   archiveRiskHistory,
   archiveSopHistory,
   buildTargetHeaders,
+  cancelSopAsrTask,
   clearTraces,
+  createSopAsrTask,
   deleteQaHistory,
   deleteRiskHistory,
   deleteSopHistory,
@@ -28,6 +30,7 @@ import {
   getQaReadiness,
   getRiskHistoryDetail,
   getRiskPresets,
+  getSopAsrTask,
   getSopHistoryDetail,
   getTraces,
   interpretRisk,
@@ -41,12 +44,18 @@ import {
 import {
   downloadSnapshotJson as meetingDownloadSnapshotJson,
   extractStageCoverage,
+  filterSopRules,
+  formatAsrStageLabel,
   formatHistorySnapshot,
   formatSegmentsAsText,
+  generateNextSopRuleId,
   getAllStageCoverages,
+  isAudioFilename,
   normalizeCoverageForStage,
   pickDefaultCoverageStage,
   renderMinutesBlock,
+  sanitizeSopRuleForApi,
+  validateSopRuleDraft,
 } from './web/meeting.mjs';
 import {
   formatQaReadiness,
@@ -1338,4 +1347,415 @@ test('QA-P3-2 proxy envelope 404/502/503 populates res.error and clears stale re
   assert.ok(qaSrc.includes('state.readiness = null;'));
   assert.ok(qaSrc.includes('res.body?.message'));
   assert.ok(qaSrc.includes('HTTP ${res.statusCode}'));
+});
+
+test('isAudioFilename detects supported offline ASR audio extensions case-insensitively', () => {
+  assert.equal(isAudioFilename('meeting.wav'), true);
+  assert.equal(isAudioFilename('RECORDING.MP3'), true);
+  assert.equal(isAudioFilename('C:\\audio\\briefing.m4a'), true);
+  assert.equal(isAudioFilename('/tmp/voice.opus'), true);
+  assert.equal(isAudioFilename('clip.aac'), true);
+
+  assert.equal(isAudioFilename('transcript.txt'), false);
+  assert.equal(isAudioFilename('asr_result.json'), false);
+  assert.equal(isAudioFilename('.wav'), false);
+  assert.equal(isAudioFilename('audio.flac'), false);
+  assert.equal(isAudioFilename(''), false);
+  assert.equal(isAudioFilename(null), false);
+});
+
+test('formatAsrStageLabel maps gz-yuyi-asr progress stages to Chinese labels with graceful fallback', () => {
+  assert.equal(formatAsrStageLabel('uploading'), '上传音频中');
+  assert.equal(formatAsrStageLabel('queued'), '排队等待调度');
+  assert.equal(formatAsrStageLabel('preparing_audio'), '音频预处理');
+  assert.equal(formatAsrStageLabel('transcribing'), '离线语音转写中');
+  assert.equal(formatAsrStageLabel('diarizing_speakers'), '说话人分离中');
+  assert.equal(formatAsrStageLabel('assembling_result'), '组装转写结果');
+  assert.equal(formatAsrStageLabel('succeeded'), '转写完成');
+  assert.equal(formatAsrStageLabel('failed'), '转写失败');
+  assert.equal(formatAsrStageLabel('canceled'), '已取消转写');
+  assert.equal(formatAsrStageLabel(''), '处理中');
+  assert.equal(formatAsrStageLabel(null), '处理中');
+  assert.equal(formatAsrStageLabel('custom_stage'), 'custom_stage');
+});
+
+test('SOP ASR API helpers call create/poll/cancel endpoints with expected paths and FormData', async (t) => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, method: init?.method || 'GET', body: init?.body });
+    if (url === '/api/sop/asr/tasks') {
+      return new Response(
+        JSON.stringify({ task_id: 42, filename: 'brief.wav', bytes: 128, status: 'processing' }),
+        { status: 202, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.startsWith('/api/sop/asr/tasks/42?')) {
+      return new Response(
+        JSON.stringify({
+          task_id: 42,
+          status: 'succeeded',
+          progress_percent: 100,
+          format: 'yuyi_asr',
+          count: 1,
+          segments: [{ segment_id: 'seg-0005', seq: 5, text: '测试句子', speaker_id: 'Speaker0' }],
+          transcript_text: 'Speaker0: 测试句子',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({ task_id: 42, status: 'canceled', canceled: true }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+  t.after(() => {
+    globalThis.fetch = origFetch;
+  });
+
+  const file = new Blob(['RIFFfakewav'], { type: 'audio/wav' });
+  const created = await createSopAsrTask(file, { startSeq: 5, hotwordId: 'hw-cabin' });
+  assert.equal(created.ok, true);
+  assert.equal(created.httpStatus, 202);
+  assert.equal(created.body.task_id, 42);
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].url, '/api/sop/asr/tasks');
+  assert.ok(calls[0].body instanceof FormData);
+  assert.equal(calls[0].body.get('start_seq'), '5');
+  assert.equal(calls[0].body.get('hotword_id'), 'hw-cabin');
+
+  const polled = await getSopAsrTask(42, { startSeq: 5 });
+  assert.equal(polled.ok, true);
+  assert.equal(polled.body.status, 'succeeded');
+  assert.equal(polled.body.format, 'yuyi_asr');
+  assert.equal(calls[1].method, 'GET');
+  assert.equal(calls[1].url, '/api/sop/asr/tasks/42?start_seq=5');
+
+  const canceled = await cancelSopAsrTask(42);
+  assert.equal(canceled.ok, true);
+  assert.equal(canceled.body.canceled, true);
+  assert.equal(calls[2].method, 'POST');
+  assert.equal(calls[2].url, '/api/sop/asr/tasks/42/cancel');
+});
+
+test('buildTargetHeaders forwards X-Target-Asr-Url in both same and custom modes', async () => {
+  const { buildTargetHeaders, saveEnvConfig, DEFAULT_ENV } = await import('./web/api.mjs');
+  const prev = saveEnvConfig({ ...DEFAULT_ENV, mode: 'same', asrBaseUrl: 'http://192.168.16.105:18080/' });
+  try {
+    assert.equal(prev.asrBaseUrl, 'http://192.168.16.105:18080');
+    const sameHeaders = buildTargetHeaders();
+    assert.deepEqual(sameHeaders, { 'X-Target-Asr-Url': 'http://192.168.16.105:18080' });
+
+    const customHeaders = buildTargetHeaders({
+      ...DEFAULT_ENV,
+      mode: 'custom',
+      targetUrl: 'https://192.168.16.69:18117',
+      asrBaseUrl: 'http://192.168.16.105:18080',
+    });
+    assert.equal(customHeaders['X-Target-Url'], 'https://192.168.16.69:18117');
+    assert.equal(customHeaders['X-Target-Asr-Url'], 'http://192.168.16.105:18080');
+  } finally {
+    saveEnvConfig({ ...DEFAULT_ENV });
+  }
+});
+
+test('initMeetingModule renders Step 1 cleanly with hasAsr=false and hasAsr=true and toggles via setAsrEnabled', async () => {
+  const { initMeetingModule } = await import('./web/meeting.mjs');
+  const fakeRoot = {
+    innerHTML: '',
+    isConnected: true,
+    addEventListener() {},
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+  };
+  const mod = initMeetingModule(fakeRoot, { showToast() {}, hasAsr: false });
+  assert.match(fakeRoot.innerHTML, /data-asr-upload="main"/);
+  assert.doesNotMatch(fakeRoot.innerHTML, /data-asr-auto-push="main"/);
+  mod.setAsrEnabled(true);
+  assert.match(fakeRoot.innerHTML, /data-asr-auto-push="main"/);
+  assert.match(fakeRoot.innerHTML, /accept="\.wav,\.mp3,\.aac,\.m4a,\.opus"/);
+  assert.match(fakeRoot.innerHTML, /data-action="rule-new"/);
+  assert.match(fakeRoot.innerHTML, /data-action="rules-reset-default"/);
+  mod.destroy();
+});
+
+test('sanitizeSopRuleForApi strips prototype-only keys and maps linkedRiskPoint to associatedRiskPoint', () => {
+  const base = sanitizeSopRuleForApi({
+    id: 'sop-base-01',
+    name: ' 职业形象检查 ',
+    sopStage: '协作确认',
+    itemCategory: '协作确认',
+    ruleType: 'base',
+    linkedRiskPoint: 'ignored-for-base',
+    constraint: '所有航班',
+    order: 1,
+    updated: '2026-12-11',
+    slot: '强制必讲',
+    riskLevel: '中',
+    coverageMode: 'any',
+    recognitionPoints: [{ name: ' 形象 ', description: ' 仪容仪表 ', extraKey: 123 }],
+    recognitionPrompt: '提示词',
+    source: '测试手册',
+    enabled: true,
+  });
+  assert.deepEqual(Object.keys(base).sort(), [
+    'coverageMode',
+    'enabled',
+    'id',
+    'itemCategory',
+    'name',
+    'recognitionPoints',
+    'recognitionPrompt',
+    'riskLevel',
+    'ruleType',
+    'schemaVersion',
+    'slot',
+    'sopStage',
+    'source',
+  ]);
+  assert.equal('associatedRiskPoint' in base, false);
+  assert.deepEqual(base.recognitionPoints, [{ name: '形象', description: '仪容仪表' }]);
+
+  const dyn = sanitizeSopRuleForApi({
+    id: 'sop-dyn-09',
+    name: '医疗事件动态覆盖',
+    sopStage: '安全必讲',
+    itemCategory: '特情预警',
+    ruleType: 'dynamic',
+    linkedRiskPoint: '医疗事件',
+    slot: '条件必讲',
+    riskLevel: '高',
+    coverageMode: 'all',
+    recognitionPoints: [{ name: '医疗风险', description: '说明医疗风险' }],
+    recognitionPrompt: '',
+    source: 'AI-BMS',
+    enabled: true,
+  });
+  assert.equal(dyn.associatedRiskPoint, '医疗事件');
+  assert.equal('linkedRiskPoint' in dyn, false);
+  assert.equal(dyn.coverageMode, 'all');
+  assert.equal(dyn.schemaVersion, 'sop-v3');
+});
+
+test('validateSopRuleDraft enforces prototype and SopRule contract constraints', () => {
+  const existing = [
+    sanitizeSopRuleForApi({
+      id: 'sop-base-01',
+      name: '职业形象检查',
+      sopStage: '协作确认',
+      itemCategory: '协作确认',
+      ruleType: 'base',
+      slot: '强制必讲',
+      riskLevel: '中',
+      coverageMode: 'any',
+      recognitionPoints: [{ name: '形象', description: '确认仪容仪表' }],
+      recognitionPrompt: '',
+      source: 'docs',
+      enabled: true,
+    }),
+  ];
+
+  assert.equal(generateNextSopRuleId(existing, 'base'), 'sop-custom-01');
+  assert.equal(generateNextSopRuleId(existing, 'dynamic'), 'sop-dyn-01');
+
+  // Duplicate name blocked
+  const dupName = validateSopRuleDraft({ ...existing[0], id: 'sop-custom-02' }, existing, null);
+  assert.equal(dupName.ok, false);
+  assert.match(dupName.error, /名称/);
+
+  // Editing self allows keeping same name & id
+  const selfEdit = validateSopRuleDraft({ ...existing[0], coverageMode: 'all' }, existing, 'sop-base-01');
+  assert.equal(selfEdit.ok, true);
+  assert.equal(selfEdit.rule.coverageMode, 'all');
+
+  // Dynamic rule requires associatedRiskPoint
+  const missingRisk = validateSopRuleDraft(
+    {
+      ...existing[0],
+      id: 'sop-dyn-01',
+      name: '新动态规则',
+      ruleType: 'dynamic',
+      associatedRiskPoint: '',
+    },
+    existing,
+    null
+  );
+  assert.equal(missingRisk.ok, false);
+  assert.match(missingRisk.error, /关联风险点/);
+
+  // Duplicate point names within same rule blocked
+  const dupPoint = validateSopRuleDraft(
+    {
+      ...existing[0],
+      id: 'sop-custom-03',
+      name: '重名要点测试',
+      recognitionPoints: [
+        { name: '同一要点', description: '描述一' },
+        { name: '同一要点', description: '描述二' },
+      ],
+    },
+    existing,
+    null
+  );
+  assert.equal(dupPoint.ok, false);
+  assert.match(dupPoint.error, /重复/);
+
+  // Half-filled point blocked
+  const halfPoint = validateSopRuleDraft(
+    {
+      ...existing[0],
+      id: 'sop-custom-04',
+      name: '半填要点测试',
+      recognitionPoints: [{ name: '只有名称', description: '' }],
+    },
+    existing,
+    null
+  );
+  assert.equal(halfPoint.ok, false);
+  assert.match(halfPoint.error, /完整填写/);
+});
+
+test('filterSopRules filters by query, ruleType, stage, category, and status while preserving original indices', () => {
+  const rules = [
+    sanitizeSopRuleForApi({
+      id: 'sop-base-01',
+      name: '职业形象检查',
+      sopStage: '协作确认',
+      itemCategory: '协作确认',
+      ruleType: 'base',
+      slot: '强制必讲',
+      riskLevel: '中',
+      coverageMode: 'any',
+      recognitionPoints: [{ name: '飞行装具', description: '手表检查' }],
+      enabled: true,
+    }),
+    sanitizeSopRuleForApi({
+      id: 'sop-dyn-01',
+      name: '医疗事件动态覆盖',
+      sopStage: '安全必讲',
+      itemCategory: '特情预警',
+      ruleType: 'dynamic',
+      associatedRiskPoint: '医疗事件',
+      slot: '条件必讲',
+      riskLevel: '高',
+      coverageMode: 'all',
+      recognitionPoints: [{ name: '急救分工', description: 'AED核查' }],
+      enabled: false,
+    }),
+  ];
+
+  const byDyn = filterSopRules(rules, { ruleType: 'dynamic', status: 'false' });
+  assert.equal(byDyn.length, 1);
+  assert.equal(byDyn[0].index, 1);
+  assert.equal(byDyn[0].rule.id, 'sop-dyn-01');
+
+  const byPointQuery = filterSopRules(rules, { query: 'AED' });
+  assert.equal(byPointQuery.length, 1);
+  assert.equal(byPointQuery[0].index, 1);
+
+  const byStage = filterSopRules(rules, { stage: '协作确认', status: 'true' });
+  assert.equal(byStage.length, 1);
+  assert.equal(byStage[0].index, 0);
+});
+
+test('initMeetingModule renders expanded SOP rule table and prototype-aligned create/edit modal cleanly', async () => {
+  const { initMeetingModule } = await import('./web/meeting.mjs');
+  const listeners = {};
+  const fakeRoot = {
+    innerHTML: '',
+    isConnected: true,
+    addEventListener(type, fn) {
+      listeners[type] = fn;
+    },
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+  };
+  const mod = initMeetingModule(fakeRoot, { showToast() {}, hasAsr: true });
+  // Trigger toggle-rules-editor
+  await listeners.click({
+    target: {
+      dataset: {},
+      closest() {
+        return { dataset: { action: 'toggle-rules-editor' } };
+      },
+    },
+  });
+  assert.match(fakeRoot.innerHTML, /sop-filter-bar/);
+  assert.match(fakeRoot.innerHTML, /sop-rules-table-wrap/);
+
+  // Trigger rule-new modal
+  await listeners.click({
+    target: {
+      dataset: {},
+      closest() {
+        return { dataset: { action: 'rule-new' } };
+      },
+    },
+  });
+  assert.match(fakeRoot.innerHTML, /id="sop-rule-editor-form"/);
+  assert.match(fakeRoot.innerHTML, /data-rule-editor-form="1"/);
+  assert.match(fakeRoot.innerHTML, /name="ruleName"/);
+  assert.match(fakeRoot.innerHTML, /name="ruleId"/);
+  assert.doesNotMatch(fakeRoot.innerHTML, /name="id"/);
+  assert.match(fakeRoot.innerHTML, /data-rule-modal-action="save"/);
+  assert.match(fakeRoot.innerHTML, /新增 SOP 规则/);
+  assert.match(fakeRoot.innerHTML, /data-rule-points-list/);
+  assert.match(fakeRoot.innerHTML, /name="coverageMode"/);
+  assert.match(fakeRoot.innerHTML, /name="recognitionPrompt"/);
+
+  // Verify saving via submit event works even when form.id is not checked directly
+  const fakeFields = {
+    '[name="ruleId"]': { value: 'sop-dyn-09' },
+    '[name="ruleName"]': { value: '单元测试新增规则' },
+    '[name="sopStage"]': { value: '安全必讲' },
+    '[name="itemCategory"]': { value: '特情预警' },
+    '[name="ruleType"]': { value: 'dynamic' },
+    '[name="associatedRiskPointSelect"]': { value: '__custom__' },
+    '[name="associatedRiskPointCustom"]': { value: '自定义风险测试' },
+    '[name="slot"]': { value: '条件必讲' },
+    '[name="riskLevel"]': { value: '高' },
+    '[name="coverageMode"]': { value: 'all' },
+    '[name="recognitionPrompt"]': { value: '测试边界' },
+    '[name="source"]': { value: '单测' },
+    '[name="enabled"]': { checked: true },
+    '#sop-rule-form-error': { textContent: '', classList: { remove() {} } },
+  };
+  const fakePointRow = {
+    querySelector(sel) {
+      if (sel === '[name="pointName"]') return { value: '测试要点' };
+      if (sel === '[name="pointDescription"]') return { value: '测试要点描述' };
+      return null;
+    },
+  };
+  const fakeForm = {
+    id: { tagName: 'INPUT' }, // simulates HTMLFormElement named-property shadowing
+    dataset: { ruleEditorForm: '1' },
+    querySelector(sel) {
+      return fakeFields[sel] || null;
+    },
+    querySelectorAll(sel) {
+      return sel === '.sop-point-row' ? [fakePointRow] : [];
+    },
+  };
+  let prevented = false;
+  listeners.submit({
+    target: fakeForm,
+    preventDefault() {
+      prevented = true;
+    },
+  });
+  assert.equal(prevented, true);
+  assert.doesNotMatch(fakeRoot.innerHTML, /id="sop-rule-editor-form"/);
+  assert.match(fakeRoot.innerHTML, /单元测试新增规则/);
+  assert.match(fakeRoot.innerHTML, /自定义风险测试/);
+  assert.match(fakeRoot.innerHTML, /已自定义/);
+  mod.destroy();
 });

@@ -125,6 +125,17 @@
             </label>
           </div>
 
+          <div class="form-stack mt-16">
+            <label class="field">
+              <span class="field-label">公司 ASR 离线转写地址（支持主会 / 补录录音直接上传转写）</span>
+              <div class="input-group">
+                <input type="url" id="env-asr-url" class="input" placeholder="留空使用服务端默认（例如 http://192.168.16.105:18080）" />
+                <button type="button" id="env-asr-reset-btn" class="btn btn-secondary btn-sm">恢复默认</button>
+              </div>
+              <span id="env-asr-default-hint" class="text-xs muted-text">服务端默认：未配置（可直接填写内网 ASR 地址覆盖）</span>
+            </label>
+          </div>
+
           <div class="health-panel mt-16">
             <div class="health-panel-head">
               <span class="health-panel-title">服务健康检测</span>
@@ -134,6 +145,7 @@
               <div class="health-card"><span class="health-name">算法 API</span><span class="badge badge-muted">未检测</span></div>
               <div class="health-card"><span class="health-name">数据库只读 (MySQL/OceanBase)</span><span class="badge badge-muted">未检测</span></div>
               <div class="health-card"><span class="health-name">HiAgent Mock</span><span class="badge badge-muted">未检测</span></div>
+              <div class="health-card"><span class="health-name">ASR 服务</span><span class="badge badge-muted">未检测</span></div>
             </div>
           </div>
         </div>

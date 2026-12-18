@@ -2574,3 +2574,225 @@ button:disabled {
   .risk-preset-grid { grid-template-columns: 1fr; }
   .risk-batch-cards { grid-template-columns: 1fr; }
 }
+
+/* ==================== SOP Rules Config (Prototype-aligned) ==================== */
+.sop-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+}
+
+.sop-filter-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.sop-filter-item .input-sm { width: 190px; }
+.sop-filter-item .select-sm { width: auto; min-width: 118px; }
+
+.sop-filter-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sop-rules-table {
+  font-size: 12.5px;
+}
+
+.sop-rules-table th,
+.sop-rules-table td {
+  padding: 9px 10px;
+}
+
+.sop-rule-name-cell {
+  min-width: 210px;
+  max-width: 310px;
+}
+
+.sop-rule-title {
+  font-weight: 600;
+  color: var(--ink-strong);
+  line-height: 1.4;
+}
+
+.sop-rule-submeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.sop-point-chip {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-hover);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.sop-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.sop-link-btn {
+  border: none;
+  background: transparent;
+  padding: 3px 6px;
+  border-radius: 5px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--primary);
+  cursor: pointer;
+}
+
+.sop-link-btn:hover:not(:disabled) {
+  background: var(--primary-soft);
+}
+
+.sop-link-btn.danger {
+  color: var(--crimson);
+}
+
+.sop-link-btn.danger:hover:not(:disabled) {
+  background: var(--crimson-soft);
+}
+
+.sop-link-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sop-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.sop-switch input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.sop-switch-track {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: #cbd5e1;
+  transition: background 0.16s ease;
+  flex-shrink: 0;
+}
+
+.sop-switch-track::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);
+  transition: transform 0.16s ease;
+}
+
+.sop-switch input:checked + .sop-switch-track {
+  background: var(--primary);
+}
+
+.sop-switch input:checked + .sop-switch-track::after {
+  transform: translateX(16px);
+}
+
+.sop-switch input:disabled + .sop-switch-track {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.sop-form-section {
+  padding-bottom: 16px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.sop-form-section:last-of-type {
+  border-bottom: none;
+  margin-bottom: 0;
+  padding-bottom: 0;
+}
+
+.sop-form-section-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--navy);
+  margin-bottom: 12px;
+}
+
+.sop-form-section-title::before {
+  content: '';
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+  background: var(--primary);
+}
+
+.sop-point-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sop-point-row {
+  display: grid;
+  grid-template-columns: minmax(130px, 185px) minmax(0, 1fr) 32px;
+  gap: 8px;
+  align-items: center;
+}
+
+.sop-add-point-btn {
+  margin-top: 8px;
+  width: 100%;
+  border: 1px dashed var(--primary);
+  border-radius: var(--radius-sm);
+  background: var(--primary-soft);
+  color: var(--primary-hover);
+  padding: 7px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sop-add-point-btn:hover:not(:disabled) {
+  background: #dbeafe;
+}
+
+@media (max-width: 780px) {
+  .sop-filter-actions { margin-left: 0; width: 100%; justify-content: flex-end; }
+  .sop-filter-item .input-sm { width: 150px; }
+  .sop-point-row { grid-template-columns: minmax(0, 1fr) 32px; }
+  .sop-point-row [name="pointDescription"] { grid-column: 1 / span 2; }
+}

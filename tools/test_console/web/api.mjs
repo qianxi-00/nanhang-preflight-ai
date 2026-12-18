@@ -11,6 +11,7 @@ export const DEFAULT_ENV = {
   qaToken: '',
   riskToken: '',
   verifyTls: true,
+  asrBaseUrl: '',
 };
 
 let envConfig = loadEnvConfig();
@@ -31,6 +32,7 @@ export function loadEnvConfig() {
       qaToken: String(parsed.qaToken || ''),
       riskToken: String(parsed.riskToken || ''),
       verifyTls: parsed.verifyTls !== false,
+      asrBaseUrl: String(parsed.asrBaseUrl || '').trim().replace(/\/+$/, ''),
     };
   } catch {
     return { ...DEFAULT_ENV };
@@ -49,6 +51,7 @@ export function saveEnvConfig(next) {
     qaToken: String(next.qaToken || '').trim(),
     riskToken: String(next.riskToken || '').trim(),
     verifyTls: next.verifyTls !== false,
+    asrBaseUrl: String(next.asrBaseUrl || '').trim().replace(/\/+$/, ''),
   };
   try {
     globalThis.localStorage?.setItem(ENV_STORAGE_KEY, JSON.stringify(envConfig));
@@ -60,14 +63,18 @@ export function saveEnvConfig(next) {
 
 export function buildTargetHeaders(overrideEnv = null) {
   const cfg = overrideEnv || envConfig;
-  if (cfg.mode !== 'custom' || !cfg.targetUrl) return {};
-  const headers = {
-    'X-Target-Url': cfg.targetUrl,
-    'X-Target-Verify-Tls': cfg.verifyTls ? 'true' : 'false',
-  };
-  if (cfg.sopToken) headers['X-Target-Sop-Token'] = cfg.sopToken;
-  if (cfg.qaToken) headers['X-Target-Qa-Token'] = cfg.qaToken;
-  if (cfg.riskToken) headers['X-Target-Risk-Token'] = cfg.riskToken;
+  const headers = {};
+  if (cfg.mode === 'custom' && cfg.targetUrl) {
+    headers['X-Target-Url'] = cfg.targetUrl;
+    headers['X-Target-Verify-Tls'] = cfg.verifyTls ? 'true' : 'false';
+    if (cfg.sopToken) headers['X-Target-Sop-Token'] = cfg.sopToken;
+    if (cfg.qaToken) headers['X-Target-Qa-Token'] = cfg.qaToken;
+    if (cfg.riskToken) headers['X-Target-Risk-Token'] = cfg.riskToken;
+  }
+  const asrUrl = String(cfg.asrBaseUrl || '').trim().replace(/\/+$/, '');
+  if (asrUrl) {
+    headers['X-Target-Asr-Url'] = asrUrl;
+  }
   return headers;
 }
 
@@ -296,6 +303,49 @@ export function parseTranscriptFile(file) {
   return requestJson('POST', '/api/sop/parse-transcript', {
     body: form,
     isFormData: true,
+    module: 'sop',
+    record: true,
+  });
+}
+
+export function createSopAsrTask(file, { startSeq, hotwordId, asrBaseUrl } = {}) {
+  const form = new FormData();
+  form.append('file', file);
+  if (startSeq !== undefined && startSeq !== null && startSeq !== '') {
+    form.append('start_seq', String(startSeq));
+  }
+  if (hotwordId) {
+    form.append('hotword_id', String(hotwordId));
+  }
+  const overrideEnv = asrBaseUrl !== undefined ? { ...getEnvConfig(), asrBaseUrl } : null;
+  return requestJson('POST', '/api/sop/asr/tasks', {
+    body: form,
+    isFormData: true,
+    overrideEnv,
+    module: 'sop',
+    record: true,
+  });
+}
+
+export function getSopAsrTask(taskId, { startSeq, record = false, asrBaseUrl } = {}) {
+  const params = new URLSearchParams();
+  if (startSeq !== undefined && startSeq !== null && startSeq !== '') {
+    params.set('start_seq', String(startSeq));
+  }
+  const qs = params.toString();
+  const overrideEnv = asrBaseUrl !== undefined ? { ...getEnvConfig(), asrBaseUrl } : null;
+  return requestJson('GET', `/api/sop/asr/tasks/${encodeURIComponent(taskId)}${qs ? `?${qs}` : ''}`, {
+    overrideEnv,
+    module: 'sop',
+    record,
+  });
+}
+
+export function cancelSopAsrTask(taskId, { asrBaseUrl } = {}) {
+  const overrideEnv = asrBaseUrl !== undefined ? { ...getEnvConfig(), asrBaseUrl } : null;
+  return requestJson('POST', `/api/sop/asr/tasks/${encodeURIComponent(taskId)}/cancel`, {
+    body: {},
+    overrideEnv,
     module: 'sop',
     record: true,
   });

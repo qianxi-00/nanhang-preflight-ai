@@ -9,6 +9,9 @@ services:
     env_file:
       - path: ${SOP_V07_RUNTIME_DIR:-../.runtime}/console.env
         format: raw
+    # Optional offline ASR envs in console.env (omit in offline intranet packages):
+    #   CONSOLE_ASR_BASE_URL=http://192.168.16.105:18080
+    #   CONSOLE_ASR_HOTWORD_ID=
     environment:
       PYTHONPATH: /app
       CONSOLE_UPLOAD_DIR: ${CONSOLE_UPLOAD_DIR:-/var/lib/test-console/uploads}

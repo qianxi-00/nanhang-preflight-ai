@@ -18,6 +18,281 @@ export { downloadSnapshotJson };
 
 const TERMINAL_TASK_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'superseded']);
 const READ_ONLY_HINT = '当前为历史回放只读模式，点击顶部“退出历史 / 开始新测试”后可新建测试';
+const AUDIO_EXTENSIONS = ['.wav', '.mp3', '.aac', '.m4a', '.opus'];
+const ASR_ACCEPT_ATTR = '.txt,.json,.wav,.mp3,.aac,.m4a,.opus';
+const ASR_POLL_INTERVAL_MS = 1500;
+const ASR_STAGE_LABELS = {
+  uploading: '上传音频中',
+  queued: '排队等待调度',
+  running: '准备转写',
+  preparing_audio: '音频预处理',
+  detecting_speech: '语音活动检测',
+  segmenting_audio: '音频切分',
+  transcribing: '离线语音转写中',
+  diarizing_speakers: '说话人分离中',
+  assembling_result: '组装转写结果',
+  processing: '离线转写中',
+  succeeded: '转写完成',
+  failed: '转写失败',
+  canceled: '已取消转写',
+};
+
+export function isAudioFilename(filename) {
+  if (typeof filename !== 'string') return false;
+  const cleaned = filename.trim().toLowerCase();
+  if (!cleaned) return false;
+  const leaf = cleaned.replace(/\\/g, '/').split('/').pop() || '';
+  const dot = leaf.lastIndexOf('.');
+  if (dot <= 0) return false;
+  return AUDIO_EXTENSIONS.includes(leaf.slice(dot));
+}
+
+export function formatAsrStageLabel(stage) {
+  const key = typeof stage === 'string' ? stage.trim().toLowerCase() : '';
+  if (!key) return '处理中';
+  return ASR_STAGE_LABELS[key] || stage.trim();
+}
+
+const SOP_RULES_STORAGE_KEY = 'nh_console_sop_rules_v1';
+const MAX_RECOGNITION_PROMPT_CHARS = 16000;
+const MAX_POINT_DESCRIPTION_CHARS = 8000;
+
+export const SOP_RULE_TYPES = [
+  { value: 'base', label: '基础SOP识别' },
+  { value: 'dynamic', label: '动态风险覆盖识别' },
+];
+export const SOP_STAGES = ['协作确认', '航班信息', '号位职责', '安全必讲', '服务必讲', '运行必讲'];
+export const SOP_ITEM_CATEGORIES = [
+  '协作确认',
+  '党员亮身份',
+  '航班信息',
+  '号位职责',
+  '风险雷达',
+  '服务地图',
+  '服务雷达',
+  '旅客画像',
+  '特情预警',
+];
+export const SOP_SLOTS = ['强制必讲', '条件必讲', '可选补充'];
+export const SOP_RISK_LEVELS = ['高', '中', '低'];
+export const SOP_RISK_POINTS = [
+  '舱门操作风险',
+  '舱门人员搭配风险',
+  '舱门风险',
+  '颠簸风险',
+  '锂电池风险',
+  '高客座率服务负荷风险',
+  '特殊旅客',
+  '特殊旅客风险',
+  '航线旅客画像',
+  '设备故障',
+  '设备故障风险',
+  '医疗事件',
+  '驻外/过夜安保',
+  '风险雷达其他重点风险',
+  '运行保障风险',
+];
+
+function sopRuleTypeLabel(ruleType) {
+  return ruleType === 'dynamic' ? '动态风险覆盖识别' : '基础SOP识别';
+}
+
+/**
+ * Strip prototype/UI-only keys and emit a strict SopRule contract object
+ * matching `src/preflight_ai/contracts/sop_v07.py` (`extra='forbid', strict=True`).
+ */
+export function sanitizeSopRuleForApi(rule = {}) {
+  const ruleType = rule?.ruleType === 'dynamic' ? 'dynamic' : 'base';
+  const points = Array.isArray(rule?.recognitionPoints)
+    ? rule.recognitionPoints.map((pt) => ({
+        name: String(pt?.name ?? '').trim(),
+        description: String(pt?.description ?? '').trim(),
+      }))
+    : [];
+  const out = {
+    id: String(rule?.id ?? '').trim(),
+    name: String(rule?.name ?? '').trim(),
+    sopStage: String(rule?.sopStage ?? '').trim(),
+    itemCategory: String(rule?.itemCategory ?? '').trim(),
+    ruleType,
+    slot: String(rule?.slot ?? '').trim() || '强制必讲',
+    riskLevel: String(rule?.riskLevel ?? '').trim() || '中',
+    coverageMode: rule?.coverageMode === 'all' ? 'all' : 'any',
+    recognitionPoints: points,
+    recognitionPrompt: String(rule?.recognitionPrompt ?? '').trim(),
+    source: String(rule?.source ?? '').trim(),
+    schemaVersion: String(rule?.schemaVersion ?? '').trim() || 'sop-v3',
+    enabled: rule?.enabled !== false,
+  };
+  if (ruleType === 'dynamic') {
+    const riskPoint = String(rule?.associatedRiskPoint ?? rule?.linkedRiskPoint ?? '').trim();
+    out.associatedRiskPoint = riskPoint || null;
+  }
+  return out;
+}
+
+export function generateNextSopRuleId(existingRules = [], ruleType = 'base') {
+  const existing = new Set((existingRules || []).map((r) => String(r?.id || '').trim()));
+  const prefix = ruleType === 'dynamic' ? 'sop-dyn-' : 'sop-custom-';
+  for (let i = 1; i <= 999; i += 1) {
+    const candidate = `${prefix}${String(i).padStart(2, '0')}`;
+    if (!existing.has(candidate)) return candidate;
+  }
+  return `${prefix}${Date.now().toString(36)}`;
+}
+
+export function validateSopRuleDraft(draft = {}, existingRules = [], editingId = null) {
+  const ruleType = draft?.ruleType === 'dynamic' ? 'dynamic' : 'base';
+  const id = String(draft?.id ?? '').trim() || generateNextSopRuleId(existingRules, ruleType);
+  const name = String(draft?.name ?? '').trim();
+  const sopStage = String(draft?.sopStage ?? '').trim();
+  const itemCategory = String(draft?.itemCategory ?? '').trim();
+  const slot = String(draft?.slot ?? '').trim();
+  const riskLevel = String(draft?.riskLevel ?? '').trim();
+  const coverageMode = draft?.coverageMode === 'all' ? 'all' : 'any';
+  const associatedRiskPoint =
+    ruleType === 'dynamic' ? String(draft?.associatedRiskPoint ?? draft?.linkedRiskPoint ?? '').trim() : '';
+  const recognitionPrompt = String(draft?.recognitionPrompt ?? '').trim();
+  const source = String(draft?.source ?? '').trim();
+  const schemaVersion = String(draft?.schemaVersion ?? '').trim() || 'sop-v3';
+  const enabled = draft?.enabled !== false;
+
+  if (!name) return { ok: false, error: '请填写规则名称' };
+  if (!id || !/\S/.test(id)) return { ok: false, error: '请填写有效的规则 ID' };
+  if (id.length > 256) return { ok: false, error: '规则 ID 不能超过 256 个字符' };
+  if (!sopStage) return { ok: false, error: '请选择 SOP 阶段' };
+  if (!itemCategory) return { ok: false, error: '请选择事项类别' };
+  if (!slot) return { ok: false, error: '请选择语义槽位' };
+  if (!riskLevel) return { ok: false, error: '请选择风险等级' };
+  if (ruleType === 'dynamic' && !associatedRiskPoint) {
+    return { ok: false, error: '动态风险覆盖识别必须选择或填写关联风险点' };
+  }
+  if (recognitionPrompt.length > MAX_RECOGNITION_PROMPT_CHARS) {
+    return { ok: false, error: `识别提示词不能超过 ${MAX_RECOGNITION_PROMPT_CHARS} 个字符` };
+  }
+
+  const others = (existingRules || []).filter((r) => String(r?.id || '').trim() !== String(editingId || '').trim());
+  if (others.some((r) => String(r?.id || '').trim() === id)) {
+    return { ok: false, error: `规则 ID「${id}」已存在，请更换唯一 ID` };
+  }
+  if (others.some((r) => String(r?.name || '').trim() === name)) {
+    return { ok: false, error: `规则名称「${name}」已存在` };
+  }
+
+  const rawPoints = Array.isArray(draft?.recognitionPoints) ? draft.recognitionPoints : [];
+  const points = [];
+  const seenPointNames = new Set();
+  for (const pt of rawPoints) {
+    const ptName = String(pt?.name ?? '').trim();
+    const ptDesc = String(pt?.description ?? '').trim();
+    if (!ptName && !ptDesc) continue;
+    if (!ptName || !ptDesc) {
+      return { ok: false, error: '请完整填写每条核心识别要点的名称与语义描述' };
+    }
+    if (ptDesc.length > MAX_POINT_DESCRIPTION_CHARS) {
+      return { ok: false, error: `识别要点「${ptName}」描述不能超过 ${MAX_POINT_DESCRIPTION_CHARS} 个字符` };
+    }
+    if (seenPointNames.has(ptName)) {
+      return { ok: false, error: `核心识别要点名称「${ptName}」重复，同一规则内要点名称必须唯一` };
+    }
+    seenPointNames.add(ptName);
+    points.push({ name: ptName, description: ptDesc });
+  }
+  if (points.length === 0) {
+    return { ok: false, error: '请至少完整填写一条核心识别要点' };
+  }
+
+  return {
+    ok: true,
+    rule: sanitizeSopRuleForApi({
+      id,
+      name,
+      sopStage,
+      itemCategory,
+      ruleType,
+      associatedRiskPoint: ruleType === 'dynamic' ? associatedRiskPoint : null,
+      slot,
+      riskLevel,
+      coverageMode,
+      recognitionPoints: points,
+      recognitionPrompt,
+      source,
+      schemaVersion,
+      enabled,
+    }),
+  };
+}
+
+export function filterSopRules(rules = [], filters = {}) {
+  const q = String(filters?.query || '').trim().toLowerCase();
+  const ruleType = String(filters?.ruleType || '').trim();
+  const stage = String(filters?.stage || '').trim();
+  const category = String(filters?.category || '').trim();
+  const status = String(filters?.status || '').trim();
+
+  const matched = [];
+  (rules || []).forEach((rule, index) => {
+    if (!rule || typeof rule !== 'object') return;
+    const type = rule.ruleType === 'dynamic' ? 'dynamic' : 'base';
+    const enabled = rule.enabled !== false;
+    if (ruleType && type !== ruleType) return;
+    if (stage && String(rule.sopStage || '') !== stage) return;
+    if (category && String(rule.itemCategory || '') !== category) return;
+    if (status === 'true' && !enabled) return;
+    if (status === 'false' && enabled) return;
+    if (q) {
+      const pointText = (rule.recognitionPoints || []).map((p) => `${p?.name || ''} ${p?.description || ''}`).join(' ');
+      const haystack = [
+        rule.id,
+        rule.name,
+        rule.sopStage,
+        rule.itemCategory,
+        rule.associatedRiskPoint,
+        rule.slot,
+        rule.recognitionPrompt,
+        pointText,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      if (!haystack.includes(q)) return;
+    }
+    matched.push({ rule, index });
+  });
+  return matched;
+}
+
+function loadSavedCustomRules() {
+  try {
+    const raw = globalThis.localStorage?.getItem(SOP_RULES_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    const sanitized = parsed
+      .map((r) => sanitizeSopRuleForApi(r))
+      .filter((r) => r.id && r.name && r.sopStage && r.recognitionPoints.length > 0);
+    return sanitized.length > 0 ? sanitized : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveCustomRules(rules) {
+  try {
+    const payload = (rules || []).map((r) => sanitizeSopRuleForApi(r));
+    globalThis.localStorage?.setItem(SOP_RULES_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearSavedCustomRules() {
+  try {
+    globalThis.localStorage?.removeItem(SOP_RULES_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export const COVERAGE_STAGES = [
   { key: 'main_final', label: '主会末检' },
@@ -168,10 +443,9 @@ export function formatHistorySnapshot(sourceState = {}, overrides = {}) {
 
   const rulesSrc = Array.isArray(sourceState.rules) ? sourceState.rules : Array.isArray(hr?.rules) ? hr.rules : [];
   const enabledRules = rulesSrc.filter((r) => r && r.enabled !== false);
-  const snapshotRules = (sourceState.historyMode ? rulesSrc : enabledRules.length ? enabledRules : rulesSrc).map((r) => ({
-    ...r,
-    enabled: r.enabled !== false,
-  }));
+  const snapshotRules = (sourceState.historyMode ? rulesSrc : enabledRules.length ? enabledRules : rulesSrc).map((r) =>
+    sanitizeSopRuleForApi({ ...r, enabled: r.enabled !== false })
+  );
 
   const mainSegs = Array.isArray(sourceState.main?.segments)
     ? sourceState.main.segments
@@ -414,6 +688,8 @@ function createPhaseState(defaultWaveSize, defaultIntervalSec) {
     finished: false,
     countdownSec: 0,
     waveLogs: [],
+    asrJob: null,
+    asrAutoPush: true,
   };
 }
 
@@ -430,8 +706,9 @@ function defaultMeetingInfo() {
   };
 }
 
-export function initMeetingModule(root, { showToast, onHistoryChanged = null } = {}) {
+export function initMeetingModule(root, { showToast, onHistoryChanged = null, hasAsr = false } = {}) {
   const state = {
+    hasAsr: Boolean(hasAsr),
     step: 1, // 1 | 2 | 3 | 4
     historyMode: false,
     historyRecord: null,
@@ -440,6 +717,9 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
     defaultRules: [],
     rules: [],
     rulesExpanded: false,
+    rulesCustomized: false,
+    ruleFilter: { query: '', ruleType: '', stage: '', category: '', status: '' },
+    ruleModal: null, // { mode: 'create' | 'edit' | 'view', index: number | null, rule: object }
     meetingStarted: false,
     meetingId: generateId('mtg'),
     meetingInfo: defaultMeetingInfo(),
@@ -475,6 +755,9 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
   let countdownTimer = null;
   let pollTimer = null;
   let pollBusy = false;
+  const asrPollTimers = { main: null, supplement: null };
+  const asrPollBusy = { main: false, supplement: false };
+  const asrJobSeq = { main: 0, supplement: 0 };
 
   // ==================== Timers & Polling ====================
 
@@ -671,15 +954,37 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
     ]);
     if (rulesRes.ok) {
       const list = normalizeArrayPayload(rulesRes.body, ['rules', 'items']);
-      state.defaultRules = list.map((r) => ({ ...r, enabled: r.enabled !== false }));
+      state.defaultRules = list.map((r) => sanitizeSopRuleForApi({ ...r, enabled: r.enabled !== false }));
       if (!state.historyMode) {
-        state.rules = state.defaultRules.map((r) => ({ ...r }));
+        const saved = loadSavedCustomRules();
+        if (saved) {
+          state.rules = saved;
+          state.rulesCustomized = true;
+        } else {
+          state.rules = state.defaultRules.map((r) => sanitizeSopRuleForApi(r));
+          state.rulesCustomized = false;
+        }
       }
     }
     if (presetsRes.ok) {
       state.presets = normalizeArrayPayload(presetsRes.body, ['presets', 'items']);
     }
     render();
+  }
+
+  function stopAsrPoll(phaseKey) {
+    if (asrPollTimers[phaseKey]) {
+      window.clearInterval(asrPollTimers[phaseKey]);
+      asrPollTimers[phaseKey] = null;
+    }
+    asrPollBusy[phaseKey] = false;
+  }
+
+  function stopAllAsrPolls() {
+    for (const phaseKey of ['main', 'supplement']) {
+      stopAsrPoll(phaseKey);
+      asrJobSeq[phaseKey] += 1;
+    }
   }
 
   function stopAllTimers() {
@@ -689,6 +994,8 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
       pollTimer = null;
     }
     pollBusy = false;
+    stopAllAsrPolls();
+    globalThis.document?.removeEventListener('keydown', handleGlobalKeyDown);
   }
 
   function loadHistoricalRecord(snapshot) {
@@ -716,9 +1023,11 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
 
     const snapRules = Array.isArray(snapshot.rules) ? snapshot.rules : [];
     state.rules = snapRules.length
-      ? snapRules.map((r) => ({ ...r, enabled: r.enabled !== false }))
-      : state.defaultRules.map((r) => ({ ...r }));
+      ? snapRules.map((r) => sanitizeSopRuleForApi({ ...r, enabled: r.enabled !== false }))
+      : state.defaultRules.map((r) => sanitizeSopRuleForApi(r));
     state.rulesExpanded = false;
+    state.ruleFilter = { query: '', ruleType: '', stage: '', category: '', status: '' };
+    state.ruleModal = null;
 
     const mainSegs = Array.isArray(snapshot.main_segments) ? snapshot.main_segments : [];
     const mainMaxSeq = mainSegs.reduce((m, s) => Math.max(m, Number(s?.seq) || 0), mainSegs.length);
@@ -793,8 +1102,14 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
     state.meetingId = generateId('mtg');
     state.meetingInfo = defaultMeetingInfo();
     state.startReceipt = null;
-    state.rules = state.defaultRules.map((r) => ({ ...r, enabled: r.enabled !== false }));
+    const savedRules = loadSavedCustomRules();
+    state.rules = savedRules
+      ? savedRules
+      : state.defaultRules.map((r) => sanitizeSopRuleForApi({ ...r, enabled: r.enabled !== false }));
+    state.rulesCustomized = Boolean(savedRules);
     state.rulesExpanded = false;
+    state.ruleFilter = { query: '', ruleType: '', stage: '', category: '', status: '' };
+    state.ruleModal = null;
     state.main = createPhaseState(50, 60);
     state.supplement = createPhaseState(5, 15);
     state.tasks.clear();
@@ -890,9 +1205,257 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
     render();
   }
 
+  function renderAsrProgressHtml(phaseKey) {
+    const job = state[phaseKey]?.asrJob;
+    if (!job) return '';
+    if (job.status === 'failed') {
+      return `
+        <div class="alert alert-danger mt-12" style="align-items:center;justify-content:space-between;">
+          <div style="min-width:0;">
+            <strong>音频转写失败（${escapeHtml(job.filename)}）：</strong>${escapeHtml(job.errorMessage || '未知错误')}
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-asr-dismiss="${phaseKey}">关闭</button>
+        </div>
+      `;
+    }
+    const pct = Math.max(0, Math.min(100, Math.round(Number(job.progressPercent) || 0)));
+    const stageText = formatAsrStageLabel(job.progressStage);
+    const countText =
+      typeof job.progressCurrent === 'number' && typeof job.progressTotal === 'number' && job.progressTotal > 0
+        ? ` (${job.progressCurrent}/${job.progressTotal})`
+        : '';
+    return `
+      <div class="info-banner mt-12">
+        <div class="progress-head">
+          <div style="display:inline-flex;align-items:center;gap:8px;min-width:0;">
+            <span class="spinner" style="width:12px;height:12px;border-width:2px;flex-shrink:0;"></span>
+            <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(job.filename)}">${escapeHtml(job.filename)}</strong>
+            ${job.taskId ? `<span class="badge badge-muted mono">#${escapeHtml(job.taskId)}</span>` : ''}
+            <span class="badge badge-primary">${escapeHtml(stageText)}${escapeHtml(countText)}</span>
+          </div>
+          <div style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0;">
+            <span class="mono text-xs" style="font-weight:700;color:var(--navy);">${pct}%</span>
+            ${job.taskId && job.status !== 'canceling'
+              ? `<button type="button" class="btn btn-danger-outline btn-sm" data-asr-cancel="${phaseKey}">取消转写</button>`
+              : job.status === 'canceling'
+                ? '<span class="text-xs muted-text">取消中...</span>'
+                : ''}
+          </div>
+        </div>
+        <div class="coverage-bar-track">
+          <div class="coverage-bar-fill" style="width:${pct}%;"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  function updateAsrPanelDom(phaseKey) {
+    const panel = root.querySelector(`[data-asr-panel="${phaseKey}"]`);
+    if (panel) {
+      panel.innerHTML = renderAsrProgressHtml(phaseKey);
+    }
+  }
+
+  async function pollAsrJob(phaseKey, runToken) {
+    if (runToken !== asrJobSeq[phaseKey] || !root.isConnected) {
+      stopAsrPoll(phaseKey);
+      return;
+    }
+    if (asrPollBusy[phaseKey]) return;
+    const p = state[phaseKey];
+    const job = p?.asrJob;
+    if (!job || !job.taskId || (job.status !== 'processing' && job.status !== 'canceling')) {
+      stopAsrPoll(phaseKey);
+      return;
+    }
+    asrPollBusy[phaseKey] = true;
+    try {
+      const res = await api.getSopAsrTask(job.taskId, {
+        startSeq: job.startSeq,
+        record: false,
+        asrBaseUrl: job.asrBaseUrl,
+      });
+      if (runToken !== asrJobSeq[phaseKey] || !root.isConnected) {
+        stopAsrPoll(phaseKey);
+        return;
+      }
+      if (!res.ok || !res.body || typeof res.body !== 'object') {
+        stopAsrPoll(phaseKey);
+        p.asrJob = {
+          ...job,
+          status: 'failed',
+          progressStage: 'failed',
+          errorMessage: res.error || `查询 ASR 状态失败（HTTP ${res.statusCode || 'ERR'}）`,
+        };
+        showToast(`音频转写失败：${p.asrJob.errorMessage}`, 'danger', 5000);
+        render();
+        return;
+      }
+      const body = res.body;
+      const status = String(body.status || 'processing');
+      if (status === 'succeeded') {
+        stopAsrPoll(phaseKey);
+        api.recordExternalTrace({
+          module: 'sop',
+          method: 'GET',
+          path: `/api/sop/asr/tasks/${encodeURIComponent(job.taskId)}`,
+          status: res.statusCode,
+          http_status: res.httpStatus,
+          latency_ms: res.latencyMs,
+          processing_duration_ms: null,
+          request_body: null,
+          response_body: body,
+          error: '',
+        });
+        const segs = Array.isArray(body.segments) ? body.segments : [];
+        const baseSegs = phaseKey === 'supplement' && p.pushedCount > 0 ? p.segments.slice(0, p.pushedCount) : [];
+        p.segments = baseSegs.concat(segs);
+        p.format = body.format || 'yuyi_asr';
+        const newText = typeof body.transcript_text === 'string' ? body.transcript_text : formatSegmentsAsText(segs);
+        p.rawText = baseSegs.length > 0 && p.rawText.trim() ? `${p.rawText.trim()}\n${newText}` : newText;
+        p.asrJob = null;
+        const durHint = typeof body.audio_duration === 'number' ? `（音频 ${Math.round(body.audio_duration)}s）` : '';
+        if (segs.length === 0) {
+          showToast(`音频「${job.filename}」转写完成${durHint}，但未识别到有效分句`, 'warning', 4500);
+          render();
+          return;
+        }
+        showToast(`音频「${job.filename}」转写完成${durHint}，共 ${segs.length} 个分句`, 'success', 4500);
+        render();
+        if (p.asrAutoPush && !state.historyMode) {
+          if (phaseKey === 'main' && !state.meetingStarted) {
+            showToast('正在自动建会并将主会转写分句推送至算法接口...', 'info', 3500);
+            await handleStartMeeting(true);
+          } else if (phaseKey === 'supplement' && state.meetingStarted && !state.supplement.finished) {
+            showToast('正在将补录转写分句自动推送至算法接口...', 'info', 3500);
+            state.supplement.running = true;
+            state.supplement.paused = false;
+            await dispatchNextWave('supplement', false);
+          }
+        }
+        return;
+      }
+      if (status === 'failed') {
+        stopAsrPoll(phaseKey);
+        p.asrJob = {
+          ...job,
+          status: 'failed',
+          progressStage: body.progress_stage || 'failed',
+          progressPercent: Number(body.progress_percent) || job.progressPercent,
+          errorMessage: body.error_message || 'ASR 离线转写失败',
+        };
+        showToast(`音频转写失败：${p.asrJob.errorMessage}`, 'danger', 5000);
+        render();
+        return;
+      }
+      if (status === 'canceled') {
+        stopAsrPoll(phaseKey);
+        p.asrJob = null;
+        showToast(`已取消音频「${job.filename}」转写任务`, 'info');
+        render();
+        return;
+      }
+      p.asrJob = {
+        ...job,
+        status: 'processing',
+        progressPercent: typeof body.progress_percent === 'number' ? body.progress_percent : job.progressPercent,
+        progressStage: body.progress_stage || job.progressStage,
+        progressCurrent: body.progress_current ?? null,
+        progressTotal: body.progress_total ?? null,
+      };
+      updateAsrPanelDom(phaseKey);
+    } finally {
+      asrPollBusy[phaseKey] = false;
+    }
+  }
+
+  async function startAudioTranscription(phaseKey, file) {
+    const p = state[phaseKey];
+    if (p.asrJob && (p.asrJob.status === 'uploading' || p.asrJob.status === 'processing' || p.asrJob.status === 'canceling')) {
+      showToast('当前阶段已有音频正在转写，请等待完成或先点击取消转写', 'warning');
+      return;
+    }
+    stopAsrPoll(phaseKey);
+    const runToken = ++asrJobSeq[phaseKey];
+    const startSeq = phaseKey === 'supplement' && state.supplement.nextSeq > 1 ? state.supplement.nextSeq : 1;
+    const activeAsrBaseUrl = api.getEnvConfig().asrBaseUrl || '';
+    p.asrJob = {
+      taskId: null,
+      filename: file.name,
+      status: 'uploading',
+      progressPercent: 0,
+      progressStage: 'uploading',
+      progressCurrent: null,
+      progressTotal: null,
+      errorMessage: '',
+      startSeq,
+      asrBaseUrl: activeAsrBaseUrl,
+    };
+    render();
+
+    const res = await api.createSopAsrTask(file, { startSeq, asrBaseUrl: activeAsrBaseUrl });
+    if (runToken !== asrJobSeq[phaseKey] || !root.isConnected) return;
+    if (!res.ok || !res.body?.task_id) {
+      p.asrJob = {
+        ...p.asrJob,
+        status: 'failed',
+        progressStage: 'failed',
+        errorMessage: res.error || res.body?.message || '上传音频失败',
+      };
+      showToast(`音频上传失败：${p.asrJob.errorMessage}`, 'danger', 5000);
+      render();
+      return;
+    }
+
+    p.asrJob = {
+      ...p.asrJob,
+      taskId: res.body.task_id,
+      status: 'processing',
+      progressPercent: 0,
+      progressStage: 'queued',
+    };
+    showToast(`音频「${file.name}」已提交离线转写（任务 #${res.body.task_id}）`, 'info');
+    render();
+    asrPollTimers[phaseKey] = window.setInterval(() => pollAsrJob(phaseKey, runToken), ASR_POLL_INTERVAL_MS);
+  }
+
+  async function handleCancelAsr(phaseKey) {
+    if (guardReadOnly()) return;
+    const p = state[phaseKey];
+    const job = p?.asrJob;
+    if (!job || !job.taskId) return;
+    stopAsrPoll(phaseKey);
+    asrJobSeq[phaseKey] += 1;
+    p.asrJob = { ...job, status: 'canceling' };
+    updateAsrPanelDom(phaseKey);
+
+    const res = await api.cancelSopAsrTask(job.taskId, { asrBaseUrl: job.asrBaseUrl });
+    if (!res.ok) {
+      showToast(`取消转写失败：${res.error || res.statusCode}`, 'danger', 4500);
+      p.asrJob = null;
+      render();
+      return;
+    }
+    p.asrJob = null;
+    if (res.body?.status === 'succeeded') {
+      showToast(`任务 #${job.taskId} 已先一步完成，未能取消`, 'info');
+    } else {
+      showToast(`已取消音频「${job.filename}」转写任务`, 'info');
+    }
+    render();
+  }
+
   async function handleParseFile(phaseKey, file) {
     if (guardReadOnly()) return;
     if (!file) return;
+    if (isAudioFilename(file.name)) {
+      if (!state.hasAsr) {
+        showToast('当前未配置公司 ASR 服务地址，请先点击右上角「当前环境」配置 ASR 调用地址', 'warning', 5000);
+        return;
+      }
+      await startAudioTranscription(phaseKey, file);
+      return;
+    }
     const res = await api.parseTranscriptFile(file);
     if (!res.ok) {
       showToast(res.error || '转写文件解析失败', 'danger');
@@ -901,10 +1464,14 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
     const p = state[phaseKey];
     p.segments = Array.isArray(res.body?.segments) ? res.body.segments : [];
     p.format = res.body?.format || file.name;
-    try {
-      p.rawText = await file.text();
-    } catch {
-      // Optional preview text
+    if (typeof res.body?.transcript_text === 'string' && res.body.transcript_text.trim()) {
+      p.rawText = res.body.transcript_text;
+    } else {
+      try {
+        p.rawText = await file.text();
+      } catch {
+        // Optional preview text
+      }
     }
     showToast(`文件「${file.name}」解析成功，共 ${p.segments.length} 个分句`, 'success');
     render();
@@ -912,10 +1479,25 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
 
   async function handleStartMeeting(autoStartReplay) {
     if (guardReadOnly()) return;
-    const enabledRules = state.rules.filter((r) => r.enabled);
-    if (enabledRules.length === 0) {
+    const enabledRaw = state.rules.filter((r) => r.enabled);
+    if (enabledRaw.length === 0) {
       showToast('请至少启用 1 条 SOP 规则后再启动会议', 'warning');
       return;
+    }
+    const enabledRules = [];
+    const seenIds = new Set();
+    for (const r of enabledRaw) {
+      const checked = validateSopRuleDraft(r, [], null);
+      if (!checked.ok) {
+        showToast(`规则「${r?.name || r?.id || '未命名'}」配置有误：${checked.error}`, 'warning', 5000);
+        return;
+      }
+      if (seenIds.has(checked.rule.id)) {
+        showToast(`存在重复规则 ID「${checked.rule.id}」，请先在 SOP 规则配置中修正`, 'warning', 5000);
+        return;
+      }
+      seenIds.add(checked.rule.id);
+      enabledRules.push(checked.rule);
     }
     if (!state.meetingId.trim()) {
       state.meetingId = generateId('mtg');
@@ -1362,17 +1944,32 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
         <div class="card card-pad">
           <div class="toolbar">
             <div>
-              <h3 class="card-title">主会转写文本输入</h3>
-              <p class="card-subtitle">支持拖拽上传 <code class="inline-code">.txt</code> / <code class="inline-code">.json</code> 转写文件，或直接粘贴后解析为标准分句。</p>
+              <h3 class="card-title">主会转写 / 录音输入</h3>
+              <p class="card-subtitle">${state.hasAsr
+                ? '支持上传主会录音（<code class="inline-code">.wav/.mp3/.aac/.m4a/.opus</code>）自动调公司 ASR 转写，或上传 <code class="inline-code">.txt/.json</code> 转写文本。'
+                : '支持拖拽上传 <code class="inline-code">.txt</code> / <code class="inline-code">.json</code> 转写文件，或在右上角「当前环境」配置 ASR 地址后上传录音。'}</p>
             </div>
-            <button type="button" class="btn btn-secondary btn-sm" data-parse-phase="main" ${roDis}>解析转写</button>
+            <div class="toolbar-group">
+              <input type="file" class="hidden" data-audio-input="main" accept="${AUDIO_EXTENSIONS.join(',')}" ${roDis} />
+              <button type="button" class="btn btn-primary btn-sm" data-asr-upload="main" ${roDis}>上传录音转写</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-parse-phase="main" ${roDis}>解析转写</button>
+            </div>
           </div>
 
           <div class="dropzone mt-12" data-dropzone="main">
-            <input type="file" class="hidden" data-file-input="main" accept=".txt,.json" ${roDis} />
-            <div class="dropzone-title">${ro ? '历史回放只读模式：主会转写已冻结' : '拖拽主会转写文件到此处，或点击选择文件'}</div>
-            <div class="dropzone-hint">支持分句时间戳文本、asr_result.json 或逐行对话文本</div>
+            <input type="file" class="hidden" data-file-input="main" accept="${state.hasAsr ? ASR_ACCEPT_ATTR : '.txt,.json'}" ${roDis} />
+            <div class="dropzone-title">${ro ? '历史回放只读模式：主会转写已冻结' : state.hasAsr ? '拖拽主会录音音频或转写文件到此处，或点击选择文件' : '拖拽主会转写文件到此处，或点击选择文件'}</div>
+            <div class="dropzone-hint">${state.hasAsr ? '支持会议录音（.wav / .mp3 / .aac / .m4a / .opus）自动 ASR 转写，或分句时间戳文本 / asr_result.json' : '支持分句时间戳文本、asr_result.json 或逐行对话文本'}</div>
           </div>
+
+          ${state.hasAsr
+            ? `<label class="checkbox-row mt-8">
+            <input type="checkbox" data-asr-auto-push="main" ${state.main.asrAutoPush ? 'checked' : ''} ${roDis} />
+            <span>录音转写完成后自动建会并将主会转写推送至算法接口</span>
+          </label>`
+            : ''}
+
+          <div data-asr-panel="main">${renderAsrProgressHtml('main')}</div>
 
           <textarea class="textarea mt-12" data-transcript-input="main" rows="5" placeholder="粘贴主会转写文本，点击右上角「解析转写」..." ${roRead}>${escapeHtml(state.main.rawText)}</textarea>
 
@@ -1422,12 +2019,15 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
             <h3 class="card-title">
               本场 SOP 规则快照
               <span class="badge badge-primary">已启用 ${enabledCount} / ${state.rules.length} 条</span>
+              ${state.rulesCustomized && !ro ? '<span class="badge badge-warning">已自定义</span>' : ''}
             </h3>
-            <p class="card-subtitle">默认加载自 docs/静态SOP.json，可按需勾选启用/停用部分规则进行对比测试。</p>
+            <p class="card-subtitle">默认加载自 docs/静态SOP.json，支持与后台原型一致的规则增删改、筛选启停、识别要点、覆盖判定方式与识别提示词配置。</p>
           </div>
           <div class="toolbar-group">
             <button type="button" class="btn btn-ghost btn-sm" data-action="rules-all-on" ${roDis}>全选</button>
             <button type="button" class="btn btn-ghost btn-sm" data-action="rules-all-off" ${roDis}>全不选</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="rules-reset-default" ${roDis}>恢复默认</button>
+            <button type="button" class="btn btn-primary btn-sm" data-action="rule-new" ${roDis}>+ 新增规则</button>
             <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-rules-editor">
               ${state.rulesExpanded ? '收起规则清单' : '展开编辑规则'}
             </button>
@@ -1452,39 +2052,437 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
     `;
   }
 
-  function renderRulesEditorList() {
-    if (state.rules.length === 0) {
-      return '<div class="card-pad muted-text">未加载到默认 SOP 规则。</div>';
+  function renderRulesTableHtml() {
+    const ro = state.historyMode;
+    const roDis = ro ? `disabled title="${escapeHtml(READ_ONLY_HINT)}"` : '';
+    const rows = filterSopRules(state.rules, state.ruleFilter);
+    if (rows.length === 0) {
+      return `
+        <div class="table-wrap" style="border:none;border-radius:0;">
+          <table class="data-table sop-rules-table">
+            <thead>
+              <tr>
+                <th style="width:48px;text-align:center;">序号</th>
+                <th>规则名称 / 核心识别要点</th>
+                <th>识别类型</th>
+                <th>SOP阶段</th>
+                <th>事项类别</th>
+                <th>语义槽位</th>
+                <th>风险等级</th>
+                <th>判定方式</th>
+                <th>关联风险点</th>
+                <th style="width:68px;text-align:center;">状态</th>
+                <th style="width:110px;">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td colspan="11" class="empty-cell">${state.rules.length === 0 ? '当前无 SOP 规则，请点击「+ 新增规则」或「恢复默认」。' : '当前筛选条件下无匹配规则。'}</td></tr>
+            </tbody>
+          </table>
+        </div>
+      `;
     }
-    const roDis = state.historyMode ? `disabled title="${escapeHtml(READ_ONLY_HINT)}"` : '';
+
     return `
-      <div class="card-pad">
-        ${state.rules
-          .map(
-            (r, idx) => `
-            <div class="rule-card">
-              <div class="rule-card-summary" style="cursor:default;">
-                <label class="checkbox-row" style="flex:1;">
-                  <input type="checkbox" data-rule-toggle="${idx}" ${r.enabled ? 'checked' : ''} ${roDis} />
-                  <span class="rule-name">${escapeHtml(r.name)}</span>
-                  <span class="badge badge-navy">${escapeHtml(r.sopStage || r.itemCategory || '')}</span>
-                  <span class="badge badge-muted">${escapeHtml(r.coverageMode || 'any')}</span>
-                  <span class="badge ${r.riskLevel === '高' ? 'badge-danger' : r.riskLevel === '中' ? 'badge-warning' : 'badge-muted'}">风险:${escapeHtml(r.riskLevel || '—')}</span>
-                  <span class="mono text-xs muted-text">${escapeHtml(r.id)}</span>
-                </label>
-                <span class="text-xs muted-text">${(r.recognitionPoints || []).length} 个识别要点</span>
-              </div>
-              <div style="padding:0 16px 10px 38px;">
-                <div class="text-xs muted-text">
-                  要点：${(r.recognitionPoints || []).map((pt) => `<span class="badge badge-muted" style="margin:2px 4px 2px 0;">${escapeHtml(pt.name)}</span>`).join('')}
-                </div>
-              </div>
-            </div>
-          `
-          )
-          .join('')}
+      <div class="table-wrap" style="border:none;border-radius:0;">
+        <table class="data-table sop-rules-table">
+          <thead>
+            <tr>
+              <th style="width:48px;text-align:center;">序号</th>
+              <th>规则名称 / 核心识别要点</th>
+              <th>识别类型</th>
+              <th>SOP阶段</th>
+              <th>事项类别</th>
+              <th>语义槽位</th>
+              <th>风险等级</th>
+              <th>判定方式</th>
+              <th>关联风险点</th>
+              <th style="width:68px;text-align:center;">状态</th>
+              <th style="width:110px;">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows
+              .map(({ rule: r, index: origIdx }, displayIdx) => {
+                const isDynamic = r.ruleType === 'dynamic';
+                const points = Array.isArray(r.recognitionPoints) ? r.recognitionPoints : [];
+                const pointChips = points
+                  .slice(0, 4)
+                  .map((pt) => `<span class="sop-point-chip" title="${escapeHtml(pt.description || '')}">${escapeHtml(pt.name)}</span>`)
+                  .join('');
+                const moreChip = points.length > 4 ? `<span class="sop-point-chip">+${points.length - 4}</span>` : '';
+                const slotBadge =
+                  r.slot === '强制必讲' ? 'badge-primary' : r.slot === '条件必讲' ? 'badge-warning' : 'badge-muted';
+                const riskBadge =
+                  r.riskLevel === '高' ? 'badge-danger' : r.riskLevel === '中' ? 'badge-warning' : 'badge-success';
+                return `
+                  <tr>
+                    <td style="text-align:center;" class="mono text-xs muted-text">${displayIdx + 1}</td>
+                    <td class="sop-rule-name-cell">
+                      <div class="sop-rule-title">${escapeHtml(r.name)}</div>
+                      <div class="sop-rule-submeta">
+                        <span class="mono text-xs muted-text">${escapeHtml(r.id)}</span>
+                        ${pointChips}${moreChip}
+                      </div>
+                    </td>
+                    <td><span class="badge ${isDynamic ? 'badge-warning' : 'badge-primary'}">${escapeHtml(sopRuleTypeLabel(r.ruleType))}</span></td>
+                    <td><span class="badge badge-navy">${escapeHtml(r.sopStage || '—')}</span></td>
+                    <td class="text-xs">${escapeHtml(r.itemCategory || '—')}</td>
+                    <td><span class="badge ${slotBadge}">${escapeHtml(r.slot || '—')}</span></td>
+                    <td><span class="badge ${riskBadge}">${escapeHtml(r.riskLevel || '—')}</span></td>
+                    <td><span class="badge ${r.coverageMode === 'all' ? 'badge-purple' : 'badge-muted'}">${r.coverageMode === 'all' ? '全部满足' : '命中任一'}</span></td>
+                    <td class="text-xs">${isDynamic ? escapeHtml(r.associatedRiskPoint || '—') : '<span class="muted-text">—</span>'}</td>
+                    <td style="text-align:center;">
+                      <label class="sop-switch" title="${r.enabled ? '已启用' : '已停用'}">
+                        <input type="checkbox" data-rule-toggle="${origIdx}" ${r.enabled ? 'checked' : ''} ${roDis} />
+                        <span class="sop-switch-track"></span>
+                      </label>
+                    </td>
+                    <td>
+                      <div class="sop-row-actions">
+                        ${ro
+                          ? `<button type="button" class="sop-link-btn" data-rule-view="${origIdx}">查看</button>`
+                          : `<button type="button" class="sop-link-btn" data-rule-edit="${origIdx}">编辑</button>
+                             <button type="button" class="sop-link-btn danger" data-rule-delete="${origIdx}">删除</button>`}
+                      </div>
+                    </td>
+                  </tr>
+                `;
+              })
+              .join('')}
+          </tbody>
+        </table>
       </div>
     `;
+  }
+
+  function renderRulesEditorList() {
+    const f = state.ruleFilter;
+    const stages = Array.from(new Set([...SOP_STAGES, ...state.rules.map((r) => r.sopStage).filter(Boolean)]));
+    const categories = Array.from(new Set([...SOP_ITEM_CATEGORIES, ...state.rules.map((r) => r.itemCategory).filter(Boolean)]));
+    const matchedCount = filterSopRules(state.rules, f).length;
+
+    return `
+      <div class="sop-filter-bar">
+        <label class="sop-filter-item">
+          <span>规则名称</span>
+          <input type="search" class="input input-sm" data-rule-filter="query" value="${escapeHtml(f.query)}" placeholder="搜索名称 / ID / 要点 / 风险点" />
+        </label>
+        <label class="sop-filter-item">
+          <span>识别类型</span>
+          <select class="select select-sm" data-rule-filter="ruleType">
+            <option value="">全部</option>
+            ${SOP_RULE_TYPES.map((t) => `<option value="${t.value}" ${f.ruleType === t.value ? 'selected' : ''}>${t.label}</option>`).join('')}
+          </select>
+        </label>
+        <label class="sop-filter-item">
+          <span>SOP阶段</span>
+          <select class="select select-sm" data-rule-filter="stage">
+            <option value="">全部</option>
+            ${stages.map((s) => `<option value="${escapeHtml(s)}" ${f.stage === s ? 'selected' : ''}>${escapeHtml(s)}</option>`).join('')}
+          </select>
+        </label>
+        <label class="sop-filter-item">
+          <span>事项类别</span>
+          <select class="select select-sm" data-rule-filter="category">
+            <option value="">全部</option>
+            ${categories.map((c) => `<option value="${escapeHtml(c)}" ${f.category === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
+          </select>
+        </label>
+        <label class="sop-filter-item">
+          <span>状态</span>
+          <select class="select select-sm" data-rule-filter="status">
+            <option value="">全部</option>
+            <option value="true" ${f.status === 'true' ? 'selected' : ''}>启用</option>
+            <option value="false" ${f.status === 'false' ? 'selected' : ''}>停用</option>
+          </select>
+        </label>
+        <div class="sop-filter-actions">
+          <span id="sop-rules-filter-summary" class="text-xs muted-text">显示 ${matchedCount} / ${state.rules.length} 条</span>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="rule-filter-reset">重置筛选</button>
+        </div>
+      </div>
+      <div id="sop-rules-table-wrap">${renderRulesTableHtml()}</div>
+    `;
+  }
+
+  function renderPointRowMarkup(pt = { name: '', description: '' }, disabledAttr = '') {
+    return `
+      <div class="sop-point-row">
+        <input type="text" class="input input-sm" name="pointName" value="${escapeHtml(pt?.name || '')}" placeholder="要点名称（同规则内唯一）" ${disabledAttr} />
+        <input type="text" class="input input-sm" name="pointDescription" value="${escapeHtml(pt?.description || '')}" placeholder="描述该要点需要识别的语义" ${disabledAttr} />
+        ${disabledAttr
+          ? '<span></span>'
+          : '<button type="button" class="icon-btn" data-rule-modal-action="remove-point" title="删除识别要点" aria-label="删除识别要点">✕</button>'}
+      </div>
+    `;
+  }
+
+  function renderRuleModal() {
+    const modal = state.ruleModal;
+    if (!modal) return '';
+    const isView = modal.mode === 'view';
+    const isEdit = modal.mode === 'edit';
+    const r = modal.rule || {};
+    const type = r.ruleType === 'dynamic' ? 'dynamic' : 'base';
+    const points = Array.isArray(r.recognitionPoints) && r.recognitionPoints.length
+      ? r.recognitionPoints
+      : [{ name: '', description: '' }];
+    const stages = Array.from(new Set([...SOP_STAGES, ...(r.sopStage ? [r.sopStage] : [])]));
+    const categories = Array.from(new Set([...SOP_ITEM_CATEGORIES, ...(r.itemCategory ? [r.itemCategory] : [])]));
+    const slots = Array.from(new Set([...SOP_SLOTS, ...(r.slot ? [r.slot] : [])]));
+    const riskLevels = Array.from(new Set([...SOP_RISK_LEVELS, ...(r.riskLevel ? [r.riskLevel] : [])]));
+    const currentRiskPoint = String(r.associatedRiskPoint || '').trim();
+    const isCustomRiskPoint = Boolean(currentRiskPoint) && !SOP_RISK_POINTS.includes(currentRiskPoint);
+    const disAttr = isView ? 'disabled' : '';
+    const title = isView ? 'SOP 规则详情（历史只读）' : isEdit ? '编辑 SOP 规则' : '新增 SOP 规则';
+
+    return `
+      <div class="modal-backdrop" data-rule-modal-backdrop="1" role="dialog" aria-modal="true" aria-labelledby="sop-rule-modal-title">
+        <div class="modal-card modal-lg">
+          <div class="modal-header">
+            <div>
+              <h2 id="sop-rule-modal-title">${title}</h2>
+              <p class="modal-desc">与后台管理原型字段保持一致，保存后即时生效于本场开会规则快照（严格匹配算法接口契约）。</p>
+            </div>
+            <button type="button" class="icon-btn" data-rule-modal-action="close" aria-label="关闭">✕</button>
+          </div>
+          <form id="sop-rule-editor-form" data-rule-editor-form="1" novalidate style="display:flex;flex-direction:column;min-height:0;flex:1;">
+            <div class="modal-body">
+              <div class="sop-form-section">
+                <div class="sop-form-section-title">基本信息</div>
+                <div class="form-stack">
+                  <div class="grid-2">
+                    <label class="field">
+                      <span class="field-label">规则名称 <span class="req">*</span></span>
+                      <input type="text" class="input" name="ruleName" maxlength="100" required value="${escapeHtml(r.name || '')}" placeholder="请输入规则名称" ${disAttr} />
+                    </label>
+                    <label class="field">
+                      <span class="field-label">规则 ID <span class="req">*</span></span>
+                      <input type="text" class="input mono" name="ruleId" maxlength="128" required value="${escapeHtml(r.id || '')}" placeholder="例如 sop-custom-01" ${disAttr} />
+                    </label>
+                  </div>
+                  <div class="grid-2">
+                    <label class="field">
+                      <span class="field-label" title="基础SOP识别：所有航班均参与识别；动态风险覆盖识别：按本航班命中风险点筛入快照。">识别类型 <span class="req">*</span></span>
+                      <select class="select" name="ruleType" data-rule-modal-type required ${disAttr}>
+                        ${SOP_RULE_TYPES.map((t) => `<option value="${t.value}" ${type === t.value ? 'selected' : ''}>${t.label}</option>`).join('')}
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span class="field-label">SOP 阶段 <span class="req">*</span></span>
+                      <select class="select" name="sopStage" required ${disAttr}>
+                        ${stages.map((s) => `<option value="${escapeHtml(s)}" ${(r.sopStage || SOP_STAGES[0]) === s ? 'selected' : ''}>${escapeHtml(s)}</option>`).join('')}
+                      </select>
+                    </label>
+                  </div>
+                  <div class="grid-2">
+                    <label class="field">
+                      <span class="field-label">事项类别 <span class="req">*</span></span>
+                      <select class="select" name="itemCategory" required ${disAttr}>
+                        ${categories.map((c) => `<option value="${escapeHtml(c)}" ${(r.itemCategory || SOP_ITEM_CATEGORIES[0]) === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span class="field-label">语义槽位 <span class="req">*</span></span>
+                      <select class="select" name="slot" required ${disAttr}>
+                        ${slots.map((s) => `<option value="${escapeHtml(s)}" ${(r.slot || '强制必讲') === s ? 'selected' : ''}>${escapeHtml(s)}</option>`).join('')}
+                      </select>
+                    </label>
+                  </div>
+                  <div class="grid-2">
+                    <label class="field">
+                      <span class="field-label">风险等级 <span class="req">*</span></span>
+                      <select class="select" name="riskLevel" required ${disAttr}>
+                        ${riskLevels.map((lv) => `<option value="${escapeHtml(lv)}" ${(r.riskLevel || '中') === lv ? 'selected' : ''}>${escapeHtml(lv)}</option>`).join('')}
+                      </select>
+                    </label>
+                    <div class="field">
+                      <span class="field-label">启用状态</span>
+                      <div style="padding-top:6px;">
+                        <label class="sop-switch">
+                          <input type="checkbox" name="enabled" value="true" ${r.enabled !== false ? 'checked' : ''} ${disAttr} />
+                          <span class="sop-switch-track"></span>
+                          <span class="text-xs muted-text">启用后将随本场规则快照发往算法服务</span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="sop-form-section">
+                <div class="sop-form-section-title">规则内容与识别配置</div>
+                <div class="form-stack">
+                  <div class="field ${type === 'dynamic' ? '' : 'hidden'}" data-rule-dynamic-row>
+                    <span class="field-label" title="仅动态风险覆盖识别显示，关联风险点命中后进入本场有效规则集。">关联风险点 <span class="req">*</span></span>
+                    <select class="select" id="sop-rule-risk-select" name="associatedRiskPointSelect" ${type === 'dynamic' && !isView ? 'required' : ''} ${disAttr}>
+                      <option value="">请选择关联风险点</option>
+                      ${SOP_RISK_POINTS.map((rp) => `<option value="${escapeHtml(rp)}" ${currentRiskPoint === rp ? 'selected' : ''}>${escapeHtml(rp)}</option>`).join('')}
+                      <option value="__custom__" ${isCustomRiskPoint ? 'selected' : ''}>自定义其他风险点...</option>
+                    </select>
+                    <input type="text" class="input mt-8 ${isCustomRiskPoint ? '' : 'hidden'}" id="sop-rule-risk-custom" name="associatedRiskPointCustom" value="${escapeHtml(isCustomRiskPoint ? currentRiskPoint : '')}" placeholder="请输入自定义关联风险点名称" ${isCustomRiskPoint && type === 'dynamic' && !isView ? 'required' : ''} ${disAttr} />
+                  </div>
+
+                  <div class="field">
+                    <span class="field-label" title="将同一规则拆成可独立判断的语义维度，模型会逐条识别并按覆盖判定方式汇总结果。">核心识别要点 <span class="req">*</span></span>
+                    <div class="sop-point-list" data-rule-points-list>
+                      ${points.map((pt) => renderPointRowMarkup(pt, disAttr)).join('')}
+                    </div>
+                    ${isView ? '' : '<button type="button" class="sop-add-point-btn" data-rule-modal-action="add-point">+ 新增识别要点</button>'}
+                  </div>
+
+                  <label class="field">
+                    <span class="field-label" title="命中任一要点(any)：任意一项覆盖即判定规则覆盖；全部要点均覆盖(all)：所有要点均覆盖才判定规则覆盖。">覆盖判定方式 <span class="req">*</span></span>
+                    <select class="select" name="coverageMode" required ${disAttr}>
+                      <option value="any" ${r.coverageMode !== 'all' ? 'selected' : ''}>命中任一要点（any）</option>
+                      <option value="all" ${r.coverageMode === 'all' ? 'selected' : ''}>全部要点均覆盖（all）</option>
+                    </select>
+                  </label>
+
+                  <label class="field">
+                    <span class="field-label" title="用于补充模型判断边界，不需要重复填写核心识别要点。">识别提示词</span>
+                    <textarea class="textarea" name="recognitionPrompt" rows="4" placeholder="可补充同义表达、排除条件或容易误判的边界" ${disAttr}>${escapeHtml(r.recognitionPrompt || '')}</textarea>
+                    <span class="text-xs muted-text">用于补充模型判断边界，不需要重复填写核心识别要点（上限 16,000 字）。</span>
+                  </label>
+
+                  <label class="field">
+                    <span class="field-label">来源文档</span>
+                    <input type="text" class="input" name="source" value="${escapeHtml(r.source || '')}" placeholder="请输入来源文档名称" ${disAttr} />
+                  </label>
+                </div>
+              </div>
+
+              <div id="sop-rule-form-error" class="alert alert-danger mt-12 hidden" role="alert"></div>
+            </div>
+            <div class="modal-footer">
+              ${isView
+                ? '<button type="button" class="btn btn-primary" data-rule-modal-action="close">关闭</button>'
+                : `<button type="button" class="btn btn-ghost" data-rule-modal-action="close">取消</button>
+                   <button type="button" class="btn btn-primary" data-rule-modal-action="save">${isEdit ? '保存修改' : '新增规则'}</button>`}
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function openRuleModal(mode, index = null) {
+    if (mode !== 'view' && guardReadOnly()) return;
+    if (mode === 'create') {
+      state.ruleModal = {
+        mode: 'create',
+        index: null,
+        rule: {
+          id: generateNextSopRuleId(state.rules, 'base'),
+          name: '',
+          sopStage: SOP_STAGES[0],
+          itemCategory: SOP_ITEM_CATEGORIES[0],
+          ruleType: 'base',
+          associatedRiskPoint: '',
+          slot: '强制必讲',
+          riskLevel: '中',
+          coverageMode: 'any',
+          recognitionPoints: [{ name: '', description: '' }],
+          recognitionPrompt: '',
+          source: '测试控制台自定义规则',
+          schemaVersion: 'sop-v3',
+          enabled: true,
+        },
+      };
+    } else {
+      const target = state.rules[index];
+      if (!target) return;
+      state.ruleModal = {
+        mode,
+        index,
+        rule: sanitizeSopRuleForApi(target),
+      };
+    }
+    render();
+    const nameInput = root.querySelector('#sop-rule-editor-form [name="ruleName"]');
+    if (nameInput && mode !== 'view') nameInput.focus();
+  }
+
+  function handleSaveRuleModal(form) {
+    if (!form || !state.ruleModal || state.ruleModal.mode === 'view' || guardReadOnly()) return;
+
+    const getVal = (name) => String(form.querySelector(`[name="${name}"]`)?.value ?? '').trim();
+    const ruleType = getVal('ruleType') === 'dynamic' ? 'dynamic' : 'base';
+    const riskSel = getVal('associatedRiskPointSelect');
+    const associatedRiskPoint =
+      ruleType === 'dynamic' ? (riskSel === '__custom__' ? getVal('associatedRiskPointCustom') : riskSel) : '';
+    const pointRows = Array.from(form.querySelectorAll('.sop-point-row')).map((row) => ({
+      name: String(row.querySelector('[name="pointName"]')?.value ?? '').trim(),
+      description: String(row.querySelector('[name="pointDescription"]')?.value ?? '').trim(),
+    }));
+    const enabledEl = form.querySelector('[name="enabled"]');
+
+    const draft = {
+      id: getVal('ruleId'),
+      name: getVal('ruleName'),
+      sopStage: getVal('sopStage'),
+      itemCategory: getVal('itemCategory'),
+      ruleType,
+      associatedRiskPoint,
+      slot: getVal('slot'),
+      riskLevel: getVal('riskLevel'),
+      coverageMode: getVal('coverageMode') === 'all' ? 'all' : 'any',
+      recognitionPoints: pointRows,
+      recognitionPrompt: getVal('recognitionPrompt'),
+      source: getVal('source'),
+      schemaVersion: state.ruleModal.rule?.schemaVersion || 'sop-v3',
+      enabled: enabledEl ? Boolean(enabledEl.checked) : true,
+    };
+
+    const editingId = state.ruleModal.mode === 'edit' ? state.rules[state.ruleModal.index]?.id : null;
+    const checked = validateSopRuleDraft(draft, state.rules, editingId);
+    const errBox = form.querySelector('#sop-rule-form-error');
+    if (!checked.ok) {
+      if (errBox) {
+        errBox.textContent = checked.error;
+        errBox.classList.remove('hidden');
+        errBox.scrollIntoView?.({ block: 'nearest' });
+      }
+      return;
+    }
+
+    if (state.ruleModal.mode === 'edit' && state.ruleModal.index !== null && state.rules[state.ruleModal.index]) {
+      state.rules[state.ruleModal.index] = checked.rule;
+      showToast(`已保存规则「${checked.rule.name}」`, 'success');
+    } else {
+      state.rules.unshift(checked.rule);
+      showToast(`已新增规则「${checked.rule.name}」`, 'success');
+    }
+    state.rulesCustomized = true;
+    state.rulesExpanded = true;
+    saveCustomRules(state.rules);
+    state.ruleModal = null;
+    render();
+  }
+
+  function closeRuleModal() {
+    if (!state.ruleModal) return;
+    state.ruleModal = null;
+    render();
+  }
+
+  function updateRulesTableDom() {
+    const wrap = root.querySelector('#sop-rules-table-wrap');
+    if (wrap) {
+      wrap.innerHTML = renderRulesTableHtml();
+    }
+    const summary = root.querySelector('#sop-rules-filter-summary');
+    if (summary) {
+      const matchedCount = filterSopRules(state.rules, state.ruleFilter).length;
+      summary.textContent = `显示 ${matchedCount} / ${state.rules.length} 条`;
+    }
+  }
+
+  function handleGlobalKeyDown(e) {
+    if (e.key === 'Escape' && state.ruleModal) {
+      closeRuleModal();
+    }
   }
 
   function renderReplayController(phaseKey) {
@@ -1952,17 +2950,32 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
         <div class="card card-pad">
           <div class="toolbar">
             <div>
-              <h3 class="card-title">补录转写文本</h3>
-              <p class="card-subtitle">上传或粘贴补录内容后点击解析，默认每波 5 段 / 15 秒，也可一键推完补录。</p>
+              <h3 class="card-title">补录转写 / 录音输入</h3>
+              <p class="card-subtitle">${state.hasAsr
+                ? '上传补录录音自动调公司 ASR 转写，或上传/粘贴转写文本；默认每波 5 段 / 15 秒，也可一键推完补录。'
+                : '上传或粘贴补录内容后点击解析，默认每波 5 段 / 15 秒，也可一键推完补录。'}</p>
             </div>
-            <button type="button" class="btn btn-secondary btn-sm" data-parse-phase="supplement" ${roDis}>解析补录</button>
+            <div class="toolbar-group">
+              <input type="file" class="hidden" data-audio-input="supplement" accept="${AUDIO_EXTENSIONS.join(',')}" ${roDis} />
+              <button type="button" class="btn btn-primary btn-sm" data-asr-upload="supplement" ${roDis}>上传录音转写</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-parse-phase="supplement" ${roDis}>解析补录</button>
+            </div>
           </div>
 
           <div class="dropzone mt-12" data-dropzone="supplement">
-            <input type="file" class="hidden" data-file-input="supplement" accept=".txt,.json" ${roDis} />
-            <div class="dropzone-title">${ro ? '历史回放只读模式：补录转写已冻结' : '拖拽补录转写文件到此处，或点击选择'}</div>
-            <div class="dropzone-hint">支持 .txt / .json</div>
+            <input type="file" class="hidden" data-file-input="supplement" accept="${state.hasAsr ? ASR_ACCEPT_ATTR : '.txt,.json'}" ${roDis} />
+            <div class="dropzone-title">${ro ? '历史回放只读模式：补录转写已冻结' : state.hasAsr ? '拖拽补录录音音频或转写文件到此处，或点击选择' : '拖拽补录转写文件到此处，或点击选择'}</div>
+            <div class="dropzone-hint">${state.hasAsr ? '支持补录录音（.wav / .mp3 / .aac / .m4a / .opus）自动 ASR 转写，或 .txt / .json' : '支持 .txt / .json'}</div>
           </div>
+
+          ${state.hasAsr
+            ? `<label class="checkbox-row mt-8">
+            <input type="checkbox" data-asr-auto-push="supplement" ${state.supplement.asrAutoPush ? 'checked' : ''} ${roDis} />
+            <span>录音转写完成后自动将补录分句推送至算法接口</span>
+          </label>`
+            : ''}
+
+          <div data-asr-panel="supplement">${renderAsrProgressHtml('supplement')}</div>
 
           <textarea class="textarea mt-12" data-transcript-input="supplement" rows="4" placeholder="粘贴补录转写文本..." ${roRead}>${escapeHtml(state.supplement.rawText)}</textarea>
           <div class="mt-8">
@@ -2275,6 +3288,7 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
       ${renderWizardBar()}
       ${bodyHtml}
       ${renderInspectorShell()}
+      ${renderRuleModal()}
     `;
     renderInspector();
   }
@@ -2282,8 +3296,66 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
   // ==================== Event Delegation ====================
 
   root.addEventListener('click', async (e) => {
+    if (e.target?.dataset?.ruleModalBackdrop !== undefined) {
+      closeRuleModal();
+      return;
+    }
+
     const target = e.target.closest('button, [data-dropzone], [data-action], [data-select-trace], [data-select-cb]');
     if (!target) return;
+
+    if (target.dataset.ruleModalAction) {
+      const act = target.dataset.ruleModalAction;
+      if (act === 'close') {
+        closeRuleModal();
+        return;
+      }
+      if (act === 'save') {
+        handleSaveRuleModal(root.querySelector('#sop-rule-editor-form'));
+        return;
+      }
+      if (act === 'add-point') {
+        const list = root.querySelector('[data-rule-points-list]');
+        if (list) {
+          list.insertAdjacentHTML('beforeend', renderPointRowMarkup({ name: '', description: '' }));
+          const rows = list.querySelectorAll('.sop-point-row');
+          rows[rows.length - 1]?.querySelector('[name="pointName"]')?.focus();
+        }
+        return;
+      }
+      if (act === 'remove-point') {
+        const list = root.querySelector('[data-rule-points-list]');
+        if (list && list.querySelectorAll('.sop-point-row').length > 1) {
+          target.closest('.sop-point-row')?.remove();
+        } else {
+          showToast('每条规则至少保留 1 个核心识别要点', 'warning');
+        }
+        return;
+      }
+    }
+
+    if (target.dataset.ruleEdit !== undefined) {
+      openRuleModal('edit', Number(target.dataset.ruleEdit));
+      return;
+    }
+
+    if (target.dataset.ruleView !== undefined) {
+      openRuleModal('view', Number(target.dataset.ruleView));
+      return;
+    }
+
+    if (target.dataset.ruleDelete !== undefined) {
+      if (guardReadOnly()) return;
+      const idx = Number(target.dataset.ruleDelete);
+      const removed = state.rules[idx];
+      if (!removed) return;
+      state.rules.splice(idx, 1);
+      state.rulesCustomized = true;
+      saveCustomRules(state.rules);
+      showToast(`已删除规则「${removed.name}」，可随时点击「恢复默认」还原`, 'info');
+      render();
+      return;
+    }
 
     if (target.dataset.goStep) {
       const nextStep = Number(target.dataset.goStep);
@@ -2301,6 +3373,31 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
 
     if (target.dataset.parsePhase) {
       await handleParseText(target.dataset.parsePhase);
+      return;
+    }
+
+    if (target.dataset.asrUpload) {
+      if (guardReadOnly()) return;
+      if (!state.hasAsr) {
+        showToast('当前未配置公司 ASR 服务地址，请先点击右上角「当前环境」填写 ASR 调用地址', 'warning', 5000);
+        return;
+      }
+      const input = root.querySelector(`[data-audio-input="${target.dataset.asrUpload}"]`);
+      input?.click();
+      return;
+    }
+
+    if (target.dataset.asrCancel) {
+      await handleCancelAsr(target.dataset.asrCancel);
+      return;
+    }
+
+    if (target.dataset.asrDismiss) {
+      const phaseKey = target.dataset.asrDismiss;
+      if (state[phaseKey]) {
+        state[phaseKey].asrJob = null;
+        render();
+      }
       return;
     }
 
@@ -2401,11 +3498,31 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
       case 'rules-all-on':
         if (guardReadOnly()) break;
         state.rules.forEach((r) => { r.enabled = true; });
+        state.rulesCustomized = true;
+        saveCustomRules(state.rules);
         render();
         break;
       case 'rules-all-off':
         if (guardReadOnly()) break;
         state.rules.forEach((r) => { r.enabled = false; });
+        state.rulesCustomized = true;
+        saveCustomRules(state.rules);
+        render();
+        break;
+      case 'rules-reset-default':
+        if (guardReadOnly()) break;
+        clearSavedCustomRules();
+        state.rules = state.defaultRules.map((r) => sanitizeSopRuleForApi(r));
+        state.rulesCustomized = false;
+        state.ruleFilter = { query: '', ruleType: '', stage: '', category: '', status: '' };
+        showToast(`已恢复默认 SOP 规则（共 ${state.rules.length} 条）`, 'success');
+        render();
+        break;
+      case 'rule-new':
+        openRuleModal('create');
+        break;
+      case 'rule-filter-reset':
+        state.ruleFilter = { query: '', ruleType: '', stage: '', category: '', status: '' };
         render();
         break;
       case 'toggle-rules-editor':
@@ -2517,6 +3634,11 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
       }
       return;
     }
+    if (el.dataset.ruleFilter === 'query') {
+      state.ruleFilter.query = el.value;
+      updateRulesTableDom();
+      return;
+    }
     if (el.hasAttribute('data-cov-search')) {
       state.coverageSearch = el.value;
       const groupsEl = root.querySelector('#sop-coverage-groups');
@@ -2532,13 +3654,74 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
 
   root.addEventListener('change', async (e) => {
     const el = e.target;
+    if (el.dataset.ruleFilter && el.dataset.ruleFilter !== 'query') {
+      state.ruleFilter[el.dataset.ruleFilter] = el.value;
+      updateRulesTableDom();
+      return;
+    }
+    if (el.hasAttribute('data-rule-modal-type')) {
+      const form = el.closest('#sop-rule-editor-form');
+      const isDynamic = el.value === 'dynamic';
+      const dynamicRow = form?.querySelector('[data-rule-dynamic-row]');
+      const riskSelect = form?.querySelector('#sop-rule-risk-select');
+      const riskCustom = form?.querySelector('#sop-rule-risk-custom');
+      dynamicRow?.classList.toggle('hidden', !isDynamic);
+      if (riskSelect) {
+        riskSelect.required = isDynamic;
+        if (!isDynamic) riskSelect.value = '';
+      }
+      if (riskCustom) {
+        if (!isDynamic) {
+          riskCustom.classList.add('hidden');
+          riskCustom.required = false;
+          riskCustom.value = '';
+        }
+      }
+      if (state.ruleModal?.mode === 'create') {
+        const idInput = form?.querySelector('[name="ruleId"]');
+        if (idInput && /^(sop-custom-|sop-dyn-)\d+$/.test(idInput.value.trim())) {
+          idInput.value = generateNextSopRuleId(state.rules, el.value);
+        }
+      }
+      return;
+    }
+    if (el.id === 'sop-rule-risk-select') {
+      const form = el.closest('#sop-rule-editor-form');
+      const riskCustom = form?.querySelector('#sop-rule-risk-custom');
+      const isCustom = el.value === '__custom__';
+      if (riskCustom) {
+        riskCustom.classList.toggle('hidden', !isCustom);
+        riskCustom.required = isCustom;
+        if (isCustom) riskCustom.focus();
+      }
+      return;
+    }
     if (el.dataset.ruleToggle !== undefined) {
       if (state.historyMode) return;
       const idx = Number(el.dataset.ruleToggle);
       if (state.rules[idx]) {
         state.rules[idx].enabled = el.checked;
+        state.rulesCustomized = true;
+        saveCustomRules(state.rules);
         render();
       }
+      return;
+    }
+    if (el.dataset.asrAutoPush) {
+      if (state.historyMode) return;
+      const pk = el.dataset.asrAutoPush;
+      if (state[pk]) {
+        state[pk].asrAutoPush = Boolean(el.checked);
+      }
+      return;
+    }
+    if (el.dataset.audioInput && el.files?.[0]) {
+      if (guardReadOnly()) {
+        el.value = '';
+        return;
+      }
+      await handleParseFile(el.dataset.audioInput, el.files[0]);
+      el.value = '';
       return;
     }
     if (el.dataset.fileInput && el.files?.[0]) {
@@ -2550,6 +3733,15 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
       el.value = '';
     }
   });
+
+  root.addEventListener('submit', (e) => {
+    const form = e.target;
+    if (form?.dataset?.ruleEditorForm !== '1') return;
+    e.preventDefault();
+    handleSaveRuleModal(form);
+  });
+
+  globalThis.document?.addEventListener('keydown', handleGlobalKeyDown);
 
   // Drag & drop support for transcript dropzones
   root.addEventListener('dragover', (e) => {
@@ -2584,6 +3776,14 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
     }
   });
 
+  function setAsrEnabled(enabled) {
+    const next = Boolean(enabled);
+    if (state.hasAsr !== next) {
+      state.hasAsr = next;
+      render();
+    }
+  }
+
   render();
   return {
     loadInitialData,
@@ -2591,5 +3791,7 @@ export function initMeetingModule(root, { showToast, onHistoryChanged = null } =
     exitHistoricalRecord,
     getCurrentSnapshot,
     markHistoryArchived,
+    setAsrEnabled,
+    destroy: stopAllTimers,
   };
 }

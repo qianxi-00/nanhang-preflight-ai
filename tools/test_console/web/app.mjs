@@ -98,20 +98,33 @@ function openEnvModal() {
   const qaInput = document.getElementById('env-qa-token');
   const riskInput = document.getElementById('env-risk-token');
   const tlsCheckbox = document.getElementById('env-ignore-tls');
+  const asrInput = document.getElementById('env-asr-url');
+  const asrHint = document.getElementById('env-asr-default-hint');
   if (urlInput) urlInput.value = cfg.targetUrl || '';
   if (sopInput) sopInput.value = cfg.sopToken || '';
   if (qaInput) qaInput.value = cfg.qaToken || '';
   if (riskInput) riskInput.value = cfg.riskToken || '';
   if (tlsCheckbox) tlsCheckbox.checked = !cfg.verifyTls;
+  if (asrInput) asrInput.value = cfg.asrBaseUrl || '';
 
   const sameDetail = document.getElementById('env-same-detail');
+  const def = state.config?.default_env || {};
+  if (asrHint) {
+    if (def.asr_base_url) {
+      asrHint.textContent = `服务端默认：${def.asr_base_url}（留空即使用服务端默认，支持填写自定义内网地址覆盖）`;
+    } else if (def.has_asr) {
+      asrHint.textContent = '服务端已配置默认 ASR 地址（留空即沿用服务端默认，也可填写自定义地址覆盖）';
+    } else {
+      asrHint.textContent = '服务端未配置默认 ASR 地址，可直接填写内网 ASR 地址（如 http://192.168.16.105:18080）';
+    }
+  }
   if (sameDetail && state.config) {
-    const def = state.config.default_env || {};
     const target = def.api_base_url || state.config.default_target_url || '未配置默认目标 API';
     const extras = [
       def.has_risk_token ? 'Risk Token 已配置' : 'Risk Token 未配置',
       def.has_db ? '只读库已配置' : '只读库未配置',
       def.has_hiagent_mock ? 'HiAgent日志已配置' : 'HiAgent日志未配置',
+      def.asr_base_url ? `离线ASR ${def.asr_base_url}` : def.has_asr ? '离线ASR已配置' : '离线ASR未配置',
       def.file_host_origin ? `文件源 ${def.file_host_origin}` : null,
     ].filter(Boolean);
     sameDetail.textContent = `默认转发地址：${target}（${extras.join(' · ')}）`;
@@ -131,6 +144,7 @@ function readDraftEnvFromForm() {
     qaToken: document.getElementById('env-qa-token')?.value?.trim() || '',
     riskToken: document.getElementById('env-risk-token')?.value?.trim() || '',
     verifyTls: !(document.getElementById('env-ignore-tls')?.checked),
+    asrBaseUrl: document.getElementById('env-asr-url')?.value?.trim().replace(/\/+$/, '') || '',
   };
 }
 
@@ -141,6 +155,7 @@ function renderHealthResult(data) {
     { key: 'api', label: '算法 API', info: data?.api },
     { key: 'db', label: '数据库只读 (MySQL/OceanBase)', info: data?.db },
     { key: 'hiagent_mock', label: 'HiAgent Mock', info: data?.hiagent_mock },
+    { key: 'asr', label: 'ASR 服务', info: data?.asr },
   ];
 
   container.innerHTML = items
@@ -930,9 +945,12 @@ async function bootstrapModules() {
   };
   if (!state.meetingApi && meetingRoot) {
     try {
+      const envCfg = api.getEnvConfig();
+      const hasAsr = Boolean(envCfg.asrBaseUrl || state.config?.default_env?.has_asr);
       state.meetingApi = initMeetingModule(meetingRoot, {
         showToast,
         onHistoryChanged: notifyHistoryChanged,
+        hasAsr,
       });
     } catch (err) {
       meetingRoot.innerHTML = `<div class="card card-pad"><div class="alert alert-danger">会议流程模块初始化失败：${escapeHtml(err?.message || String(err))}</div></div>`;
@@ -997,6 +1015,11 @@ function bindGlobalEvents() {
   document.querySelectorAll('#env-mode-segment .seg-opt').forEach((btn) => {
     btn.addEventListener('click', () => renderEnvModalMode(btn.dataset.envMode));
   });
+  document.getElementById('env-asr-reset-btn')?.addEventListener('click', () => {
+    const asrInput = document.getElementById('env-asr-url');
+    if (asrInput) asrInput.value = '';
+    showToast('已清空自定义 ASR 地址，保存后将恢复服务端默认', 'info');
+  });
   document.getElementById('env-health-btn')?.addEventListener('click', runEnvHealthCheck);
   document.getElementById('env-save-btn')?.addEventListener('click', () => {
     const draft = readDraftEnvFromForm();
@@ -1004,7 +1027,13 @@ function bindGlobalEvents() {
       showToast('自定义目标环境必须填写 API Base URL', 'warning');
       return;
     }
+    if (draft.asrBaseUrl && !/^https?:\/\/[^/\s]+/i.test(draft.asrBaseUrl)) {
+      showToast('ASR 服务地址必须以 http:// 或 https:// 开头', 'warning');
+      return;
+    }
     api.saveEnvConfig(draft);
+    const effectiveHasAsr = Boolean(draft.asrBaseUrl || state.config?.default_env?.has_asr);
+    state.meetingApi?.setAsrEnabled?.(effectiveHasAsr);
     updateEnvPill();
     closeModal('env-modal');
     preloadHistoryCount();
@@ -1012,7 +1041,13 @@ function bindGlobalEvents() {
     if (historyDrawer && !historyDrawer.classList.contains('hidden')) {
       fetchHistoryList();
     }
-    showToast(draft.mode === 'custom' ? `已切换至自定义环境：${draft.targetUrl}` : '已切换回当前同环境', 'success');
+    const asrNote = draft.asrBaseUrl ? ` · ASR: ${draft.asrBaseUrl}` : '';
+    showToast(
+      draft.mode === 'custom'
+        ? `已切换至自定义环境：${draft.targetUrl}${asrNote}`
+        : `已保存环境配置（当前同环境${asrNote}）`,
+      'success'
+    );
   });
 
   // Modal close buttons & backdrop clicks
