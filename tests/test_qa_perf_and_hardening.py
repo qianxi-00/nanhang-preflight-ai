@@ -412,11 +412,21 @@ def test_round2_timeout_preserves_verified_round1_partially_supported_answer(tmp
 def test_implicit_followup_fused_faq_rewrite_short_circuit_and_speculative_search(tmp_path):
     store = TurnStore(f'sqlite:///{(tmp_path / "pipe.db").as_posix()}', initialize=True)
     try:
-        # 1. Conservative FAQ short-circuit skips faq_match LLM on unrelated doc question.
+        # 1. Zero-vector front-door routing hands <=80 FAQs to faq_match LLM; when catalog exceeds 80 items,
+        #    conservative lexical short-circuit skips faq_match LLM on unrelated doc questions.
         faq_battery = {
             'faq_id': 'faq-1', 'version': 'v1', 'question': '在哪里查看演示手册？',
             'answer': '资料页。', 'keywords': ['演示手册'],
         }
+        large_unrelated_faqs = [
+            {
+                'faq_id': f'faq-extra-{i:03d}', 'version': 'v1',
+                'question': f'机载娱乐系统菜单编号{i:03d}怎么复位？',
+                'answer': f'按面板复位键{i:03d}即可。',
+                'keywords': [f'菜单{i:03d}'],
+            }
+            for i in range(1, 82)
+        ]
         ops = []
 
         def model_short_circuit(operation, payload, schema):
@@ -428,10 +438,12 @@ def test_implicit_followup_fused_faq_rewrite_short_circuit_and_speculative_searc
             }], uncovered=[])
 
         turns = Turns(store, knowledge=StubKnowledge(['v1'], [EVIDENCE]), model=model_short_circuit)
-        turns.refresh_faq(snapshot(faq_battery))
+        turns.refresh_faq(snapshot(faq_battery, *large_unrelated_faqs, etag='"sc-over-80"'))
         turns.submit(ask('sc-1', '锂电池失火如何应急处置规定是什么？'))
         assert turns.once()
-        assert ops == ['answer']  # Skipped faq_match LLM!
+        assert ops == ['answer']  # Skipped faq_match LLM when catalog > 80 and 0 lexical overlap!
+        # Restore single FAQ for follow-up & speculative tests below.
+        turns.refresh_faq(snapshot(faq_battery, etag='"sc-single"'))
 
         # 2. Implicit follow-up ('那 100 到 160Wh 呢？') triggers rewrite (and fused faq_match skips separate rewrite!).
         assert qa_turns._is_followup_question('那 100 到 160Wh 呢？', [{'question': 'q', 'answer': 'a'}])

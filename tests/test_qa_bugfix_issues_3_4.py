@@ -298,3 +298,282 @@ def test_issue4_answer_prompt_guides_standalone_short_query_against_unrelated_hi
     prompt = qa_turns.PROMPTS['answer']
     assert '简短关键词' in prompt or '不含指代词' in prompt
     assert '无关历史' in prompt or '不要受较早' in prompt
+
+
+def test_row39_identical_answer_duplicate_faqs_deduplicate_while_conflicting_answers_still_reject(tmp_path):
+    dsn = f'sqlite:///{(tmp_path / "row39_dedupe.db").as_posix()}'
+    store = TurnStore(dsn, initialize=True)
+    try:
+        faq_a = {
+            'faq_id': 'FAQ-dup-1',
+            'version': 'v1',
+            'category': 'RISK_HANDLE',
+            'question': '【模拟】风险提示只显示“颠簸”，没有具体时段时如何处理记录？',
+            'answer': '保留系统显示的原文和生成时间，把缺失的时段标记为待确认。补录确认后的信息和来源，供后续测试核对原始提示与更新记录。',
+            'keywords': ['颠簸', '时段缺失', '原始提示', '补录确认'],
+        }
+        faq_b = dict(faq_a, faq_id='FAQ-dup-2')
+        seen_candidates: list[list[dict]] = []
+
+        def model(operation, payload, schema):
+            assert operation == 'faq_match'
+            seen_candidates.append(payload['candidates'])
+            return schema(faq_id=payload['candidates'][0]['faq_id'])
+
+        turns = Turns(store, knowledge=StubKnowledge(scope=[['m', 1, 'm.txt']], evidence=[EVIDENCE]), model=model)
+        turns.refresh_faq(snapshot(faq_a, faq_b, etag='"row39-same"'))
+
+        # 1. Exact question against identical-answer duplicates must hit faq_answered without calling LLM.
+        turns_exact = Turns(
+            store,
+            knowledge=StubKnowledge(scope=[['m', 1, 'm.txt']], evidence=[EVIDENCE]),
+            model=lambda *a: pytest.fail('identical-answer duplicate exact match must not call LLM'),
+        )
+        turns_exact.submit(ask('row39-exact', faq_a['question']))
+        assert turns_exact.once() is True
+        done_exact = turns_exact.events(SESSION, 'row39-exact')[-1][1]
+        assert done_exact['status'] == 'faq_answered'
+        assert done_exact['sources'] == [{'type': 'faq', 'faq_id': 'FAQ-dup-1', 'version': 'v1'}]
+
+        # 2. Unprefixed query must see ONLY ONE canonical candidate in faq_match and return faq_answered.
+        turns.submit(ask('row39-unprefixed', '风险提示只显示“颠簸”，没有具体时段时如何处理记录？'))
+        assert turns.once() is True
+        done_unprefixed = turns.events(SESSION, 'row39-unprefixed')[-1][1]
+        assert done_unprefixed['status'] == 'faq_answered'
+        assert len(seen_candidates) == 1
+        assert [c['faq_id'] for c in seen_candidates[0]] == ['FAQ-dup-1']
+
+        # 3. FAQ evidence pool must include the single canonical FAQ once.
+        ev_hits = qa_turns._search_faq_evidence('颠簸没有具体时段如何记录', store.current_faq())
+        assert [e['faq_id'] for e in ev_hits] == ['FAQ-dup-1']
+
+        # 4. Prompt must explicitly clarify that leading bracketed management tags do not alter core semantics.
+        assert '管理标签前缀' in qa_turns.PROMPTS['faq_match'] or '【' in qa_turns.PROMPTS['faq_match']
+
+        # 5. Conflicting answers for the same question MUST still be rejected as ambiguous.
+        faq_conflict = dict(faq_a, faq_id='FAQ-dup-conflict', answer='直接忽略该提示无需记录。')
+        turns.refresh_faq(snapshot(faq_a, faq_conflict, etag='"row39-conflict"'))
+        assert qa_turns._search_faq_evidence('颠簸没有具体时段如何记录', store.current_faq()) == []
+        assert qa_turns._eligible_faqs(store.current_faq()) == []
+    finally:
+        store.close()
+
+
+def test_issue3_large_faq_library_zero_overlap_semantic_catalog_rescue_direct_and_partial(tmp_path):
+    dsn = f'sqlite:///{(tmp_path / "issue3_large_25.db").as_posix()}'
+    store = TurnStore(dsn, initialize=True)
+    try:
+        # Build 25 enabled FAQs (> 12 old small-fallback limit!) including two target FAQs.
+        filler_faqs = [
+            {
+                'faq_id': f'faq-fill-{i:02d}',
+                'version': 'v1',
+                'category': '模拟测试',
+                'question': f'【模拟】航前协作测试条目编号{i:02d}如何核对状态？',
+                'answer': f'在后台列表中按编号{i:02d}筛选并核对同步状态即可。',
+                'keywords': [f'条目{i:02d}', '状态核对'],
+            }
+            for i in range(1, 24)
+        ]
+        panel_faq = {
+            'faq_id': 'faq-panel-reopen',
+            'version': 'v1',
+            'category': '系统操作',
+            'question': '【模拟】误关 AI 问答面板后，怎么找到刚才那一条结果？',
+            'answer': '重新打开问答面板并返回当前会话。在对话记录里按问题顺序找到刚提交的一项即可查看。',
+            'keywords': ['问答面板', '历史记录'],
+        }
+        all_faqs = [*filler_faqs, panel_faq, _SYNTH_MEETING_FAQ]
+        assert len(all_faqs) == 25
+
+        unrelated_doc = {
+            'chunk_id': 'manual/v1/1',
+            'document_id': 'manual',
+            'version': 'v1',
+            'file_name': '通用客舱手册.txt',
+            'preview_url': 'https://files.example.test/manual.txt',
+            'quote': '起飞前检查客舱灯光亮度并做好广播准备。',
+            'locator': {'format': 'txt', 'start_line': 1, 'end_line': 1, 'section': '常规服务'},
+        }
+
+        # Case A: Whole-question colloquial paraphrase with 0 lexical overlap & 0 synonym entry -> front-door faq_answered!
+        seen_ops_a: list[str] = []
+
+        def model_direct(operation, payload, schema):
+            seen_ops_a.append(operation)
+            assert operation == 'faq_match'
+            assert len(payload['candidates']) == 25
+            # Verify keywords are forwarded so LLM sees domain tags even on zero-title-overlap queries.
+            meeting_cand = next(c for c in payload['candidates'] if c['faq_id'] == 'faq-meeting-ops')
+            assert '实时转写' in meeting_cand.get('keywords', [])
+            return schema(faq_id='faq-panel-reopen')
+
+        turns_a = Turns(store, knowledge=StubKnowledge(scope=[['manual', 1, '通用客舱手册.txt']], evidence=[unrelated_doc]), model=model_direct)
+        turns_a.refresh_faq(snapshot(*all_faqs, etag='"large-25"'))
+        turns_a.submit(ask('large-direct', '关掉界面再进来，之前发的会丢吗？'))
+        assert turns_a.once() is True
+        done_a = turns_a.events(SESSION, 'large-direct')[-1][1]
+        assert done_a['status'] == 'faq_answered'
+        assert done_a['sources'] == [{'type': 'faq', 'faq_id': 'faq-panel-reopen', 'version': 'v1'}]
+        assert seen_ops_a == ['faq_match']
+
+        # Case B: Partial sub-question with 0 lexical overlap & 0 synonym entry -> front-door related_faq_ids -> grounded FaqSource!
+        seen_ops_b: list[str] = []
+
+        def model_partial(operation, payload, schema):
+            seen_ops_b.append(operation)
+            if operation == 'faq_match':
+                assert len(payload['candidates']) == 25
+                return schema(faq_id=None, related_faq_ids=['faq-meeting-ops'])
+            assert operation == 'answer'
+            faq_ev = next(e for e in payload['evidence'] if e['chunk_id'].startswith('faq:faq-meeting-ops/'))
+            return schema(
+                paragraphs=[{
+                    'text': '点击“一键入会”后系统立即启动本场录音与实时转写。',
+                    'citations': [{
+                        'chunk_id': faq_ev['chunk_id'],
+                        'quote': '点击"一键入会"后，系统启动本场录音与实时转写',
+                    }],
+                }],
+                uncovered=[],
+            )
+
+        turns_b = Turns(store, knowledge=StubKnowledge(scope=[['manual', 1, '通用客舱手册.txt']], evidence=[unrelated_doc]), model=model_partial)
+        turns_b.submit(ask('large-partial', '按下按钮后，啥时候开始记下来的？'))
+        assert turns_b.once() is True
+        done_b = turns_b.events(SESSION, 'large-partial')[-1][1]
+        assert done_b['status'] == 'supported'
+        assert done_b['sources'] == [{'type': 'faq', 'faq_id': 'faq-meeting-ops', 'version': 'v3'}]
+        assert seen_ops_b == ['faq_match', 'answer']
+
+        # Case C: Out-of-domain question against 25 FAQs must still cleanly return unsupported.
+        def model_ood(operation, payload, schema):
+            if operation == 'rewrite':
+                return schema(query='广州 白云机场 天气')
+            if operation == 'faq_match':
+                return schema(faq_id=None, related_faq_ids=[])
+            assert operation == 'answer'
+            return schema(paragraphs=[], uncovered=[])
+
+        turns_c = Turns(store, knowledge=StubKnowledge(scope=[['manual', 1, '通用客舱手册.txt']], evidence=[]), model=model_ood)
+        turns_c.submit(ask('large-ood', '今天广州白云机场天气怎么样？'))
+        assert turns_c.once() is True
+        done_c = turns_c.events(SESSION, 'large-ood')[-1][1]
+        assert done_c['status'] == 'unsupported'
+        assert done_c['sources'] == []
+    finally:
+        store.close()
+
+
+def test_issue4_general_cross_session_history_isolation_for_standalone_queries_and_followup_preservation(tmp_path):
+    dsn = f'sqlite:///{(tmp_path / "issue4_hist_iso.db").as_posix()}'
+    store = TurnStore(dsn, initialize=True)
+    try:
+        offline_hist = [{'question': '没网还能用问答吗？', 'answer': '快捷问答点击预设问题可离线使用。'}]
+        # Standalone unrelated queries (both non-numeric keywords AND num+unit) must isolate unrelated history.
+        for standalone in ('1小时', '颠簸', '充电宝', '安全带', '餐车固定规定是什么？'):
+            assert qa_turns._effective_history(standalone, offline_hist) == [], f'failed to isolate history for {standalone}'
+
+        # Genuine follow-ups (referent, implicit, elliptical interrogative, topical overlap) MUST keep history.
+        cert_hist = [{'question': '客舱乘务员执勤期间必须随身携带哪些证件？', 'answer': '须携带空勤登机证与体检合格证。'}]
+        for followup in ('这个能补办吗？', '那国际航班呢？', '有效期多久？', '怎么补办？', '空勤登机证丢了怎么处理？'):
+            assert qa_turns._effective_history(followup, cert_hist) == cert_hist, f'dropped history for followup {followup}'
+
+        # End-to-end turn check: dirty session with unrelated Turn 1 passes history=[] to answer LLM for standalone keyword.
+        seen_histories: list[list[dict]] = []
+        pb_doc = {
+            'chunk_id': 'manual/v1/pb',
+            'document_id': 'manual',
+            'version': 'v1',
+            'file_name': '客舱乘务员手册.txt',
+            'preview_url': 'https://files.example.test/manual.txt',
+            'quote': '充电宝严禁托运，额定能量超过 100Wh 但不超过 160Wh 须经航空公司批准。',
+            'locator': {'format': 'txt', 'start_line': 1, 'end_line': 1, 'section': '锂电池'},
+        }
+
+        def model(operation, payload, schema):
+            seen_histories.append(list(payload['history']))
+            if operation == 'faq_match':
+                return schema(faq_id=None)
+            assert operation == 'answer'
+            return schema(
+                paragraphs=[{
+                    'text': '充电宝严禁托运。',
+                    'citations': [{'chunk_id': 'manual/v1/pb', 'quote': '充电宝严禁托运'}],
+                }],
+                uncovered=[],
+            )
+
+        turns = Turns(store, knowledge=StubKnowledge(scope=[['manual', 1, '客舱乘务员手册.txt']], evidence=[pb_doc]), model=model)
+        turns.refresh_faq(snapshot(_SYNTH_OFFLINE_FAQ))
+        # Turn 1 seeds unrelated offline FAQ history in SESSION.
+        turns.submit(ask('hist-t1', _SYNTH_OFFLINE_FAQ['question']))
+        assert turns.once() is True
+        # Turn 2 asks an unrelated standalone non-numeric keyword '充电宝'.
+        turns.submit(ask('hist-t2', '充电宝'))
+        assert turns.once() is True
+        done2 = turns.events(SESSION, 'hist-t2')[-1][1]
+        assert done2['status'] == 'supported'
+        assert seen_histories and all(h == [] for h in seen_histories)
+    finally:
+        store.close()
+
+
+def test_issue4_chinese_and_arabic_num_unit_equivalence_with_boundary_safety(tmp_path):
+    dsn = f'sqlite:///{(tmp_path / "issue4_cn_num.db").as_posix()}'
+    store = IndexStore(dsn, initialize=True)
+    provider = _MemProvider()
+    try:
+        qa = Knowledge(store, provider=provider, parser=DocReader(chunk_max_chars=260, chunk_overlap_chars=0))
+        doc_a = '\n\n'.join([
+            '3.1.1 长航线限制\n（1）连续值勤不得超过十一小时或 14 小时。',
+            '4.9.4.5 机组餐食\n机长和副驾驶若配用同种餐食，要求间隔一小时进餐。',
+        ])
+        doc_b = '2.4 补充会议\n补充会议时效为 1 小时，超过 1 小时未补充自动生成纪要。'
+        qa.submit('doc-a', 'v1', provider.publish(doc_a, name='乘务员手册.txt'))
+        qa.submit('doc-b', 'v1', provider.publish(doc_b, name='协作问答文档.txt'))
+        assert qa.once() is True
+        assert qa.once() is True
+        scope = qa.snapshot()
+
+        for q in ('1小时', '一小时'):
+            hits = qa.search(scope, q)
+            quotes = [h['quote'] for h in hits]
+            assert any('间隔一小时进餐' in t for t in quotes), f'{q}: missed 中文一小时 in {quotes}'
+            assert any('补充会议时效为 1 小时' in t for t in quotes), f'{q}: missed 阿拉伯1小时 in {quotes}'
+            assert all('十一小时' not in t and '14 小时' not in t for t in quotes), f'{q}: leaked false match {quotes}'
+    finally:
+        store.close()
+
+
+def test_issue4_multi_doc_diversity_surfaces_small_doc_even_when_two_large_manuals_split_topk(tmp_path):
+    dsn = f'sqlite:///{(tmp_path / "issue4_multidoc.db").as_posix()}'
+    store = IndexStore(dsn, initialize=True)
+    provider = _MemProvider()
+    try:
+        qa = Knowledge(
+            store, provider=provider, parser=DocReader(chunk_max_chars=180, chunk_overlap_chars=0),
+            retrieval_top_k=6,
+        )
+        big_a = '\n\n'.join(
+            f'3.{i} 颠簸应对程序\n颠簸预案要求第{i}项：进入颠簸区前停止客舱服务、固定餐车并提醒旅客系好安全带。'
+            for i in range(1, 7)
+        )
+        big_b = '\n\n'.join(
+            f'4.{i} 颠簸管控要点\n颠簸预案执行第{i}条：客舱乘务员监控颠簸强度、广播提醒并锁闭洗手间。'
+            for i in range(1, 7)
+        )
+        small_c = '2.3 风险雷达颠簸预案\n航前协作系统在风险雷达展示颠簸预案要点并记录确认状态。'
+        qa.submit('big-a', 'v1', provider.publish(big_a, name='大型手册A.txt'))
+        qa.submit('big-b', 'v1', provider.publish(big_b, name='大型手册B.txt'))
+        qa.submit('small-c', 'v1', provider.publish(small_c, name='小型协作文档C.txt'))
+        assert qa.once() is True
+        assert qa.once() is True
+        assert qa.once() is True
+        scope = qa.snapshot()
+
+        hits = qa.search(scope, '颠簸预案')
+        doc_ids = {h['document_id'] for h in hits}
+        assert {'big-a', 'big-b', 'small-c'} <= doc_ids, f'small doc starved out: {doc_ids}'
+    finally:
+        store.close()

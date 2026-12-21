@@ -471,11 +471,19 @@ def test_faq_short_circuit_blocks_cross_word_bigrams_and_supports_vector_positiv
 
     store = TurnStore(f'sqlite:///{(tmp_path / "faq_sc.db").as_posix()}', initialize=True)
     try:
-        # 1. Lexical-only: unrelated question with shared '怎么规定' short-circuits in <5ms without faq_match LLM!
+        # 1. Lexical-only (>80 FAQ catalog): unrelated question with shared '怎么规定' short-circuits in <5ms without faq_match LLM!
         battery_faq = {
             'faq_id': 'faq-batt', 'version': 'v1', 'question': '锂电池怎么规定？',
             'answer': '锂电池须随身携带。', 'keywords': ['移动电源'],
         }
+        extra_faqs = [
+            {
+                'faq_id': f'faq-pad-{i:03d}', 'version': 'v1',
+                'question': f'机载娱乐屏编号{i:03d}怎么规定？',
+                'answer': f'按娱乐屏说明{i:03d}执行。',
+            }
+            for i in range(1, 82)
+        ]
         ops = []
 
         def model_no_faq(operation, payload, schema):
@@ -487,12 +495,12 @@ def test_faq_short_circuit_blocks_cross_word_bigrams_and_supports_vector_positiv
             }], uncovered=[])
 
         turns = Turns(store, knowledge=StubKnowledge(['v1'], [EVIDENCE]), model=model_no_faq)
-        turns.refresh_faq(snapshot(battery_faq))
+        turns.refresh_faq(snapshot(battery_faq, *extra_faqs, etag='"over80-sc"'))
         turns.submit(ask('no-cross-bigram', '舱门风险防控怎么规定？'))
         t0 = monotonic()
         assert turns.once() is True
         assert (monotonic() - t0) < 1.0
-        assert ops == ['answer']  # Skipped faq_match LLM completely!
+        assert ops == ['answer']  # Skipped faq_match LLM completely when catalog > 80!
 
         # 2. Vector positive recall + single-flight lock: '充电宝' <-> '移动电源' (0 lexical overlap!)
         powerbank_faq = {
@@ -668,6 +676,8 @@ def test_turns_shared_spec_pool_no_redundant_db_calls_contextual_llm_and_round2_
 
         def rewrite_model(operation, payload, schema):
             rewrite_ops.append(operation)
+            if operation == 'faq_match':
+                return schema(faq_id=None)
             if operation == 'rewrite':
                 return schema(query='资料箱 托运 规定')
             assert operation == 'answer'
@@ -684,7 +694,7 @@ def test_turns_shared_spec_pool_no_redundant_db_calls_contextual_llm_and_round2_
         fresh_session = '4132527d-5ae2-4508-9bd2-7604f656a381'
         t_low.submit(ask('opt-low', '大铁箱子能办托运吗？', session_id=fresh_session))
         assert t_low.once() is True
-        assert rewrite_ops == ['rewrite', 'answer']
+        assert rewrite_ops == ['faq_match', 'rewrite', 'answer']
         assert lk.queries == ['大铁箱子能办托运吗？', '资料箱 托运 规定']
         assert t_low.events(fresh_session, 'opt-low')[-1][1]['status'] == 'supported'
     finally:

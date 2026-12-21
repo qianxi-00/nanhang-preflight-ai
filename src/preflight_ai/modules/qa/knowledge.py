@@ -1261,6 +1261,49 @@ class Knowledge:
                                     doc_counts[other_doc] = doc_counts.get(other_doc, 0) + 1
                                     break
 
+        # 1b. General multi-doc starvation guard: when 2+ manuals split top_k (none >70%) or top1 is
+        #     boost-inflated (header/clause/num+unit), ensure any unrepresented document with a strong
+        #     direct hit (>= min(0.50*top1, 0.75*tail_selected)) still gets 1 slot.
+        if multi_doc and len(selected) >= 3 and lex_rows:
+            top1_score = max((float(r.get('_score', 0.0)) for r in lex_rows), default=0.0)
+            if top1_score > 0.0:
+                doc_counts: dict[tuple, int] = {}
+                for k in selected:
+                    dk = (k[0], k[1])
+                    doc_counts[dk] = doc_counts.get(dk, 0) + 1
+                selected_set = set(selected)
+                tail_score = min((float(found[k].get('_score', 0.0)) for k in selected if k in found), default=0.0)
+                starved_threshold = min(0.50 * top1_score, 0.75 * tail_score) if tail_score > 0.0 else 0.50 * top1_score
+                starved_best: dict[tuple, dict] = {}
+                for r in lex_rows:
+                    dk = (r['document_id'], r['version'])
+                    if doc_counts.get(dk, 0) > 0:
+                        continue
+                    sc = float(r.get('_score', 0.0))
+                    if sc >= starved_threshold:
+                        prev = starved_best.get(dk)
+                        if prev is None or sc > float(prev.get('_score', 0.0)):
+                            starved_best[dk] = r
+                for other_doc, best_row in sorted(
+                    starved_best.items(),
+                    key=lambda kv: (-float(kv[1].get('_score', 0.0)), kv[0]),
+                ):
+                    donor_doc, donor_cnt = max(doc_counts.items(), key=lambda kv: (kv[1], kv[0]))
+                    if donor_cnt < 2:
+                        break
+                    ins_key = _chunk_key(best_row)
+                    if ins_key in selected_set:
+                        continue
+                    for idx in range(len(selected) - 1, 0, -1):
+                        if (selected[idx][0], selected[idx][1]) == donor_doc:
+                            selected_set.discard(selected[idx])
+                            found[ins_key] = best_row
+                            selected[idx] = ins_key
+                            selected_set.add(ins_key)
+                            doc_counts[donor_doc] -= 1
+                            doc_counts[other_doc] = 1
+                            break
+
         # 2. Fill any remaining empty slots (< top_k) via same-parent-clause / position±1 section neighbors.
         if backfill_neighbors and len(selected) < top_k:
             neighbor_fn = getattr(self.store, 'section_neighbors', None)

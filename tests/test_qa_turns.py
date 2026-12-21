@@ -282,6 +282,8 @@ def test_queued_turn_keeps_faq_and_index_as_of_submission(service):
             return [EVIDENCE]
 
     def model(operation, payload, schema):
+        if operation == 'faq_match':
+            return schema(faq_id=None)
         assert operation == 'answer'
         return schema(paragraphs=[{
             'text': '可以查看。',
@@ -320,6 +322,7 @@ def test_deadline_finalizes_pending_turn_for_stream_and_allows_new_request(servi
 
 def test_followup_history_is_successful_same_session_only_and_supplement_uses_pinned_scope(service):
     _, store, initial = service
+    initial.model = lambda op, payload, schema: schema(faq_id=None) if op == 'faq_match' else no_model(op, payload, schema)
     initial.refresh_faq(snapshot(FAQ))
     for body in (ask(), ask('ask-02', '无关问题'), ask(session_id=OTHER_SESSION)):
         initial.submit(body)

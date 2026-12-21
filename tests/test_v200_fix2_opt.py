@@ -306,15 +306,30 @@ def test_faq_pure_lexical_short_circuit_prior_added_and_rewrite_prompt():
     ]
     turns = Turns(store=None, knowledge=None, model=lambda *a, **kw: None)
 
-    # Non-FAQ long manual questions overlapping ONLY on generic domain term '客舱' MUST short-circuit ([]).
+    # Zero-vector Plan B: <=80 FAQs pass the entire deduplicated catalog (lexically ranked first) to faq_match LLM.
     q_non_faq_1 = '舱门风险防控有哪些核心策略和关键操作？当机型手册与客舱乘务员手册冲突时应按什么优先级执行？'
-    assert turns._faq_candidates({'question': q_non_faq_1, 'history': []}, faqs, 'etag-1') == []
+    assert len(turns._faq_candidates({'question': q_non_faq_1, 'history': []}, faqs, 'etag-1')) == len(faqs)
 
-    # Implicit follow-up after non-FAQ Q1 must NOT trigger prior_added leak!
+    # Above the 80-FAQ catalog threshold (or with embedding enabled), lexical short-circuit activates strictly ([]).
+    large_faqs = [
+        *faqs,
+        *(
+            {
+                'faq_id': f'faq-large-{i:03d}', 'version': 'v1',
+                'question': f'机载广播频道编号{i:03d}怎么切换？',
+                'answer': f'按面板频道{i:03d}键切换。',
+                'keywords': [f'频道{i:03d}'],
+            }
+            for i in range(1, 82)
+        ),
+    ]
+    assert turns._faq_candidates({'question': q_non_faq_1, 'history': []}, large_faqs, 'etag-1') == []
+
+    # Implicit follow-up after non-FAQ Q1 must NOT trigger prior_added leak when >80 short-circuit is active!
     q_followup_non_faq = '那如果出现异常情况具体怎么处置？'
     assert turns._faq_candidates(
         {'question': q_followup_non_faq, 'history': [{'question': q_non_faq_1, 'answer': '双人确认。'}]},
-        faqs,
+        large_faqs,
         'etag-1',
     ) == []
 

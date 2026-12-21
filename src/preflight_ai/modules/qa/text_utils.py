@@ -75,6 +75,29 @@ DEFAULT_QA_SYNONYMS: dict[str, tuple[str, ...]] = {
     '录音': ('声音',),
 }
 
+_CN_SMALL_DIGIT_TO_NUM: dict[str, str] = {
+    '一': '1', '二': '2', '两': '2', '三': '3', '四': '4',
+    '五': '5', '六': '6', '七': '7', '八': '8', '九': '9', '十': '10',
+}
+_NUM_TO_CN_SMALL_DIGITS: dict[str, tuple[str, ...]] = {
+    '1': ('一',),
+    '2': ('二', '两'),
+    '3': ('三',),
+    '4': ('四',),
+    '5': ('五',),
+    '6': ('六',),
+    '7': ('七',),
+    '8': ('八',),
+    '9': ('九',),
+    '10': ('十',),
+}
+_CN_MULTI_CHAR_UNITS = frozenset({
+    '小时', '分钟', '厘米', '毫米', '公里', '千克', '公斤', '毫升', '周岁', '英尺',
+})
+_CN_NUM_UNIT_EXPR = re.compile(
+    r'(?<![\d.一二两三四五六七八九十百千零〇])([一二两三四五六七八九十])\s*(?:个)?\s*'
+    r'(小时|分钟|厘米|毫米|公里|千克|公斤|毫升|周岁|英尺)',
+)
 _NUM_UNIT_EXPR = re.compile(
     r'(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*(?:个)?\s*'
     r'(ms|sec|min|hr|kwh|kw|kg|mg|ml|cm|mm|km|wh|psi|mah|mhz|kts|kt|ft|nm|°c|℃|%|％|'
@@ -110,7 +133,7 @@ def merge_qa_synonyms(custom: dict[str, list[str]] | None = None) -> dict[str, t
 
 
 def extract_num_unit_pairs(text: str) -> tuple[tuple[str, str], ...]:
-    """Extract deduplicated `(number, unit)` pairs like `('1', '小时')` or `('100', 'wh')`."""
+    """Extract deduplicated `(number, unit)` pairs like `('1', '小时')` or `('100', 'wh')` (Arabic + Chinese 1–10)."""
     if not text:
         return ()
     norm = normalize('NFKC', text).casefold()
@@ -126,6 +149,11 @@ def extract_num_unit_pairs(text: str) -> tuple[tuple[str, str], ...]:
         pair = (num_norm, unit_raw)
         if pair not in pairs:
             pairs.append(pair)
+    for match in _CN_NUM_UNIT_EXPR.finditer(norm):
+        num_norm = _CN_SMALL_DIGIT_TO_NUM[match.group(1)]
+        pair = (num_norm, match.group(2))
+        if pair not in pairs:
+            pairs.append(pair)
     return tuple(pairs)
 
 
@@ -136,7 +164,14 @@ def num_unit_match_pattern(num: str, unit: str) -> re.Pattern[str]:
     if '.' not in num:
         num_pat = rf'0*{num_pat}(?!\.\d)'
     gap = r'\s*' if (unit[0].isascii() and unit[0].isalnum()) else r'\s*(?:个)?\s*'
-    return re.compile(rf'(?<![\d.]){num_pat}{gap}{re.escape(unit)}{tail_guard}', re.I)
+    arabic = rf'(?<![\d.]){num_pat}'
+    cn_alts = _NUM_TO_CN_SMALL_DIGITS.get(num) if unit in _CN_MULTI_CHAR_UNITS else None
+    if cn_alts:
+        cn_expr = rf'(?<![\d.一二两三四五六七八九十百千零〇])(?:{"|".join(cn_alts)})'
+        num_expr = rf'(?:{arabic}|{cn_expr})'
+    else:
+        num_expr = arabic
+    return re.compile(rf'{num_expr}{gap}{re.escape(unit)}{tail_guard}', re.I)
 
 
 def is_pure_num_unit_query(text: str) -> bool:
@@ -144,7 +179,7 @@ def is_pure_num_unit_query(text: str) -> bool:
     if not text:
         return False
     norm = normalize('NFKC', text).casefold()
-    if not _NUM_UNIT_EXPR.search(norm):
+    if not (_NUM_UNIT_EXPR.search(norm) or _CN_NUM_UNIT_EXPR.search(norm)):
         return False
-    residual = _NUM_UNIT_EXPR.sub('', norm)
+    residual = _CN_NUM_UNIT_EXPR.sub('', _NUM_UNIT_EXPR.sub('', norm))
     return not bool(re.search(r'[\u3400-\u9fffa-z0-9]', residual))

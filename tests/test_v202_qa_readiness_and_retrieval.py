@@ -289,7 +289,12 @@ def test_q4_readiness_endpoint_diagnostics_and_faq_only_mode(tmp_path):
     index_store = IndexStore(dsn, initialize=True)
     provider = _MemProvider()
     knowledge = Knowledge(index_store, provider=provider, parser=DocReader(''))
-    turns = Turns(turn_store, knowledge=knowledge, model=no_model)
+    def _faq_miss_model(operation, payload, schema):
+        if operation == 'faq_match':
+            return schema(faq_id=None)
+        return no_model(operation, payload, schema)
+
+    turns = Turns(turn_store, knowledge=knowledge, model=_faq_miss_model)
     app = create_app(settings, qa=(turns, knowledge))
     qa_headers = {'Authorization': 'Bearer qa-tok'}
     try:
