@@ -284,7 +284,7 @@ load_env() {
   CONSOLE_PORT="${env_console_port:-18118}"
   CONSOLE_ENABLED="${env_console_enabled:-true}"
   APP_IMAGE="${env_app_image:-nanhang-preflight-ai}"
-  APP_VERSION="${env_app_version:-v2.0.0}"
+  APP_VERSION="${env_app_version:-v2.1.1}"
 
   if [[ "$DATA_DIR" =~ (^|/)\.\.(/|$) ]]; then
     echo "[ERROR] DATA_DIR 包含非法路径跳转 '..': ${DATA_DIR}" >&2

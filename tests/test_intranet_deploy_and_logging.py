@@ -535,9 +535,20 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
     assert 'REPLACE_WITH_DB_PASSWORD' in env_text
     assert '%40' in env_text and '%23' in env_text
     assert 'SERVICE_TOKEN=NH-Preflight-AI-2026' in env_text
-    assert 'APP_VERSION=v2.1.0' in env_text
+    assert 'APP_VERSION=v2.1.1' in env_text
     assert 'HIAGENT_BASE_URL=https://test-agent.csair.com/api/proxy/api/v1' in env_text
     assert 'HIAGENT_USER_ID=nanhang-preflight-ai' in env_text
+    for cb_key in (
+        'SOP_RESULT_URL=',
+        'SOP_RESULT_TOKEN=',
+        'SOP_RESULT_ALLOW_HTTP_URLS=',
+        'QA_PROVIDER_BASE_URL=',
+        'QA_PROVIDER_TOKEN=',
+        'QA_FILE_ORIGIN=',
+        'QA_FILE_TOKEN=',
+    ):
+        assert f'\n{cb_key}' in env_text.replace('\r\n', '\n'), f'.env.example must uncomment {cb_key}'
+        assert f'\n{cb_key}' in pack_text.replace('\r\n', '\n'), f'pack_offline.sh must uncomment {cb_key}'
 
     doc_text = doc_md.read_text(encoding='utf-8')
     assert 'bash deploy.sh --no-mkdir up' in doc_text
@@ -554,6 +565,10 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
     assert 'CREATE DATABASE IF NOT EXISTS preflight' in doc_text
     assert 'GRANT SELECT, INSERT, UPDATE, DELETE' in doc_text
     assert 'sql/drop_legacy_21_tables.sql' in doc_text
+    assert 'DROP TABLE IF EXISTS `sop_v07_meetings`;' in doc_text
+    assert 'DROP TABLE IF EXISTS `risk_interpretation_runs`;' in doc_text
+    assert 'QA_PROVIDER_BASE_URL' in doc_text
+    assert 'QA_FILE_ORIGIN' in doc_text
     assert '--verify-only --drop-old' in doc_text
 
     # Ensure zero legacy sop_primary module references or dify mentions across deploy/
@@ -649,8 +664,14 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
         'QA_MODEL_RETRIES': '${QA_MODEL_RETRIES:-}',
         'RISK_INTERPRETATION_MODEL_RETRIES': '${RISK_INTERPRETATION_MODEL_RETRIES:-}',
         'RISK_INTERPRETATION_VALIDATION_RETRIES': '${RISK_INTERPRETATION_VALIDATION_RETRIES:-}',
-        # Test Console external presets
+        # Test Console external presets & optional ASR / callback pass-throughs
         'CONSOLE_SOP_PRESETS_FILE': '${CONSOLE_SOP_PRESETS_FILE:-}',
+        'CONSOLE_ASR_BASE_URL': '${CONSOLE_ASR_BASE_URL:-}',
+        'CONSOLE_ASR_HOTWORD_ID': '${CONSOLE_ASR_HOTWORD_ID:-}',
+        'CONSOLE_FILE_TOKEN': '${CONSOLE_FILE_TOKEN:-}',
+        'SOP_RESULT_CA_FILE': '${SOP_RESULT_CA_FILE:-}',
+        'SOP_RESULT_SUCCESS_CODES': '${SOP_RESULT_SUCCESS_CODES:-}',
+        'QA_PROVIDER_CA_FILE': '${QA_PROVIDER_CA_FILE:-}',
     }
     for key, expected in expected_interpolations.items():
         assert app_env.get(key) == expected, f'{key} mismatch: got {app_env.get(key)!r}'
@@ -666,7 +687,7 @@ def test_intranet_compose_passes_through_v120_optional_env_vars_and_settings_com
     # Blank strings injected by Compose ${VAR:-} must fall back cleanly to config.prod.yaml / defaults
     # without raising pydantic int/float ValidationError or clobbering ops edits to config.prod.yaml.
     for key in expected_interpolations:
-        if key != 'CONSOLE_SOP_PRESETS_FILE':
+        if not key.startswith('CONSOLE_') and key != 'SOP_RESULT_SUCCESS_CODES':
             monkeypatch.setenv(key, '')
     monkeypatch.setenv('QA_CHUNK_MAX_CHARS', '')
     monkeypatch.setenv('QA_CHUNK_OVERLAP_CHARS', '')

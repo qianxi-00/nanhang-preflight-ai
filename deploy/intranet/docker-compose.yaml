@@ -8,7 +8,7 @@ name: ${COMPOSE_PROJECT_NAME:-nanhang-preflight-ai}
 
 services:
   app:
-    image: ${APP_IMAGE:-nanhang-preflight-ai}:${APP_VERSION:-v2.1.0}
+    image: ${APP_IMAGE:-nanhang-preflight-ai}:${APP_VERSION:-v2.1.1}
     restart: unless-stopped
     stop_grace_period: 35s
     security_opt:
@@ -59,11 +59,12 @@ services:
       HIAGENT_QA_API_KEY: ${HIAGENT_QA_API_KEY:-}
       HIAGENT_RISK_INTERPRETATION_API_KEY: ${HIAGENT_RISK_INTERPRETATION_API_KEY:-}
 
-      # QA 切片与内部文件回执（留空透传以尊重 config.prod.yaml 中 600/80 默认值或运维手动修改；.env 显式设置时仍优先覆盖）
+      # QA 切片与文档状态回调/原件下载（留空时自动回退至容器内测试台 http://127.0.0.1:18118，接入业务后端后改 .env 重启生效）
       QA_CHUNK_MAX_CHARS: ${QA_CHUNK_MAX_CHARS:-}
       QA_CHUNK_OVERLAP_CHARS: ${QA_CHUNK_OVERLAP_CHARS:-}
       QA_PROVIDER_BASE_URL: ${QA_PROVIDER_BASE_URL:-http://127.0.0.1:18118}
       QA_PROVIDER_TOKEN: ${QA_PROVIDER_TOKEN:-NH-Preflight-AI-2026-provider}
+      QA_PROVIDER_CA_FILE: ${QA_PROVIDER_CA_FILE:-}
       QA_FILE_ORIGIN: ${QA_FILE_ORIGIN:-http://127.0.0.1:18118}
       QA_FILE_TOKEN: ${QA_FILE_TOKEN:-NH-Preflight-AI-2026-file}
 
@@ -72,17 +73,22 @@ services:
       CONSOLE_SOP_TOKEN: ${SERVICE_TOKEN:-NH-Preflight-AI-2026}
       CONSOLE_DATABASE_URL: '${DATABASE_URL:?请在 .env 中配置外接 OceanBase/MySQL 的 DATABASE_URL}'
       CONSOLE_FILE_HOST_ORIGIN: 'http://127.0.0.1:18118'
-      CONSOLE_FILE_TOKEN: ${QA_FILE_TOKEN:-NH-Preflight-AI-2026-file}
+      # 独立控制测试台本地原件下载鉴权（默认留空，避免 QA_FILE_ORIGIN 配为「业务后端,http://127.0.0.1:18118」时本机回源 401）
+      CONSOLE_FILE_TOKEN: ${CONSOLE_FILE_TOKEN:-}
       CONSOLE_UPLOAD_DIR: /var/lib/test-console/uploads
       CONSOLE_HISTORY_DIR: /var/lib/test-console/history
       CONSOLE_STATIC_SOP_PATH: /app/docs/静态SOP.json
       CONSOLE_ACCESS_PASSWORD: ${CONSOLE_ACCESS_PASSWORD:-}
       CONSOLE_SOP_PRESETS_FILE: ${CONSOLE_SOP_PRESETS_FILE:-}
+      CONSOLE_ASR_BASE_URL: ${CONSOLE_ASR_BASE_URL:-}
+      CONSOLE_ASR_HOTWORD_ID: ${CONSOLE_ASR_HOTWORD_ID:-}
 
       # 可选：SOP/纪要异步结果回调地址（留空则自动跳过 sender，填好后重启即自动启用）
       SOP_RESULT_URL: ${SOP_RESULT_URL:-}
       SOP_RESULT_TOKEN: ${SOP_RESULT_TOKEN:-}
       SOP_RESULT_ALLOW_HTTP_URLS: ${SOP_RESULT_ALLOW_HTTP_URLS:-}
+      SOP_RESULT_CA_FILE: ${SOP_RESULT_CA_FILE:-}
+      SOP_RESULT_SUCCESS_CODES: ${SOP_RESULT_SUCCESS_CODES:-}
 
       # 可选：内网向量模型（Embedding，默认留空走纯关键词检索；填好重启 app 即生效且后台自动补算存量文档向量）
       QA_EMBEDDING_BASE_URL: ${QA_EMBEDDING_BASE_URL:-}

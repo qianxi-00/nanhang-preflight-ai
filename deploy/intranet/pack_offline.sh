@@ -241,20 +241,38 @@ LOG_LEVEL=INFO
 # APP_MEM_LIMIT=4g
 # APP_PIDS_LIMIT=512
 
-# -------------------- 七、[可选] 业务后端异步回调配置（联调测试期可留空） -------
-# 1) SOP 审查 / 会议纪要结果回调（填完整接口 URL；留空时自动跳过推送进程且不报错）
+# -------------------- 七、业务后端异步回调与文件白名单配置（接入真实后端必填） ----
+# 说明：
+#   - 下列 7 项留空时：SOP 回调进程自动跳过，QA 自动回退至同容器测试台（http://127.0.0.1:18118）可单机验活；
+#   - 对接生产业务后端时：填好下方地址与后端分配的回调 Token 后，执行 bash deploy.sh --no-mkdir restart 立即生效。
+#
+# 1) SOP 审查 / 会议纪要异步结果回调（填业务后端完整接口 URL）
+#    示例：SOP_RESULT_URL=http://10.x.x.x:8088/api/v1/sop-provider/task-results
 SOP_RESULT_URL=
-# SOP 回调接口鉴权 Token（不可与上方 SERVICE_TOKEN 相同）
+# SOP 回调接口鉴权 Bearer Token（安全硬校验：不可与上方 SERVICE_TOKEN 相同）
 SOP_RESULT_TOKEN=
-# 若 SOP_RESULT_URL 为内网 HTTP 地址，需将同一地址填入此项放行
+# 若 SOP_RESULT_URL 为内网明文 HTTP 地址，必须将同一完整 URL 填入此项放行（HTTPS 可留空）
+#    示例：SOP_RESULT_ALLOW_HTTP_URLS=http://10.x.x.x:8088/api/v1/sop-provider/task-results
 SOP_RESULT_ALLOW_HTTP_URLS=
-# 2) 智能问答文档状态回调与原件下载白名单（默认指向容器内测试台 http://127.0.0.1:18118，仅在联调真实后端时取消注释）：
-#    - QA_PROVIDER_BASE_URL 仅填协议+IP+端口（算法自动拼接 /api/v1/qa-provider/document-status，期望返回 HTTP 204）
-#    - QA_FILE_ORIGIN 为允许下载文档原件的源白名单（多个用英文逗号分隔）；注意算法仅向第一个源发送 QA_FILE_TOKEN
-# QA_PROVIDER_BASE_URL=http://10.x.x.x:8080
-# QA_PROVIDER_TOKEN=
-# QA_FILE_ORIGIN=http://10.x.x.x:8080
-# QA_FILE_TOKEN=
+# [非必填] 仅当 SOP_RESULT_URL 为自签 HTTPS 时填写 CA 容器内路径；或自定义视为成功的 HTTP 状态码（默认 2xx）
+# SOP_RESULT_CA_FILE=/var/lib/test-console/certs/ca.pem
+# SOP_RESULT_SUCCESS_CODES=200,201,202,204,409
+#
+# 2) 智能问答（QA）文档解析状态回调与原件下载白名单
+#    - QA_PROVIDER_BASE_URL 仅填「协议://IP:端口」，不要带路径（算法自动拼接 /api/v1/qa-provider/document-status，期望返回 HTTP 204）
+#    - 示例：QA_PROVIDER_BASE_URL=http://10.x.x.x:8088
+QA_PROVIDER_BASE_URL=
+# QA 状态回调接口鉴权 Bearer Token（业务后端提供，通常与 SOP_RESULT_TOKEN 一致）
+QA_PROVIDER_TOKEN=
+# 允许算法下载知识文档原件的源白名单（多个用英文逗号分隔；算法仅向第 1 个源发送 QA_FILE_TOKEN）
+#    - 生产接入业务后端且保留本机测试台上传功能时，务必把业务后端放第 1 位：
+#      示例：QA_FILE_ORIGIN=http://10.x.x.x:8088,http://127.0.0.1:18118
+QA_FILE_ORIGIN=
+# 算法下载业务后端知识文档原件时携带的 Bearer Token（通常与 QA_PROVIDER_TOKEN 一致）
+QA_FILE_TOKEN=
+# [非必填] 仅当 QA 回调/原件服务使用自签 HTTPS 时填写 CA 容器内路径；或单独为本机测试台文件端点设 Token
+# QA_PROVIDER_CA_FILE=/var/lib/test-console/certs/ca.pem
+# CONSOLE_FILE_TOKEN=
 
 # -------------------- 八、【可选】内网向量模型（Embedding）与重排序模型（Rerank）热接入 ----
 # 说明：
@@ -296,10 +314,13 @@ SOP_RESULT_ALLOW_HTTP_URLS=
 # RISK_INTERPRETATION_MODEL_RETRIES=3
 # RISK_INTERPRETATION_VALIDATION_RETRIES=3
 
-# -------------------- 十、【可选】测试控制台外部 SOP 标杆预设文件 ----------------
-# 优先级：外置 JSON 文件（本项） > 数据目录已置顶 SOP 标杆 > 代码内置脱敏长文合成预设。
+# -------------------- 十、【可选】测试控制台扩展配置（标杆预设 / 离线 ASR） --------
+# 1) 外部 SOP 标杆预设文件（优先级：外置 JSON > 数据目录置顶标杆 > 内置脱敏预设）
 # 需填写容器内路径（如将文件放入宿主机 \${DATA_DIR}/console/sop-presets.json，则填 /var/lib/test-console/sop-presets.json）
 # CONSOLE_SOP_PRESETS_FILE=/var/lib/test-console/sop-presets.json
+# 2) [非必填] 测试台音频上传直连离线 ASR 服务（仅研发/测试联调用，生产无 ASR 服务保持注释留空即可）
+# CONSOLE_ASR_BASE_URL=http://10.x.x.x:18080
+# CONSOLE_ASR_HOTWORD_ID=
 EOF
   chmod 600 "${STAGE_DIR}/.env"
 
@@ -320,23 +341,31 @@ cat > "${STAGE_DIR}/README.txt" <<EOF
 1. 校验文件完整性：
    sha256sum -c SHA256SUMS.txt
 
-2. 全新部署（单 app 容器，外接内网 OceanBase OBProxy 2881 或外部 MySQL 8.0）：
-   # 确认 DBA 已建库授权，并编辑 .env 填好外接 DATABASE_URL、HIAGENT_API_KEY、端口与宿主机目录
+2. 核对并补齐 .env（必看）：
+   - 生产 OceanBase 连接串与 HiAgent 调用信息已预填（请现场核对端口与目录）；
+   - 业务后端异步回调（SOP_RESULT_* / QA_PROVIDER_* / QA_FILE_*）已展开留空，请按第 3.3 节填入生产业务后端地址与 Token。
+
+3. 【从 v2.0.2 升级必做】清理 21 张不规范旧算法表（不碰任何业务 icc_* 表）：
+   # 先停旧容器：bash deploy.sh --no-mkdir down（严禁加 -v）
+   # 再在生产库（如 ccpwicc）执行本目录 sql/drop_legacy_21_tables.sql（完整 SQL 亦附于 DEPLOY_README.md 第 5.3.2 节）
+   # 启动 ${VERSION} 后将自动幂等建齐 21 张 icc_ai_* 规范表，随后请重新同步生产知识手册与 FAQ。
+
+4. 全新部署 / 启动（单 app 容器，外接内网 OceanBase OBProxy 或外部 MySQL 8.0）：
    mkdir -p data/console logs && chown -R 10001:10001 data/console logs
    bash deploy.sh --no-mkdir check
    bash deploy.sh --no-mkdir load ./images
    bash deploy.sh --no-mkdir up
 
-3. 旧版本平滑升级（严格保留现网 .env，不覆盖 HiAgent 与数据库配置）：
+5. 旧版本平滑升级（严格保留现网 .env，不覆盖 HiAgent 与数据库配置）：
    # 在既有部署目录执行（加 --sync-config 可自动备份并更新 docker-compose.yaml / config.prod.yaml）：
    bash deploy.sh --no-mkdir upgrade --sync-config /path/to/${BUNDLE_NAME} ${VERSION}
 
-4. 修改 .env 或 config.prod.yaml 后正确生效方式：
+6. 修改 .env 或 config.prod.yaml 后正确生效方式：
    # 切勿用 docker restart（不会重读 .env，且 vi 改 config.prod.yaml 换 inode 后容器内不可见）
    bash deploy.sh --no-mkdir restart
 
-5. 完整运维手册（含外接 OceanBase OBProxy 2881 连接转义、旧 PG 迁移与彻底清理）：
-   见本目录 docs/intranet-production-deploy.md（或 DEPLOY_README.md）
+7. 完整运维手册（含 21 表删表 SQL、双向回调详解、OceanBase 转义、旧 PG 清理与上线验收清单）：
+   见本目录 DEPLOY_README.md（或 docs/intranet-production-deploy.md）
 EOF
 
 echo "=== 4. 生成校验和并输出产物 ==="

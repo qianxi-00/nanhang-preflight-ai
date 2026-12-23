@@ -1,4 +1,37 @@
-# 南航航前协作 AI 平台 — 内网生产部署与运维手册
+# 南航航前协作 AI 平台 — 内网生产部署与运维手册（v2.1.1）
+
+## 0. `v2.1.1` 变更总览与生产升级必读（从 `v2.0.2` 升级必看）
+
+若内网生产环境当前运行的是 **`v2.0.2`（或更早版本）**，本次升级至 **`v2.1.1`** 累计包含跨多轮开发与测试验收的全部核心变更，上线前请务必通读本节：
+
+1. **数据库 21 张算法表规范整改（重大变更 · 必做清表）**：
+   - `v2.0.2` 使用的 21 张无前缀旧表（`sop_v07_*`、`sop_v08_*`、`qa_*`、`risk_interpretation_runs`）已全部重构为符合公司数据库规范的 21 张 **`icc_ai_*`** 表（单列 `BIGINT AUTO_INCREMENT` 代理主键、7 项通用审计字段、0 物理外键、全中文表/列注释、`UK_AI_*`/`IDX_AI_*` 标准索引、0 个 `TIMESTAMP` 列）。
+   - **生产库（如 `ccpwicc`）此前未上线 `v2.1.0`，库内仍残留旧版不规范 21 张表**。本次上线**必须先停旧容器、按第 5.3.2 节执行删表 SQL（或直接执行交付包内 `sql/drop_legacy_21_tables.sql`）清理旧 21 表**，再启动 `v2.1.1` 自动幂等建齐 21 张 `icc_ai_*` 表（全程**绝不触碰 Java 业务后端任何 `icc_*` 表**）。
+   - 若某环境需保留旧库数据，请勿直接删表，改按第 5.3.3 节使用镜像内置迁移工具 `python -m tools.migrate_tables_to_icc_ai` 完成停服迁移与对账后再清理旧表。
+2. **全链路时区固化为北京时间（`Asia/Shanghai`）**：
+   - 容器环境变量 `TZ=Asia/Shanghai`、Python 滚动日志时间、数据库审计字段（`create_time` / `update_time`）统一固定为 UTC+8，避免 UTC/北京时间 8 小时偏移。
+3. **智能问答（QA）无向量生产形态核心升级**：
+   - 在生产无 Embedding/Rerank 模型条件下，新增**方案 B 无向量前置全量 LLM FAQ 路由**（去重启用 FAQ `<= 80` 条时携带关键词交 `faq_match` 语义精判，并与文档检索并行执行，解决口语改写/相似问无法命中 FAQ 问题；未来配置 `QA_EMBEDDING_BASE_URL` 后零代码自动切回向量召回）；
+   - 新增同题同答重复 FAQ 规范去重（同题不同答仍严格拒答）、标题管理前缀（如 `【...】`）兼容、跨会话无关历史自动隔离、阿拉伯/中文（1–10）短数字+单位等价与多文档防饿死配额。
+4. **统一测试控制台升级与 `.env` 回调项补齐**：
+   - 测试台新增原型对齐 SOP 规则编辑器与可选离线 ASR 音频上传转写（不配置 `CONSOLE_ASR_BASE_URL` 时零侵入）；
+   - `.env` 与 `docker-compose.yaml` 全量补齐业务后端双向回调变量（`SOP_RESULT_*`、`QA_PROVIDER_*`、`QA_FILE_*`），并将 `CONSOLE_FILE_TOKEN` 与 `QA_FILE_TOKEN` 解耦，防止同时对接业务后端与本机测试台时出现 401。
+5. **HiAgent 工作流核对**：
+   - 本次 `docs/生产HiAgentDSL/南航航前协作.yaml` 与 `v2.0.2` 相比**无结构变更**，原有 `HIAGENT_BASE_URL` / `HIAGENT_API_KEY` / `HIAGENT_USER_ID` 均无需更改；仅需确认生产 HiAgent 平台该工作流的 LLM 节点已按 `Retries: 0`、`MaxTokens: 16384`、`OutputFormat: json` 发布（详见第 9.2 节）。
+
+### 生产环境 `v2.0.2 → v2.1.1` 快速升级路线图（清旧表重建场景）
+
+```text
+[1] 核对交付包 SHA256SUMS.txt ──▶ [2] 核对并补齐 .env（OceanBase/HiAgent 已预填，现场补填后端回调地址与 Token）
+                                                    │
+[4] 在生产库执行第 5.3.2 节删表 SQL  ◀── [3] 停旧版 v2.0.2 容器（bash deploy.sh --no-mkdir down，严禁 -v）
+    （仅删旧 21 张无前缀算法表，不动 icc_* 业务表）
+        │
+        ▼
+[5] 导入 v2.1.1 镜像并启动（自动建齐 21 张 icc_ai_* 表） ──▶ [6] 核验 21 张新表、/healthz、readiness 并重新同步生产手册与 FAQ
+```
+
+---
 
 ## 1. 部署架构说明（纯外接 OceanBase / MySQL 8.0 单应用容器）
 
@@ -109,11 +142,28 @@ DATABASE_URL='mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:3306/preflight?ch
 | `HIAGENT_CA_FILE` | 留空 | 自签 HTTPS 填 | HiAgent 自签证书 CA 容器内路径（如 `/var/lib/test-console/certs/ca.pem`） |
 | `HIAGENT_TRANSPORT_MODE` / `HIAGENT_PREFER_SYNC_CAPABILITIES` | `async` / 3 项同步优先 | 一般不改 | 传输模式与同步优先能力（`docker-compose.yaml` 已带默认值，如需调整请在 `.env` 中覆盖而非仅改 `config.prod.yaml`；默认 `risk_interpretation`/`minutes_route`/`qa`，覆写列表须使用 JSON 数组格式如 `'["risk_interpretation","qa"]'`，切勿写空串） |
 | `QA_CHUNK_MAX_CHARS` / `QA_CHUNK_OVERLAP_CHARS` | `600` / `80` | 一般不改 | 知识库文档单切片最大字符数与重叠字符数（测试控制台动态同步该阈值） |
-| `APP_IMAGE` / `APP_VERSION` | `nanhang-preflight-ai` / `v2.0.0` | 升级时改 | 应用镜像名与版本号 |
+| `APP_IMAGE` / `APP_VERSION` | `nanhang-preflight-ai` / `v2.1.1` | 升级时改 | 应用镜像名与版本号 |
 | `APP_MEM_LIMIT` / `APP_PIDS_LIMIT` | `4g` / `512` | 可选 | 应用容器内存与进程数上限（容器默认同时启用 `no-new-privileges:true`） |
 | `LOG_LEVEL` | `INFO` | 排障时改 | 日志级别；排查问题可临时改 `DEBUG` 并 `restart` |
-| `SOP_RESULT_URL` / `SOP_RESULT_TOKEN` / `SOP_RESULT_ALLOW_HTTP_URLS` | 留空 | 对接回调时填 | 业务后端接收 SOP/纪要异步推送回调地址、独立 Token 与 HTTP 放行白名单 |
+| `SOP_RESULT_URL` / `SOP_RESULT_TOKEN` / `SOP_RESULT_ALLOW_HTTP_URLS` | 展开留空 | **对接后端必填** | SOP/纪要异步推送回调完整 URL、独立回调 Token（不可与 `SERVICE_TOKEN` 相同）与明文 HTTP 放行白名单；详见第 3.3 节 |
+| `QA_PROVIDER_BASE_URL` / `QA_PROVIDER_TOKEN` | 展开留空（回退本机测试台） | **对接后端必填** | QA 文档状态回调地址（只填 `协议://IP:端口`）与回调 Token；详见第 3.3 节 |
+| `QA_FILE_ORIGIN` / `QA_FILE_TOKEN` | 展开留空（回退本机测试台） | **对接后端必填** | QA 知识文档原件下载源白名单（业务后端放第 1 位）与下载鉴权 Token；详见第 3.3 节 |
+| `SOP_RESULT_CA_FILE` / `SOP_RESULT_SUCCESS_CODES` / `QA_PROVIDER_CA_FILE` / `CONSOLE_FILE_TOKEN` / `CONSOLE_ASR_*` | 默认注释留空 | **非必填** | 自签 HTTPS 回调 CA、自定义回调成功码、测试台独立下载 Token 与测试台离线 ASR 接入；无特殊需求保持注释留空即可 |
 | `QA_EMBEDDING_*` / `QA_RERANK_*` | **默认注释关闭** | 进阶按需启用 | 详见第 9.1 节，内网交付默认关闭，严禁向模板写入真实 API Key |
+
+### 3.3 业务后端双向鉴权与异步回调配置详解（现场联调必读）
+
+算法服务与 Java 业务后端之间存在 **1 条入站调用 + 3 条出站回调/拉取链路**，每一项的 URL 粒度与 Token 归属如下：
+
+| 方向与链路 | `.env` 变量名 | 填写格式与示例 | 关键注意事项（避坑必看） |
+|---|---|---|---|
+| **入站**：业务后端调算法（SOP / QA / 风险解读统一） | `SERVICE_TOKEN` | 任意双方约定强 Token（生产包已预填） | 三模块默认共用同一个 `SERVICE_TOKEN`，业务后端请求头传 `Authorization: Bearer <SERVICE_TOKEN>`；若关闭鉴权可设 `AUTH_DISABLED=true` |
+| **出站 1**：算法推送 SOP/纪要结果给业务后端 | `SOP_RESULT_URL`<br>`SOP_RESULT_TOKEN`<br>`SOP_RESULT_ALLOW_HTTP_URLS` | `SOP_RESULT_URL=http://10.x.x.x:8088/api/v1/sop-provider/task-results`<br>`SOP_RESULT_TOKEN=<后端回调Token>`<br>`SOP_RESULT_ALLOW_HTTP_URLS=http://10.x.x.x:8088/api/v1/sop-provider/task-results` | 1. 必须填**完整路径 URL**；<br>2. **`SOP_RESULT_TOKEN` 严禁与 `SERVICE_TOKEN` 相同**，否则 `sender` 进程启动会直接报错拒绝；<br>3. 只要是明文 `http://`，必须把同一完整 URL 原样填入 `SOP_RESULT_ALLOW_HTTP_URLS` 放行（`https://` 留空即可）；<br>4. `SOP_RESULT_URL` 留空时 `sender` 自动跳过不报错 |
+| **出站 2**：算法推送 QA 文档解析状态给业务后端 | `QA_PROVIDER_BASE_URL`<br>`QA_PROVIDER_TOKEN` | `QA_PROVIDER_BASE_URL=http://10.x.x.x:8088`<br>`QA_PROVIDER_TOKEN=<后端回调Token>` | 1. **只填 `协议://IP:端口`**，**不要**在末尾加 `/api/v1/...`（算法会自动拼接 `/api/v1/qa-provider/document-status` 并期望业务后端返回 HTTP `204`）；<br>2. 留空时默认回退到同容器测试台 `http://127.0.0.1:18118` |
+| **出站 3**：算法从业务后端下载知识文档原件 | `QA_FILE_ORIGIN`<br>`QA_FILE_TOKEN` | `QA_FILE_ORIGIN=http://10.x.x.x:8088,http://127.0.0.1:18118`<br>`QA_FILE_TOKEN=<后端文件Token>` | 1. 白名单只写 `协议://IP:端口`，多个源用英文逗号分隔；<br>2. **算法仅向第 1 个源发送 `QA_FILE_TOKEN`**，不向后续源泄漏凭证；若同时保留本机测试台上传功能，务必把**业务后端放第 1 位**、`http://127.0.0.1:18118` 放第 2 位；<br>3. `CONSOLE_FILE_TOKEN` 默认留空已与 `QA_FILE_TOKEN` 解耦，本机测试台不会报 401 |
+| **可选非必填项**（默认保持注释即可） | `SOP_RESULT_CA_FILE`<br>`SOP_RESULT_SUCCESS_CODES`<br>`QA_PROVIDER_CA_FILE`<br>`CONSOLE_ASR_BASE_URL`<br>`CONSOLE_ASR_HOTWORD_ID` | 仅在自签 HTTPS 回调（放 `${DATA_DIR}/console/certs/ca.pem`）、自定义成功码（如含 `409`）或测试台接入离线 ASR 时取消注释 | 生产标准部署无需填写，保持注释走默认即可 |
+
+> **修改回调参数后生效提醒**：填写或修改上述任意回调参数后，**切勿执行 `docker restart`**，必须执行 `bash deploy.sh --no-mkdir restart` 重建 `app` 容器，并通过 `bash deploy.sh logs sender` / `bash deploy.sh logs qa-worker` 确认无配置报错。
 
 ---
 
@@ -122,23 +172,23 @@ DATABASE_URL='mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:3306/preflight?ch
 ### 4.1 准备交付包并启动单应用容器
 
 > **交付包形态说明**：
-> - 若收到的是 **未压缩开箱目录**（`pack_offline.sh --no-split` 产物，如 `nanhang-preflight-ai-v2.0.0-offline/`），直接拷贝到目标目录（如 `/opt/nanhang-preflight-ai`）进入执行即可；
+> - 若收到的是 **未压缩开箱目录**（`pack_offline.sh --no-split` 产物，如 `南航航前协作-内网部署包-v2.1.1/` 或 `nanhang-preflight-ai-v2.1.1-offline/`），直接拷贝到目标目录（如 `/opt/nanhang-preflight-ai`）进入执行即可；
 > - 若收到的是 **`<=95 MiB` 分卷压缩包**（`*.tar.gz.part*`），先合并并解压：
 >   ```bash
->   cat nanhang-preflight-ai-v2.0.0-offline.tar.gz.part* > nanhang-preflight-ai-v2.0.0-offline.tar.gz
->   sha256sum -c nanhang-preflight-ai-v2.0.0-offline.tar.gz.parts.SHA256SUMS
->   tar -xzf nanhang-preflight-ai-v2.0.0-offline.tar.gz -C /opt/
+>   cat nanhang-preflight-ai-v2.1.1-offline.tar.gz.part* > nanhang-preflight-ai-v2.1.1-offline.tar.gz
+>   sha256sum -c nanhang-preflight-ai-v2.1.1-offline.tar.gz.parts.SHA256SUMS
+>   tar -xzf nanhang-preflight-ai-v2.1.1-offline.tar.gz -C /opt/
 >   ```
 
-确认 DBA 已执行第 2.3 节建库授权 SQL 后，进入部署目录执行：
+确认 DBA 已执行第 2.3 节建库授权 SQL（若是旧版 `v2.0.2` 库升级，先按第 5.3.2 节清理旧 21 张表）后，进入部署目录执行：
 
 ```bash
-cd /opt/nanhang-preflight-ai-v2.0.0-offline
+cd /opt/南航航前协作-内网部署包-v2.1.1
 
 # 1. 校验离线交付文件完整性
 sha256sum -c SHA256SUMS.txt
 
-# 2. 编辑 .env（必填外接 OceanBase/MySQL 的 DATABASE_URL 与 HIAGENT_API_KEY，核对端口与目录）
+# 2. 核对并编辑 .env（交付包已预填生产 OceanBase 与 HiAgent 配置；现场按第 3.3 节补填业务后端回调地址与 Token，并核对端口与目录）
 vi .env
 chmod 600 .env
 
@@ -150,10 +200,10 @@ chown -R 10001:10001 data/console logs
 # 4. 只读环境与编排预检（自动脱敏展示 DATABASE_URL 与密钥长度）
 bash deploy.sh --no-mkdir check
 
-# 5. 导入离线应用镜像（仅含 nanhang-preflight-ai-<version>.tar）
+# 5. 导入离线应用镜像（仅含 nanhang-preflight-ai-v2.1.1.tar）
 bash deploy.sh --no-mkdir load ./images
 
-# 6. 启动应用容器（自动连通外接 OceanBase/MySQL、幂等建表并等待健康检查）
+# 6. 启动应用容器（自动连通外接 OceanBase/MySQL、幂等建齐 21 张 icc_ai_* 表并等待健康检查）
 bash deploy.sh --no-mkdir up
 ```
 
@@ -163,18 +213,24 @@ bash deploy.sh --no-mkdir up
 # 1. 查看容器状态、资源占用与 /healthz
 bash deploy.sh status
 
-# 2. 核对算法接口与测试控制台 HTTP 探活
-curl -fsS http://127.0.0.1:${API_PORT:-18117}/healthz && echo " -> API OK"
-curl -fsS http://127.0.0.1:${CONSOLE_PORT:-18118}/healthz && echo " -> CONSOLE OK"
+# 2. 核对算法接口、QA 就绪度与测试控制台 HTTP 探活
+curl --noproxy '*' -fsS http://127.0.0.1:${API_PORT:-18117}/healthz && echo " -> API OK"
+curl --noproxy '*' -fsS http://127.0.0.1:${CONSOLE_PORT:-18118}/healthz && echo " -> CONSOLE OK"
+# 替换为实际 SERVICE_TOKEN 核对智能问答就绪度（预期 ready=true）
+curl --noproxy '*' -fsS -H "Authorization: Bearer <实际SERVICE_TOKEN>" \
+  http://127.0.0.1:${API_PORT:-18117}/api/v1/qa/readiness && echo ""
 
 # 3. 验证容器内可连通 HiAgent 网关（预期输出 hiagent_workflow_json）
 docker compose --env-file .env -f docker-compose.yaml exec app \
   python -m preflight_ai.app.v07_worker --probe-model
+
+# 4. 检查核心日志无异常堆栈（预期无 Traceback）
+grep -rn "Traceback" "${LOG_DIR:-./logs}/" || echo "0 Traceback OK"
 ```
 
 随后在浏览器打开 `http://<服务器IP>:<CONSOLE_PORT>`（默认 `18118`），快速点测三模块：
-1. **会议流程（SOP & 纪要）**：加载内置预设 → 启动会议 → 主会推流 → 主会末检 → 生成会议纪要，核对覆盖率、耗时与历史回放。
-2. **智能问答（溯源 & 知识库）**：上传 1 份测试手册等待状态变为 `completed`，核对「知识文档库 / 切片浏览器」最大字数阈值显示为 **`≤600` / `超600`**，再提问验证 SSE 流式回答与原文引用。
+1. **会议流程（SOP & 纪要）**：加载内置预设 → 启动会议 → 主会推流 → 主会末检 → 生成会议纪要，核对覆盖率、耗时与历史回放（若已配置 `SOP_RESULT_URL`，同步核对 `bash deploy.sh logs sender` 回调返回 `sender_delivered`）。
+2. **智能问答（溯源 & 知识库）**：同步/上传手册与 FAQ 等待状态变为 `completed`，核对切片最大字数阈值显示为 **`≤600` / `超600`**；分别验证**口语相似问命中 FAQ**（无向量方案 B）、**手册条款问答 SSE 流式原文引用**以及**无关领域问题正确拒答**。
 3. **AI 风险解读**：任选预设点击发送，核对 1–3 秒同步返回摘要、宣讲要点与手册依据。
 
 ---
@@ -253,9 +309,9 @@ cd /opt/nanhang-preflight-ai-v2.0.0-offline && bash deploy.sh down
 cd /opt/旧v1.0.x部署目录 && docker compose up -d
 ```
 
-### 5.3 从 `v2.0.2` 旧表升级至 `v2.1.0` 规范表（`icc_ai_*`）与 21 张标准表清单
+### 5.3 从 `v2.0.2` 旧表升级至 `v2.1.1` 规范表（`icc_ai_*`）与 21 张旧表清理 SQL（必读）
 
-自 `v2.1.0` 起，算法侧全部 **21 张数据库表**已完成数据库规范全面整改，满足与 Java 业务后端共享同一 OceanBase / MySQL 8.0 库时的 DBA 纳管要求（对外 REST / SSE / Webhook 接口契约保持 100% 兼容）：
+自 `v2.1.0` 起（`v2.1.1` 延续该规范并补齐 `IDX_AI_QA_TURN_FAQ_ETAG` 索引），算法侧全部 **21 张数据库表**已完成数据库规范全面整改，满足与 Java 业务后端共享同一 OceanBase / MySQL 8.0 库时的 DBA 纳管要求（对外 REST / SSE / Webhook 接口契约保持 100% 兼容）：
 
 - **统一表前缀**：全部采用 `icc_ai_<模块>_<实体>`（全小写下划线），与业务后端现有 `icc_*` 表零冲突且按字母序完整聚拢。
 - **单列 `BIGINT` 代理主键**：全部 21 张表均新增单列 `BIGINT AUTO_INCREMENT PRIMARY KEY`（命名 `<业务名>_id`，无裸 `id` 主键，无 `VARCHAR` 类型的 `id` 列）。
@@ -283,45 +339,155 @@ cd /opt/旧v1.0.x部署目录 && docker compose up -d
 | 15 | 智能问答 | `qa_faq_current` | `icc_ai_qa_faq_current` | 算法问答标准问答当前生效表 | `qa_faq_item_id` | `UK_AI_QA_FAQ_UID` |
 | 16 | 智能问答 | `qa_sessions` | `icc_ai_qa_session` | 算法智能问答会话主表 | `qa_session_id` | `UK_AI_QA_SES_CODE` |
 | 17 | 智能问答 | `qa_index_snapshots` | `icc_ai_qa_index_snapshot` | 算法问答轮次冻结文档范围快照表 | `qa_idx_snap_id` | `UK_AI_QA_ISNAP_UID` |
-| 18 | 智能问答 | `qa_turns` | `icc_ai_qa_turn` | 算法智能问答轮次记录表 | `qa_turn_id` | `UK_AI_QA_TURN_KEY`、`IDX_AI_QA_TURN_POS`、`IDX_AI_QA_TURN_QUEUE`、`IDX_AI_QA_TURN_TIME` |
+| 18 | 智能问答 | `qa_turns` | `icc_ai_qa_turn` | 算法智能问答轮次记录表 | `qa_turn_id` | `UK_AI_QA_TURN_KEY`、`IDX_AI_QA_TURN_POS`、`IDX_AI_QA_TURN_QUEUE`、`IDX_AI_QA_TURN_TIME`、`IDX_AI_QA_TURN_FAQ_ETAG` |
 | 19 | 智能问答 | `qa_sync_heads` | `icc_ai_qa_sync_head` | 算法问答知识同步版本头表 | `qa_sync_head_id` | `UK_AI_QA_SHEAD_KEY` |
 | 20 | 智能问答 | `qa_sync_receipts` | `icc_ai_qa_sync_receipt` | 算法问答知识同步幂等回执表 | `qa_sync_receipt_id` | `UK_AI_QA_SRCPT_KEY` |
 | 21 | 风险解读 | `risk_interpretation_runs` | `icc_ai_risk_run` | 算法AI风险解读留痕表 | `risk_run_id` | `UK_AI_RISK_RUN_UID`、`IDX_AI_RISK_REQ`、`IDX_AI_RISK_RULE_TIME`、`IDX_AI_RISK_TIME` |
 
 > **7 个通用审计字段标准定义（全 21 张表统一包含）**：`creator_staff_num VARCHAR(50) NOT NULL DEFAULT 'system'`、`creator_staff_name VARCHAR(50) NOT NULL DEFAULT '算法服务'`、`create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP`、`update_staff_num VARCHAR(50) NOT NULL DEFAULT 'system'`、`update_staff_name VARCHAR(50) NOT NULL DEFAULT '算法服务'`、`update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`、`deleted TINYINT(1) NOT NULL DEFAULT 0`（`0未删除/1已删除`）。
 
-#### 5.3.2 内网生产库（`ccpwicc`，无需迁移旧数据）清表重建流程
+#### 5.3.2 内网生产库（`ccpwicc`，无需迁移旧数据）清旧表重建全流程与完整 SQL
 
-内网生产库如无需保留 `v2.0.2` 联调期旧数据，可直接按以下 4 步清理旧表并由 `v2.1.0` 全自动建齐 21 张 `icc_ai_*` 规范表（全程绝不触碰 Java 业务后端任何 `icc_*` 表）：
+内网生产库此前停留在 `v2.0.2`，库内存在 21 张无前缀旧算法表（不规范旧表）。若无需保留旧算法联调数据，请严格按以下 **4 个步骤** 先停服清理旧表、再启动 `v2.1.1` 自动建齐 21 张 `icc_ai_*` 规范表（**全程绝不触碰 Java 业务后端任何 `icc_*` 表**）：
 
+> **完整脚本文件位置**：交付包内 `sql/drop_legacy_21_tables.sql`（源码仓库 `deploy/intranet/sql/drop_legacy_21_tables.sql`）。下方已贴出与脚本完全一致的 SQL，可直接复制在 OceanBase / MySQL 客户端逐段执行。
+
+##### 第 1 步：停止旧版 `v2.0.2` 算法容器（防止旧进程并发写入或重建旧表）
 ```bash
-# 步骤 1：停止旧版 v2.0.2 算法容器（绝不加 -v，保留宿主机 .env 与 ${DATA_DIR}/console）
+# 进入现有生产部署目录（严禁加 -v，保留宿主机 .env 与 ${DATA_DIR}/console）
 cd /opt/nanhang-preflight-ai-现有部署目录
 bash deploy.sh --no-mkdir down
-
-# 步骤 2：在目标 OceanBase / MySQL 库（如 ccpwicc）执行旧表清理脚本
-#         脚本位置：离线交付包内 sql/drop_legacy_21_tables.sql（源码仓库 deploy/intranet/sql/drop_legacy_21_tables.sql）
-#         1) 先执行第 1 步只读 SELECT，确认仅命中 21 张无前缀旧算法表（不涉及任何 icc_* 业务表）；
-#         2) 执行第 2 步按外键子表->父表严格排序的 21 条 DROP TABLE IF EXISTS；
-#         3) 执行第 3.1 步复核 SELECT，确认旧表残留为 0 行。
-
-# 步骤 3：按第 5.1 节同步并启动 v2.1.0 应用容器（保留原 .env，容器启动自动幂等建齐 21 张 icc_ai_* 表）
-bash deploy.sh --no-mkdir upgrade --sync-config /tmp/nanhang-preflight-ai-v2.1.0-offline v2.1.0
-
-# 步骤 4：执行 drop_legacy_21_tables.sql 第 3.2 步核验 SQL（预期 COUNT(*) = 21），并按第 4.2 节探活验收
-bash deploy.sh status
 ```
 
-核验新版 21 张规范表的参考 SQL（亦已包含在离线包 `sql/drop_legacy_21_tables.sql` / 源码仓库 `deploy/intranet/sql/drop_legacy_21_tables.sql` 第 3.2 步）：
+##### 第 2 步：在生产库（`ccpwicc`）执行删前只读核对 SQL
+连接目标库后先执行只读查询，确认仅命中无前缀旧算法表，**不包含任何业务 `icc_*` 表**：
 ```sql
+-- 2.1 删前只读核对：列出当前库 DATABASE() 中实际命中的旧版 21 张算法表
+SELECT
+    table_schema,
+    table_name,
+    table_rows,
+    create_time
+FROM information_schema.tables
+WHERE table_schema = DATABASE()
+  AND table_name IN (
+    'sop_v07_meetings',
+    'sop_v07_segments',
+    'sop_v07_batches',
+    'sop_v07_tasks',
+    'sop_v07_artifacts',
+    'sop_v07_attempts',
+    'sop_v08_outbox',
+    'qa_index_documents',
+    'qa_index_versions',
+    'qa_index_chunks',
+    'qa_index_postings',
+    'qa_index_outbox',
+    'qa_faq_snapshots',
+    'qa_faq_head',
+    'qa_faq_current',
+    'qa_sessions',
+    'qa_index_snapshots',
+    'qa_turns',
+    'qa_sync_heads',
+    'qa_sync_receipts',
+    'risk_interpretation_runs'
+  )
+ORDER BY table_name;
+```
+
+##### 第 3 步：按外键依赖顺序（子表 → 父表）安全删除 21 张旧算法表并复核
+```sql
+-- 3.1 SOP 审查与纪要模块（7 张：子表 -> 中间表 -> 会议主表）
+DROP TABLE IF EXISTS `sop_v08_outbox`;
+DROP TABLE IF EXISTS `sop_v07_attempts`;
+DROP TABLE IF EXISTS `sop_v07_artifacts`;
+DROP TABLE IF EXISTS `sop_v07_tasks`;
+DROP TABLE IF EXISTS `sop_v07_batches`;
+DROP TABLE IF EXISTS `sop_v07_segments`;
+DROP TABLE IF EXISTS `sop_v07_meetings`;
+
+-- 3.2 智能问答与知识库模块（13 张：子表 -> 版本表 -> 文档/会话/FAQ 父表 & 同步台账）
+DROP TABLE IF EXISTS `qa_index_postings`;
+DROP TABLE IF EXISTS `qa_index_chunks`;
+DROP TABLE IF EXISTS `qa_index_outbox`;
+DROP TABLE IF EXISTS `qa_index_versions`;
+DROP TABLE IF EXISTS `qa_index_documents`;
+DROP TABLE IF EXISTS `qa_turns`;
+DROP TABLE IF EXISTS `qa_faq_head`;
+DROP TABLE IF EXISTS `qa_sessions`;
+DROP TABLE IF EXISTS `qa_faq_snapshots`;
+DROP TABLE IF EXISTS `qa_faq_current`;
+DROP TABLE IF EXISTS `qa_index_snapshots`;
+DROP TABLE IF EXISTS `qa_sync_receipts`;
+DROP TABLE IF EXISTS `qa_sync_heads`;
+
+-- 3.3 AI 风险解读模块（1 张）
+DROP TABLE IF EXISTS `risk_interpretation_runs`;
+
+-- 3.4 删后复核：确认旧 21 张算法表残留为 0 行
+SELECT
+    table_schema,
+    table_name
+FROM information_schema.tables
+WHERE table_schema = DATABASE()
+  AND table_name IN (
+    'sop_v07_meetings',
+    'sop_v07_segments',
+    'sop_v07_batches',
+    'sop_v07_tasks',
+    'sop_v07_artifacts',
+    'sop_v07_attempts',
+    'sop_v08_outbox',
+    'qa_index_documents',
+    'qa_index_versions',
+    'qa_index_chunks',
+    'qa_index_postings',
+    'qa_index_outbox',
+    'qa_faq_snapshots',
+    'qa_faq_head',
+    'qa_faq_current',
+    'qa_sessions',
+    'qa_index_snapshots',
+    'qa_turns',
+    'qa_sync_heads',
+    'qa_sync_receipts',
+    'risk_interpretation_runs'
+  )
+ORDER BY table_name;
+```
+
+##### 第 4 步：部署并启动 `v2.1.1`，核验新 21 张 `icc_ai_*` 规范表与业务重同步
+- **方式 A（使用新目录独立部署，推荐首次切 `v2.1.1` 并复用新 `.env` 模板）**：按第 4.1 节进入 `南航航前协作-内网部署包-v2.1.1/`，核对 `.env` 中已预填的生产 OceanBase / HiAgent 配置并补齐业务后端回调变量，执行 `bash deploy.sh --no-mkdir check && bash deploy.sh --no-mkdir load ./images && bash deploy.sh --no-mkdir up`。
+- **方式 B（在既有部署目录原地平滑升级）**：先手工补充新回调变量到既有 `.env`，再同步新版 `deploy.sh` 并执行：
+  ```bash
+  bash deploy.sh --no-mkdir upgrade --sync-config /path/to/南航航前协作-内网部署包-v2.1.1 v2.1.1
+  ```
+
+应用容器启动成功后，在目标库执行以下核验 SQL（预期 `icc_ai_table_count = 21`、`fk_count = 0`）：
+```sql
+-- 4.1 核验 21 张 icc_ai_* 规范表已建齐（预期返回 21）
 SELECT COUNT(*) AS icc_ai_table_count
 FROM information_schema.tables
 WHERE table_schema = DATABASE()
   AND table_name LIKE 'icc_ai_%';
--- 预期返回：21
+
+-- 4.2 列出 21 张新表及中文表注释
+SELECT table_name, table_comment
+FROM information_schema.tables
+WHERE table_schema = DATABASE()
+  AND table_name LIKE 'icc_ai_%'
+ORDER BY table_name;
+
+-- 4.3 核验 0 物理外键（预期返回 0）
+SELECT COUNT(*) AS fk_count
+FROM information_schema.table_constraints
+WHERE table_schema = DATABASE()
+  AND table_name LIKE 'icc_ai_%'
+  AND constraint_type = 'FOREIGN KEY';
 ```
 
-> **提示**：清理重建完成后，请通过业务后端或测试控制台重新同步知识手册与 FAQ，使知识库按 600 字切片重新入库。
+> **上线后必做**：清表重建完成后，请由业务管理后台（或测试控制台）**重新触发一次生产知识文档与标准 QA（FAQ）全量同步**，使知识库按 600 字切片与新版倒排索引重新入库，随后按第 4.2 节执行接口与功能验收。
 
 #### 5.3.3 开发 / 测试环境（需保留既有数据）无损迁移流程
 
