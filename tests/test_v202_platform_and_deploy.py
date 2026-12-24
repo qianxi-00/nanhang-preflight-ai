@@ -862,6 +862,8 @@ def test_p5_deploy_sh_safe_env_parser_dir_guard_and_upgrade_rollback(tmp_path):
     test_env.write_text(
         "DATABASE_URL='mysql+pymysql://preflight:realpass@10.0.0.8:2881/preflight?charset=utf8mb4'\n"
         'HIAGENT_API_KEY=real-key\n'
+        'SERVICE_TOKEN=test-service-token-v212\n'
+        'CONSOLE_ACCESS_PASSWORD=test-console-pass-v212\n'
         'APP_IMAGE=nanhang-preflight-ai\n'
         'APP_VERSION=v2.0.1\n'
         'DATA_DIR=./data\n'
@@ -933,19 +935,21 @@ def test_p9_p10_compose_hardening_docs_alignment_and_security_defaults_preserved
     assert set(compose_data['services']) == {'app'}
     app = compose_data['services']['app']
 
-    # P10 hardening options
+    # P10 hardening options (v2.1.2 adds cap_drop: ALL and eliminates hardcoded default SERVICE_TOKEN)
     assert app['security_opt'] == ['no-new-privileges:true']
+    assert app['cap_drop'] == ['ALL']
     assert str(app['pids_limit']) == '${APP_PIDS_LIMIT:-512}'
     assert str(app['mem_limit']) == '${APP_MEM_LIMIT:-4g}'
 
-    # Decision #4: security defaults MUST NOT change
+    # Decision #4 + v2.1.2 security hardening: fail-closed SERVICE_TOKEN (no hardcoded fallback)
     ports = app['ports']
     assert any('${CONSOLE_BIND:-0.0.0.0}:${CONSOLE_PORT:-18118}:18118' == p for p in ports)
     env = app['environment']
     assert env['CONSOLE_ENABLED'] == '${CONSOLE_ENABLED:-true}'
     assert env['CONSOLE_ACCESS_PASSWORD'] == '${CONSOLE_ACCESS_PASSWORD:-}'
-    assert env['SERVICE_TOKEN'] == '${SERVICE_TOKEN:-NH-Preflight-AI-2026}'
-    assert env['CONSOLE_SOP_TOKEN'] == '${SERVICE_TOKEN:-NH-Preflight-AI-2026}'
+    assert env['SERVICE_TOKEN'].startswith('${SERVICE_TOKEN:?')
+    assert env['CONSOLE_SOP_TOKEN'].startswith('${SERVICE_TOKEN:?')
+    assert 'NH-Preflight-AI-2026' not in (REPO_ROOT / 'deploy' / 'intranet' / 'docker-compose.yaml').read_text(encoding='utf-8')
 
     # .env.example & pack_offline.sh expose APP_MEM_LIMIT / APP_PIDS_LIMIT without altering defaults
     for fname in ('.env.example', 'pack_offline.sh'):
@@ -1177,6 +1181,8 @@ def test_deploy_p1_4_p2_3_p3_6_rollback_configs_dir_guard_and_env_edge_cases(tmp
     test_env.write_text(
         "DATABASE_URL='mysql+pymysql://preflight:realpass@10.0.0.8:2881/preflight?charset=utf8mb4'\n"
         'HIAGENT_API_KEY=real-key\n'
+        'SERVICE_TOKEN=test-service-token-v212\n'
+        'CONSOLE_ACCESS_PASSWORD=test-console-pass-v212\n'
         'APP_IMAGE=nanhang-preflight-ai\n'
         'APP_VERSION=v2.0.1\n'
         'DATA_DIR=./data\n'
@@ -1276,6 +1282,8 @@ def test_deploy_r2_p3_1_bad_version_fails_before_sync_upgrade_configs(tmp_path):
     test_env.write_text(
         "DATABASE_URL='mysql+pymysql://preflight:realpass@10.0.0.8:2881/preflight?charset=utf8mb4'\n"
         'HIAGENT_API_KEY=real-key\n'
+        'SERVICE_TOKEN=test-service-token-v212\n'
+        'CONSOLE_ACCESS_PASSWORD=test-console-pass-v212\n'
         'APP_IMAGE=nanhang-preflight-ai\n'
         'APP_VERSION=v2.0.1\n'
         'DATA_DIR=./data\n'

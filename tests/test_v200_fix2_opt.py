@@ -492,7 +492,7 @@ def test_deploy_sh_acl_order_noproxy_and_lf():
     text = raw.decode('utf-8')
     chmod_idx = text.index('elif command -v setfacl')
     block = text[chmod_idx:chmod_idx + 500]
-    assert block.index('chmod 0750') < block.index('setfacl -R -m u:10001:rwx,m::rwx')
+    assert block.index('chmod 0750') < block.index('setfacl -R -P -m u:10001:rwx,m::rwx')
     assert 'setfacl -d -m u:10001:rwx,m::rwx' in block
     assert "curl --noproxy '*' -fsS -m 3 \"http://127.0.0.1:${API_PORT}/healthz\"" in text
     assert "curl --noproxy '*' -fsS -m 3 \"http://127.0.0.1:${CONSOLE_PORT}/healthz\"" in text

@@ -552,7 +552,9 @@ def test_dockerfile_multistage_and_pyproject_slimming():
     assert 'AS runtime' in dockerfile
     assert 'UV_NO_CACHE=1' in dockerfile
     assert 'uv sync --frozen --no-dev' in dockerfile
-    assert 'rm -f /app/tools/test_console/web_test.mjs' in dockerfile
+    dockerignore = [line.strip() for line in (REPO_ROOT / '.dockerignore').read_text(encoding='utf-8').splitlines()]
+    assert 'tools/test_console/web_test.mjs' in dockerignore
+    assert '--no-server-header' in dockerfile
     assert 'USER 10001:10001' in dockerfile
     runtime_part = dockerfile.split('FROM python:3.12-slim AS runtime', 1)[1]
     assert '/usr/local/bin/uv' not in runtime_part
