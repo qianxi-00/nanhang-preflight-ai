@@ -203,8 +203,15 @@ cp "${SCRIPT_DIR}/sql/drop_legacy_21_tables.sql" "${STAGE_DIR}/sql/drop_legacy_2
 chmod 0644 "${STAGE_DIR}/sql/drop_legacy_21_tables.sql"
 if [[ -f "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" ]]; then
   cp "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" "${STAGE_DIR}/docs/intranet-production-deploy.md"
+  chmod 0644 "${STAGE_DIR}/docs/intranet-production-deploy.md"
+fi
+if [[ -f "${REPO_ROOT}/docs/deployment/intranet-upgrade-guide.md" ]]; then
+  cp "${REPO_ROOT}/docs/deployment/intranet-upgrade-guide.md" "${STAGE_DIR}/DEPLOY_README.md"
+  cp "${REPO_ROOT}/docs/deployment/intranet-upgrade-guide.md" "${STAGE_DIR}/docs/intranet-upgrade-guide.md"
+  chmod 0644 "${STAGE_DIR}/DEPLOY_README.md" "${STAGE_DIR}/docs/intranet-upgrade-guide.md"
+elif [[ -f "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" ]]; then
   cp "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" "${STAGE_DIR}/DEPLOY_README.md"
-  chmod 0644 "${STAGE_DIR}/docs/intranet-production-deploy.md" "${STAGE_DIR}/DEPLOY_README.md"
+  chmod 0644 "${STAGE_DIR}/DEPLOY_README.md"
 fi
 if [[ -f "${REPO_ROOT}/docs/生产HiAgentDSL/南航航前协作.yaml" ]]; then
   cp "${REPO_ROOT}/docs/生产HiAgentDSL/南航航前协作.yaml" "${STAGE_DIR}/docs/南航航前协作.yaml"
@@ -398,37 +405,20 @@ else
 fi
 
 cat > "${STAGE_DIR}/README.txt" <<EOF
-南航航前协作 AI 平台 — 内网生产离线交付包（${VERSION}，纯外接 OceanBase / MySQL 8.0）
+南航航前协作 AI 平台 — 内网生产离线交付包（${VERSION}）
 ========================================================================
 
-1. 校验文件完整性：
-   sha256sum -c SHA256SUMS.txt
+升级步骤与数据库清理 SQL 请直接看本目录 DEPLOY_README.md（精简直达版）：
+  - 从 v2.0.2 升级：停旧容器 -> 执行 sql/drop_legacy_21_tables.sql 清理旧 21 表 -> 补填 .env 回调 -> 启动并重同步知识库
+  - 从 v2.1.0/v2.1.1 升级：不用删表，补齐 .env 中 CONSOLE_ACCESS_PASSWORD 后执行：
+      bash deploy.sh --no-mkdir upgrade --sync-config /path/to/${BUNDLE_NAME} ${VERSION}
 
-2. 核对并补齐 .env（必看）：
-   - 必须替换为高熵随机 SERVICE_TOKEN 与高强度 CONSOLE_ACCESS_PASSWORD（开启控制台时必填），并核对 DATABASE_URL 与 HIAGENT_API_KEY；
-   - 业务后端异步回调（SOP_RESULT_* / QA_PROVIDER_* / QA_FILE_*）已展开留空，请按第 3.3 节填入生产业务后端地址与 Token。
+快速命令：
+  sha256sum -c SHA256SUMS.txt
+  bash deploy.sh --no-mkdir check && bash deploy.sh --no-mkdir load ./images && bash deploy.sh --no-mkdir up
+  bash deploy.sh --no-mkdir restart   # 修改 .env 后必须用此命令生效，切勿用 docker restart
 
-3. 【从 v2.0.2 升级必做】清理 21 张不规范旧算法表（不碰任何业务 icc_* 表）：
-   # 先停旧容器：bash deploy.sh --no-mkdir down（严禁加 -v）
-   # 再在生产库（如 ccpwicc）执行本目录 sql/drop_legacy_21_tables.sql（完整 SQL 亦附于 DEPLOY_README.md 第 5.3.2 节）
-   # 启动 ${VERSION} 后将自动幂等建齐 21 张 icc_ai_* 规范表，随后请重新同步生产知识手册与 FAQ。
-
-4. 全新部署 / 启动（单 app 容器，外接内网 OceanBase OBProxy 或外部 MySQL 8.0）：
-   mkdir -p data/console logs && chown -hR 10001:10001 data/console logs
-   bash deploy.sh --no-mkdir check
-   bash deploy.sh --no-mkdir load ./images
-   bash deploy.sh --no-mkdir up
-
-5. 旧版本平滑升级（严格保留现网 .env，不覆盖 HiAgent 与数据库配置）：
-   # 在既有部署目录执行（加 --sync-config 可自动备份并更新 docker-compose.yaml / config.prod.yaml）：
-   bash deploy.sh --no-mkdir upgrade --sync-config /path/to/${BUNDLE_NAME} ${VERSION}
-
-6. 修改 .env 或 config.prod.yaml 后正确生效方式：
-   # 切勿用 docker restart（不会重读 .env，且 vi 改 config.prod.yaml 换 inode 后容器内不可见）
-   bash deploy.sh --no-mkdir restart
-
-7. 完整运维手册（含 21 表删表 SQL、双向回调详解、OceanBase 转义、旧 PG 清理与上线验收清单）：
-   见本目录 DEPLOY_README.md（或 docs/intranet-production-deploy.md）
+完整运维参考手册见 docs/intranet-production-deploy.md
 EOF
 
 chmod 0644 "${STAGE_DIR}/README.txt"
