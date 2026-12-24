@@ -27,7 +27,7 @@ services:
         format: raw
       - path: ${SOP_V08_RUNTIME_DIR}/api.env
         format: raw
-    command: [uvicorn, 'preflight_ai.app.v07_api:create_app', --factory, --host, 0.0.0.0, --port, '8443', --no-access-log, --ssl-keyfile, /run/tls/server.key, --ssl-certfile, /run/tls/server.crt]
+    command: [uvicorn, 'preflight_ai.app.v07_api:create_app', --factory, --host, 0.0.0.0, --port, '8443', --no-access-log, --no-server-header, --ssl-keyfile, /run/tls/server.key, --ssl-certfile, /run/tls/server.crt]
     volumes:
       - '${SOP_V08_TLS_DIR:?}:/run/tls:ro'
       - '${SOP_V08_RUNTIME_DIR}/config:/run/config:ro'
@@ -76,7 +76,7 @@ services:
       - '../docs/modules/sop_review/openapi.json:/docs/modules/sop_review/openapi.json:ro'
       - '${SOP_V08_TLS_DIR}:/run/tls:ro'
       - '${SOP_V08_RUNTIME_DIR}/inbox:/inbox'
-    command: [uvicorn, 'v08_receiver:create_app', --factory, --app-dir, /app/acceptance, --host, 0.0.0.0, --port, '8443', --no-access-log, --ssl-keyfile, /run/tls/server.key, --ssl-certfile, /run/tls/server.crt]
+    command: [uvicorn, 'v08_receiver:create_app', --factory, --app-dir, /app/acceptance, --host, 0.0.0.0, --port, '8443', --no-access-log, --no-server-header, --ssl-keyfile, /run/tls/server.key, --ssl-certfile, /run/tls/server.crt]
     ports:
       - '${SOP_V08_BIND:-127.0.0.1}:18129:8443'
 networks:

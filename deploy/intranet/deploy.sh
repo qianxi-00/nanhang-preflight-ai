@@ -42,9 +42,15 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --env-file)    ENV_FILE="$2"; shift 2 ;;
-    --data-dir)    OVERRIDE_DATA_DIR="$2"; shift 2 ;;
-    --log-dir)     OVERRIDE_LOG_DIR="$2"; shift 2 ;;
+    --env-file)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "[ERROR] 参数 --env-file 缺少路径值。" >&2; exit 1; }
+      ENV_FILE="$2"; shift 2 ;;
+    --data-dir)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "[ERROR] 参数 --data-dir 缺少路径值。" >&2; exit 1; }
+      OVERRIDE_DATA_DIR="$2"; shift 2 ;;
+    --log-dir)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "[ERROR] 参数 --log-dir 缺少路径值。" >&2; exit 1; }
+      OVERRIDE_LOG_DIR="$2"; shift 2 ;;
     --no-mkdir)    NO_MKDIR=1; shift ;;
     -h|--help)     usage; exit 0 ;;
     *)             break ;;
@@ -78,6 +84,24 @@ redact_database_url() {
   printf '%s\n' "$raw" | sed -E 's|^([a-zA-Z0-9+._-]+://[^:/]+):[^/]*@|\1:***@|'
 }
 
+strip_url_userinfo() {
+  local raw="${1:-}"
+  if [[ -z "$raw" ]]; then
+    echo "<未配置>"
+    return 0
+  fi
+  printf '%s\n' "$raw" | sed -E 's|^([a-zA-Z0-9+._-]+://)[^/]*@|\1|'
+}
+
+is_truthy() {
+  local raw
+  raw="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  case "$raw" in
+    true|1|yes|on) return 0 ;;
+    *)             return 1 ;;
+  esac
+}
+
 warn_legacy_postgres() {
   local legacy_pg
   legacy_pg="$(docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}' 2>/dev/null | grep -iE 'postgres|pgvector' || true)"
@@ -100,6 +124,33 @@ database_url_issue() {
   fi
   if [[ "$url" == *"REPLACE_WITH_DB_PASSWORD"* || "$url" == *"YOUR_PASSWORD"* ]]; then
     echo "DATABASE_URL 仍包含示例占位密码，请替换为真实外接 OceanBase / MySQL 8.0 凭据后再启动。"
+    return 0
+  fi
+  return 1
+}
+
+service_token_issue() {
+  if is_truthy "${AUTH_DISABLED:-false}"; then
+    return 1
+  fi
+  local tok="${SERVICE_TOKEN:-}"
+  if [[ -z "$tok" || "$tok" == "REPLACE_WITH_SERVICE_TOKEN" || "$tok" == "YOUR_SERVICE_TOKEN" ]]; then
+    echo "AUTH_DISABLED!=true 时必须在 ${ENV_FILE} 中配置高熵随机 SERVICE_TOKEN（禁止留空或保留占位值 REPLACE_WITH_SERVICE_TOKEN / YOUR_SERVICE_TOKEN）。"
+    return 0
+  fi
+  return 1
+}
+
+console_password_issue() {
+  if ! is_truthy "${CONSOLE_ENABLED:-true}"; then
+    return 1
+  fi
+  if is_truthy "${CONSOLE_ALLOW_ANONYMOUS:-false}"; then
+    return 1
+  fi
+  local pw="${CONSOLE_ACCESS_PASSWORD:-}"
+  if [[ -z "$pw" || "$pw" == "REPLACE_WITH_CONSOLE_PASSWORD" ]]; then
+    echo "CONSOLE_ENABLED=true 且未开启 CONSOLE_ALLOW_ANONYMOUS=true，请在 ${ENV_FILE} 中配置高强度 CONSOLE_ACCESS_PASSWORD（禁止留空或保留占位值 REPLACE_WITH_CONSOLE_PASSWORD）。"
     return 0
   fi
   return 1
@@ -277,6 +328,10 @@ load_env() {
   HIAGENT_API_KEY="$(read_env_var HIAGENT_API_KEY "$ENV_FILE")"
   AUTH_DISABLED="$(read_env_var AUTH_DISABLED "$ENV_FILE")"
   AUTH_DISABLED="${AUTH_DISABLED:-false}"
+  SERVICE_TOKEN="$(read_env_var SERVICE_TOKEN "$ENV_FILE")"
+  CONSOLE_ACCESS_PASSWORD="$(read_env_var CONSOLE_ACCESS_PASSWORD "$ENV_FILE")"
+  CONSOLE_ALLOW_ANONYMOUS="$(read_env_var CONSOLE_ALLOW_ANONYMOUS "$ENV_FILE")"
+  CONSOLE_ALLOW_ANONYMOUS="${CONSOLE_ALLOW_ANONYMOUS:-false}"
 
   DATA_DIR="${OVERRIDE_DATA_DIR:-${env_data_dir:-./data}}"
   LOG_DIR="${OVERRIDE_LOG_DIR:-${env_log_dir:-./logs}}"
@@ -284,7 +339,7 @@ load_env() {
   CONSOLE_PORT="${env_console_port:-18118}"
   CONSOLE_ENABLED="${env_console_enabled:-true}"
   APP_IMAGE="${env_app_image:-nanhang-preflight-ai}"
-  APP_VERSION="${env_app_version:-v2.1.1}"
+  APP_VERSION="${env_app_version:-v2.1.2}"
 
   if [[ "$DATA_DIR" =~ (^|/)\.\.(/|$) ]]; then
     echo "[ERROR] DATA_DIR 包含非法路径跳转 '..': ${DATA_DIR}" >&2
@@ -335,21 +390,21 @@ ensure_dirs() {
   for d in "${dirs[@]}"; do
     mkdir -p "$d"
   done
-  # 应用容器以 UID/GID 10001 运行，确保 console 与 logs 目录对其可写（避免 777）
+  # 应用容器以 UID/GID 10001 运行，确保 console 与 logs 目录对其可写（避免 777；使用 -hR / -P 防止符号链接穿越）
   if [[ "$(id -u)" -eq 0 ]]; then
-    chown -R 10001:10001 "${DATA_DIR}/console" "${LOG_DIR}"
+    chown -hR 10001:10001 "${DATA_DIR}/console" "${LOG_DIR}"
     chmod 0750 "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
   elif command -v setfacl >/dev/null 2>&1; then
     chmod 0750 "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
-    if setfacl -R -m u:10001:rwx,m::rwx "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null; then
+    if setfacl -R -P -m u:10001:rwx,m::rwx "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null; then
       setfacl -d -m u:10001:rwx,m::rwx "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
     else
       chmod 0770 "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
-      echo "[WARN] 非 root 执行且 setfacl 不可用，已将 ${DATA_DIR}/console 与 ${LOG_DIR} 权限设为 0770；若容器 UID 10001 无写权限，请由管理员执行 chown -R 10001:10001 或使用 --no-mkdir 预配置。" >&2
+      echo "[WARN] 非 root 执行且 setfacl 不可用，已将 ${DATA_DIR}/console 与 ${LOG_DIR} 权限设为 0770；若容器 UID 10001 无写权限，请由管理员执行 chown -hR 10001:10001 或使用 --no-mkdir 预配置。" >&2
     fi
   else
     chmod 0770 "${DATA_DIR}/console" "${LOG_DIR}" 2>/dev/null || true
-    echo "[WARN] 非 root 执行且未启用 setfacl，已将 ${DATA_DIR}/console 与 ${LOG_DIR} 权限设为 0770；若容器 UID 10001 无写权限，请由管理员执行 chown -R 10001:10001 或使用 --no-mkdir 预配置。" >&2
+    echo "[WARN] 非 root 执行且未启用 setfacl，已将 ${DATA_DIR}/console 与 ${LOG_DIR} 权限设为 0770；若容器 UID 10001 无写权限，请由管理员执行 chown -hR 10001:10001 或使用 --no-mkdir 预配置。" >&2
   fi
 }
 
@@ -401,8 +456,20 @@ cmd_check() {
   echo "  CONSOLE_PORT     = ${CONSOLE_PORT} (CONSOLE_ENABLED=${CONSOLE_ENABLED})"
   echo "  DATA_DIR         = ${DATA_DIR}"
   echo "  LOG_DIR          = ${LOG_DIR}"
-  echo "  HIAGENT_BASE_URL = ${HIAGENT_BASE_URL:-<未配置>}"
+  echo "  HIAGENT_BASE_URL = $(strip_url_userinfo "${HIAGENT_BASE_URL:-}")"
   echo "  AUTH_DISABLED    = ${AUTH_DISABLED:-false}"
+  local tok_issue
+  if tok_issue="$(service_token_issue)"; then
+    echo "  [WARN] ${tok_issue}"
+  elif [[ -n "${SERVICE_TOKEN:-}" ]]; then
+    echo "  SERVICE_TOKEN    = <已配置，长度 ${#SERVICE_TOKEN}>"
+  fi
+  local pw_issue
+  if pw_issue="$(console_password_issue)"; then
+    echo "  [WARN] ${pw_issue}"
+  elif [[ -n "${CONSOLE_ACCESS_PASSWORD:-}" ]]; then
+    echo "  CONSOLE_PASSWORD = <已配置，长度 ${#CONSOLE_ACCESS_PASSWORD}>"
+  fi
   if [[ -z "${HIAGENT_API_KEY:-}" || "${HIAGENT_API_KEY:-}" == "REPLACE_WITH_YOUR_HIAGENT_API_KEY" ]]; then
     echo "  [WARN] HIAGENT_API_KEY 尚未填写或仍为占位值！"
   else
@@ -462,9 +529,17 @@ cmd_restore() {
 }
 
 cmd_up() {
-  local db_issue
+  local db_issue tok_issue pw_issue
   if db_issue="$(database_url_issue)"; then
     echo "[ERROR] ${db_issue}" >&2
+    exit 1
+  fi
+  if tok_issue="$(service_token_issue)"; then
+    echo "[ERROR] ${tok_issue}" >&2
+    exit 1
+  fi
+  if pw_issue="$(console_password_issue)"; then
+    echo "[ERROR] ${pw_issue}" >&2
     exit 1
   fi
 
@@ -554,15 +629,25 @@ validate_app_version() {
 set_env_app_version() {
   local ver="$1"
   validate_app_version "$ver"
-  if grep -q '^APP_VERSION=' "$ENV_FILE"; then
-    sed -i.bak "s|^APP_VERSION=.*|APP_VERSION=${ver}|" "$ENV_FILE"
-    rm -f "${ENV_FILE}.bak"
-  else
-    if [[ -s "$ENV_FILE" ]] && [[ -n "$(tail -c 1 "$ENV_FILE" 2>/dev/null || true)" ]]; then
-      printf '\n' >> "$ENV_FILE"
+  (
+    umask 077
+    local env_dir tmp_env
+    env_dir="$(dirname "$ENV_FILE")"
+    tmp_env="$(mktemp "${env_dir}/.env.tmp.XXXXXX")"
+    trap '[[ -n "${tmp_env:-}" ]] && rm -f "$tmp_env"' EXIT
+    if grep -q '^APP_VERSION=' "$ENV_FILE"; then
+      awk -v ver="$ver" '/^APP_VERSION=/{ print "APP_VERSION=" ver; next } { print }' "$ENV_FILE" > "$tmp_env"
+    else
+      cat "$ENV_FILE" > "$tmp_env"
+      if [[ -s "$tmp_env" ]] && [[ -n "$(tail -c 1 "$tmp_env" 2>/dev/null || true)" ]]; then
+        printf '\n' >> "$tmp_env"
+      fi
+      printf 'APP_VERSION=%s\n' "$ver" >> "$tmp_env"
     fi
-    printf 'APP_VERSION=%s\n' "$ver" >> "$ENV_FILE"
-  fi
+    chmod 600 "$tmp_env" 2>/dev/null || true
+    mv -f "$tmp_env" "$ENV_FILE"
+    tmp_env=""
+  )
   chmod 600 "$ENV_FILE" 2>/dev/null || true
   export APP_VERSION="$ver"
 }
@@ -608,9 +693,17 @@ cmd_upgrade() {
     validate_app_version "$new_version"
   fi
 
-  local db_issue
+  local db_issue tok_issue pw_issue
   if db_issue="$(database_url_issue)"; then
     echo "[ERROR] 升级前校验失败：${db_issue}" >&2
+    exit 1
+  fi
+  if tok_issue="$(service_token_issue)"; then
+    echo "[ERROR] 升级前校验失败：${tok_issue}" >&2
+    exit 1
+  fi
+  if pw_issue="$(console_password_issue)"; then
+    echo "[ERROR] 升级前校验失败：${pw_issue}" >&2
     exit 1
   fi
 

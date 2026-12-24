@@ -392,8 +392,9 @@ def main(argv: list[str] | None = None) -> int:
         print('ERROR: 请至少指定 --sop-keep、--qa-keep 或 --risk-keep 之一。', file=sys.stderr)
         return 2
 
-    engine = create_engine(db_url, **server_engine_kwargs(db_url, pool_size=2, max_overflow=2))
+    engine: Engine | None = None
     try:
+        engine = create_engine(db_url, **server_engine_kwargs(db_url, pool_size=2, max_overflow=2))
         summary = prune_history(
             engine,
             sop_keep=args.sop_keep,
@@ -401,8 +402,15 @@ def main(argv: list[str] | None = None) -> int:
             risk_keep=args.risk_keep,
             apply=args.apply,
         )
+    except Exception as exc:
+        print(
+            f'ERROR: 历史清理执行失败（{type(exc).__name__}），请核对数据库连接与权限配置。',
+            file=sys.stderr,
+        )
+        return 1
     finally:
-        engine.dispose()
+        if engine is not None:
+            engine.dispose()
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

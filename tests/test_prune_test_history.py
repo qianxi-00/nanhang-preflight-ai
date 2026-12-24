@@ -206,3 +206,45 @@ def test_prune_history_excludes_active_meetings_and_qa_sessions_and_batches(tmp_
         assert kept_runs == ['risk-b-06']
 
     engine.dispose()
+
+
+def test_prune_main_sanitizes_db_error_without_leaking_dsn_or_traceback(monkeypatch, capsys):
+    from tools import prune_test_history
+
+    secret_dsn = 'mysql+pymysql://preflight:TopSecretDbPass99@10.0.0.8:2881/preflight?charset=utf8mb4'
+
+    # Case 1: create_engine fails with raw DSN embedded in exception message
+    def _boom_create_engine(*_args, **_kwargs):
+        raise RuntimeError(f'connection failed for {secret_dsn}')
+
+    monkeypatch.setattr(prune_test_history, 'create_engine', _boom_create_engine)
+    rc = prune_test_history.main(['--database-url', secret_dsn, '--sop-keep', '2'])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ''
+    assert 'RuntimeError' in captured.err
+    assert 'TopSecretDbPass99' not in captured.err
+    assert '10.0.0.8' not in captured.err
+    assert 'Traceback' not in captured.err
+
+    # Case 2: prune_history fails mid-execution -> engine disposed and DSN not leaked
+    disposed = {'called': False}
+
+    class _FakeEngine:
+        def dispose(self):
+            disposed['called'] = True
+
+    monkeypatch.setattr(prune_test_history, 'create_engine', lambda *_a, **_k: _FakeEngine())
+
+    def _boom_prune(*_args, **_kwargs):
+        raise ConnectionError(f'lost link to {secret_dsn}')
+
+    monkeypatch.setattr(prune_test_history, 'prune_history', _boom_prune)
+    rc2 = prune_test_history.main(['--database-url', secret_dsn, '--qa-keep', '1'])
+    captured2 = capsys.readouterr()
+    assert rc2 == 1
+    assert disposed['called'] is True
+    assert captured2.out == ''
+    assert 'ConnectionError' in captured2.err
+    assert 'TopSecretDbPass99' not in captured2.err
+    assert 'Traceback' not in captured2.err

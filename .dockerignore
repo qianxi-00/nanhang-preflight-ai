@@ -8,6 +8,7 @@
 !tools/migrate_tables_to_icc_ai.py
 !tools/test_console/
 !tools/test_console/**
+tools/test_console/web_test.mjs
 !docs/静态SOP.json
 **/__pycache__/
 **/*.pyc

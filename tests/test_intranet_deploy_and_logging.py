@@ -477,7 +477,11 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
 
     deploy_text = deploy_sh.read_text(encoding='utf-8')
     assert 'bash deploy.sh' in deploy_text
-    assert 'rm -f "${ENV_FILE}.bak"' in deploy_text
+    assert 'sed -i.bak' not in deploy_text
+    assert 'umask 077' in deploy_text
+    assert 'mktemp ' in deploy_text
+    assert 'setfacl -R -P' in deploy_text
+    assert 'chown -hR' in deploy_text
     assert 'elif [[ -d "$target" ]]; then' in deploy_text
     assert '"${target}/images/"*.tar' not in deploy_text
     assert 'if [[ ${#candidates[@]} -gt 1 ]]; then' in deploy_text
@@ -534,10 +538,24 @@ def test_intranet_deploy_scripts_lf_and_app_only_upgrade_guard():
     assert ':2881/' in env_text
     assert 'REPLACE_WITH_DB_PASSWORD' in env_text
     assert '%40' in env_text and '%23' in env_text
-    assert 'SERVICE_TOKEN=NH-Preflight-AI-2026' in env_text
-    assert 'APP_VERSION=v2.1.1' in env_text
+    assert 'SERVICE_TOKEN=REPLACE_WITH_SERVICE_TOKEN' in env_text
+    assert 'CONSOLE_ACCESS_PASSWORD=REPLACE_WITH_CONSOLE_PASSWORD' in env_text
+    assert '# CONSOLE_ALLOW_ANONYMOUS=false' in env_text
+    assert '# CONSOLE_ALLOWED_TARGET_ORIGINS=' in env_text
+    assert '# CONSOLE_CALLBACK_SECRET=' in env_text
+    assert 'APP_VERSION=v2.1.2' in env_text
     assert 'HIAGENT_BASE_URL=https://test-agent.csair.com/api/proxy/api/v1' in env_text
     assert 'HIAGENT_USER_ID=nanhang-preflight-ai' in env_text
+
+    # v2.1.2: zero hardcoded NH-Preflight-AI-2026 fallback in intranet deploy files & docs
+    for rel_path in (
+        'deploy/intranet/docker-compose.yaml',
+        'deploy/intranet/.env.example',
+        'deploy/intranet/pack_offline.sh',
+        'docs/deployment/intranet-production-deploy.md',
+    ):
+        txt = (REPO_ROOT / rel_path).read_text(encoding='utf-8')
+        assert 'NH-Preflight-AI-2026' not in txt, f'hardcoded NH-Preflight-AI-2026 found in {rel_path}'
     for cb_key in (
         'SOP_RESULT_URL=',
         'SOP_RESULT_TOKEN=',
@@ -844,3 +862,278 @@ def test_intranet_env_example_pack_offline_doc_and_hiagent_dsl_v120():
     assert llm_cfg['Retries'] == 0
     assert llm_cfg['MaxTokens'] == 16384
     assert llm_cfg['OutputFormat'] == 'json'
+
+
+def test_v212_deploy_security_hardening_compose_dockerfile_scripts_and_docs(tmp_path):
+    import re
+    import shlex
+    import shutil
+    import subprocess
+
+    # 1. docker-compose.yaml: v2.1.2, cap_drop ALL, required SERVICE_TOKEN/CONSOLE_SOP_TOKEN,
+    #    blank QA_PROVIDER_TOKEN/QA_FILE_TOKEN, console security pass-throughs, zero hardcoded tokens
+    compose_raw = (REPO_ROOT / 'deploy' / 'intranet' / 'docker-compose.yaml').read_text(encoding='utf-8')
+    assert 'NH-Preflight-AI-2026' not in compose_raw
+    compose_data = yaml.safe_load(compose_raw)
+    app = compose_data['services']['app']
+    assert app['image'] == '${APP_IMAGE:-nanhang-preflight-ai}:${APP_VERSION:-v2.1.2}'
+    assert app['cap_drop'] == ['ALL']
+    assert app['security_opt'] == ['no-new-privileges:true']
+    env = app['environment']
+    assert env['SERVICE_TOKEN'] == '${SERVICE_TOKEN:?请在 .env 中配置高熵随机 SERVICE_TOKEN}'
+    assert env['CONSOLE_SOP_TOKEN'] == '${SERVICE_TOKEN:?请在 .env 中配置高熵随机 SERVICE_TOKEN}'
+    assert env['QA_PROVIDER_TOKEN'] == '${QA_PROVIDER_TOKEN:-}'
+    assert env['QA_FILE_TOKEN'] == '${QA_FILE_TOKEN:-}'
+    assert env['CONSOLE_ALLOW_ANONYMOUS'] == '${CONSOLE_ALLOW_ANONYMOUS:-false}'
+    assert env['CONSOLE_ALLOWED_TARGET_ORIGINS'] == '${CONSOLE_ALLOWED_TARGET_ORIGINS:-}'
+    assert env['CONSOLE_CALLBACK_SECRET'] == '${CONSOLE_CALLBACK_SECRET:-}'
+
+    # 2. config.prod.yaml: auth_disabled removed from project (env-only control)
+    prod_cfg = yaml.safe_load((REPO_ROOT / 'deploy' / 'intranet' / 'config.prod.yaml').read_text(encoding='utf-8'))
+    assert 'auth_disabled' not in prod_cfg.get('project', {})
+
+    # 3. Dockerfile, .dockerignore, and all compose*.yaml uvicorn commands enforce --no-server-header
+    dockerfile = (REPO_ROOT / 'Dockerfile').read_text(encoding='utf-8')
+    assert '--no-server-header' in dockerfile
+    assert 'rm -f /app/tools/test_console/web_test.mjs' not in dockerfile
+    dockerignore_lines = (REPO_ROOT / '.dockerignore').read_text(encoding='utf-8').splitlines()
+    assert '!tools/test_console/**' in dockerignore_lines
+    assert 'tools/test_console/web_test.mjs' in dockerignore_lines
+    assert dockerignore_lines.index('tools/test_console/web_test.mjs') > dockerignore_lines.index(
+        '!tools/test_console/**'
+    )
+
+    class _ComposeLoader(yaml.SafeLoader):
+        pass
+
+    def _construct_reset(loader, node):
+        if isinstance(node, yaml.SequenceNode):
+            return ('!reset', loader.construct_sequence(node))
+        if isinstance(node, yaml.MappingNode):
+            return ('!reset', loader.construct_mapping(node))
+        return ('!reset', loader.construct_scalar(node))
+
+    _ComposeLoader.add_constructor('!reset', _construct_reset)
+    for cname in (
+        'compose.v07.yaml',
+        'compose.primary.yaml',
+        'compose.local.yaml',
+        'compose.v08.yaml',
+        'compose.ingress.yaml',
+    ):
+        cdata = yaml.load((REPO_ROOT / 'deploy' / cname).read_text(encoding='utf-8'), Loader=_ComposeLoader)
+        uvicorn_cmds = []
+        for svc in cdata.get('services', {}).values():
+            cmd = svc.get('command')
+            if isinstance(cmd, list) and cmd and cmd[0] == 'uvicorn':
+                uvicorn_cmds.append(cmd)
+        assert uvicorn_cmds, f'expected uvicorn command in deploy/{cname}'
+        for cmd in uvicorn_cmds:
+            assert '--no-server-header' in cmd, f'missing --no-server-header in deploy/{cname}: {cmd}'
+
+    # 4. deploy.sh & pack_offline.sh static hardening checks & docs v2.1.2 baseline
+    deploy_sh = REPO_ROOT / 'deploy' / 'intranet' / 'deploy.sh'
+    pack_sh = REPO_ROOT / 'deploy' / 'intranet' / 'pack_offline.sh'
+    deploy_text = deploy_sh.read_text(encoding='utf-8')
+    pack_text = pack_sh.read_text(encoding='utf-8')
+    assert b'\r' not in deploy_sh.read_bytes()
+    assert b'\r' not in pack_sh.read_bytes()
+    assert 'APP_VERSION="${env_app_version:-v2.1.2}"' in deploy_text
+    assert 'umask 077' in deploy_text
+    assert 'setfacl -R -P' in deploy_text
+    assert 'chown -hR' in deploy_text
+    assert 'sed -i.bak' not in deploy_text
+    assert 'umask 077' in pack_text
+    assert 'CONSOLE_ACCESS_PASSWORD=' in pack_text
+    assert '# CONSOLE_ALLOW_ANONYMOUS=false' in pack_text
+    assert '# CONSOLE_ALLOWED_TARGET_ORIGINS=' in pack_text
+    assert '# CONSOLE_CALLBACK_SECRET=' in pack_text
+    assert 'NH-Preflight-AI-2026' not in pack_text
+
+    doc_text = (REPO_ROOT / 'docs' / 'deployment' / 'intranet-production-deploy.md').read_text(encoding='utf-8')
+    for marker in (
+        'v2.1.2',
+        '--no-server-header',
+        'X-Content-Type-Options: nosniff',
+        'CONSOLE_ACCESS_PASSWORD',
+        'CONSOLE_ALLOW_ANONYMOUS',
+        'CONSOLE_ALLOWED_TARGET_ORIGINS',
+        "cap_drop: ['ALL']",
+        '轮换',
+    ):
+        assert marker in doc_text, f'deployment doc missing v2.1.2 marker {marker!r}'
+
+    # 5. Runtime bash checks for deploy.sh & pack_offline.sh security guards
+    bash_bin = shutil.which('bash')
+    if bash_bin:
+        syntax = subprocess.run([bash_bin, '-n', str(deploy_sh), str(pack_sh)], capture_output=True, text=True)
+        assert syntax.returncode == 0, syntax.stderr
+
+        # (a) Missing arg for --env-file / --data-dir / --log-dir exits non-zero cleanly
+        for flag in ('--env-file', '--data-dir', '--log-dir'):
+            res = subprocess.run([bash_bin, str(deploy_sh), flag], capture_output=True, text=True, encoding='utf-8')
+            assert res.returncode != 0
+            assert 'unbound variable' not in res.stderr.lower()
+
+        # (b) strip_url_userinfo, service_token_issue, console_password_issue, set_env_app_version
+        helpers = '\n'.join(
+            re.search(pat, deploy_text, re.DOTALL).group(0)
+            for pat in (
+                r'strip_url_userinfo\(\)\s*\{.*?\n\}',
+                r'is_truthy\(\)\s*\{.*?\n\}',
+                r'service_token_issue\(\)\s*\{.*?\n\}',
+                r'console_password_issue\(\)\s*\{.*?\n\}',
+                r'validate_app_version\(\)\s*\{.*?\n\}',
+                r'set_env_app_version\(\)\s*\{.*?\n\}',
+            )
+        )
+        env_work = tmp_path / 'atomic.env'
+        env_work.write_text('SERVICE_TOKEN=abc\nAPP_VERSION=v2.1.1\n', encoding='utf-8')
+        check_script = (
+            'set -euo pipefail\n'
+            f'{helpers}\n'
+            f'ENV_FILE={shlex.quote(env_work.as_posix())}\n'
+            'printf "U1=%s\\n" "$(strip_url_userinfo "https://u:p@ss@agent.internal:8443/api/v1")"\n'
+            'printf "U2=%s\\n" "$(strip_url_userinfo "https://agent.internal/api/@v1")"\n'
+            'AUTH_DISABLED=false SERVICE_TOKEN="" service_token_issue >/dev/null\n'
+            'AUTH_DISABLED=false SERVICE_TOKEN="REPLACE_WITH_SERVICE_TOKEN" service_token_issue >/dev/null\n'
+            'AUTH_DISABLED=false SERVICE_TOKEN="YOUR_SERVICE_TOKEN" service_token_issue >/dev/null\n'
+            'if AUTH_DISABLED=false SERVICE_TOKEN="real-high-entropy-tok" service_token_issue >/dev/null; then exit 1; fi\n'
+            'if AUTH_DISABLED=true SERVICE_TOKEN="" service_token_issue >/dev/null; then exit 1; fi\n'
+            'CONSOLE_ENABLED=true CONSOLE_ALLOW_ANONYMOUS=false CONSOLE_ACCESS_PASSWORD="" console_password_issue >/dev/null\n'
+            'CONSOLE_ENABLED=true CONSOLE_ALLOW_ANONYMOUS=false CONSOLE_ACCESS_PASSWORD="REPLACE_WITH_CONSOLE_PASSWORD" console_password_issue >/dev/null\n'
+            'if CONSOLE_ENABLED=true CONSOLE_ALLOW_ANONYMOUS=true CONSOLE_ACCESS_PASSWORD="" console_password_issue >/dev/null; then exit 1; fi\n'
+            'if CONSOLE_ENABLED=false CONSOLE_ALLOW_ANONYMOUS=false CONSOLE_ACCESS_PASSWORD="" console_password_issue >/dev/null; then exit 1; fi\n'
+            'if CONSOLE_ENABLED=true CONSOLE_ALLOW_ANONYMOUS=false CONSOLE_ACCESS_PASSWORD="StrongPass#99" console_password_issue >/dev/null; then exit 1; fi\n'
+            'set_env_app_version v2.1.2\n'
+        )
+        res = subprocess.run([bash_bin], input=check_script.encode('utf-8'), capture_output=True)
+        assert res.returncode == 0, res.stderr.decode('utf-8', 'ignore')
+        out = res.stdout.decode('utf-8')
+        assert 'U1=https://agent.internal:8443/api/v1' in out
+        assert 'U2=https://agent.internal/api/@v1' in out
+        assert env_work.read_text(encoding='utf-8') == 'SERVICE_TOKEN=abc\nAPP_VERSION=v2.1.2\n'
+        assert not (tmp_path / 'atomic.env.bak').exists()
+        assert not list(tmp_path.glob('.env.tmp.*'))
+
+        # (c) pack_offline.sh rejects invalid VERSION / APP_IMAGE / CRLF / single-quote in dotenv_quote
+        bad_ver = subprocess.run(
+            [bash_bin, str(pack_sh), '--version', '../evil', '--out', str(tmp_path / 'out_bad')],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+        )
+        assert bad_ver.returncode != 0
+        assert not (tmp_path / 'out_bad').exists()
+
+        bad_img = subprocess.run(
+            [bash_bin, str(pack_sh), '--version', 'v2.1.2', '--app-image', 'bad/img', '--out', str(tmp_path / 'out_bad2')],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+        )
+        assert bad_img.returncode != 0
+        assert not (tmp_path / 'out_bad2').exists()
+
+        bad_nl = subprocess.run(
+            [bash_bin, str(pack_sh), '--version', 'v2.1.2', '--data-dir', '/data\nEVIL=1', '--out', str(tmp_path / 'out_bad3')],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+        )
+        assert bad_nl.returncode != 0
+        assert not (tmp_path / 'out_bad3').exists()
+
+        dq_fn = re.search(r'dotenv_quote\(\)\s*\{.*?\n\}', pack_text, re.DOTALL).group(0)
+        dq_test = (
+            'set -euo pipefail\n'
+            f'{dq_fn}\n'
+            'printf "OK=%s\\n" "$(dotenv_quote \'P@ss$123\')"\n'
+            'if dotenv_quote "has\'quote" >/dev/null 2>&1; then exit 1; fi\n'
+        )
+        dq_res = subprocess.run([bash_bin], input=dq_test.encode('utf-8'), capture_output=True)
+        assert dq_res.returncode == 0, dq_res.stderr.decode('utf-8', 'ignore')
+        assert "OK='P@ss$123'" in dq_res.stdout.decode('utf-8')
+
+        # (d) End-to-end deploy.sh cmd_check (warn + strip HIAGENT_BASE_URL userinfo) and cmd_up/cmd_upgrade (fail-closed)
+        work = tmp_path / 'deploy_creds_e2e'
+        work.mkdir()
+        (work / 'data' / 'console').mkdir(parents=True)
+        (work / 'logs').mkdir(parents=True)
+        shutil.copy2(deploy_sh, work / 'deploy.sh')
+        shutil.copy2(REPO_ROOT / 'deploy' / 'intranet' / 'docker-compose.yaml', work / 'docker-compose.yaml')
+        shutil.copy2(REPO_ROOT / 'deploy' / 'intranet' / 'config.prod.yaml', work / 'config.prod.yaml')
+        fake_tar = work / 'nanhang-preflight-ai-v2.1.2.tar'
+        fake_tar.write_bytes(b'fake-tar')
+        mock_bin = work / 'mock_bin'
+        mock_bin.mkdir()
+        mock_docker = mock_bin / 'docker'
+        mock_docker.write_bytes(
+            b'#!/usr/bin/env bash\n'
+            b'if [[ "$1" == "--version" ]]; then echo "Docker 27.0"; exit 0; fi\n'
+            b'if [[ "$1" == "compose" && "$2" == "version" ]]; then echo "Compose v2"; exit 0; fi\n'
+            b'exit 0\n'
+        )
+        mock_docker.chmod(0o755)
+
+        def _run_deploy(args: str):
+            return subprocess.run(
+                [
+                    bash_bin,
+                    '-c',
+                    'MOCK_DIR=' + shlex.quote(mock_bin.as_posix()) + '; '
+                    'if command -v cygpath >/dev/null 2>&1; then MOCK_DIR="$(cygpath -u "$MOCK_DIR")"; fi; '
+                    'export PATH="${MOCK_DIR}:${PATH}"; '
+                    f'cd {shlex.quote(work.as_posix())}; '
+                    f'bash deploy.sh --no-mkdir {args}',
+                ],
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+            )
+
+        (work / '.env').write_text(
+            "DATABASE_URL='mysql+pymysql://preflight:realpass@10.0.0.8:2881/preflight?charset=utf8mb4'\n"
+            'HIAGENT_BASE_URL=https://secretuser:secretpass@agent.internal/api/v1\n'
+            'HIAGENT_API_KEY=real-key\n'
+            'SERVICE_TOKEN=REPLACE_WITH_SERVICE_TOKEN\n'
+            'CONSOLE_ENABLED=true\n'
+            'CONSOLE_ACCESS_PASSWORD=REPLACE_WITH_CONSOLE_PASSWORD\n'
+            'DATA_DIR=./data\n'
+            'LOG_DIR=./logs\n',
+            encoding='utf-8',
+        )
+        chk = _run_deploy('check')
+        assert chk.returncode == 0, chk.stderr
+        assert 'secretuser' not in chk.stdout and 'secretpass' not in chk.stdout
+        assert 'HIAGENT_BASE_URL = https://agent.internal/api/v1' in chk.stdout
+        assert '[WARN]' in chk.stdout and 'SERVICE_TOKEN' in chk.stdout and 'CONSOLE_ACCESS_PASSWORD' in chk.stdout
+
+        up_bad_tok = _run_deploy('up')
+        assert up_bad_tok.returncode != 0
+        assert 'SERVICE_TOKEN' in up_bad_tok.stderr
+
+        upg_bad_tok = _run_deploy(f'upgrade {shlex.quote(fake_tar.as_posix())} v2.1.2')
+        assert upg_bad_tok.returncode != 0
+        assert 'SERVICE_TOKEN' in upg_bad_tok.stderr
+
+        # Fix SERVICE_TOKEN, leave placeholder CONSOLE_ACCESS_PASSWORD -> still fails closed on up & upgrade
+        (work / '.env').write_text(
+            "DATABASE_URL='mysql+pymysql://preflight:realpass@10.0.0.8:2881/preflight?charset=utf8mb4'\n"
+            'HIAGENT_BASE_URL=https://agent.internal/api/v1\n'
+            'HIAGENT_API_KEY=real-key\n'
+            'SERVICE_TOKEN=HighEntropyRealToken123456\n'
+            'CONSOLE_ENABLED=true\n'
+            'CONSOLE_ACCESS_PASSWORD=REPLACE_WITH_CONSOLE_PASSWORD\n'
+            'DATA_DIR=./data\n'
+            'LOG_DIR=./logs\n',
+            encoding='utf-8',
+        )
+        up_bad_pw = _run_deploy('up')
+        assert up_bad_pw.returncode != 0
+        assert 'CONSOLE_ACCESS_PASSWORD' in up_bad_pw.stderr
+
+        upg_bad_pw = _run_deploy(f'upgrade {shlex.quote(fake_tar.as_posix())} v2.1.2')
+        assert upg_bad_pw.returncode != 0
+        assert 'CONSOLE_ACCESS_PASSWORD' in upg_bad_pw.stderr

@@ -616,12 +616,13 @@ def test_collect_diagnostics_ssh_invocation_and_validation(monkeypatch: pytest.M
         flight_no='cz3128',
         record_id=953,
     )
-    assert captured['cmd'] == ['ssh', '192.168.16.69', "tr -d '\\r' | bash"]
+    assert captured['cmd'] == ['ssh', '--', '192.168.16.69', "tr -d '\\r' | bash"]
     assert captured['kwargs']['encoding'] == 'utf-8'
     assert res['api_logs']['auth_rejected']['count'] == 5
 
-    with pytest.raises(ValueError, match='Invalid SSH host'):
-        collect_diagnostics('2026-12-11T01:00:00Z', '2026-12-11T02:00:00Z', host='bad;rm -rf')
+    for bad_host in ('bad;rm -rf', '-oProxyCommand=evil', '-Jjump', '-v', '.leadingdot', ''):
+        with pytest.raises(ValueError, match='Invalid SSH host'):
+            collect_diagnostics('2026-12-11T01:00:00Z', '2026-12-11T02:00:00Z', host=bad_host)
     with pytest.raises(ValueError, match='Invalid UTC ISO'):
         collect_diagnostics('not-a-ts', '2026-12-11T02:00:00Z')
     with pytest.raises(ValueError, match='record_id'):
@@ -650,7 +651,10 @@ def test_export_business_transcript_writes_file_and_returns_metadata_only(
         },
     ]
 
+    captured_cmds: list[list[str]] = []
+
     def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_cmds.append(cmd)
         return subprocess.CompletedProcess(
             cmd,
             0,
@@ -660,6 +664,7 @@ def test_export_business_transcript_writes_file_and_returns_metadata_only(
 
     monkeypatch.setattr(subprocess, 'run', fake_run)
     meta = export_business_transcript(953, tmp_path)
+    assert captured_cmds == [['ssh', '--', '192.168.16.69', "tr -d '\\r' | bash"]]
 
     assert meta['record_id'] == 953
     assert meta['segment_count'] == 2
@@ -672,6 +677,46 @@ def test_export_business_transcript_writes_file_and_returns_metadata_only(
     assert written['main_segments'][0]['speaker_id'] == 'Speaker0'
     assert written['supplement_segments'][0]['speaker_id'] == '乘务长'
     assert written['segments'][1]['phase'] == 'supplement'
+
+    with pytest.raises(ValueError, match='Invalid SSH host'):
+        export_business_transcript(953, tmp_path, host='-oProxyCommand=id')
+
+
+def test_export_business_transcript_tightens_posix_permissions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os as _os
+    from tools.bug_triage import server_diag
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({'record_id': 77, 'rows': [{'text': '转写内容'}]}, ensure_ascii=True),
+            stderr='',
+        )
+
+    chmod_calls: list[tuple[Path, int]] = []
+    open_modes: list[int] = []
+    real_open = _os.open
+
+    def fake_os_open(path: Any, flags: int, mode: int = 0o777) -> int:
+        open_modes.append(mode)
+        return real_open(path, flags, mode)
+
+    def fake_chmod(path: Any, mode: int) -> None:
+        chmod_calls.append((Path(path), mode))
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    monkeypatch.setattr(server_diag, '_is_posix', lambda: True)
+    monkeypatch.setattr(server_diag.os, 'open', fake_os_open)
+    monkeypatch.setattr(server_diag.os, 'chmod', fake_chmod)
+
+    meta = export_business_transcript(77, tmp_path)
+    out_file = Path(meta['path'])
+    assert out_file.is_file()
+    assert open_modes == [0o600]
+    assert chmod_calls == [(out_file, 0o600)]
 
 
 def test_export_business_transcript_ssh_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

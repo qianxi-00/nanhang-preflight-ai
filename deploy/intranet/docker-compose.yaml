@@ -8,11 +8,12 @@ name: ${COMPOSE_PROJECT_NAME:-nanhang-preflight-ai}
 
 services:
   app:
-    image: ${APP_IMAGE:-nanhang-preflight-ai}:${APP_VERSION:-v2.1.1}
+    image: ${APP_IMAGE:-nanhang-preflight-ai}:${APP_VERSION:-v2.1.2}
     restart: unless-stopped
     stop_grace_period: 35s
     security_opt:
       - 'no-new-privileges:true'
+    cap_drop: ['ALL']
     pids_limit: ${APP_PIDS_LIMIT:-512}
     mem_limit: ${APP_MEM_LIMIT:-4g}
     command: ['python', '-m', 'preflight_ai.app.allinone']
@@ -39,9 +40,9 @@ services:
       RISK_INTERPRETATION_ENABLED: 'true'
       CONSOLE_ENABLED: ${CONSOLE_ENABLED:-true}
 
-      # 三模块统一服务凭证（SOP / QA / AI 风险解读共用 SERVICE_TOKEN）
+      # 三模块统一服务凭证（SOP / QA / AI 风险解读共用 SERVICE_TOKEN，严禁硬编码默认令牌）
       AUTH_DISABLED: ${AUTH_DISABLED:-false}
-      SERVICE_TOKEN: ${SERVICE_TOKEN:-NH-Preflight-AI-2026}
+      SERVICE_TOKEN: '${SERVICE_TOKEN:?请在 .env 中配置高熵随机 SERVICE_TOKEN}'
       QA_SHARE_SOP_INGRESS_TOKEN: 'true'
 
       # 生产统一 HiAgent 工作流接入（严格保留既有默认网关地址、UserID 与统一密钥策略）
@@ -59,18 +60,18 @@ services:
       HIAGENT_QA_API_KEY: ${HIAGENT_QA_API_KEY:-}
       HIAGENT_RISK_INTERPRETATION_API_KEY: ${HIAGENT_RISK_INTERPRETATION_API_KEY:-}
 
-      # QA 切片与文档状态回调/原件下载（留空时自动回退至容器内测试台 http://127.0.0.1:18118，接入业务后端后改 .env 重启生效）
+      # QA 切片与文档状态回调/原件下载（留空时自动回退至容器内测试台 http://127.0.0.1:18118，Token 留空则由 allinone.py 运行时生成临时高熵回环令牌）
       QA_CHUNK_MAX_CHARS: ${QA_CHUNK_MAX_CHARS:-}
       QA_CHUNK_OVERLAP_CHARS: ${QA_CHUNK_OVERLAP_CHARS:-}
       QA_PROVIDER_BASE_URL: ${QA_PROVIDER_BASE_URL:-http://127.0.0.1:18118}
-      QA_PROVIDER_TOKEN: ${QA_PROVIDER_TOKEN:-NH-Preflight-AI-2026-provider}
+      QA_PROVIDER_TOKEN: ${QA_PROVIDER_TOKEN:-}
       QA_PROVIDER_CA_FILE: ${QA_PROVIDER_CA_FILE:-}
       QA_FILE_ORIGIN: ${QA_FILE_ORIGIN:-http://127.0.0.1:18118}
-      QA_FILE_TOKEN: ${QA_FILE_TOKEN:-NH-Preflight-AI-2026-file}
+      QA_FILE_TOKEN: ${QA_FILE_TOKEN:-}
 
       # 测试控制台内置连线（自动使用同容器 API、统一 Token 与只读 DB 连接）
       CONSOLE_API_BASE_URL: 'http://127.0.0.1:8443'
-      CONSOLE_SOP_TOKEN: ${SERVICE_TOKEN:-NH-Preflight-AI-2026}
+      CONSOLE_SOP_TOKEN: '${SERVICE_TOKEN:?请在 .env 中配置高熵随机 SERVICE_TOKEN}'
       CONSOLE_DATABASE_URL: '${DATABASE_URL:?请在 .env 中配置外接 OceanBase/MySQL 的 DATABASE_URL}'
       CONSOLE_FILE_HOST_ORIGIN: 'http://127.0.0.1:18118'
       # 独立控制测试台本地原件下载鉴权（默认留空，避免 QA_FILE_ORIGIN 配为「业务后端,http://127.0.0.1:18118」时本机回源 401）
@@ -79,6 +80,9 @@ services:
       CONSOLE_HISTORY_DIR: /var/lib/test-console/history
       CONSOLE_STATIC_SOP_PATH: /app/docs/静态SOP.json
       CONSOLE_ACCESS_PASSWORD: ${CONSOLE_ACCESS_PASSWORD:-}
+      CONSOLE_ALLOW_ANONYMOUS: ${CONSOLE_ALLOW_ANONYMOUS:-false}
+      CONSOLE_ALLOWED_TARGET_ORIGINS: ${CONSOLE_ALLOWED_TARGET_ORIGINS:-}
+      CONSOLE_CALLBACK_SECRET: ${CONSOLE_CALLBACK_SECRET:-}
       CONSOLE_SOP_PRESETS_FILE: ${CONSOLE_SOP_PRESETS_FILE:-}
       CONSOLE_ASR_BASE_URL: ${CONSOLE_ASR_BASE_URL:-}
       CONSOLE_ASR_HOTWORD_ID: ${CONSOLE_ASR_HOTWORD_ID:-}

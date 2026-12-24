@@ -1,34 +1,40 @@
-# 南航航前协作 AI 平台 — 内网生产部署与运维手册（v2.1.1）
+# 南航航前协作 AI 平台 — 内网生产部署与运维手册（v2.1.2）
 
-## 0. `v2.1.1` 变更总览与生产升级必读（从 `v2.0.2` 升级必看）
+## 0. `v2.1.2` 变更总览与生产升级必读（从 `v2.0.2` / `v2.1.1` 升级必看）
 
-若内网生产环境当前运行的是 **`v2.0.2`（或更早版本）**，本次升级至 **`v2.1.1`** 累计包含跨多轮开发与测试验收的全部核心变更，上线前请务必通读本节：
+若内网生产环境当前运行的是 **`v2.0.2`（或更早版本）** 或 **`v2.1.1`**，本次升级至 **`v2.1.2`** 累计包含安全加固基线与跨多轮开发测试验收的全部核心变更，上线前请务必通读本节：
 
-1. **数据库 21 张算法表规范整改（重大变更 · 必做清表）**：
+1. **`v2.1.2` 安全加固基线（本次核心安全变更 · 上线必核对）**：
+   - **关闭 OpenAPI / Swagger / ReDoc 与移除 `Server` 响应头**：主 API、测试控制台与模拟代理统一关闭 `/openapi.json`、`/docs`、`/redoc`，并在 `Dockerfile`、`allinone.py` 及全部 `deploy/compose*.yaml` 的 `uvicorn` 命令启用 `--no-server-header`（`server_header=False`），防止框架版本指纹暴露。
+   - **默认启用 HTTP 安全响应头**：主 API 与测试控制台全面输出 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Content-Security-Policy` 等安全响应头（主 API 附加 `Cache-Control: no-store`，测试控制台附加 `Permissions-Policy`）。
+   - **测试控制台强制口令鉴权（Fail-Closed）与默认禁止自定义目标 SSRF**：当 `CONSOLE_ENABLED=true` 且监听非回环地址（默认 `0.0.0.0:18118`）时，必须在 `.env` 中配置高强度 `CONSOLE_ACCESS_PASSWORD`（除非显式设置 `CONSOLE_ALLOW_ANONYMOUS=true`，生产强烈不推荐）；`deploy.sh up / upgrade` 会在启动前主动拦截空密码或占位值 `REPLACE_WITH_CONSOLE_PASSWORD`。测试控制台默认禁止任意自定义 `X-Target-Url` / `X-Target-Asr-Url`（防 SSRF）并禁止 TLS 校验降级，如需跨地址联调须在 `.env` 显式配置白名单 `CONSOLE_ALLOWED_TARGET_ORIGINS`。
+   - **彻底移除编排与模板中的硬编码默认 Token（零默认密钥）**：`docker-compose.yaml`、`.env.example` 与 `pack_offline.sh` 已移除所有硬编码静态默认令牌；`.env` 必须配置高熵随机 `SERVICE_TOKEN`（`AUTH_DISABLED!=true` 时 `deploy.sh up / upgrade` 与 Docker Compose `${SERVICE_TOKEN:?...}` 双重拦截空值与占位符 `REPLACE_WITH_SERVICE_TOKEN` / `YOUR_SERVICE_TOKEN`）。`QA_PROVIDER_TOKEN` / `QA_FILE_TOKEN` 留空时由容器内 `allinone.py` 运行时自动生成高熵随机回环临时令牌，不落盘、无硬编码。**强烈建议从旧版升级后立即轮换历史静态 `SERVICE_TOKEN`、测试控制台口令与数据库密码**。
+   - **容器最小权限、配置边界与脚本加固**：`docker-compose.yaml` 新增 `cap_drop: ['ALL']`（与 `no-new-privileges:true`、非 root UID `10001`、`mem_limit`/`pids_limit` 协同生效）；`config.prod.yaml` 移除 `auth_disabled` 键（鉴权开关仅允许通过 `.env` 环境变量控制）；`deploy.sh` 升级版本改用 `umask 077` + 同目录 `mktemp` 原子 `mv`（不再生成 `.env.bak`），目录赋权改用 `chown -hR` / `setfacl -R -P` 防止符号链接穿越；`pack_offline.sh` 全程 `umask 077` 且校验版本号/镜像名与换行符注入。
+2. **数据库 21 张算法表规范整改（从 `v2.0.2` 升级必做清表）**：
    - `v2.0.2` 使用的 21 张无前缀旧表（`sop_v07_*`、`sop_v08_*`、`qa_*`、`risk_interpretation_runs`）已全部重构为符合公司数据库规范的 21 张 **`icc_ai_*`** 表（单列 `BIGINT AUTO_INCREMENT` 代理主键、7 项通用审计字段、0 物理外键、全中文表/列注释、`UK_AI_*`/`IDX_AI_*` 标准索引、0 个 `TIMESTAMP` 列）。
-   - **生产库（如 `ccpwicc`）此前未上线 `v2.1.0`，库内仍残留旧版不规范 21 张表**。本次上线**必须先停旧容器、按第 5.3.2 节执行删表 SQL（或直接执行交付包内 `sql/drop_legacy_21_tables.sql`）清理旧 21 表**，再启动 `v2.1.1` 自动幂等建齐 21 张 `icc_ai_*` 表（全程**绝不触碰 Java 业务后端任何 `icc_*` 表**）。
+   - **若生产库（如 `ccpwicc`）仍停留在 `v2.0.2` 尚未切换至 `icc_ai_*`**，本次上线**必须先停旧容器、按第 5.3.2 节执行删表 SQL（或直接执行交付包内 `sql/drop_legacy_21_tables.sql`）清理旧 21 表**，再启动 `v2.1.2` 自动幂等建齐 21 张 `icc_ai_*` 表（全程**绝不触碰 Java 业务后端任何 `icc_*` 表**）；若已运行 `v2.1.1`，直接平滑升级即可，无需清表。
    - 若某环境需保留旧库数据，请勿直接删表，改按第 5.3.3 节使用镜像内置迁移工具 `python -m tools.migrate_tables_to_icc_ai` 完成停服迁移与对账后再清理旧表。
-2. **全链路时区固化为北京时间（`Asia/Shanghai`）**：
+3. **全链路时区固化为北京时间（`Asia/Shanghai`）**：
    - 容器环境变量 `TZ=Asia/Shanghai`、Python 滚动日志时间、数据库审计字段（`create_time` / `update_time`）统一固定为 UTC+8，避免 UTC/北京时间 8 小时偏移。
-3. **智能问答（QA）无向量生产形态核心升级**：
-   - 在生产无 Embedding/Rerank 模型条件下，新增**方案 B 无向量前置全量 LLM FAQ 路由**（去重启用 FAQ `<= 80` 条时携带关键词交 `faq_match` 语义精判，并与文档检索并行执行，解决口语改写/相似问无法命中 FAQ 问题；未来配置 `QA_EMBEDDING_BASE_URL` 后零代码自动切回向量召回）；
-   - 新增同题同答重复 FAQ 规范去重（同题不同答仍严格拒答）、标题管理前缀（如 `【...】`）兼容、跨会话无关历史自动隔离、阿拉伯/中文（1–10）短数字+单位等价与多文档防饿死配额。
-4. **统一测试控制台升级与 `.env` 回调项补齐**：
-   - 测试台新增原型对齐 SOP 规则编辑器与可选离线 ASR 音频上传转写（不配置 `CONSOLE_ASR_BASE_URL` 时零侵入）；
+4. **智能问答（QA）无向量生产形态核心升级**：
+   - 在生产无 Embedding/Rerank 模型条件下，支持**方案 B 无向量前置全量 LLM FAQ 路由**（去重启用 FAQ `<= 80` 条时携带关键词交 `faq_match` 语义精判，并与文档检索并行执行，解决口语改写/相似问无法命中 FAQ 问题；未来配置 `QA_EMBEDDING_BASE_URL` 后零代码自动切回向量召回）；
+   - 支持同题同答重复 FAQ 规范去重（同题不同答仍严格拒答）、标题管理前缀（如 `【...】`）兼容、跨会话无关历史自动隔离、阿拉伯/中文（1–10）短数字+单位等价与多文档防饿死配额。
+5. **统一测试控制台升级与 `.env` 回调项补齐**：
+   - 测试台支持原型对齐 SOP 规则编辑器与可选离线 ASR 音频上传转写（不配置 `CONSOLE_ASR_BASE_URL` 时零侵入）；
    - `.env` 与 `docker-compose.yaml` 全量补齐业务后端双向回调变量（`SOP_RESULT_*`、`QA_PROVIDER_*`、`QA_FILE_*`），并将 `CONSOLE_FILE_TOKEN` 与 `QA_FILE_TOKEN` 解耦，防止同时对接业务后端与本机测试台时出现 401。
-5. **HiAgent 工作流核对**：
-   - 本次 `docs/生产HiAgentDSL/南航航前协作.yaml` 与 `v2.0.2` 相比**无结构变更**，原有 `HIAGENT_BASE_URL` / `HIAGENT_API_KEY` / `HIAGENT_USER_ID` 均无需更改；仅需确认生产 HiAgent 平台该工作流的 LLM 节点已按 `Retries: 0`、`MaxTokens: 16384`、`OutputFormat: json` 发布（详见第 9.2 节）。
+6. **HiAgent 工作流核对**：
+   - 本次 `docs/生产HiAgentDSL/南航航前协作.yaml` 与 `v2.0.2` / `v2.1.1` 相比**无结构变更**，原有 `HIAGENT_BASE_URL` / `HIAGENT_API_KEY` / `HIAGENT_USER_ID` 均无需更改；仅需确认生产 HiAgent 平台该工作流的 LLM 节点已按 `Retries: 0`、`MaxTokens: 16384`、`OutputFormat: json` 发布（详见第 9.2 节）。
 
-### 生产环境 `v2.0.2 → v2.1.1` 快速升级路线图（清旧表重建场景）
+### 生产环境 `v2.0.2 → v2.1.2` 快速升级路线图（清旧表重建场景）
 
 ```text
-[1] 核对交付包 SHA256SUMS.txt ──▶ [2] 核对并补齐 .env（OceanBase/HiAgent 已预填，现场补填后端回调地址与 Token）
+[1] 核对交付包 SHA256SUMS.txt ──▶ [2] 核对并补齐 .env（配置高熵 SERVICE_TOKEN、CONSOLE_ACCESS_PASSWORD、OceanBase/HiAgent 与后端回调）
                                                     │
 [4] 在生产库执行第 5.3.2 节删表 SQL  ◀── [3] 停旧版 v2.0.2 容器（bash deploy.sh --no-mkdir down，严禁 -v）
     （仅删旧 21 张无前缀算法表，不动 icc_* 业务表）
         │
         ▼
-[5] 导入 v2.1.1 镜像并启动（自动建齐 21 张 icc_ai_* 表） ──▶ [6] 核验 21 张新表、/healthz、readiness 并重新同步生产手册与 FAQ
+[5] 导入 v2.1.2 镜像并启动（自动建齐 21 张 icc_ai_* 表） ──▶ [6] 核验 21 张新表、/healthz、readiness、安全响应头并重新同步生产手册与 FAQ
 ```
 
 ---
@@ -46,7 +52,7 @@
 
 - **轻量化单镜像交付**：离线交付包（`pack_offline.sh`）仅包含应用镜像 `images/nanhang-preflight-ai-<version>.tar` 与编排/脚本/手册，不携带任何数据库镜像，体积更小、交付更安全。
 - **开箱目录与分卷双形态**：打包脚本支持 `--no-split`（或 `--dir-only`）直接输出未压缩、未分片的开箱即用部署目录；默认输出 `<=95 MiB` 分卷压缩包以适配单文件 `100 MiB` 传输限制。
-- **原有 HiAgent 与统一凭证零改动**：严格保留既有默认 `HIAGENT_BASE_URL=https://test-agent.csair.com/api/proxy/api/v1`、`HIAGENT_USER_ID=nanhang-preflight-ai` 与三模块统一令牌 `SERVICE_TOKEN=NH-Preflight-AI-2026`；升级命令绝不覆盖现网 `.env`。
+- **原有 HiAgent 配置兼容与零默认密钥**：严格保留既有默认 `HIAGENT_BASE_URL=https://test-agent.csair.com/api/proxy/api/v1`、`HIAGENT_USER_ID=nanhang-preflight-ai`；三模块统一令牌 `SERVICE_TOKEN` 与测试控制台密码 `CONSOLE_ACCESS_PASSWORD` 均已取消硬编码默认值，须在现网 `.env` 中配置高熵随机值；升级命令绝不覆盖现网 `.env`。
 - **知识库切片为 600 字**：默认单切片上限 `QA_CHUNK_MAX_CHARS=600`、滑窗重叠 `QA_CHUNK_OVERLAP_CHARS=80`（测试控制台动态读取并展示该阈值）。
 - **默认关闭 Embedding 与 Rerank**：内网包模板中所有 `QA_EMBEDDING_*` / `QA_RERANK_*` 默认保持注释关闭，零外部向量库依赖，走 OceanBase / MySQL 原生倒排索引（BM25），后续可零代码热启用。
 - **无损升级**：后续版本升级只替换 `app` 容器，永不触碰外部数据库与宿主机 `${DATA_DIR}/console`，零数据丢失。
@@ -68,8 +74,8 @@
 mkdir -p /data/nanhang-preflight/data/console \
          /data/nanhang-preflight/logs
 
-# app 容器以非 root 用户（UID 10001）运行，需给 console 和 logs 赋权
-chown -R 10001:10001 /data/nanhang-preflight/data/console /data/nanhang-preflight/logs
+# app 容器以非 root 用户（UID 10001）运行，需给 console 和 logs 赋权（使用 -hR 防止跟随符号链接）
+chown -hR 10001:10001 /data/nanhang-preflight/data/console /data/nanhang-preflight/logs
 ```
 
 ### 2.3 前置：外接 OceanBase / MySQL 8.0 建库与授权 SQL
@@ -123,7 +129,7 @@ DATABASE_URL='mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:3306/preflight?ch
 
 ### 3.2 `.env` 核心参数速查
 
-交付包内已附带带完整注释的 `.env`（若从模板初始化，执行 `cp .env.example .env && chmod 600 .env`）。**全新部署重点填写 `DATABASE_URL`、`HIAGENT_API_KEY`、端口与宿主机目录**，其余项均已配好默认值：
+交付包内已附带带完整注释的 `.env`（若从模板初始化，执行 `cp .env.example .env && chmod 600 .env`）。**全新部署必填 `DATABASE_URL`、`SERVICE_TOKEN`、`CONSOLE_ACCESS_PASSWORD`（启用控制台时）、`HIAGENT_API_KEY`，并核对端口与宿主机目录**，其余项均已配好默认值：
 
 | 参数名 | 默认值 | 是否需修改 | 说明 |
 |---|---|---|---|
@@ -131,19 +137,20 @@ DATABASE_URL='mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:3306/preflight?ch
 | `CONSOLE_PORT` | `18118` | 按需修改 | **测试控制台**对外 HTTP 端口 |
 | `API_PORT` | `18117` | 按需修改 | **算法接口**对外 HTTP 端口（供业务后端调用 `/api/v1/*`） |
 | `CONSOLE_ENABLED` | `true` | 按需修改 | 是否启用测试控制台；上线验收完成后如需关闭可改 `false` 并 `restart` |
-| `CONSOLE_ACCESS_PASSWORD` | 留空 | 可选 | 测试控制台登录密码；留空则内网直接打开免密 |
+| `CONSOLE_ACCESS_PASSWORD` | `REPLACE_WITH_CONSOLE_PASSWORD` | **启用控制台必填** | 测试控制台登录密码；`CONSOLE_ENABLED=true` 且非回环监听时默认 Fail-Closed，必须替换为高强度密码（`deploy.sh up/upgrade` 会拦截空值与占位符） |
+| `CONSOLE_ALLOW_ANONYMOUS` / `CONSOLE_ALLOWED_TARGET_ORIGINS` / `CONSOLE_CALLBACK_SECRET` | `false` / 留空 / 留空 | 可选安全项 | 默认注释关闭：`CONSOLE_ALLOW_ANONYMOUS=true` 仅在受控隔离演练允许匿名访问（生产不推荐）；`CONSOLE_ALLOWED_TARGET_ORIGINS` 逗号分隔允许的自定义目标源白名单；`CONSOLE_CALLBACK_SECRET` 启用回调 HMAC 时间戳验签 |
 | `DATA_DIR` | `./data` | 建议改绝对路径 | 宿主机应用数据根目录（仅含 `console`，不含本地数据库目录） |
 | `LOG_DIR` | `./logs` | 建议改绝对路径 | 宿主机滚动日志目录（UID 10001 可写） |
-| `AUTH_DISABLED` | `false` | 一般不改 | 是否关闭接口鉴权；设为 `true` 时三模块均无需传 Token |
-| `SERVICE_TOKEN` | `NH-Preflight-AI-2026` | 一般不改 | **统一接口 Token**（SOP、智能问答、AI 风险解读三模块共用同一个，`Authorization: Bearer <值>`） |
+| `AUTH_DISABLED` | `false` | 一般不改 | 是否关闭接口鉴权（仅允许通过 `.env` 控制，严禁在 `config.prod.yaml` 开启）；设为 `true` 时三模块均无需传 Token |
+| `SERVICE_TOKEN` | `REPLACE_WITH_SERVICE_TOKEN` | **首次必填** | **统一高熵随机接口 Token**（SOP、智能问答、AI 风险解读三模块共用，`Authorization: Bearer <值>`；无硬编码默认值，请用 `openssl rand -base64 32` 生成并与业务后端同步） |
 | `HIAGENT_BASE_URL` | `https://test-agent.csair.com/api/proxy/api/v1` | 一般不改 | HiAgent 工作流网关地址（保持既有默认不变） |
 | `HIAGENT_API_KEY` | 见交付包 | 首次核对 | HiAgent 工作流访问密钥；也支持按能力单独设 `HIAGENT_{SOP_REVIEW,SOP_FINAL_REVIEW,MINUTES_ROUTE,MINUTES_COMPOSE,QA,RISK_INTERPRETATION}_API_KEY` |
 | `HIAGENT_USER_ID` | `nanhang-preflight-ai` | 一般不改 | HiAgent 调用方标识（保持既有默认不变） |
 | `HIAGENT_CA_FILE` | 留空 | 自签 HTTPS 填 | HiAgent 自签证书 CA 容器内路径（如 `/var/lib/test-console/certs/ca.pem`） |
 | `HIAGENT_TRANSPORT_MODE` / `HIAGENT_PREFER_SYNC_CAPABILITIES` | `async` / 3 项同步优先 | 一般不改 | 传输模式与同步优先能力（`docker-compose.yaml` 已带默认值，如需调整请在 `.env` 中覆盖而非仅改 `config.prod.yaml`；默认 `risk_interpretation`/`minutes_route`/`qa`，覆写列表须使用 JSON 数组格式如 `'["risk_interpretation","qa"]'`，切勿写空串） |
 | `QA_CHUNK_MAX_CHARS` / `QA_CHUNK_OVERLAP_CHARS` | `600` / `80` | 一般不改 | 知识库文档单切片最大字符数与重叠字符数（测试控制台动态同步该阈值） |
-| `APP_IMAGE` / `APP_VERSION` | `nanhang-preflight-ai` / `v2.1.1` | 升级时改 | 应用镜像名与版本号 |
-| `APP_MEM_LIMIT` / `APP_PIDS_LIMIT` | `4g` / `512` | 可选 | 应用容器内存与进程数上限（容器默认同时启用 `no-new-privileges:true`） |
+| `APP_IMAGE` / `APP_VERSION` | `nanhang-preflight-ai` / `v2.1.2` | 升级时改 | 应用镜像名与版本号 |
+| `APP_MEM_LIMIT` / `APP_PIDS_LIMIT` | `4g` / `512` | 可选 | 应用容器内存与进程数上限（容器默认同时启用 `no-new-privileges:true` 与 `cap_drop: ['ALL']`） |
 | `LOG_LEVEL` | `INFO` | 排障时改 | 日志级别；排查问题可临时改 `DEBUG` 并 `restart` |
 | `SOP_RESULT_URL` / `SOP_RESULT_TOKEN` / `SOP_RESULT_ALLOW_HTTP_URLS` | 展开留空 | **对接后端必填** | SOP/纪要异步推送回调完整 URL、独立回调 Token（不可与 `SERVICE_TOKEN` 相同）与明文 HTTP 放行白名单；详见第 3.3 节 |
 | `QA_PROVIDER_BASE_URL` / `QA_PROVIDER_TOKEN` | 展开留空（回退本机测试台） | **对接后端必填** | QA 文档状态回调地址（只填 `协议://IP:端口`）与回调 Token；详见第 3.3 节 |
@@ -172,35 +179,35 @@ DATABASE_URL='mysql+pymysql://preflight:YOUR_PASSWORD@10.x.x.x:3306/preflight?ch
 ### 4.1 准备交付包并启动单应用容器
 
 > **交付包形态说明**：
-> - 若收到的是 **未压缩开箱目录**（`pack_offline.sh --no-split` 产物，如 `南航航前协作-内网部署包-v2.1.1/` 或 `nanhang-preflight-ai-v2.1.1-offline/`），直接拷贝到目标目录（如 `/opt/nanhang-preflight-ai`）进入执行即可；
+> - 若收到的是 **未压缩开箱目录**（`pack_offline.sh --no-split` 产物，如 `南航航前协作-内网部署包-v2.1.2/` 或 `nanhang-preflight-ai-v2.1.2-offline/`），直接拷贝到目标目录（如 `/opt/nanhang-preflight-ai`）进入执行即可；
 > - 若收到的是 **`<=95 MiB` 分卷压缩包**（`*.tar.gz.part*`），先合并并解压：
 >   ```bash
->   cat nanhang-preflight-ai-v2.1.1-offline.tar.gz.part* > nanhang-preflight-ai-v2.1.1-offline.tar.gz
->   sha256sum -c nanhang-preflight-ai-v2.1.1-offline.tar.gz.parts.SHA256SUMS
->   tar -xzf nanhang-preflight-ai-v2.1.1-offline.tar.gz -C /opt/
+>   cat nanhang-preflight-ai-v2.1.2-offline.tar.gz.part* > nanhang-preflight-ai-v2.1.2-offline.tar.gz
+>   sha256sum -c nanhang-preflight-ai-v2.1.2-offline.tar.gz.parts.SHA256SUMS
+>   tar -xzf nanhang-preflight-ai-v2.1.2-offline.tar.gz -C /opt/
 >   ```
 
 确认 DBA 已执行第 2.3 节建库授权 SQL（若是旧版 `v2.0.2` 库升级，先按第 5.3.2 节清理旧 21 张表）后，进入部署目录执行：
 
 ```bash
-cd /opt/南航航前协作-内网部署包-v2.1.1
+cd /opt/南航航前协作-内网部署包-v2.1.2
 
 # 1. 校验离线交付文件完整性
 sha256sum -c SHA256SUMS.txt
 
-# 2. 核对并编辑 .env（交付包已预填生产 OceanBase 与 HiAgent 配置；现场按第 3.3 节补填业务后端回调地址与 Token，并核对端口与目录）
+# 2. 核对并编辑 .env（必填高熵随机 SERVICE_TOKEN 与高强度 CONSOLE_ACCESS_PASSWORD，核对 OceanBase/HiAgent 配置并按第 3.3 节补填业务后端回调地址与 Token）
 vi .env
 chmod 600 .env
 
 # 3. 按 .env 规划创建宿主机目录并赋权（仅需 console 与 logs）
 #    若直接使用默认相对路径 ./data ./logs：
 mkdir -p data/console logs
-chown -R 10001:10001 data/console logs
+chown -hR 10001:10001 data/console logs
 
-# 4. 只读环境与编排预检（自动脱敏展示 DATABASE_URL 与密钥长度）
+# 4. 只读环境与编排预检（自动脱敏展示 DATABASE_URL、HIAGENT_BASE_URL 与密钥长度）
 bash deploy.sh --no-mkdir check
 
-# 5. 导入离线应用镜像（仅含 nanhang-preflight-ai-v2.1.1.tar）
+# 5. 导入离线应用镜像（仅含 nanhang-preflight-ai-v2.1.2.tar）
 bash deploy.sh --no-mkdir load ./images
 
 # 6. 启动应用容器（自动连通外接 OceanBase/MySQL、幂等建齐 21 张 icc_ai_* 表并等待健康检查）
@@ -309,9 +316,9 @@ cd /opt/nanhang-preflight-ai-v2.0.0-offline && bash deploy.sh down
 cd /opt/旧v1.0.x部署目录 && docker compose up -d
 ```
 
-### 5.3 从 `v2.0.2` 旧表升级至 `v2.1.1` 规范表（`icc_ai_*`）与 21 张旧表清理 SQL（必读）
+### 5.3 从 `v2.0.2` 旧表升级至 `v2.1.2` 规范表（`icc_ai_*`）与 21 张旧表清理 SQL（必读）
 
-自 `v2.1.0` 起（`v2.1.1` 延续该规范并补齐 `IDX_AI_QA_TURN_FAQ_ETAG` 索引），算法侧全部 **21 张数据库表**已完成数据库规范全面整改，满足与 Java 业务后端共享同一 OceanBase / MySQL 8.0 库时的 DBA 纳管要求（对外 REST / SSE / Webhook 接口契约保持 100% 兼容）：
+自 `v2.1.0` 起（`v2.1.2` 延续该规范与 `IDX_AI_QA_TURN_FAQ_ETAG` 索引），算法侧全部 **21 张数据库表**已完成数据库规范全面整改，满足与 Java 业务后端共享同一 OceanBase / MySQL 8.0 库时的 DBA 纳管要求（对外 REST / SSE / Webhook 接口契约保持 100% 兼容）：
 
 - **统一表前缀**：全部采用 `icc_ai_<模块>_<实体>`（全小写下划线），与业务后端现有 `icc_*` 表零冲突且按字母序完整聚拢。
 - **单列 `BIGINT` 代理主键**：全部 21 张表均新增单列 `BIGINT AUTO_INCREMENT PRIMARY KEY`（命名 `<业务名>_id`，无裸 `id` 主键，无 `VARCHAR` 类型的 `id` 列）。
@@ -457,11 +464,11 @@ WHERE table_schema = DATABASE()
 ORDER BY table_name;
 ```
 
-##### 第 4 步：部署并启动 `v2.1.1`，核验新 21 张 `icc_ai_*` 规范表与业务重同步
-- **方式 A（使用新目录独立部署，推荐首次切 `v2.1.1` 并复用新 `.env` 模板）**：按第 4.1 节进入 `南航航前协作-内网部署包-v2.1.1/`，核对 `.env` 中已预填的生产 OceanBase / HiAgent 配置并补齐业务后端回调变量，执行 `bash deploy.sh --no-mkdir check && bash deploy.sh --no-mkdir load ./images && bash deploy.sh --no-mkdir up`。
-- **方式 B（在既有部署目录原地平滑升级）**：先手工补充新回调变量到既有 `.env`，再同步新版 `deploy.sh` 并执行：
+##### 第 4 步：部署并启动 `v2.1.2`，核验新 21 张 `icc_ai_*` 规范表与业务重同步
+- **方式 A（使用新目录独立部署，推荐首次切 `v2.1.2` 并复用新 `.env` 模板）**：按第 4.1 节进入 `南航航前协作-内网部署包-v2.1.2/`，在 `.env` 中配置高熵随机 `SERVICE_TOKEN` 与 `CONSOLE_ACCESS_PASSWORD`、核对生产 OceanBase / HiAgent 配置并补齐业务后端回调变量，执行 `bash deploy.sh --no-mkdir check && bash deploy.sh --no-mkdir load ./images && bash deploy.sh --no-mkdir up`。
+- **方式 B（在既有部署目录原地平滑升级）**：先手工确认既有 `.env` 已配置非占位 `SERVICE_TOKEN`、`CONSOLE_ACCESS_PASSWORD`（或关闭控制台）与回调变量，再同步新版 `deploy.sh` 并执行：
   ```bash
-  bash deploy.sh --no-mkdir upgrade --sync-config /path/to/南航航前协作-内网部署包-v2.1.1 v2.1.1
+  bash deploy.sh --no-mkdir upgrade --sync-config /path/to/南航航前协作-内网部署包-v2.1.2 v2.1.2
   ```
 
 应用容器启动成功后，在目标库执行以下核验 SQL（预期 `icc_ai_table_count = 21`、`fk_count = 0`）：
@@ -641,7 +648,8 @@ bash deploy.sh --no-mkdir down
 | `bash deploy.sh up` 报 `DATABASE_URL 为空 / 仍指向已移除的旧版内置容器 mysql:3306 / 仍包含占位密码` | 未在 `.env` 填写真实外接连接串，或沿用了旧版内置库 `.env` | 在 `.env` 填写真实外接 OceanBase（`2881`）或 MySQL 8.0（`3306`）的 `DATABASE_URL` |
 | `supervisor.log` 报 `Access denied` 或解析主机名错误 | OceanBase 用户名中的 `@` / `#` 或密码 `$` 未转义 | 核对 `@`→`%40`、`#`→`%23`、`$`→`%24`，并在 `.env` 用单引号包裹 `DATABASE_URL` |
 | `supervisor.log` 报 `database_wait_timeout` | 防火墙/安全组未放行 OBProxy `2881` 或 MySQL `3306` 端口 | 验证宿主机到目标数据库端口的 TCP 连通性，必要时在 `.env` 调大 `DB_WAIT_SECONDS=120` |
-| `app` 容器日志报权限拒绝（`Permission denied`） | `${DATA_DIR}/console` 或 `${LOG_DIR}` 非 UID 10001 可写 | 执行 `chown -R 10001:10001 <DATA_DIR>/console <LOG_DIR>` |
+| `app` 容器日志报权限拒绝（`Permission denied`） | `${DATA_DIR}/console` 或 `${LOG_DIR}` 非 UID 10001 可写 | 执行 `chown -hR 10001:10001 <DATA_DIR>/console <LOG_DIR>` |
+| `bash deploy.sh up/upgrade` 报 `SERVICE_TOKEN` 或 `CONSOLE_ACCESS_PASSWORD` 校验失败 | `.env` 仍留空或保留模板占位值 `REPLACE_WITH_*` | 按安全基线在 `.env` 填入高熵随机 `SERVICE_TOKEN` 与高强度 `CONSOLE_ACCESS_PASSWORD`（若无需控制台可设 `CONSOLE_ENABLED=false`） |
 | 改完 `.env` 或 `config.prod.yaml` 未生效 | 误用了 `docker restart` | 改用 `bash deploy.sh --no-mkdir restart` 重建 `app` 容器 |
 | 启动提示 `检测到宿主机存在旧版 PostgreSQL 容器` | 历史 `v1.0.x` PG 容器尚未清理 | 确认外接新库验收通过后，按第 6 节分步安全清理 |
 
@@ -703,21 +711,28 @@ bash deploy.sh --no-mkdir down
 
 ---
 
-## 10. 安全说明（内网已接受的默认行为与可选加固项）
+## 10. 安全说明（`v2.1.2` 安全加固基线与生产运维建议）
 
-### 10.1 已评估并接受的内网默认配置（为兼容现有联调验收保持不变）
+### 10.1 `v2.1.2` 已默认启用的安全加固基线
 
-为保障南航内网隔离环境开箱联调与零改造接入，本交付包保持以下默认行为不变，运维在对外开放端口前须充分知晓对应风险边界：
+自 `v2.1.2` 起，平台与离线交付包默认开启以下纵深防御基线，降低内网横向渗透、凭证泄露与误配置风险：
 
-1. **测试控制台默认免密监听 `0.0.0.0:18118`**：默认 `CONSOLE_ENABLED=true`、`CONSOLE_BIND=0.0.0.0`、`CONSOLE_ACCESS_PASSWORD` 留空，且控制台后端自动注入同容器 `SERVICE_TOKEN` 代理调用算法接口，局域网内可直达该端口的主机均能操作测试台。
-2. **统一默认 Token 与明文 HTTP 传输**：三模块默认共用 `SERVICE_TOKEN=NH-Preflight-AI-2026`，交付包不含 Nginx/TLS 终止层，对外通过明文 HTTP（默认 `18117` / `18118`）提供服务，须依赖内网安全域隔离或前置公司统一网关保护传输安全。
-3. **测试台 SSRF 与异常鉴权头边界**：测试控制台对外部目标地址仅做字面 IP/网段校验（若内网 DNS 存在指向敏感内网地址的自定义域名解析，存在绕过面）；`Authorization` 鉴权头传入非 ASCII 字符时可能触发 `500` 响应而非 `401`。上述边界在纯受控内网验收场景下已评估接受。
+1. **关闭 OpenAPI / Swagger / ReDoc 与移除 `Server` 响应头**：主 API、测试控制台与 HiAgent 模拟代理均关闭 `/openapi.json`、`/docs`、`/redoc` 并禁用 `Server` 版本头（`--no-server-header` / `server_header=False`）。
+2. **默认 HTTP 安全响应头**：主 API 与测试控制台统一输出 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与严格的 `Content-Security-Policy`（主 API 额外带 `Cache-Control: no-store`，控制台带 `Permissions-Policy`，文件下载端点带 `Content-Disposition: attachment` 与 `CSP: sandbox`）。
+3. **测试控制台强制口令鉴权（Fail-Closed）与默认禁用自定义目标 SSRF**：
+   - `CONSOLE_ENABLED=true` 且监听非回环地址（默认 `0.0.0.0:18118`）时，必须配置高强度 `CONSOLE_ACCESS_PASSWORD`；未配置且未显式设 `CONSOLE_ALLOW_ANONYMOUS=true` 时，控制台与 `deploy.sh up/upgrade` 均拒绝启动。
+   - 默认禁止向任意自定义 `X-Target-Url` / `X-Target-Asr-Url` 发起代理（防 SSRF），并默认拒绝 `X-Target-Verify-Tls: false` TLS 降级；如需联调指定内网地址，须在 `.env` 显式配置白名单 `CONSOLE_ALLOWED_TARGET_ORIGINS`。
+   - 登录口令与 `X-Console-Passcode` 头统一纳入速率限制与常时间 UTF-8 字节比对（非 ASCII 字符安全返回 `401`/`400`，不触发 `500`）；回调端点支持 `CONSOLE_CALLBACK_SECRET` HMAC 时间戳验签与 64 KiB 报文上限。
+4. **彻底移除硬编码默认 Token（零默认密钥）**：
+   - `docker-compose.yaml`、`.env.example` 与 `pack_offline.sh` 已彻底清除所有硬编码静态默认令牌，`SERVICE_TOKEN` 为 `.env` 必填项（`${SERVICE_TOKEN:?...}`）；
+   - `QA_PROVIDER_TOKEN` 与 `QA_FILE_TOKEN` 留空时由 `allinone.py` 在单机联调模式下自动生成高熵随机回环临时令牌，严禁与入站 `SERVICE_TOKEN` 混用；
+   - `config.prod.yaml` 已移除 `auth_disabled` 键，鉴权开关仅允许由 `.env` 环境变量控制。
+5. **容器最小权限与脚本安全**：
+   - `docker-compose.yaml` 默认启用非 root 用户（UID `10001`）、`security_opt: ["no-new-privileges:true"]`、`cap_drop: ['ALL']`、`mem_limit: ${APP_MEM_LIMIT:-4g}` 与 `pids_limit: ${APP_PIDS_LIMIT:-512}`；
+   - `deploy.sh` 使用 `umask 077` + 同目录 `mktemp` 原子 `mv` 更新 `.env`（不产生 `.env.bak`），并使用 `chown -hR` / `setfacl -R -P` 防止符号链接穿越；`pack_offline.sh` 全程 `umask 077` 且确保 `.env` 权限为 `0600`。
 
-### 10.2 生产环境可选加固建议（无需改代码，调整 `.env` 后 `restart` 即生效）
+### 10.2 生产环境持续加固与凭证轮换建议（调整 `.env` 后 `restart` 即生效）
 
-若后续需满足更严格的安全合规或等保基线，可在 `.env` 中按需启用以下加固项后执行 `bash deploy.sh --no-mkdir restart`：
-
-- **为测试台加密码或上线后关闭**：设置强口令 `CONSOLE_ACCESS_PASSWORD=<强密码>`；验收完成后可将 `CONSOLE_ENABLED=false` 关闭测试台，或设 `CONSOLE_BIND=127.0.0.1` 仅允许本机/SSH 隧道访问。
-- **收敛 API 绑定与轮换强 Token**：将 `SERVICE_TOKEN` 替换为高熵随机字符串（与业务后端同步更新）；按需设置 `API_BIND=<内网业务网卡IP>` 并配合宿主机防火墙/安全组仅放行业务后端网段。
-- **TLS/HTTPS 接入**：如需加密传输，请在前端接入公司既有内网 Nginx / F5 / API 网关终结 HTTPS，后端转发至本容器 `127.0.0.1:${API_PORT}`。
-- **容器运行时最小权限与资源隔离（已默认启用）**：`docker-compose.yaml` 已默认配置非 root 运行（UID `10001`）、`security_opt: ["no-new-privileges:true"]`、`mem_limit: ${APP_MEM_LIMIT:-4g}` 与 `pids_limit: ${APP_PIDS_LIMIT:-512}`，可按宿主机规格在 `.env` 中调整上限。
+1. **升级后立即轮换历史静态凭证（强烈建议）**：若现网 `.env` 从早期版本沿用了历史静态 `SERVICE_TOKEN` 或弱口令，建议与业务后端协调窗口立即轮换为高熵随机令牌（如 `openssl rand -base64 32`），同步更新强口令 `CONSOLE_ACCESS_PASSWORD` 与外接数据库密码，并执行 `bash deploy.sh --no-mkdir restart` 生效。
+2. **验收完成后关闭或收敛测试控制台**：上线验收完毕后建议设 `CONSOLE_ENABLED=false` 关闭测试台；若需长期保留运维排查，建议配置 `CONSOLE_BIND=127.0.0.1`（仅允许本机/SSH 隧道访问）并开启 `CONSOLE_CALLBACK_SECRET`。
+3. **收敛 API 网卡绑定与接入前置 HTTPS/TLS**：交付包默认不含 Nginx/TLS 终止层，对外通过明文 HTTP（默认 `18117` / `18118`）提供服务；建议设置 `API_BIND=<内网业务网卡IP>` 配合防火墙/安全组仅放行业务后端网段，或在前端接入公司既有内网 Nginx / F5 / API 网关终结 HTTPS 并转发至本容器 `127.0.0.1:${API_PORT}`。

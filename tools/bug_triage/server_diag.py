@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -21,7 +22,7 @@ BACKGROUND_CONTAINERS: tuple[str, ...] = (
     'nanhang-sop-v07-qa-worker-1',
 )
 
-_HOST_RE = re.compile(r'^[A-Za-z0-9._:@-]{1,128}$')
+_HOST_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$')
 _FLIGHT_RE = re.compile(r'^[A-Za-z0-9_-]{1,32}$')
 _ISO_TS_RE = re.compile(
     r'^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$'
@@ -30,6 +31,10 @@ _ISO_TS_RE = re.compile(
 
 class ServerDiagError(RuntimeError):
     """Raised when remote read-only SSH diagnostic collection fails."""
+
+
+def _is_posix() -> bool:
+    return os.name == 'posix'
 
 
 def _validate_host(host: str) -> str:
@@ -92,7 +97,7 @@ def _run_remote_python(
         'PYEOF\n'
     )
     proc = subprocess.run(
-        ['ssh', host, "tr -d '\\r' | bash"],
+        ['ssh', '--', host, "tr -d '\\r' | bash"],
         input=script,
         text=True,
         capture_output=True,
@@ -901,7 +906,17 @@ def export_business_transcript(
     target_dir = Path(out_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     out_path = target_dir / f'record-{validated_record_id}-transcript.json'
-    out_path.write_text(json.dumps(normalized, ensure_ascii=False, indent=2), encoding='utf-8')
+    payload_text = json.dumps(normalized, ensure_ascii=False, indent=2)
+    if _is_posix():
+        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(payload_text)
+        try:
+            os.chmod(out_path, 0o600)
+        except OSError:
+            pass
+    else:
+        out_path.write_text(payload_text, encoding='utf-8')
 
     return {
         'path': str(out_path),

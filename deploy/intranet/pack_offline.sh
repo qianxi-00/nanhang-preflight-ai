@@ -21,6 +21,7 @@
 #   bash deploy/intranet/pack_offline.sh --app-only --no-split --version v2.0.0 --out /tmp/releases
 
 set -euo pipefail
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -34,7 +35,8 @@ APP_IMAGE="nanhang-preflight-ai"
 DATABASE_URL_OVERRIDE=""
 API_PORT="18117"
 CONSOLE_PORT="18118"
-SERVICE_TOKEN="NH-Preflight-AI-2026"
+SERVICE_TOKEN="${SERVICE_TOKEN:-REPLACE_WITH_SERVICE_TOKEN}"
+CONSOLE_ACCESS_PASSWORD="${CONSOLE_ACCESS_PASSWORD:-REPLACE_WITH_CONSOLE_PASSWORD}"
 HIAGENT_BASE_URL="https://test-agent.csair.com/api/proxy/api/v1"
 HIAGENT_USER_ID="nanhang-preflight-ai"
 DATA_DIR="./data"
@@ -56,11 +58,16 @@ usage() {
   --database-url <连接串>         预置 .env 中的外接 OceanBase / MySQL 8.0 DATABASE_URL（留空则写入安全占位符）
   --api-port <端口>               默认 API 端口（默认 18117）
   --console-port <端口>           默认控制台端口（默认 18118）
-  --service-token <Token>         默认统一鉴权 Token（默认 NH-Preflight-AI-2026）
+  --service-token <Token>         [已废弃，建议通过环境变量 SERVICE_TOKEN 注入] 统一鉴权 Token（默认占位 REPLACE_WITH_SERVICE_TOKEN）
   --hiagent-base-url <URL>        默认 HiAgent 网关地址
   --hiagent-user-id <ID>          默认 HiAgent 调用方标识
   --data-dir / --log-dir          预置 .env 中的默认宿主机目录路径
   -h, --help                      显示此帮助
+
+环境变量（推荐用于敏感凭据注入，避免命令行参数暴露）:
+  HIAGENT_API_KEY                 HiAgent 工作流访问密钥（未设置则写占位符）
+  SERVICE_TOKEN                   三模块统一高熵随机 Bearer Token（未设置则写 REPLACE_WITH_SERVICE_TOKEN）
+  CONSOLE_ACCESS_PASSWORD         测试控制台登录密码（未设置则写 REPLACE_WITH_CONSOLE_PASSWORD）
 EOF
 }
 
@@ -68,18 +75,21 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --app-only)         APP_ONLY=1; shift ;;
     --no-split|--dir-only) NO_SPLIT=1; shift ;;
-    --split-size)       SPLIT_SIZE="$2"; shift 2 ;;
-    --version)          VERSION="$2"; shift 2 ;;
-    --out)              OUT_DIR="$2"; shift 2 ;;
-    --app-image)        APP_IMAGE="$2"; shift 2 ;;
-    --database-url)     DATABASE_URL_OVERRIDE="$2"; shift 2 ;;
-    --api-port)         API_PORT="$2"; shift 2 ;;
-    --console-port)     CONSOLE_PORT="$2"; shift 2 ;;
-    --service-token)    SERVICE_TOKEN="$2"; shift 2 ;;
-    --hiagent-base-url) HIAGENT_BASE_URL="$2"; shift 2 ;;
-    --hiagent-user-id)  HIAGENT_USER_ID="$2"; shift 2 ;;
-    --data-dir)         DATA_DIR="$2"; shift 2 ;;
-    --log-dir)          LOG_DIR="$2"; shift 2 ;;
+    --split-size)       [[ $# -ge 2 ]] || { echo "[ERROR] 参数 $1 缺少值" >&2; exit 1; }; SPLIT_SIZE="$2"; shift 2 ;;
+    --version)          [[ $# -ge 2 ]] || { echo "[ERROR] 参数 $1 缺少值" >&2; exit 1; }; VERSION="$2"; shift 2 ;;
+    --out)              [[ $# -ge 2 ]] || { echo "[ERROR] 参数 $1 缺少值" >&2; exit 1; }; OUT_DIR="$2"; shift 2 ;;
+    --app-image)        [[ $# -ge 2 ]] || { echo "[ERROR] 参数 $1 缺少值" >&2; exit 1; }; APP_IMAGE="$2"; shift 2 ;;
+    --database-url)     [[ $# -ge 2 ]] || { echo "[ERROR] 参数 $1 缺少值" >&2; exit 1; }; DATABASE_URL_OVERRIDE="$2"; shift 2 ;;
+    --api-port)         [[ $# -ge 2 ]] || { echo "[ERROR] 参数 $1 缺少值" >&2; exit 1; }; API_PORT="$2"; shift 2 ;;
+    --console-port)     [[ $# -ge 2 ]] || { echo "[ERROR] 参数 $1 缺少值" >&2; exit 1; }; CONSOLE_PORT="$2"; shift 2 ;;
+    --service-token)
+      [[ $# -ge 2 ]] || { echo "[ERROR] 参数 $1 缺少值" >&2; exit 1; }
+      echo "[WARN] --service-token 参数已废弃（命令行可能暴露于进程列表），建议改用环境变量 SERVICE_TOKEN 注入。" >&2
+      SERVICE_TOKEN="$2"; shift 2 ;;
+    --hiagent-base-url) [[ $# -ge 2 ]] || { echo "[ERROR] 参数 $1 缺少值" >&2; exit 1; }; HIAGENT_BASE_URL="$2"; shift 2 ;;
+    --hiagent-user-id)  [[ $# -ge 2 ]] || { echo "[ERROR] 参数 $1 缺少值" >&2; exit 1; }; HIAGENT_USER_ID="$2"; shift 2 ;;
+    --data-dir)         [[ $# -ge 2 ]] || { echo "[ERROR] 参数 $1 缺少值" >&2; exit 1; }; DATA_DIR="$2"; shift 2 ;;
+    --log-dir)          [[ $# -ge 2 ]] || { echo "[ERROR] 参数 $1 缺少值" >&2; exit 1; }; LOG_DIR="$2"; shift 2 ;;
     -h|--help)          usage; exit 0 ;;
     *)
       echo "[ERROR] 未知参数: $1" >&2
@@ -89,11 +99,48 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -z "$VERSION" || "$VERSION" == "." || "$VERSION" == ".." || ! "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "[ERROR] 非法 VERSION 值: ${VERSION}（仅允许 ^[A-Za-z0-9._-]+$）" >&2
+  exit 1
+fi
+if [[ -z "$APP_IMAGE" || "$APP_IMAGE" == "." || "$APP_IMAGE" == ".." || ! "$APP_IMAGE" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "[ERROR] 非法 APP_IMAGE 值: ${APP_IMAGE}（仅允许 ^[A-Za-z0-9._-]+$）" >&2
+  exit 1
+fi
+
+reject_crlf() {
+  local label="$1"
+  local val="${2:-}"
+  if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+    echo "[ERROR] ${label} 包含非法换行符（CR/LF），拒绝写入 .env。" >&2
+    exit 1
+  fi
+}
+
+reject_crlf "DATABASE_URL" "$DATABASE_URL_OVERRIDE"
+reject_crlf "API_PORT" "$API_PORT"
+reject_crlf "CONSOLE_PORT" "$CONSOLE_PORT"
+reject_crlf "SERVICE_TOKEN" "$SERVICE_TOKEN"
+reject_crlf "CONSOLE_ACCESS_PASSWORD" "$CONSOLE_ACCESS_PASSWORD"
+reject_crlf "HIAGENT_BASE_URL" "$HIAGENT_BASE_URL"
+reject_crlf "HIAGENT_USER_ID" "$HIAGENT_USER_ID"
+reject_crlf "HIAGENT_API_KEY" "${HIAGENT_API_KEY:-}"
+reject_crlf "DATA_DIR" "$DATA_DIR"
+reject_crlf "LOG_DIR" "$LOG_DIR"
+
 mkdir -p "$OUT_DIR"
 
 dotenv_quote() {
   local val="${1:-}"
-  printf "'%s'" "${val//\'/\'\\\'\'}"
+  if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+    echo "[ERROR] .env 凭据值包含非法换行符（CR/LF）。" >&2
+    return 1
+  fi
+  if [[ "$val" == *"'"* ]]; then
+    echo "[ERROR] .env 凭据值不支持包含单引号（'），与 Docker Compose / deploy.sh 解析规则不兼容，请更换或 URL 编码。" >&2
+    return 1
+  fi
+  printf "'%s'" "$val"
 }
 
 finalize_bundle_output() {
@@ -150,26 +197,32 @@ cp "${SCRIPT_DIR}/docker-compose.yaml" "${STAGE_DIR}/docker-compose.yaml"
 cp "${SCRIPT_DIR}/config.prod.yaml" "${STAGE_DIR}/config.prod.yaml"
 cp "${SCRIPT_DIR}/.env.example" "${STAGE_DIR}/.env.example"
 cp "${SCRIPT_DIR}/deploy.sh" "${STAGE_DIR}/deploy.sh"
+chmod 0644 "${STAGE_DIR}/docker-compose.yaml" "${STAGE_DIR}/config.prod.yaml" "${STAGE_DIR}/.env.example"
 chmod 0755 "${STAGE_DIR}/deploy.sh"
 cp "${SCRIPT_DIR}/sql/drop_legacy_21_tables.sql" "${STAGE_DIR}/sql/drop_legacy_21_tables.sql"
+chmod 0644 "${STAGE_DIR}/sql/drop_legacy_21_tables.sql"
 if [[ -f "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" ]]; then
   cp "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" "${STAGE_DIR}/docs/intranet-production-deploy.md"
   cp "${REPO_ROOT}/docs/deployment/intranet-production-deploy.md" "${STAGE_DIR}/DEPLOY_README.md"
+  chmod 0644 "${STAGE_DIR}/docs/intranet-production-deploy.md" "${STAGE_DIR}/DEPLOY_README.md"
 fi
 if [[ -f "${REPO_ROOT}/docs/生产HiAgentDSL/南航航前协作.yaml" ]]; then
   cp "${REPO_ROOT}/docs/生产HiAgentDSL/南航航前协作.yaml" "${STAGE_DIR}/docs/南航航前协作.yaml"
+  chmod 0644 "${STAGE_DIR}/docs/南航航前协作.yaml"
 fi
 if [[ -f "${REPO_ROOT}/docs/生产HiAgentDSL/生产导入与测试用例指南.md" ]]; then
   cp "${REPO_ROOT}/docs/生产HiAgentDSL/生产导入与测试用例指南.md" "${STAGE_DIR}/docs/生产导入与测试用例指南.md"
+  chmod 0644 "${STAGE_DIR}/docs/生产导入与测试用例指南.md"
 fi
 
 if [[ "$APP_ONLY" -eq 0 ]]; then
-  # 首次交付包生成带完整中文注释的 .env（仅留在离线产物中，不进 Git）
+  # 首次交付包生成带完整中文注释的 .env（仅留在离线产物中，不进 Git；全程 umask 077 且强制 chmod 600）
   # --app-only 增量升级包故意不打包 .env，避免运维解压或同步时误覆盖线上已有 .env
   KEY_VALUE="${HIAGENT_API_KEY:-REPLACE_WITH_YOUR_HIAGENT_API_KEY}"
   DEFAULT_DATABASE_URL="${DATABASE_URL_OVERRIDE:-mysql+pymysql://preflight:REPLACE_WITH_DB_PASSWORD@10.x.x.x:2881/preflight?charset=utf8mb4}"
   QUOTED_DATABASE_URL="$(dotenv_quote "$DEFAULT_DATABASE_URL")"
   QUOTED_SERVICE_TOKEN="$(dotenv_quote "$SERVICE_TOKEN")"
+  QUOTED_CONSOLE_ACCESS_PASSWORD="$(dotenv_quote "$CONSOLE_ACCESS_PASSWORD")"
   QUOTED_HIAGENT_API_KEY="$(dotenv_quote "$KEY_VALUE")"
 
   cat > "${STAGE_DIR}/.env" <<EOF
@@ -197,8 +250,12 @@ CONSOLE_PORT=${CONSOLE_PORT}
 API_PORT=${API_PORT}
 # 是否启用测试控制台（true 开启 / false 关闭，改完执行 bash deploy.sh --no-mkdir restart 生效）
 CONSOLE_ENABLED=true
-# [可选] 测试控制台登录密码；留空表示内网免密直开
-CONSOLE_ACCESS_PASSWORD=
+# 测试控制台登录密码（CONSOLE_ENABLED=true 且未开启 CONSOLE_ALLOW_ANONYMOUS=true 时必填高强度密码）
+CONSOLE_ACCESS_PASSWORD=${QUOTED_CONSOLE_ACCESS_PASSWORD}
+# [可选] 测试控制台安全开关（默认严禁匿名访问与任意自定义目标 SSRF；仅按需取消注释）
+# CONSOLE_ALLOW_ANONYMOUS=false
+# CONSOLE_ALLOWED_TARGET_ORIGINS=
+# CONSOLE_CALLBACK_SECRET=
 
 # -------------------- 三、宿主机持久化目录（由运维自行规划路径） ----------------
 # 应用数据根目录（仅使用 \${DATA_DIR}/console，不含本地数据库目录）
@@ -327,6 +384,12 @@ EOF
   if [[ "$KEY_VALUE" == "REPLACE_WITH_YOUR_HIAGENT_API_KEY" ]]; then
     echo "[WARN] 环境变量 HIAGENT_API_KEY 未设置，交付包内 .env 中仍为占位值，请部署前手动填写。"
   fi
+  if [[ "$SERVICE_TOKEN" == "REPLACE_WITH_SERVICE_TOKEN" ]]; then
+    echo "[WARN] 环境变量 SERVICE_TOKEN 未设置，交付包内 .env 中仍为占位值，请部署前替换为高熵随机 Token。"
+  fi
+  if [[ "$CONSOLE_ACCESS_PASSWORD" == "REPLACE_WITH_CONSOLE_PASSWORD" ]]; then
+    echo "[WARN] 环境变量 CONSOLE_ACCESS_PASSWORD 未设置，交付包内 .env 中仍为占位值，请部署前替换为高强度密码。"
+  fi
   if [[ "$DEFAULT_DATABASE_URL" == *"REPLACE_WITH_DB_PASSWORD"* ]]; then
     echo "[WARN] 未通过 --database-url 指定外接数据库连接串，交付包内 .env 的 DATABASE_URL 仍为占位值，请部署前手动填写。"
   fi
@@ -342,7 +405,7 @@ cat > "${STAGE_DIR}/README.txt" <<EOF
    sha256sum -c SHA256SUMS.txt
 
 2. 核对并补齐 .env（必看）：
-   - 生产 OceanBase 连接串与 HiAgent 调用信息已预填（请现场核对端口与目录）；
+   - 必须替换为高熵随机 SERVICE_TOKEN 与高强度 CONSOLE_ACCESS_PASSWORD（开启控制台时必填），并核对 DATABASE_URL 与 HIAGENT_API_KEY；
    - 业务后端异步回调（SOP_RESULT_* / QA_PROVIDER_* / QA_FILE_*）已展开留空，请按第 3.3 节填入生产业务后端地址与 Token。
 
 3. 【从 v2.0.2 升级必做】清理 21 张不规范旧算法表（不碰任何业务 icc_* 表）：
@@ -351,7 +414,7 @@ cat > "${STAGE_DIR}/README.txt" <<EOF
    # 启动 ${VERSION} 后将自动幂等建齐 21 张 icc_ai_* 规范表，随后请重新同步生产知识手册与 FAQ。
 
 4. 全新部署 / 启动（单 app 容器，外接内网 OceanBase OBProxy 或外部 MySQL 8.0）：
-   mkdir -p data/console logs && chown -R 10001:10001 data/console logs
+   mkdir -p data/console logs && chown -hR 10001:10001 data/console logs
    bash deploy.sh --no-mkdir check
    bash deploy.sh --no-mkdir load ./images
    bash deploy.sh --no-mkdir up
@@ -368,6 +431,8 @@ cat > "${STAGE_DIR}/README.txt" <<EOF
    见本目录 DEPLOY_README.md（或 docs/intranet-production-deploy.md）
 EOF
 
+chmod 0644 "${STAGE_DIR}/README.txt"
+
 echo "=== 4. 生成校验和并输出产物 ==="
 (
   cd "$STAGE_DIR"
@@ -377,5 +442,6 @@ echo "=== 4. 生成校验和并输出产物 ==="
     hash_files+=("${docf#./}")
   done < <(find ./docs -maxdepth 2 -type f | LC_ALL=C sort)
   sha256sum "${hash_files[@]}" > SHA256SUMS.txt
+  chmod 0644 SHA256SUMS.txt
 )
 finalize_bundle_output "$STAGE_DIR" "$BUNDLE_NAME"

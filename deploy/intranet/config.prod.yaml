@@ -7,7 +7,6 @@ project:
   sop_protocol: "0.8.0"
   v07_lease_seconds: 75
   v07_max_recoveries: 2
-  auth_disabled: false
 
 model:
   backend: hiagent_workflow

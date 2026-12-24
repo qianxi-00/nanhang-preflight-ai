@@ -98,7 +98,7 @@ services:
       - '${SOP_LOCAL_RUNTIME_DIR:-../.runtime/local-dev}/tls:/run/tls:ro'
       - '${SOP_LOCAL_RUNTIME_DIR:-../.runtime/local-dev}/model-route:/run/model-route:ro'
       - '${SOP_LOCAL_RUNTIME_DIR:-../.runtime/local-dev}/config:/run/config:ro'
-    command: [uvicorn, 'preflight_ai.app.v07_api:create_app', --factory, --host, 0.0.0.0, --port, '8080', --access-log]
+    command: [uvicorn, 'preflight_ai.app.v07_api:create_app', --factory, --host, 0.0.0.0, --port, '8080', --access-log, --no-server-header]
     networks:
       default:
         aliases: [sop-api]

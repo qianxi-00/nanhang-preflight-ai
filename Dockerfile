@@ -14,8 +14,7 @@ COPY --from=builder /app/.venv /app/.venv
 COPY tools/prune_test_history.py ./tools/prune_test_history.py
 COPY tools/migrate_tables_to_icc_ai.py ./tools/migrate_tables_to_icc_ai.py
 COPY tools/test_console ./tools/test_console
-RUN rm -f /app/tools/test_console/web_test.mjs
 COPY docs/静态SOP.json ./docs/静态SOP.json
 USER 10001:10001
 EXPOSE 8443 18118
-CMD ["uvicorn", "preflight_ai.app.v07_api:create_app", "--factory", "--host", "0.0.0.0", "--port", "8443", "--no-access-log"]
+CMD ["uvicorn", "preflight_ai.app.v07_api:create_app", "--factory", "--host", "0.0.0.0", "--port", "8443", "--no-access-log", "--no-server-header"]
