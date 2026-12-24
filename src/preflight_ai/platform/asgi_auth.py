@@ -12,14 +12,29 @@ from uuid import uuid4
 
 from fastapi.responses import JSONResponse
 
+from preflight_ai.platform.logging_setup import sanitize_log_value
+
 
 __all__ = [
     'AuthDecision',
     'ensure_request_id',
     'extract_bearer_headers',
     'check_bearer_auth',
+    'apply_security_headers',
+    'SecurityHeadersMiddleware',
     'BearerAuthMiddleware',
 ]
+
+_DEFAULT_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ('X-Content-Type-Options', 'nosniff'),
+    ('X-Frame-Options', 'DENY'),
+    ('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'"),
+    ('Referrer-Policy', 'no-referrer'),
+    ('Cache-Control', 'no-store'),
+)
+_DEFAULT_SECURITY_HEADERS_RAW: tuple[tuple[bytes, bytes], ...] = tuple(
+    (name.lower().encode('ascii'), value.encode('ascii')) for name, value in _DEFAULT_SECURITY_HEADERS
+)
 
 _DEFAULT_LOGGER = logging.getLogger('preflight.api.auth')
 _DEFAULT_MESSAGES = {
@@ -97,6 +112,39 @@ def _default_error_response(status_code: int, _reason: str, request_id: str) -> 
     )
 
 
+def apply_security_headers(response: Any) -> Any:
+    """Apply baseline HTTP security headers to a Starlette/FastAPI response without overwriting existing values."""
+    headers = getattr(response, 'headers', None)
+    if headers is not None:
+        for name, value in _DEFAULT_SECURITY_HEADERS:
+            headers.setdefault(name, value)
+    return response
+
+
+class SecurityHeadersMiddleware:
+    """Outermost ASGI middleware adding baseline security headers without overwriting existing ones."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get('type') != 'http':
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: dict[str, Any]) -> None:
+            if message.get('type') == 'http.response.start':
+                raw_headers = list(message.get('headers') or ())
+                existing = {name.lower() for name, _ in raw_headers}
+                for name, value in _DEFAULT_SECURITY_HEADERS_RAW:
+                    if name not in existing:
+                        raw_headers.append((name, value))
+                message = {**message, 'headers': raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
 class BearerAuthMiddleware:
     """Reusable ASGI middleware for Bearer auth, optional POST size limits, and sanitized access logs."""
 
@@ -170,8 +218,8 @@ class BearerAuthMiddleware:
                     self.logger.warning(
                         '%s_auth_rejected request_id=%s path=%s status=%d reason=%s',
                         self.log_prefix,
-                        request_id or '-',
-                        path,
+                        sanitize_log_value(request_id or '-'),
+                        sanitize_log_value(path),
                         decision.status_code,
                         decision.reason,
                     )
@@ -217,9 +265,9 @@ class BearerAuthMiddleware:
                 self.logger.info(
                     '%s_access method=%s path=%s status=%d request_id=%s duration_ms=%.1f',
                     self.log_prefix,
-                    method,
-                    path,
+                    sanitize_log_value(method),
+                    sanitize_log_value(path),
                     status,
-                    request_id or '-',
+                    sanitize_log_value(request_id or '-'),
                     elapsed_ms,
                 )

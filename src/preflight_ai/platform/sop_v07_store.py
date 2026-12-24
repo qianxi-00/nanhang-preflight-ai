@@ -25,6 +25,7 @@ from preflight_ai.platform.db_compat import (
     schema_lock,
     shared_server_engine,
     surrogate_pk,
+    validate_sql_identifier,
 )
 from preflight_ai.platform.wakeup import TOPIC_SOP_OUTBOX, TOPIC_SOP_TASK, notify_wakeup
 
@@ -204,6 +205,10 @@ def _is_mysql_cant_drop_index_error(exc: Exception) -> bool:
 
 def _drop_stale_mysql_index(conn, table_name: str, index_name: str, desired_cols: tuple[str, ...]) -> None:
     """Drop an existing MySQL/OceanBase index only if its inspected column order differs from desired_cols."""
+    validate_sql_identifier(table_name, label='table name')
+    validate_sql_identifier(index_name, label='index name')
+    for col in desired_cols:
+        validate_sql_identifier(col, label='column name')
     if getattr(getattr(conn, 'dialect', None), 'name', '') != 'mysql':
         return
     try:

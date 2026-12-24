@@ -64,6 +64,7 @@ __all__ = [
     'insert_ignore',
     'db_now',
     'char_length_expr',
+    'validate_sql_identifier',
     'ensure_index',
     'mysql_table_indexes',
     'supports_skip_locked',
@@ -102,8 +103,43 @@ ROLE_POOL_QUOTAS: dict[str, tuple[int, int]] = {
     'health': (2, 2),
 }
 
-_IDENT_RE = re.compile(r'^[A-Za-z0-9_]+$')
+_IDENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,127}$')
+_COLUMN_SPEC_RE = re.compile(
+    r'^[A-Za-z_][A-Za-z0-9_]{0,127}(?:\(\d{1,4}\))?(?:\s+(?:ASC|DESC))?$',
+    re.IGNORECASE,
+)
+_WHERE_SQL_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]{0,127}\s+(?:"
+    r"IS\s+(?:NOT\s+)?NULL"
+    r"|(?:=|!=|<>)\s*(?:'[A-Za-z0-9_.-]*'|\d+)"
+    r"|IN\s*\(\s*'[A-Za-z0-9_.-]*'(?:\s*,\s*'[A-Za-z0-9_.-]*')*\s*\)"
+    r")$",
+    re.IGNORECASE,
+)
 _SQL_SINGLE_QUOTED_RE = re.compile(r"'(?:''|\\.|[^'])*'")
+
+
+def validate_sql_identifier(value: str, *, label: str = 'identifier') -> str:
+    """Validate a SQL identifier (table, index, or column name) before DDL interpolation."""
+    if not isinstance(value, str) or not _IDENT_RE.fullmatch(value):
+        raise ValueError(f'invalid {label}: {value!r}')
+    return value
+
+
+def _validate_columns_sql(raw: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError('columns_sql must not be empty')
+    parts = [part.strip() for part in raw.split(',')]
+    if not parts or any(not _COLUMN_SPEC_RE.fullmatch(part) for part in parts):
+        raise ValueError(f'invalid columns_sql: {raw!r}')
+    return ', '.join(parts)
+
+
+def _validate_where_sql(raw: str) -> str:
+    cleaned = raw.strip() if isinstance(raw, str) else ''
+    if not cleaned or not _WHERE_SQL_RE.fullmatch(cleaned):
+        raise ValueError(f'invalid where_sql: {raw!r}')
+    return cleaned
 
 
 BEIJING_TZ = timezone(timedelta(hours=8))
@@ -572,15 +608,14 @@ def ensure_index(
     mysql_columns_sql: str | None = None,
 ) -> None:
     """Idempotently create an index across PostgreSQL, SQLite, and MySQL/OceanBase."""
-    if not isinstance(table_name, str) or not _IDENT_RE.fullmatch(table_name):
-        raise ValueError(f'invalid table name: {table_name!r}')
-    if not isinstance(index_name, str) or not _IDENT_RE.fullmatch(index_name):
-        raise ValueError(f'invalid index name: {index_name!r}')
+    validate_sql_identifier(table_name, label='table name')
+    validate_sql_identifier(index_name, label='index name')
+    validated_cols = _validate_columns_sql(columns_sql)
+    validated_mysql_cols = _validate_columns_sql(mysql_columns_sql) if (mysql_columns_sql and mysql_columns_sql.strip()) else None
+    validated_where = _validate_where_sql(where_sql) if where_sql is not None else None
 
     if _dialect_name(conn) == 'mysql':
-        cols = (mysql_columns_sql or '').strip() or columns_sql.strip()
-        if not cols:
-            raise ValueError('columns_sql must not be empty')
+        cols = validated_mysql_cols or validated_cols
         existing = set(mysql_table_indexes(conn, table_name))
         if index_name.lower() in existing:
             return
@@ -592,12 +627,9 @@ def ensure_index(
             raise
         return
 
-    cols = columns_sql.strip()
-    if not cols:
-        raise ValueError('columns_sql must not be empty')
-    sql = f'CREATE INDEX IF NOT EXISTS {index_name} ON {table_name} ({cols})'
-    if where_sql:
-        sql += f' WHERE {where_sql.strip()}'
+    sql = f'CREATE INDEX IF NOT EXISTS {index_name} ON {table_name} ({validated_cols})'
+    if validated_where:
+        sql += f' WHERE {validated_where}'
     conn.execute(text(sql))
 
 

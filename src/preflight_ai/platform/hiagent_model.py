@@ -60,7 +60,6 @@ _TERMINAL_STATUSES = ('success', *_REMOTE_TERMINAL_FAILURE_STATUSES)
 _ALL_STATUSES = (*_PENDING_STATUSES, *_TERMINAL_STATUSES)
 _THINK_BLOCK = re.compile(r'<think>.*?</think>', re.S)
 _ORPHAN_THINK_END = re.compile(r'^.*?</think>', re.S)
-_FENCE = re.compile(r'```(?:json)?\s*(.*?)\s*```', re.S)
 _WRAPPER_KEYS = ('raw_output', 'output', 'text', 'result', 'data')
 _SAFE_ID = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
 _SAFE_LOC_PART = re.compile(r'^[A-Za-z0-9_.-]{1,40}$')
@@ -247,22 +246,42 @@ def _raise_for_hiagent_error(error_code: str, *, http_status: int | None = None,
         raise ExecutionError('MODEL_REQUEST_REJECTED')
 
 
+def _find_fences(text: str) -> list[tuple[int, int, str]]:
+    """Linear O(N) markdown fence extractor avoiding regex backtracking on unclosed fences."""
+    fences: list[tuple[int, int, str]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        start = text.find('```', pos)
+        if start < 0:
+            break
+        body_start = start + 3
+        if text.startswith('json', body_start):
+            body_start += 4
+        close = text.find('```', body_start)
+        if close < 0:
+            break
+        fences.append((start, close + 3, text[body_start:close].strip()))
+        pos = close + 3
+    return fences
+
+
 def _strip_fence(text: str) -> str:
     cleaned = _THINK_BLOCK.sub('', text).strip()
-    match = _FENCE.fullmatch(cleaned)
-    if match:
-        return match.group(1).strip()
+    fences = _find_fences(cleaned)
+    if len(fences) == 1 and fences[0][0] == 0 and fences[0][1] == len(cleaned):
+        return fences[0][2]
     if '</think>' in cleaned and not cleaned.startswith('{'):
         cleaned = _ORPHAN_THINK_END.sub('', cleaned).strip()
-        match = _FENCE.fullmatch(cleaned)
-        if match:
-            return match.group(1).strip()
-    matches = list(_FENCE.finditer(cleaned))
-    if len(matches) == 1:
-        lead = cleaned[:matches[0].start()].strip()
-        tail = cleaned[matches[0].end():].strip()
+        fences = _find_fences(cleaned)
+        if len(fences) == 1 and fences[0][0] == 0 and fences[0][1] == len(cleaned):
+            return fences[0][2]
+    if len(fences) == 1:
+        start, end, inner = fences[0]
+        lead = cleaned[:start].strip()
+        tail = cleaned[end:].strip()
         if len(lead) <= 80 and len(tail) <= 40:
-            return matches[0].group(1).strip()
+            return inner
     return cleaned
 
 
@@ -463,9 +482,9 @@ def _parse_json_dict_with_reason(value, *, _depth: int = 0) -> tuple[dict | None
         return None, 'not_json_object'
 
     # Handle single fenced JSON block even when surrounding prose exceeds _strip_fence lead/tail limits.
-    fence_matches = list(_FENCE.finditer(cleaned))
+    fence_matches = _find_fences(cleaned)
     if len(fence_matches) == 1:
-        inner = fence_matches[0].group(1).strip()
+        inner = fence_matches[0][2]
         if inner and inner != cleaned:
             parsed = _try_json_loads_with_trailing_comma(inner)
             if parsed is not _PARSE_FAILED:

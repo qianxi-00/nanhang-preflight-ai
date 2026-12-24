@@ -16,7 +16,11 @@ from preflight_ai.contracts.risk_interpretation import (
     RiskProblem,
 )
 from preflight_ai.modules.risk_interpretation.service import RiskInterpretationService, RiskServiceError
-from preflight_ai.platform.asgi_auth import BearerAuthMiddleware
+from preflight_ai.platform.asgi_auth import (
+    BearerAuthMiddleware,
+    SecurityHeadersMiddleware,
+    apply_security_headers,
+)
 from preflight_ai.platform.logging_setup import sanitize_log_value
 
 
@@ -130,18 +134,29 @@ def create_risk_app(
     sop_token = settings.service_token.get_secret_value().encode()
     qa_token = settings.qa_service_token.get_secret_value().encode()
     expected_token = explicit_risk or sop_token
+    outbound_tokens = tuple(
+        tok for tok in (
+            settings.sop_result_token.get_secret_value().encode(),
+            settings.qa_provider_token.get_secret_value().encode(),
+            settings.qa_file_token.get_secret_value().encode(),
+        )
+        if tok
+    )
+    misconfigured = bool(expected_token and expected_token in outbound_tokens)
     forbidden_tokens = tuple(tok for tok in (sop_token, qa_token) if tok and tok != expected_token)
     app.add_middleware(
         BearerAuthMiddleware,
         expected_token=expected_token,
         auth_disabled=bool(getattr(settings, 'auth_disabled', False)),
         forbidden_tokens=forbidden_tokens,
+        misconfigured=misconfigured,
         exempt_paths=frozenset(),
         error_response=_risk_auth_error,
         logger=log,
         log_prefix='risk',
         access_log_fn=_risk_access_log,
     )
+    app.add_middleware(SecurityHeadersMiddleware)
 
     @app.exception_handler(RiskServiceError)
     async def known_error(request: Request, exc: RiskServiceError):
@@ -166,7 +181,7 @@ def create_risk_app(
             type(exc).__name__,
             exc_info=True,
         )
-        return _problem(503, 'SERVICE_UNAVAILABLE', req_id, retryable=True)
+        return apply_security_headers(_problem(503, 'SERVICE_UNAVAILABLE', req_id, retryable=True))
 
     async def parsed_request(request: Request) -> RiskInterpretRequest:
         req_id = _request_id_for(request)

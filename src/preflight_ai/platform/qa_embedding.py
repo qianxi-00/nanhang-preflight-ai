@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import json
 import logging
 from math import isfinite
 import ssl
@@ -36,6 +37,24 @@ _DEFAULT_HTTP_LIMITS = httpx.Limits(
     max_keepalive_connections=16,
     keepalive_expiry=30.0,
 )
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+def _read_bounded_json(response: httpx.Response, *, max_bytes: int, status: int) -> Any:
+    raw_len = response.headers.get('content-length')
+    if raw_len:
+        stripped = raw_len.strip()
+        if stripped.isascii() and stripped.isdigit() and int(stripped) > max_bytes:
+            raise EmbeddingError('embedding response exceeded size limit', status_code=status)
+    buf = bytearray()
+    for chunk in response.iter_bytes():
+        if len(buf) + len(chunk) > max_bytes:
+            raise EmbeddingError('embedding response exceeded size limit', status_code=status)
+        buf.extend(chunk)
+    try:
+        return json.loads(buf)
+    except (ValueError, RecursionError):
+        raise EmbeddingError('embedding endpoint returned invalid JSON', status_code=status) from None
 
 
 class EmbeddingError(RuntimeError):
@@ -206,21 +225,18 @@ class EmbeddingClient:
                 connect=min(10.0, req_timeout),
                 pool=min(10.0, req_timeout),
             )
-            response = self.client.post(self.url, json=payload, timeout=timeout_cfg)
-            status = response.status_code
-            if status != 200:
-                retryable = is_retryable_http_status(status)
-                retry_after = parse_retry_after(response, max_seconds=30.0) if retryable else None
-                raise EmbeddingError(
-                    f'embedding endpoint returned HTTP {status}',
-                    status_code=status,
-                    retry_after=retry_after,
-                    retryable=retryable,
-                )
-            try:
-                body = response.json()
-            except ValueError:
-                raise EmbeddingError('embedding endpoint returned invalid JSON', status_code=status) from None
+            with self.client.stream('POST', self.url, json=payload, timeout=timeout_cfg) as response:
+                status = response.status_code
+                if status != 200:
+                    retryable = is_retryable_http_status(status)
+                    retry_after = parse_retry_after(response, max_seconds=30.0) if retryable else None
+                    raise EmbeddingError(
+                        f'embedding endpoint returned HTTP {status}',
+                        status_code=status,
+                        retry_after=retry_after,
+                        retryable=retryable,
+                    )
+                body = _read_bounded_json(response, max_bytes=_MAX_RESPONSE_BYTES, status=status)
             return self._parse_vectors(body, len(prepared))
 
         def _on_retry(attempt: int, delay: float, exc: Exception) -> None:

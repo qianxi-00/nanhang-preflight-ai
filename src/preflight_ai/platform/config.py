@@ -1,3 +1,4 @@
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,6 +9,9 @@ import yaml
 from pydantic import Field, SecretStr, field_validator
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+
+
+_log = logging.getLogger('preflight.config')
 
 
 _CAPABILITY_PREFIX = {
@@ -54,7 +58,6 @@ _YAML_SECTION_MAP: dict[str, dict[str, str]] = {
         'v07_lease_seconds': 'v07_lease_seconds',
         'v07_max_recoveries': 'v07_max_recoveries',
         'v07_request_max_bytes': 'v07_request_max_bytes',
-        'auth_disabled': 'auth_disabled',
     },
     'model': {
         'backend': 'model_backend',
@@ -214,6 +217,19 @@ def _flatten_yaml_config(raw: Any) -> dict[str, Any]:
         section_map = _YAML_SECTION_MAP.get(section, {})
         sub_names = nested_sections.get(section, set())
         for key, val in section_val.items():
+            if section == 'project' and key == 'auth_disabled':
+                if val is None:
+                    continue
+                if val is False or (isinstance(val, str) and val.strip().lower() in ('false', '0', 'no', 'off')):
+                    _log.warning(
+                        'config.yaml key project.auth_disabled is deprecated and ignored; '
+                        'use AUTH_DISABLED environment variable only if explicitly needed'
+                    )
+                    continue
+                raise ValueError(
+                    'project.auth_disabled cannot be enabled via config.yaml; '
+                    'set AUTH_DISABLED via environment variable instead'
+                )
             if key in section_map:
                 _put_yaml_value(out, section_map[key], val)
             elif key in sub_names:

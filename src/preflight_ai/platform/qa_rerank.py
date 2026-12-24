@@ -1,4 +1,5 @@
 """Optional reranking through the `/rerank` API offered by SiliconFlow, Jina and vLLM."""
+import json
 import logging
 from math import isfinite
 import ssl
@@ -15,6 +16,24 @@ from preflight_ai.platform.retry import (
 
 
 log = logging.getLogger(__name__)
+_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
+def _read_bounded_json(response: httpx.Response, *, max_bytes: int):
+    raw_len = response.headers.get('content-length')
+    if raw_len:
+        stripped = raw_len.strip()
+        if stripped.isascii() and stripped.isdigit() and int(stripped) > max_bytes:
+            raise ValueError('rerank response exceeded size limit')
+    buf = bytearray()
+    for chunk in response.iter_bytes():
+        if len(buf) + len(chunk) > max_bytes:
+            raise ValueError('rerank response exceeded size limit')
+        buf.extend(chunk)
+    try:
+        return json.loads(buf)
+    except (ValueError, RecursionError):
+        raise ValueError('invalid rerank json') from None
 
 
 class RerankError(RuntimeError):
@@ -120,15 +139,15 @@ class Reranker:
             if left is not None and left <= 0:
                 raise RerankError('重排服务暂不可用。')
             req_timeout = min(self.timeout, left) if left is not None else self.timeout
-            response = self.client.post(self.url, json=payload, timeout=req_timeout)
-            if response.status_code != 200:
-                if is_retryable_http_status(response.status_code):
-                    raise _TransientRerankError(
-                        response.status_code,
-                        parse_retry_after(response, max_seconds=30.0),
-                    )
-                raise _RerankStatusError(response.status_code)
-            body = response.json()
+            with self.client.stream('POST', self.url, json=payload, timeout=req_timeout) as response:
+                if response.status_code != 200:
+                    if is_retryable_http_status(response.status_code):
+                        raise _TransientRerankError(
+                            response.status_code,
+                            parse_retry_after(response, max_seconds=30.0),
+                        )
+                    raise _RerankStatusError(response.status_code)
+                body = _read_bounded_json(response, max_bytes=_MAX_RESPONSE_BYTES)
             if not isinstance(body, dict) or 'results' not in body:
                 raise ValueError('missing rerank results')
             return _scores(body['results'], len(documents))

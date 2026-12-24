@@ -18,7 +18,7 @@ from sqlalchemy import exists, func, select, update
 
 from preflight_ai.platform.config import Settings
 from preflight_ai.platform.db_compat import db_error_types, supports_skip_locked
-from preflight_ai.platform.logging_setup import configure_logging
+from preflight_ai.platform.logging_setup import configure_logging, sanitize_log_value
 from preflight_ai.platform.sop_v07_store import Store, outbox, tasks
 from preflight_ai.platform.wakeup import AdaptivePoll, TOPIC_SOP_OUTBOX, WakeupBus
 
@@ -55,6 +55,22 @@ def _parse_success_codes(raw: str | None) -> frozenset[int]:
 def _safe_stack(exc: BaseException) -> str:
     frames = traceback.extract_tb(exc.__traceback__)
     return type(exc).__name__ + ''.join(f'\n  {frame.filename}:{frame.lineno} in {frame.name}' for frame in frames)
+
+
+def _sanitize_boot_url(raw_url: str) -> str:
+    cleaned = (raw_url or '').strip()
+    if not cleaned:
+        return '-'
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return '<invalid>'
+    if not parsed.scheme or not parsed.hostname:
+        return '<invalid>'
+    host = f'[{parsed.hostname}]' if ':' in parsed.hostname else parsed.hostname
+    netloc = f'{host}:{port}' if port is not None else host
+    return sanitize_log_value(f'{parsed.scheme}://{netloc}{parsed.path}')
 
 
 def backlog(store):
@@ -404,7 +420,7 @@ def main():
             store.close()
         return
     configure_logging('sender')
-    log.info('sender_boot url=%s', settings.sop_result_url or '-')
+    log.info('sender_boot url=%s', _sanitize_boot_url(settings.sop_result_url))
     token = settings.sop_result_token.get_secret_value()
     if token and token == settings.service_token.get_secret_value():
         parser.error('Use independent inbound and receiver credentials')

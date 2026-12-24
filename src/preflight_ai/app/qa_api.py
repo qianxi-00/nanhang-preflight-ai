@@ -12,11 +12,18 @@ import weakref
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from preflight_ai.modules.qa.sync import receive_item
 from preflight_ai.modules.qa.turns import TurnError
-from preflight_ai.platform.asgi_auth import BearerAuthMiddleware
+from preflight_ai.platform.asgi_auth import (
+    BearerAuthMiddleware,
+    SecurityHeadersMiddleware,
+    apply_security_headers,
+)
+from preflight_ai.platform.logging_setup import sanitize_log_value
 from preflight_ai.platform.qa_migration import check_runtime_schema
 from preflight_ai.platform.qa_provider import ProviderError
 from preflight_ai.platform.qa_sync_ledger import PgListenHub, TURN_EVENTS_CHANNEL, postgres_dsn
@@ -33,6 +40,9 @@ _HUB_BACKOFF_FACTOR = 1.5
 _HUB_MAX_CONSECUTIVE_ERRORS = 3
 _HUB_ERROR_BACKOFF_BASE = 0.08
 _HUB_ERROR_BACKOFF_MAX = 0.5
+_HUB_MAX_TOTAL_SUBSCRIBERS = 256
+_HUB_MAX_PER_TURN_SUBSCRIBERS = 8
+_SYNC_MAX_ITEMS = 500
 _TRANSIENT_POLL_ERRORS = (SQLAlchemyError, TimeoutError, ConnectionError, OSError)
 
 
@@ -43,6 +53,10 @@ def _is_transient_poll_error(exc: BaseException) -> bool:
 _MESSAGES = {
     'UNAUTHENTICATED': '服务凭证缺失或无效。',
     'FORBIDDEN': '服务凭证无权访问此接口。',
+    'NOT_FOUND': '请求的接口不存在。',
+    'METHOD_NOT_ALLOWED': '不支持的请求方法。',
+    'PAYLOAD_TOO_LARGE': '请求体大小超过限制。',
+    'RATE_LIMITED': '当前流式问答连接过多，请稍后重试。',
     'INVALID_REQUEST': '请求参数或内容无效。',
     'SERVICE_UNAVAILABLE': '知识问答暂不可用，请稍后重试。',
 }
@@ -50,6 +64,14 @@ _AUTH_CODES = {
     401: 'UNAUTHENTICATED',
     403: 'FORBIDDEN',
     503: 'SERVICE_UNAVAILABLE',
+}
+_HTTP_STATUS_CODES = {
+    401: 'UNAUTHENTICATED',
+    403: 'FORBIDDEN',
+    404: 'NOT_FOUND',
+    405: 'METHOD_NOT_ALLOWED',
+    413: 'PAYLOAD_TOO_LARGE',
+    429: 'RATE_LIMITED',
 }
 
 
@@ -69,8 +91,8 @@ def _qa_auth_error(status_code: int, _reason: str, _request_id: str) -> JSONResp
 def _qa_access_log(scope: dict[str, Any], status: int, elapsed_ms: float, _request_id: str) -> None:
     log.info(
         'qa_api_access method=%s path=%s status=%s duration_ms=%.1f',
-        scope.get('method', '-'),
-        scope.get('path', '-'),
+        sanitize_log_value(scope.get('method', '-')),
+        sanitize_log_value(scope.get('path', '-')),
         status,
         elapsed_ms,
     )
@@ -134,6 +156,8 @@ class TurnStreamHub:
         poll_seconds: float = 0.25,
         pg_dsn: str | None = None,
         wakeup_bus: WakeupBus | None = None,
+        max_total_subscribers: int = _HUB_MAX_TOTAL_SUBSCRIBERS,
+        max_per_turn_subscribers: int = _HUB_MAX_PER_TURN_SUBSCRIBERS,
     ) -> None:
         self._turns = turns
         initial = max(0.005, float(poll_seconds))
@@ -146,6 +170,8 @@ class TurnStreamHub:
         self._pg_dsn = pg_dsn
         self._owns_bus = wakeup_bus is None
         self._bus = WakeupBus() if self._owns_bus else wakeup_bus
+        self._max_total_subscribers = max(1, int(max_total_subscribers))
+        self._max_per_turn_subscribers = max(1, int(max_per_turn_subscribers))
         self._init_lock = Lock()
         self._udp_listener = None
         self._pg_hub: PgListenHub | None = None
@@ -157,6 +183,8 @@ class TurnStreamHub:
         self._pg_wake_proxy: _PgWakeProxy | None = None
         self._runner: asyncio.Task[None] | None = None
         self._subscribers: dict[tuple[str, str], set[_StreamSlot]] = {}
+        self._pending_total = 0
+        self._pending_per_turn: dict[tuple[str, str], int] = {}
         self._force_poll = False
         self._current_delay = self._poll_cfg.initial
         self.batch_calls = 0
@@ -252,6 +280,22 @@ class TurnStreamHub:
             self._pg_hub.register_async(TURN_EVENTS_CHANNEL, '', loop, self._pg_wake_proxy)
         self._runner = loop.create_task(self._run_loop(loop, self._wake_event), name='qa-turn-stream-hub')
 
+    def reserve_capacity(self, key: tuple[str, str]) -> None:
+        total = self.active_streams + self._pending_total
+        per_turn = len(self._subscribers.get(key, ())) + self._pending_per_turn.get(key, 0)
+        if total >= self._max_total_subscribers or per_turn >= self._max_per_turn_subscribers:
+            raise _error(429, 'RATE_LIMITED')
+        self._pending_total += 1
+        self._pending_per_turn[key] = self._pending_per_turn.get(key, 0) + 1
+
+    def release_capacity(self, key: tuple[str, str]) -> None:
+        self._pending_total = max(0, self._pending_total - 1)
+        cur = self._pending_per_turn.get(key, 0)
+        if cur <= 1:
+            self._pending_per_turn.pop(key, None)
+        else:
+            self._pending_per_turn[key] = cur - 1
+
     def register(self, key: tuple[str, str], *, immediate: bool = False) -> _StreamSlot:
         loop = asyncio.get_running_loop()
         slot = _StreamSlot(key, loop)
@@ -260,6 +304,10 @@ class TurnStreamHub:
             slot.done = True
             slot.event.set()
             return slot
+        total = self.active_streams + self._pending_total
+        per_turn = len(self._subscribers.get(key, ())) + self._pending_per_turn.get(key, 0)
+        if total >= self._max_total_subscribers or per_turn >= self._max_per_turn_subscribers:
+            raise _error(429, 'RATE_LIMITED')
         self._ensure_runner(loop)
         was_empty = not self._subscribers
         self._subscribers.setdefault(key, set()).add(slot)
@@ -509,10 +557,14 @@ def create_qa_app(settings, turns, knowledge):
     ingress_token = settings.service_token if share_sop_token else settings.qa_service_token
     token = ingress_token.get_secret_value().encode()
     provider_token = settings.qa_provider_token.get_secret_value().encode()
+    file_token = settings.qa_file_token.get_secret_value().encode()
+    sop_result_token = settings.sop_result_token.get_secret_value().encode()
     sop_token = settings.service_token.get_secret_value().encode()
     misconfigured = (
         not token
         or token == provider_token
+        or (bool(file_token) and token == file_token)
+        or (bool(sop_result_token) and token == sop_result_token)
         or (not share_sop_token and token == sop_token)
     )
     app.add_middleware(
@@ -528,6 +580,7 @@ def create_qa_app(settings, turns, knowledge):
         log_prefix='qa',
         access_log_fn=_qa_access_log,
     )
+    app.add_middleware(SecurityHeadersMiddleware)
 
     schema_check = getattr(turns, 'check_new_work', None)
     turn_store = getattr(turns, 'store', None)
@@ -538,7 +591,8 @@ def create_qa_app(settings, turns, knowledge):
     app.state.close_qa_listener = stream_hub.close
 
     async def known(request, exc):
-        log.warning('qa_known_error path=%s status=%s code=%s', request.url.path, exc.status, exc.code)
+        log.warning('qa_known_error path=%s status=%s code=%s',
+                    sanitize_log_value(request.url.path), exc.status, exc.code)
         return _problem(exc.status, exc.code, exc.message)
 
     app.add_exception_handler(TurnError, known)
@@ -549,8 +603,25 @@ def create_qa_app(settings, turns, knowledge):
 
     @app.exception_handler(SQLAlchemyError)
     async def database_error(request, exc):
-        log.warning('qa_storage_error path=%s error=%s', request.url.path, type(exc).__name__, exc_info=True)
+        log.warning('qa_storage_error path=%s error=%s',
+                    sanitize_log_value(request.url.path), type(exc).__name__, exc_info=True)
         return _problem(503, 'SERVICE_UNAVAILABLE')
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+        status = exc.status_code if isinstance(exc.status_code, int) and 400 <= exc.status_code < 600 else 500
+        code = _HTTP_STATUS_CODES.get(status, 'SERVICE_UNAVAILABLE' if status >= 500 else 'INVALID_REQUEST')
+        return _problem(status, code)
+
+    @app.exception_handler(Exception)
+    async def unexpected_error(request: Request, exc: Exception):
+        log.error(
+            'qa_unexpected_error path=%s error=%s',
+            sanitize_log_value(request.url.path),
+            type(exc).__name__,
+            exc_info=True,
+        )
+        return apply_security_headers(_problem(500, 'SERVICE_UNAVAILABLE'))
 
     async def json_body(request: Request):
         limit = settings.qa_sync_max_bytes if request.url.path.endswith(('/sync/faqs', '/sync/documents')) else settings.qa_request_max_bytes
@@ -608,50 +679,57 @@ def create_qa_app(settings, turns, knowledge):
         }
 
     @app.post('/ask')
-    def ask(request: Request, body=Depends(json_body)):
+    async def ask(request: Request, body=Depends(json_body)):
         if set(body) != {'session_id', 'request_id', 'question'} or any(type(value) is not str for value in body.values()):
             raise _error(422, 'INVALID_REQUEST')
-        stream_hub.ensure_listeners_started()
-        submitted_at = monotonic()
-        if callable(getattr(turns, 'submit_turn', None)):
-            created = bool(turns.submit_turn(body))
-        else:
-            turns.submit(body)
-            created = False
         session_id, request_id = body['session_id'], body['request_id']
+        safe_session_id = sanitize_log_value(session_id)
+        safe_request_id = sanitize_log_value(request_id)
         turn_key = (session_id, request_id)
+        stream_hub.reserve_capacity(turn_key)
+        slot: _StreamSlot | None = None
+        try:
+            stream_hub.ensure_listeners_started()
+            submitted_at = monotonic()
+            if callable(getattr(turns, 'submit_turn', None)):
+                created = bool(await run_in_threadpool(turns.submit_turn, body))
+            else:
+                await run_in_threadpool(turns.submit, body)
+                created = False
+            immediate = (stream_hub.last_wakeup_at >= submitted_at) if created else True
+        finally:
+            stream_hub.release_capacity(turn_key)
+
+        if not stream_hub.closed:
+            slot = stream_hub.register(turn_key, immediate=immediate)
 
         async def stream():
             stream_started = monotonic()
             log.info(
                 'qa_sse_open session_id=%s request_id=%s pg_listen=%s udp_wakeup=%s created=%s',
-                session_id,
-                request_id,
+                safe_session_id,
+                safe_request_id,
                 pg_dsn is not None,
                 stream_hub.udp_active,
                 created,
             )
             last = 0
             heartbeat = monotonic()
-            if created:
-                # Emit the known initial progress frame immediately without a redundant 1ms empty DB query.
-                yield _sse('progress', {'stage': 'faq_match'})
-                last = 1
-                immediate = stream_hub.last_wakeup_at >= submitted_at
-            else:
-                immediate = True
-            if stream_hub.closed:
-                return
-            slot = stream_hub.register(turn_key, immediate=immediate)
             try:
+                if created:
+                    # Emit the known initial progress frame immediately without a redundant 1ms empty DB query.
+                    yield _sse('progress', {'stage': 'faq_match'})
+                    last = 1
+                if slot is None or stream_hub.closed:
+                    return
                 while True:
                     if stream_hub.closed or slot.closed:
                         log.info('qa_sse_shutdown session_id=%s request_id=%s events=%d duration_ms=%.1f',
-                                 session_id, request_id, last, (monotonic() - stream_started) * 1000)
+                                 safe_session_id, safe_request_id, last, (monotonic() - stream_started) * 1000)
                         return
                     if await request.is_disconnected():
                         log.info('qa_sse_disconnect session_id=%s request_id=%s events=%d duration_ms=%.1f',
-                                 session_id, request_id, last, (monotonic() - stream_started) * 1000)
+                                 safe_session_id, safe_request_id, last, (monotonic() - stream_started) * 1000)
                         return
                     if not slot.event.is_set():
                         next_hb = max(0.05, _SSE_HEARTBEAT_SECONDS - (monotonic() - heartbeat))
@@ -660,11 +738,11 @@ def create_qa_app(settings, turns, knowledge):
                         except asyncio.TimeoutError:
                             if stream_hub.closed or slot.closed:
                                 log.info('qa_sse_shutdown session_id=%s request_id=%s events=%d duration_ms=%.1f',
-                                         session_id, request_id, last, (monotonic() - stream_started) * 1000)
+                                         safe_session_id, safe_request_id, last, (monotonic() - stream_started) * 1000)
                                 return
                             if await request.is_disconnected():
                                 log.info('qa_sse_disconnect session_id=%s request_id=%s events=%d duration_ms=%.1f',
-                                         session_id, request_id, last, (monotonic() - stream_started) * 1000)
+                                         safe_session_id, safe_request_id, last, (monotonic() - stream_started) * 1000)
                                 return
                             now = monotonic()
                             if now - heartbeat >= _SSE_HEARTBEAT_SECONDS:
@@ -674,14 +752,14 @@ def create_qa_app(settings, turns, knowledge):
                     slot.event.clear()
                     if stream_hub.closed or slot.closed:
                         log.info('qa_sse_shutdown session_id=%s request_id=%s events=%d duration_ms=%.1f',
-                                 session_id, request_id, last, (monotonic() - stream_started) * 1000)
+                                 safe_session_id, safe_request_id, last, (monotonic() - stream_started) * 1000)
                         return
                     if slot.error is not None:
                         exc = slot.error
                         code = exc.code if isinstance(exc, TurnError) else 'SERVICE_UNAVAILABLE'
                         message = exc.message if isinstance(exc, TurnError) else _MESSAGES['SERVICE_UNAVAILABLE']
                         log.warning('qa_sse_error session_id=%s request_id=%s code=%s error=%s duration_ms=%.1f',
-                                    session_id, request_id, code, type(exc).__name__, (monotonic() - stream_started) * 1000)
+                                    safe_session_id, safe_request_id, code, type(exc).__name__, (monotonic() - stream_started) * 1000)
                         yield _sse('error', {'code': code, 'message': message})
                         return
                     events = slot.events or []
@@ -692,13 +770,19 @@ def create_qa_app(settings, turns, knowledge):
                         if name == 'done':
                             done_status = data.get('status') if isinstance(data, dict) else '-'
                             log.info('qa_sse_done session_id=%s request_id=%s status=%s events=%d duration_ms=%.1f',
-                                     session_id, request_id, done_status, last, (monotonic() - stream_started) * 1000)
+                                     safe_session_id, safe_request_id, done_status, last, (monotonic() - stream_started) * 1000)
                             return
             finally:
-                stream_hub.unregister(slot)
+                if slot is not None:
+                    stream_hub.unregister(slot)
 
-        return StreamingResponse(stream(), media_type='text/event-stream',
-                                 headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+        cleanup = BackgroundTask(stream_hub.unregister, slot) if slot is not None else None
+        return StreamingResponse(
+            stream(),
+            media_type='text/event-stream',
+            headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'},
+            background=cleanup,
+        )
 
     @app.post('/suggestions')
     def suggest(body=Depends(json_body)):
@@ -709,6 +793,8 @@ def create_qa_app(settings, turns, knowledge):
     def batch(body):
         if set(body) != {'items'} or not isinstance(body['items'], list) or not body['items']:
             raise _error(422, 'INVALID_REQUEST')
+        if len(body['items']) > _SYNC_MAX_ITEMS:
+            raise TurnError(422, 'INVALID_REQUEST', f'单次同步条目数不能超过 {_SYNC_MAX_ITEMS} 条。')
         try:
             if schema_check is None:
                 check_runtime_schema(turns.store.engine, require_initialized=True)

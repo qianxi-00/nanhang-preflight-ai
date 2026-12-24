@@ -33,6 +33,16 @@ _BLOCKED_METADATA_HOSTS = frozenset({
     '169.254.169.254',
     '100.100.100.200',
 })
+_BLOCKED_IP_NETWORKS = (
+    ipaddress.ip_network('169.254.0.0/16'),
+    ipaddress.ip_network('100.100.100.200/32'),
+    ipaddress.ip_network('0.0.0.0/8'),
+    ipaddress.ip_network('fe80::/10'),
+    ipaddress.ip_network('fd00:ec2::254/128'),
+    ipaddress.ip_network('::/128'),
+)
+_NUMERIC_IPV4_LABEL_RE = re.compile(r'^(?:\d+|0x[0-9a-f]+)$')
+_MAX_PATH_UNQUOTE_ROUNDS = 5
 
 
 class ProviderError(RuntimeError):
@@ -47,16 +57,44 @@ class ProviderUnavailable(ProviderError, TemporaryError):
     pass
 
 
+def _is_non_canonical_numeric_ipv4(normalized: str) -> bool:
+    """Detect decimal-integer, hex (0x), octal (leading zero), or shorthand (<4 segments) IPv4 forms."""
+    labels = normalized.split('.')
+    if not (1 <= len(labels) <= 4):
+        return False
+    if not all(_NUMERIC_IPV4_LABEL_RE.fullmatch(part) for part in labels):
+        return False
+    if len(labels) != 4:
+        return True
+    for part in labels:
+        if not (part.isascii() and part.isdigit()):
+            return True
+        if len(part) > 1 and part.startswith('0'):
+            return True
+        if int(part) > 255:
+            return True
+    return False
+
+
 def _is_forbidden_host(host: str) -> bool:
-    normalized = host.strip().rstrip('.').lower()
-    if not normalized or normalized in _BLOCKED_METADATA_HOSTS:
+    normalized = host.strip()
+    if normalized.startswith('[') and normalized.endswith(']'):
+        normalized = normalized[1:-1].strip()
+    normalized = normalized.rstrip('.').lower()
+    if not normalized or '%' in normalized or normalized in _BLOCKED_METADATA_HOSTS:
+        return True
+    if _is_non_canonical_numeric_ipv4(normalized):
         return True
     try:
         ip = ipaddress.ip_address(normalized)
     except ValueError:
         return False
-    # Block cloud metadata / link-local / unspecified / multicast literals; allow explicit LAN/loopback allowlists.
-    return ip.is_link_local or ip.is_unspecified or ip.is_multicast
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    # Block cloud metadata / link-local / unspecified / multicast literals; allow canonical loopback & LAN allowlists.
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return True
+    return any(ip in net for net in _BLOCKED_IP_NETWORKS if ip.version == net.version)
 
 
 def _has_unsafe_path(raw_url: str) -> bool:
@@ -68,10 +106,15 @@ def _has_unsafe_path(raw_url: str) -> bool:
     if slash_idx < 0:
         return False
     path_only = after_scheme[slash_idx:].split('?', 1)[0]
-    decoded = unquote(path_only)
-    if '\x00' in decoded or '\\' in decoded:
-        return True
-    return any(segment == '..' for segment in decoded.split('/'))
+    decoded = path_only
+    for _ in range(_MAX_PATH_UNQUOTE_ROUNDS):
+        if '\x00' in decoded or '\\' in decoded or any(segment == '..' for segment in decoded.split('/')):
+            return True
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    return '\x00' in decoded or '\\' in decoded or any(segment == '..' for segment in decoded.split('/'))
 
 
 def http_url(value: str) -> httpx.URL:

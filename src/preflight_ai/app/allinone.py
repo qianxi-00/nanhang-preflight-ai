@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import logging
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -55,6 +57,26 @@ class ManagedProcess:
     consecutive_failures: int = 0
 
 
+def _parse_port(source: Mapping[str, str], name: str, default: str) -> str:
+    raw = (source.get(name) or default).strip()
+    if not (raw.isascii() and raw.isdigit()):
+        raise ValueError(f'{name} must be an integer in 1..65535')
+    port = int(raw)
+    if not 1 <= port <= 65535:
+        raise ValueError(f'{name} must be an integer in 1..65535')
+    return str(port)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise urllib.error.URLError(f'redirect disabled (HTTP {code})')
+
+
 def build_process_specs(
     env: dict[str, str] | None = None,
     *,
@@ -63,23 +85,36 @@ def build_process_specs(
 ) -> list[ManagedProcess]:
     """Build the ordered list of child process specifications from environment settings."""
     source = os.environ if env is None else env
-    api_port = (source.get('API_INTERNAL_PORT') or '8443').strip()
-    console_port = (source.get('CONSOLE_INTERNAL_PORT') or '18118').strip()
+    api_port = _parse_port(source, 'API_INTERNAL_PORT', '8443')
+    console_port = _parse_port(source, 'CONSOLE_INTERNAL_PORT', '18118')
     qa_enabled = (source.get('QA_ENABLED', 'true').strip().lower() not in _FALSE_VALUES)
     console_enabled = (source.get('CONSOLE_ENABLED', 'true').strip().lower() not in _FALSE_VALUES)
     sender_url = source.get('SOP_RESULT_URL', '').strip()
 
-    child_env: dict[str, str] | None = None
+    extra_env: dict[str, str] = {}
     if wakeup_env:
-        child_env = dict(os.environ if env is None else env)
-        child_env.update(wakeup_env)
+        extra_env.update(wakeup_env)
+    if qa_enabled:
+        local_console_origin = f'http://127.0.0.1:{console_port}'
+        provider_base = (source.get('QA_PROVIDER_BASE_URL') or '').strip().rstrip('/')
+        if (not provider_base or provider_base == local_console_origin) and not (source.get('QA_PROVIDER_TOKEN') or '').strip():
+            extra_env['QA_PROVIDER_TOKEN'] = secrets.token_urlsafe(32)
+        file_origin = (source.get('QA_FILE_ORIGIN') or '').strip().rstrip('/')
+        if (not file_origin or file_origin == local_console_origin) and not (source.get('QA_FILE_TOKEN') or '').strip():
+            extra_env['QA_FILE_TOKEN'] = secrets.token_urlsafe(32)
+
+    child_env: dict[str, str] | None = None
+    if extra_env:
+        child_env = dict(source)
+        child_env.update(extra_env)
 
     specs: list[ManagedProcess] = [
         ManagedProcess(
             name='api',
             cmd=[
                 python_bin, '-m', 'uvicorn', 'preflight_ai.app.v07_api:create_app',
-                '--factory', '--host', '0.0.0.0', '--port', api_port, '--no-access-log',
+                '--factory', '--host', '0.0.0.0', '--port', api_port,
+                '--no-access-log', '--no-server-header',
             ],
             critical=True,
             env=child_env,
@@ -170,13 +205,16 @@ def run_migrations(*, qa_enabled: bool, python_bin: str = sys.executable) -> Non
 def run_healthcheck(env: dict[str, str] | None = None, *, timeout: float = 3.0) -> bool:
     """Verify local API (and optional test-console) /healthz endpoints respond HTTP 200."""
     source = os.environ if env is None else env
-    api_port = (source.get('API_INTERNAL_PORT') or '8443').strip()
-    console_port = (source.get('CONSOLE_INTERNAL_PORT') or '18118').strip()
     console_enabled = (source.get('CONSOLE_ENABLED', 'true').strip().lower() not in _FALSE_VALUES)
-    urls = [f'http://127.0.0.1:{api_port}/healthz']
-    if console_enabled:
-        urls.append(f'http://127.0.0.1:{console_port}/healthz')
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        api_port = _parse_port(source, 'API_INTERNAL_PORT', '8443')
+        urls = [f'http://127.0.0.1:{api_port}/healthz']
+        if console_enabled:
+            console_port = _parse_port(source, 'CONSOLE_INTERNAL_PORT', '18118')
+            urls.append(f'http://127.0.0.1:{console_port}/healthz')
+    except ValueError:
+        return False
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     for url in urls:
         try:
             with opener.open(url, timeout=timeout) as resp:

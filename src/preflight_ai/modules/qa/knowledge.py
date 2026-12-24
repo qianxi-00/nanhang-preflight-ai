@@ -9,12 +9,15 @@ import inspect
 from io import BytesIO
 import logging
 from math import hypot, isfinite
+import os
+from pathlib import Path
 import re
+import stat
+import tempfile
 from threading import Event, Lock, Thread
 from time import monotonic
 from unicodedata import normalize
 from urllib.parse import urlsplit
-from xml.etree import ElementTree
 from zipfile import ZipFile
 
 import jieba
@@ -29,7 +32,7 @@ from preflight_ai.modules.qa.text_utils import (
 )
 from preflight_ai.platform.qa_docreader import (
     ParseError, _DOCX_XML_MAX_BYTES, _DOCX_XML_MAX_RATIO, check_docx_archive,
-    decode_text_bytes, read_zip_member_bounded,
+    decode_text_bytes, read_zip_member_bounded, safe_xml_fromstring,
 )
 from preflight_ai.platform.qa_provider import TemporaryError
 
@@ -219,20 +222,23 @@ def _checked_format(name, data):
     if data.startswith(b'%PDF-'):
         actual = 'pdf' if re.match(rb'%PDF-[0-9]\.[0-9]', data) and b'%%EOF' in data[-1024:] else None
     elif data.startswith(b'PK\x03\x04'):
+        archive_size = len(data)
         with ZipFile(BytesIO(data)) as package:
             # Generic ZIP, XLSX and PPTX all have the same magic number as DOCX.
-            check_docx_archive(package)
+            check_docx_archive(package, archive_size=archive_size)
             manifest = package.getinfo('[Content_Types].xml')
             doc_xml = package.getinfo('word/document.xml')
             if manifest.file_size > 1024 * 1024 or not doc_xml.file_size:
                 raise ValueError('invalid Word package')
+            eff_doc_compress = min(doc_xml.compress_size, archive_size) if doc_xml.compress_size > 0 else 0
             if doc_xml.file_size > _DOCX_XML_MAX_BYTES or (
-                    doc_xml.compress_size > 0 and doc_xml.file_size / doc_xml.compress_size > _DOCX_XML_MAX_RATIO):
+                    eff_doc_compress > 0 and doc_xml.file_size / eff_doc_compress > _DOCX_XML_MAX_RATIO):
                 raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
             manifest_bytes = read_zip_member_bounded(
                 package, '[Content_Types].xml', max_bytes=1024 * 1024, max_ratio=_DOCX_XML_MAX_RATIO,
+                archive_size=archive_size,
             )
-            types = ElementTree.fromstring(manifest_bytes)
+            types = safe_xml_fromstring(manifest_bytes)
             overrides = types.findall('{http://schemas.openxmlformats.org/package/2006/content-types}Override')
             main_type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'
             actual = 'docx' if any(part.get('PartName') == '/word/document.xml' and
@@ -278,6 +284,28 @@ def _validate_submission(body):
         raise KnowledgeError(415, 'UNSUPPORTED_FILE_TYPE', '当前不支持此文件格式。')
 
 
+def _private_jieba_tmp_dir() -> str:
+    """Return a private 0700 directory for jieba's marshal cache instead of shared /tmp."""
+    uid = os.getuid() if hasattr(os, 'getuid') else f'u{os.getpid()}'
+    candidate = Path(tempfile.gettempdir()) / f'preflight-jieba-{uid}'
+    try:
+        try:
+            os.mkdir(candidate, 0o700)
+        except FileExistsError:
+            pass
+        st = os.lstat(candidate)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError('jieba cache path is not a directory')
+        if hasattr(os, 'getuid'):
+            if st.st_uid != os.getuid():
+                raise PermissionError('jieba cache directory is owned by another user')
+            if (st.st_mode & 0o077) != 0:
+                os.chmod(candidate, 0o700)
+        return str(candidate)
+    except OSError:
+        return tempfile.mkdtemp(prefix='preflight-jieba-')
+
+
 def _tokenizer():
     global _TOKENIZER
     if _TOKENIZER is None:
@@ -285,6 +313,7 @@ def _tokenizer():
             if _TOKENIZER is None:
                 jieba.setLogLevel(logging.WARNING)
                 tok = jieba.Tokenizer()
+                tok.tmp_dir = _private_jieba_tmp_dir()
                 for word in _AVIATION_TERMS:
                     tok.add_word(word, freq=20000)
                 _TOKENIZER = tok

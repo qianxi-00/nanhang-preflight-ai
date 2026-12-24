@@ -23,8 +23,15 @@ def _beijing_timetuple(timestamp: float | None = None) -> time.struct_time:
     return datetime.fromtimestamp(ts, _BEIJING_TZ).timetuple()
 
 
+class RedactingFormatter(logging.Formatter):
+    """Formatter that applies secret redaction to the complete formatted log entry, including tracebacks."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
+
+
 def _make_formatter() -> logging.Formatter:
-    formatter = logging.Formatter(_DEFAULT_FORMAT, datefmt=_DEFAULT_DATEFMT)
+    formatter = RedactingFormatter(_DEFAULT_FORMAT, datefmt=_DEFAULT_DATEFMT)
     formatter.converter = _beijing_timetuple
     return formatter
 
@@ -37,7 +44,7 @@ _KV_SECRET_RE = re.compile(
     r'|(?!has[_-])[a-z0-9_-]*authorization'
     r')(\1\s*[:=]\s*)(?:(")(?:\\.|[^"\\\r\n])+\\?("?)|(\')(?:\\.|[^\'\\\r\n])+\\?(\'?)|([^\s,;\'"}]+))'
 )
-_DSN_CRED_RE = re.compile(r'(?i)\b((?:postgres(?:ql)?|mysql)(?:\+\w+)?://[^:/\s]+:)([^/\s]+)(@)')
+_DSN_CRED_RE = re.compile(r'(?i)\b((?:(?:postgres(?:ql)?|mysql)(?:\+\w+)?|https?)://[^:/\s]+:)([^/\s]+)(@)')
 _CTRL_CHAR_RE = re.compile(r'[\x00-\x1f\x7f]')
 
 
@@ -197,6 +204,8 @@ def configure_api_logging(service: str = 'api') -> None:
     for name in ('sop.v07.api', 'preflight'):
         logger = logging.getLogger(name)
         logger.setLevel(logging.INFO)
+        if not any(isinstance(flt, SecretRedactFilter) for flt in logger.filters):
+            logger.addFilter(redact_filter)
         if not logger.hasHandlers():
             handler = logging.StreamHandler()
             handler.setFormatter(formatter)

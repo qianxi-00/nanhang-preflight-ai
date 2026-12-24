@@ -4,6 +4,7 @@ import re
 from threading import Lock
 from time import monotonic
 from xml.etree import ElementTree as ET
+from xml.parsers import expat
 from zipfile import BadZipFile, ZipFile
 
 import pymupdf
@@ -26,7 +27,7 @@ _HEADING = re.compile(r'^ {0,3}(#{1,6})\s+(\S.*)')
 _FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})([^\r\n]*)')
 _BOUNDARY = re.compile(r'\n|(?:[。！？!?；;][”’"」』》）)\]]*)|\.(?=\s|$)')
 _SENTENCE_SPLIT_RE = re.compile(r'(?:[。！？!?；;][”’"」』》）)\]]*|\.(?=\s|$)|\n)+')
-_MD_TABLE_SEP = re.compile(r'^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$')
+_MD_TABLE_SEP = re.compile(r'^\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?$')
 _DEFAULT_CHUNK_MAX_CHARS = 600
 _DEFAULT_CHUNK_OVERLAP_CHARS = 80
 
@@ -39,6 +40,10 @@ _DOCX_XML_MAX_RATIO = 200
 _DOCX_STREAM_CHUNK = 65536
 _DOCX_MAX_XML_DEPTH = 128
 _DOCX_MAX_GRID_SPAN = 64
+_DOCX_MAX_EXTRACTED_CHARS = 16_000_000
+_DOCX_MAX_TABLE_ROWS = 20_000
+_DOCX_MAX_TABLE_CELLS = 100_000
+_XML_DTD_ERROR = 'XML 文档包含不允许的 DTD/实体声明'
 _PDF_MAX_PAGES = 2000
 _PDF_DEFAULT_TIMEOUT = 120.0
 _MIN_PDF_TEXT_CHARS = 20
@@ -99,6 +104,148 @@ _UNESCAPED_PIPE_RE = re.compile(r'(?<!\\)\|')
 _DIGIT_RUN_RE = re.compile(r'\d+')
 _CN_DIGITS = '零一二三四五六七八九'
 _CIRCLED_NUMS = '①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳'
+
+
+def _is_md_table_sep(line: str) -> bool:
+    return bool(_MD_TABLE_SEP.match(line.strip()))
+
+
+def _forbid_xml_dtd(*_args, **_kwargs) -> None:
+    raise ParseError(_XML_DTD_ERROR)
+
+
+class _SafeXMLParser:
+    """Stdlib expat-backed ElementTree parser rejecting DTD/entity declarations and excessive nesting."""
+
+    def __init__(self, *, max_depth: int = _DOCX_MAX_XML_DEPTH, encoding: str | None = None) -> None:
+        self._max_depth = max_depth
+        self._depth = 0
+        self.target = ET.TreeBuilder()
+        parser = expat.ParserCreate(encoding, '}')
+        self.parser = parser
+        self._names: dict[str, str] = {}
+        parser.StartDoctypeDeclHandler = _forbid_xml_dtd
+        parser.EntityDeclHandler = _forbid_xml_dtd
+        parser.UnparsedEntityDeclHandler = _forbid_xml_dtd
+        parser.ExternalEntityRefHandler = _forbid_xml_dtd
+        parser.StartElementHandler = self._start
+        parser.EndElementHandler = self._end
+        parser.CharacterDataHandler = self.target.data
+        parser.buffer_text = True
+        parser.ordered_attributes = True
+
+    def _fixname(self, key: str) -> str:
+        name = self._names.get(key)
+        if name is None:
+            name = '{' + key if '}' in key else key
+            self._names[key] = name
+        return name
+
+    def _start(self, tag: str, attr_list: list[str]) -> ET.Element:
+        self._depth += 1
+        if self._depth > self._max_depth:
+            raise ParseError('DOCX 正文 XML 嵌套层级过深，无法解析。')
+        fixname = self._fixname
+        attrib: dict[str, str] = {}
+        if attr_list:
+            for i in range(0, len(attr_list), 2):
+                attrib[fixname(attr_list[i])] = attr_list[i + 1]
+        return self.target.start(fixname(tag), attrib)
+
+    def _end(self, tag: str) -> ET.Element:
+        self._depth = max(0, self._depth - 1)
+        return self.target.end(self._fixname(tag))
+
+    def _setevents(self, events_queue: list[tuple[str, ET.Element]], events_to_report: tuple[str, ...]) -> None:
+        append = events_queue.append
+        for event_name in events_to_report:
+            if event_name == 'start':
+                def _on_start(tag, attr_list, _append=append, _start=self._start):
+                    _append(('start', _start(tag, attr_list)))
+                self.parser.StartElementHandler = _on_start
+            elif event_name == 'end':
+                def _on_end(tag, _append=append, _end=self._end):
+                    _append(('end', _end(tag)))
+                self.parser.EndElementHandler = _on_end
+            else:
+                raise ValueError(f'unsupported XML event: {event_name!r}')
+
+    def feed(self, data: bytes | str) -> None:
+        try:
+            self.parser.Parse(data, False)
+        except expat.ExpatError as exc:
+            err = ET.ParseError(str(exc))
+            err.code = exc.code
+            err.position = (exc.lineno, exc.offset)
+            raise err from None
+
+    def close(self) -> ET.Element:
+        try:
+            self.parser.Parse(b'', True)
+        except expat.ExpatError as exc:
+            err = ET.ParseError(str(exc))
+            err.code = exc.code
+            err.position = (exc.lineno, exc.offset)
+            raise err from None
+        return self.target.close()
+
+
+def safe_xml_fromstring(data: bytes | str, *, max_depth: int = _DOCX_MAX_XML_DEPTH) -> ET.Element:
+    """Parse XML bytes/string safely, rejecting DOCTYPE, entity declarations, and excessive nesting."""
+    parser = _SafeXMLParser(max_depth=max_depth)
+    parser.feed(data)
+    return parser.close()
+
+
+def safe_xml_iterparse(source, events: tuple[str, ...] = ('end',), *, max_depth: int = _DOCX_MAX_XML_DEPTH):
+    """Stream-parse XML safely, rejecting DOCTYPE, entity declarations, and excessive nesting."""
+    events_queue: list[tuple[str, ET.Element]] = []
+    parser = _SafeXMLParser(max_depth=max_depth)
+    parser._setevents(events_queue, tuple(events))
+    while True:
+        chunk = source.read(16 * 1024)
+        if not chunk:
+            break
+        parser.feed(chunk)
+        if events_queue:
+            batch = list(events_queue)
+            events_queue.clear()
+            yield from batch
+    parser.close()
+    if events_queue:
+        batch = list(events_queue)
+        events_queue.clear()
+        yield from batch
+
+
+class _DocxBudget:
+    """Cumulative logical extraction limits preventing vMerge/gridSpan/table decompression bombs."""
+
+    __slots__ = ('extracted_chars', 'table_rows', 'table_cells')
+
+    def __init__(self) -> None:
+        self.extracted_chars = 0
+        self.table_rows = 0
+        self.table_cells = 0
+
+    def add_chars(self, count: int) -> None:
+        if count <= 0:
+            return
+        self.extracted_chars += count
+        if self.extracted_chars > _DOCX_MAX_EXTRACTED_CHARS:
+            raise ParseError('DOCX 正文字符数超过上限，请拆分后上传。')
+
+    def add_table_row(self) -> None:
+        self.table_rows += 1
+        if self.table_rows > _DOCX_MAX_TABLE_ROWS:
+            raise ParseError('DOCX 表格行数超过上限，请拆分后上传。')
+
+    def add_table_cells(self, count: int) -> None:
+        if count <= 0:
+            return
+        self.table_cells += count
+        if self.table_cells > _DOCX_MAX_TABLE_CELLS:
+            raise ParseError('DOCX 表格单元格数超过上限，请拆分后上传。')
 
 
 def _is_cjk_or_fullwidth(ch: str) -> bool:
@@ -367,7 +514,7 @@ def _split_md_section_segments(section_lines: list[str]) -> list[tuple[int, int,
             fence = marker[1]
             i += 1
             continue
-        if i + 1 < n and '|' in value and _MD_TABLE_SEP.match(section_lines[i + 1]):
+        if i + 1 < n and '|' in value and _is_md_table_sep(section_lines[i + 1]):
             if prose_start < i:
                 segments.append((prose_start, i, False))
             j = i + 2
@@ -810,7 +957,7 @@ def _split_markdown_table_spans(table_text: str, *, max_chars: int = _DEFAULT_CH
     if len(normalized) <= first_cap:
         return [(normalized, first_idx, last_idx)]
 
-    has_header = len(lines) >= 2 and bool(_MD_TABLE_SEP.match(lines[1]))
+    has_header = len(lines) >= 2 and _is_md_table_sep(lines[1])
     header = lines[:2] if has_header else []
     body = numbered[len(header):]
     if not body:
@@ -1398,7 +1545,7 @@ def _split_table_unit_into_pieces(unit: dict, *, max_chars: int, overlap: int, t
             budget = max_chars - len(leading) - 1
             if budget >= min_table_budget:
                 lines = [ln for ln in table_text.splitlines() if ln.strip()]
-                has_hdr = len(lines) >= 2 and bool(_MD_TABLE_SEP.match(lines[1]))
+                has_hdr = len(lines) >= 2 and _is_md_table_sep(lines[1])
                 hdr = '\n'.join(lines[:2]) if has_hdr else ''
                 body_rows = lines[2:] if has_hdr else lines
                 first_buf = [hdr] if hdr else []
@@ -2109,9 +2256,17 @@ def _parse_pdf_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
 # ── DOCX ZIP safety, styles, numbering, and table extraction ─────────────────
 
 
+def _effective_compress_size(compress_size: int, archive_size: int | None) -> int:
+    raw_compress = max(int(compress_size or 0), 0)
+    if archive_size is not None:
+        raw_compress = min(raw_compress, max(int(archive_size), 0))
+    return raw_compress
+
+
 def check_docx_archive(zf: ZipFile, *, max_total_bytes: int = _DOCX_TOTAL_MAX_BYTES,
                        max_entries: int = _DOCX_MAX_ENTRIES,
-                       max_ratio: int = _DOCX_XML_MAX_RATIO) -> None:
+                       max_ratio: int = _DOCX_XML_MAX_RATIO,
+                       archive_size: int | None = None) -> None:
     """Validate cumulative ZIP archive size, entry count, and per-entry header ratios before extraction."""
     infos = zf.infolist()
     if len(infos) > max_entries:
@@ -2123,16 +2278,18 @@ def check_docx_archive(zf: ZipFile, *, max_total_bytes: int = _DOCX_TOTAL_MAX_BY
         total_size += item.file_size
         if total_size > max_total_bytes:
             raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
-        if item.compress_size > 0 and item.file_size / item.compress_size > max_ratio:
+        eff_compress = _effective_compress_size(item.compress_size, archive_size)
+        if eff_compress > 0 and item.file_size / eff_compress > max_ratio:
             raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
 
 
 class _BoundedZipStream:
     """Streaming file wrapper that enforces actual decompressed byte count and compression ratio."""
 
-    def __init__(self, stream, *, compress_size: int, max_bytes: int, max_ratio: int):
+    def __init__(self, stream, *, compress_size: int, max_bytes: int, max_ratio: int,
+                 archive_size: int | None = None):
         self._stream = stream
-        self._compress_size = max(int(compress_size or 0), 1)
+        self._compress_size = max(_effective_compress_size(compress_size, archive_size), 1)
         self._max_bytes = max_bytes
         self._max_ratio = max_ratio
         self.bytes_read = 0
@@ -2151,15 +2308,18 @@ class _BoundedZipStream:
 
 
 def read_zip_member_bounded(zf: ZipFile, name: str, *, max_bytes: int = _DOCX_XML_MAX_BYTES,
-                            max_ratio: int = _DOCX_XML_MAX_RATIO) -> bytes:
+                            max_ratio: int = _DOCX_XML_MAX_RATIO,
+                            archive_size: int | None = None) -> bytes:
     """Read a ZIP member with header + actual streaming byte and ratio enforcement."""
     info = zf.getinfo(name)
-    if info.file_size > max_bytes or (info.compress_size > 0 and info.file_size / info.compress_size > max_ratio):
+    eff_compress = _effective_compress_size(info.compress_size, archive_size)
+    if info.file_size > max_bytes or (eff_compress > 0 and info.file_size / eff_compress > max_ratio):
         raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
     buf = bytearray()
     with zf.open(info) as raw_stream:
         bounded = _BoundedZipStream(raw_stream, compress_size=info.compress_size,
-                                    max_bytes=max_bytes, max_ratio=max_ratio)
+                                    max_bytes=max_bytes, max_ratio=max_ratio,
+                                    archive_size=archive_size)
         while True:
             chunk = bounded.read(_DOCX_STREAM_CHUNK)
             if not chunk:
@@ -2239,13 +2399,13 @@ def _format_num_value(n: int, num_fmt: str) -> str:
     return str(n)
 
 
-def _parse_docx_styles(zf: ZipFile) -> tuple[dict[str, int], dict[str, tuple[str, int]]]:
+def _parse_docx_styles(zf: ZipFile, *, archive_size: int | None = None) -> tuple[dict[str, int], dict[str, tuple[str, int]]]:
     """Parse word/styles.xml for paragraph styleId -> (outline heading level, inherited numPr)."""
     if 'word/styles.xml' not in zf.namelist():
         return {}, {}
     try:
-        raw = read_zip_member_bounded(zf, 'word/styles.xml', max_bytes=_DOCX_AUX_XML_MAX_BYTES)
-        root = ET.fromstring(raw)
+        raw = read_zip_member_bounded(zf, 'word/styles.xml', max_bytes=_DOCX_AUX_XML_MAX_BYTES, archive_size=archive_size)
+        root = safe_xml_fromstring(raw)
     except (ET.ParseError, KeyError, OSError):
         return {}, {}
 
@@ -2331,13 +2491,13 @@ def _parse_docx_styles(zf: ZipFile) -> tuple[dict[str, int], dict[str, tuple[str
     return resolved_levels, resolved_num_pr
 
 
-def _parse_docx_numbering(zf: ZipFile) -> dict[str, dict[int, dict]]:
+def _parse_docx_numbering(zf: ZipFile, *, archive_size: int | None = None) -> dict[str, dict[int, dict]]:
     """Parse word/numbering.xml into numId -> {ilvl: {start, numFmt, lvlText, lvlRestart}}."""
     if 'word/numbering.xml' not in zf.namelist():
         return {}
     try:
-        raw = read_zip_member_bounded(zf, 'word/numbering.xml', max_bytes=_DOCX_AUX_XML_MAX_BYTES)
-        root = ET.fromstring(raw)
+        raw = read_zip_member_bounded(zf, 'word/numbering.xml', max_bytes=_DOCX_AUX_XML_MAX_BYTES, archive_size=archive_size)
+        root = safe_xml_fromstring(raw)
     except (ET.ParseError, KeyError, OSError):
         return {}
 
@@ -2542,18 +2702,28 @@ def _extract_docx_nested_table_lines(
     style_levels: dict[str, int] | None = None,
     style_num_pr: dict[str, tuple[str, int]] | None = None,
     numbering_defs: dict[str, dict[int, dict]] | None = None,
+    _budget: _DocxBudget | None = None,
 ) -> list[str]:
     if _depth > _DOCX_MAX_XML_DEPTH:
         raise ParseError('DOCX 正文 XML 嵌套层级过深，无法解析。')
     lines: list[str] = []
+    nested_chars = 0
     for tr in tbl_el.findall(f'{_W_TAG}tr'):
+        if _budget is not None:
+            _budget.add_table_row()
         nested_cells: list[str] = []
         for tc in tr.findall(f'{_W_TAG}tc'):
+            if _budget is not None:
+                _budget.add_table_cells(1)
             cell_text = _extract_docx_cell_text(
                 tc, _depth=_depth + 1,
                 style_levels=style_levels, style_num_pr=style_num_pr, numbering_defs=numbering_defs,
+                _budget=_budget,
             )
             if cell_text:
+                nested_chars += len(cell_text)
+                if _budget is not None and _budget.extracted_chars + nested_chars > _DOCX_MAX_EXTRACTED_CHARS:
+                    raise ParseError('DOCX 正文字符数超过上限，请拆分后上传。')
                 nested_cells.append(cell_text.replace('\n', ' '))
         if nested_cells:
             lines.append(' | '.join(nested_cells))
@@ -2567,6 +2737,7 @@ def _extract_docx_cell_text(
     style_levels: dict[str, int] | None = None,
     style_num_pr: dict[str, tuple[str, int]] | None = None,
     numbering_defs: dict[str, dict[int, dict]] | None = None,
+    _budget: _DocxBudget | None = None,
 ) -> str:
     if _depth > _DOCX_MAX_XML_DEPTH:
         raise ParseError('DOCX 正文 XML 嵌套层级过深，无法解析。')
@@ -2584,6 +2755,7 @@ def _extract_docx_cell_text(
             parts.extend(_extract_docx_nested_table_lines(
                 child, _depth=_depth + 1,
                 style_levels=style_levels, style_num_pr=style_num_pr, numbering_defs=numbering_defs,
+                _budget=_budget,
             ))
     return '\n'.join(parts).strip()
 
@@ -2595,14 +2767,17 @@ def _extract_docx_table_items(
     style_levels: dict[str, int] | None = None,
     style_num_pr: dict[str, tuple[str, int]] | None = None,
     numbering_defs: dict[str, dict[int, dict]] | None = None,
+    _budget: _DocxBudget | None = None,
 ) -> list[tuple[str, bool]]:
     """Extract `<w:tbl>` into clean prose (1-col layout boxes) and Markdown pipe tables with vMerge/gridSpan."""
     if _depth > _DOCX_MAX_XML_DEPTH:
         raise ParseError('DOCX 正文 XML 嵌套层级过深，无法解析。')
+    budget = _budget if _budget is not None else _DocxBudget()
     rows: list[tuple[list[str], bool]] = []
     prev_vmerge: dict[int, str] = {}
 
     for tr in tbl_el.findall(f'{_W_TAG}tr'):
+        budget.add_table_row()
         tcs = tr.findall(f'{_W_TAG}tc')
         if not tcs:
             continue
@@ -2621,9 +2796,11 @@ def _extract_docx_table_items(
                         span = min(int(gs_raw), _DOCX_MAX_GRID_SPAN)
                 vmerge_el = tc_pr.find(f'{_W_TAG}vMerge')
 
+            budget.add_table_cells(span)
             cell_text = _extract_docx_cell_text(
                 tc, _depth=_depth + 1,
                 style_levels=style_levels, style_num_pr=style_num_pr, numbering_defs=numbering_defs,
+                _budget=budget,
             )
             if vmerge_el is not None:
                 vm_val = (vmerge_el.attrib.get(f'{_W_TAG}val') or 'continue').strip().lower()
@@ -2637,6 +2814,7 @@ def _extract_docx_table_items(
                 for c in range(col_idx, col_idx + span):
                     prev_vmerge.pop(c, None)
 
+            budget.add_chars(len(cell_text))
             if len(tcs) == 1 and span == 1:
                 single_plain_cell = True
                 expanded_cells.append(cell_text)
@@ -2721,24 +2899,29 @@ def _parse_docx_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
     p_tag = f'{_W_TAG}p'
     tbl_tag = f'{_W_TAG}tbl'
 
+    archive_size = len(data)
+    budget = _DocxBudget()
+
     try:
         with ZipFile(BytesIO(data)) as zf:
-            check_docx_archive(zf)
-            style_levels, style_num_pr = _parse_docx_styles(zf)
-            numbering_defs = _parse_docx_numbering(zf)
+            check_docx_archive(zf, archive_size=archive_size)
+            style_levels, style_num_pr = _parse_docx_styles(zf, archive_size=archive_size)
+            numbering_defs = _parse_docx_numbering(zf, archive_size=archive_size)
             numbering_tracker = _DocxNumberingTracker(numbering_defs) if numbering_defs else None
 
             info = zf.getinfo('word/document.xml')
+            eff_compress = _effective_compress_size(info.compress_size, archive_size)
             if info.file_size > _DOCX_XML_MAX_BYTES or (
-                    info.compress_size > 0 and info.file_size / info.compress_size > _DOCX_XML_MAX_RATIO):
+                    eff_compress > 0 and info.file_size / eff_compress > _DOCX_XML_MAX_RATIO):
                 raise ParseError('DOCX 正文过大或压缩异常，请拆分后上传。')
             with zf.open(info) as raw_stream:
                 bounded = _BoundedZipStream(raw_stream, compress_size=info.compress_size,
-                                            max_bytes=_DOCX_XML_MAX_BYTES, max_ratio=_DOCX_XML_MAX_RATIO)
+                                            max_bytes=_DOCX_XML_MAX_BYTES, max_ratio=_DOCX_XML_MAX_RATIO,
+                                            archive_size=archive_size)
                 elem_stack: list[ET.Element] = []
                 body_idx: int | None = None
                 active_top_elem: ET.Element | None = None
-                for event, elem in ET.iterparse(bounded, events=('start', 'end')):
+                for event, elem in safe_xml_iterparse(bounded, events=('start', 'end')):
                     if event == 'start':
                         elem_stack.append(elem)
                         if len(elem_stack) > _DOCX_MAX_XML_DEPTH:
@@ -2763,6 +2946,7 @@ def _parse_docx_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                                     numbering=numbering_tracker,
                                 )
                                 if text:
+                                    budget.add_chars(len(text))
                                     # Merge split paragraphs from PDF-to-Word conversion, never merging list items.
                                     if (raw_elements and not raw_elements[-1]['is_table']
                                             and style_level is None and not is_list_item
@@ -2783,6 +2967,7 @@ def _parse_docx_local(data: bytes, *, max_chars: int = _DEFAULT_CHUNK_MAX_CHARS,
                                     style_levels=style_levels,
                                     style_num_pr=style_num_pr,
                                     numbering_defs=numbering_defs,
+                                    _budget=budget,
                                 ):
                                     if tbl_text:
                                         raw_elements.append({
