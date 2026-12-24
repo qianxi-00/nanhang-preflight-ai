@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Any
+from typing import Any, AsyncIterator, BinaryIO, Iterator
 from urllib.parse import urlsplit
 
 import httpx
@@ -47,6 +49,8 @@ def normalize_asr_base_url(raw: str) -> str:
     value = (raw or '').strip()
     if not value:
         raise ValueError('ASR 服务地址不能为空。')
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value):
+        raise ValueError('ASR 服务地址包含非法空白或控制字符。')
     parts = urlsplit(value)
     if parts.scheme not in ('http', 'https') or not parts.hostname:
         raise ValueError('ASR 服务地址必须为合法的 http:// 或 https:// 地址。')
@@ -348,23 +352,41 @@ async def probe_asr_health(
     }
 
 
+_STREAM_CHUNK_BYTES = 65_536
+
+
+async def _iter_file_async(fh: BinaryIO, *, chunk_size: int = _STREAM_CHUNK_BYTES) -> AsyncIterator[bytes]:
+    while True:
+        chunk = await asyncio.to_thread(fh.read, chunk_size)
+        if not chunk:
+            break
+        yield chunk
+
+
+def _iter_file_sync(fh: BinaryIO, *, chunk_size: int = _STREAM_CHUNK_BYTES) -> Iterator[bytes]:
+    while True:
+        chunk = fh.read(chunk_size)
+        if not chunk:
+            break
+        yield chunk
+
+
 async def create_asr_upload_task(
     client: httpx.AsyncClient,
     base_url: str,
-    audio_bytes: bytes,
+    audio_bytes: bytes | bytearray | Path | str | BinaryIO,
     filename: str,
     *,
     hotword_id: str = '',
     allowed_output_languages: str = 'zh,en',
     timeout: float = 120.0,
+    content_length: int | None = None,
 ) -> dict[str, Any]:
-    """Upload raw audio bytes to `POST /api/asr/create_task_upload` and return task info."""
+    """Upload audio bytes or stream a binary file to `POST /api/asr/create_task_upload`."""
     try:
         norm_base = normalize_asr_base_url(base_url)
     except ValueError as exc:
         raise AsrClientError(400, 'INVALID_ASR_URL', str(exc)) from exc
-    if not audio_bytes:
-        raise AsrClientError(422, 'EMPTY_AUDIO', '上传音频内容为空。')
 
     params = build_asr_upload_params(
         filename,
@@ -375,17 +397,59 @@ async def create_asr_upload_task(
         'Content-Type': _media_type_for_filename(filename),
         'Accept': 'application/json',
     }
+
+    owned_fh: BinaryIO | None = None
+    fallback_bytes = 0
+    if isinstance(audio_bytes, (bytes, bytearray)):
+        if not audio_bytes:
+            raise AsrClientError(422, 'EMPTY_AUDIO', '上传音频内容为空。')
+        content: Any = bytes(audio_bytes)
+        fallback_bytes = len(content)
+    elif isinstance(audio_bytes, (str, Path)):
+        path = Path(audio_bytes)
+        try:
+            file_size = path.stat().st_size
+        except OSError as exc:
+            raise AsrClientError(422, 'EMPTY_AUDIO', f'无法读取音频文件：{type(exc).__name__}') from exc
+        if file_size <= 0:
+            raise AsrClientError(422, 'EMPTY_AUDIO', '上传音频内容为空。')
+        owned_fh = path.open('rb')
+        headers['Content-Length'] = str(file_size)
+        content = _iter_file_async(owned_fh)
+        fallback_bytes = file_size
+    elif hasattr(audio_bytes, 'read'):
+        size = content_length
+        if size is None and hasattr(audio_bytes, 'fileno'):
+            try:
+                size = os.fstat(audio_bytes.fileno()).st_size
+            except (OSError, ValueError):
+                size = None
+        if size is not None:
+            if size <= 0:
+                raise AsrClientError(422, 'EMPTY_AUDIO', '上传音频内容为空。')
+            headers['Content-Length'] = str(size)
+            fallback_bytes = int(size)
+        content = _iter_file_async(audio_bytes)
+    else:
+        raise AsrClientError(422, 'EMPTY_AUDIO', '上传音频内容无效。')
+
     try:
         resp = await client.post(
             f'{norm_base}/api/asr/create_task_upload',
             params=params,
-            content=audio_bytes,
+            content=content,
             headers=headers,
             timeout=httpx.Timeout(timeout, connect=10.0),
         )
     except httpx.HTTPError as exc:
         _raise_http_error(exc)
-    return _parse_create_response(resp, fallback_bytes=len(audio_bytes))
+    finally:
+        if owned_fh is not None:
+            try:
+                owned_fh.close()
+            except OSError:
+                pass
+    return _parse_create_response(resp, fallback_bytes=fallback_bytes)
 
 
 async def get_asr_task_status(
@@ -469,8 +533,8 @@ def transcribe_audio_file_sync(
             'UNSUPPORTED_AUDIO_FORMAT',
             f'不支持的音频格式 {ext or "(无扩展名)"}，仅支持 {", ".join(sorted(ALLOWED_AUDIO_EXTENSIONS))}。',
         )
-    audio_bytes = path.read_bytes()
-    if not audio_bytes:
+    file_size = path.stat().st_size
+    if file_size <= 0:
         raise AsrClientError(422, 'EMPTY_AUDIO', '音频文件为空。')
 
     owned_client: httpx.Client | None = None
@@ -483,19 +547,21 @@ def transcribe_audio_file_sync(
         params = build_asr_upload_params(path.name, hotword_id=hotword_id)
         headers = {
             'Content-Type': _media_type_for_filename(path.name),
+            'Content-Length': str(file_size),
             'Accept': 'application/json',
         }
         try:
-            create_resp = active_client.post(
-                f'{norm_base}/api/asr/create_task_upload',
-                params=params,
-                content=audio_bytes,
-                headers=headers,
-                timeout=httpx.Timeout(120.0, connect=10.0),
-            )
+            with path.open('rb') as audio_fh:
+                create_resp = active_client.post(
+                    f'{norm_base}/api/asr/create_task_upload',
+                    params=params,
+                    content=_iter_file_sync(audio_fh),
+                    headers=headers,
+                    timeout=httpx.Timeout(120.0, connect=10.0),
+                )
         except httpx.HTTPError as exc:
             _raise_http_error(exc)
-        created = _parse_create_response(create_resp, fallback_bytes=len(audio_bytes))
+        created = _parse_create_response(create_resp, fallback_bytes=file_size)
         task_id = created['task_id']
 
         deadline = monotonic() + max(0.0, float(timeout_seconds))

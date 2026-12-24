@@ -713,12 +713,18 @@ def test_optional_passcode_auth_and_config_secret_redaction(tmp_path: Path):
         # Protected API returns 401 before login
         assert client.get('/api/sop/presets').status_code == 401
 
-        # External callbacks still accepted without browser cookie
-        cb_resp = client.post('/api/callbacks/sop', json={'event_type': 'main_final', 'task_id': 't-1'})
-        assert cb_resp.status_code == 200
+        # Unauthenticated external callbacks without callback_secret are rejected (401); authenticated succeed
+        cb_unauth = client.post('/api/callbacks/sop', json={'event_type': 'main_final', 'task_id': 't-1'})
+        assert cb_unauth.status_code == 401
 
-        # Header passcode works
+        # Header passcode works (including for callbacks when callback_secret is empty)
         assert client.get('/api/sop/presets', headers={'X-Console-Passcode': 'console-pass-123'}).status_code == 200
+        cb_authed = client.post(
+            '/api/callbacks/sop',
+            json={'event_type': 'main_final', 'task_id': 't-1'},
+            headers={'X-Console-Passcode': 'console-pass-123'},
+        )
+        assert cb_authed.status_code == 200
 
         # Wrong login fails
         assert client.post('/api/auth/login', json={'passcode': 'wrong'}).status_code == 401
@@ -801,9 +807,11 @@ def test_sop_qa_proxies_sse_health_hiagent_logs_and_callbacks(tmp_path: Path):
         hiagent_mock_api_key='mock-key-1',
         upload_dir=str(tmp_path / 'uploads'),
         static_sop_path=str(STATIC_SOP_PATH),
+        allowed_target_origins=('http://192.168.16.69:18117',),
+        allow_insecure_tls=True,
     )
     app = create_app(cfg, transport=httpx.MockTransport(handler))
-    with TestClient(app) as client:
+    with TestClient(app, client=('127.0.0.1', 50000)) as client:
         # Static SOP rules
         rules_resp = client.get('/api/sop/rules/default')
         assert rules_resp.status_code == 200
@@ -1973,6 +1981,8 @@ def test_risk_config_presets_and_interpret_proxy_strict_token_isolation(
         risk_token='risk-secret-token',
         access_password='console-pass',
         upload_dir=str(tmp_path / 'uploads_a'),
+        allowed_target_origins=('http://192.168.16.69:18117',),
+        allow_insecure_tls=True,
     )
     app_a = create_app(cfg_with_risk, transport=httpx.MockTransport(handler))
     with TestClient(app_a) as client:
@@ -2240,6 +2250,7 @@ def test_console_security_hardening_ssrf_session_csrf_files_and_counts(tmp_path:
         callback_secret='cb-hmac-secret',
         upload_dir=str(tmp_path / 'uploads'),
         history_dir=tmp_path / 'history',
+        allowed_target_origins=('http://192.168.16.69:18117',),
     )
     app = create_app(cfg, transport=httpx.MockTransport(handler))
     with TestClient(app) as client:
@@ -2272,7 +2283,7 @@ def test_console_security_hardening_ssrf_session_csrf_files_and_counts(tmp_path:
         # Re-login cleanly for remaining checks
         assert client.post('/api/auth/login', json={'passcode': 'strong-pass-999'}).status_code == 200
 
-        # 4. SSRF protection blocks metadata / link-local / loopback X-Target-Url while keeping LAN 192.168.16.69
+        # 4. SSRF protection blocks metadata / link-local / loopback X-Target-Url while keeping allowlisted LAN 192.168.16.69
         for bad_target in (
             'http://169.254.169.254',
             'http://127.0.0.1:8080',
@@ -2280,20 +2291,27 @@ def test_console_security_hardening_ssrf_session_csrf_files_and_counts(tmp_path:
             'http://localhost:18095',
         ):
             r_ssrf = client.get('/api/sop/tasks/task-1', headers={'X-Target-Url': bad_target})
-            assert r_ssrf.status_code == 400
-            assert r_ssrf.json()['code'] == 'INVALID_TARGET'
+            assert r_ssrf.status_code == 403
+            assert r_ssrf.json()['code'] == 'TARGET_NOT_ALLOWED'
 
         r_lan = client.get('/api/sop/tasks/task-1', headers={'X-Target-Url': 'http://192.168.16.69:18117'})
         assert r_lan.status_code == 200
 
-        # 5. Callback HMAC verification when callback_secret is set
+        # 5. Callback HMAC verification requires fresh X-Signature-Timestamp when callback_secret is set
+        import time as _time
+
         raw_cb = b'{"event_type":"main_final"}'
         assert client.post('/api/callbacks/sop', content=raw_cb, headers={'Content-Type': 'application/json'}).status_code == 401
-        sig = hmac.new(b'cb-hmac-secret', raw_cb, hashlib.sha256).hexdigest()
+        ts = str(int(_time.time()))
+        sig = hmac.new(b'cb-hmac-secret', ts.encode('utf-8') + b'.' + raw_cb, hashlib.sha256).hexdigest()
         ok_cb = client.post(
             '/api/callbacks/sop',
             content=raw_cb,
-            headers={'Content-Type': 'application/json', 'X-Signature': f'sha256={sig}'},
+            headers={
+                'Content-Type': 'application/json',
+                'X-Signature': f'sha256={sig}',
+                'X-Signature-Timestamp': ts,
+            },
         )
         assert ok_cb.status_code == 200
 

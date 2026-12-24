@@ -616,14 +616,15 @@ def test_safer_defaults_require_upstream_base_url_and_loopback_host(monkeypatch)
 
     recorded: dict = {}
 
-    def fake_run(app, *, host, port, access_log):
+    def fake_run(app, *, host, port, access_log, server_header=True):
         recorded['host'] = host
         recorded['port'] = port
+        recorded['server_header'] = server_header
 
     monkeypatch.setenv('UPSTREAM_BASE_URL', 'http://127.0.0.1:9/v1')
     monkeypatch.setattr(proxy_mod.uvicorn, 'run', fake_run)
     proxy_mod.main(['--port', '18099'])
-    assert recorded == {'host': '127.0.0.1', 'port': 18099}
+    assert recorded == {'host': '127.0.0.1', 'port': 18099, 'server_header': False}
 
 
 def test_admin_logs_jsonl_persistence_reload_rotation_and_redaction(tmp_path, monkeypatch):

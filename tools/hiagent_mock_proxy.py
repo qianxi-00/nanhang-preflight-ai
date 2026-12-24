@@ -619,7 +619,12 @@ def _parse_workflow_request(body: Any) -> tuple[WorkflowInput | None, str | None
 
 def _check_apikey(request: Request, allowed_keys: tuple[str, ...]) -> JSONResponse | None:
     provided = request.headers.get('apikey', '')
-    if not allowed_keys or not provided or not any(hmac.compare_digest(provided, key) for key in allowed_keys):
+    provided_bytes = provided.encode('utf-8')
+    if (
+        not allowed_keys
+        or not provided
+        or not any(hmac.compare_digest(provided_bytes, key.encode('utf-8')) for key in allowed_keys)
+    ):
         return JSONResponse(
             status_code=401,
             content={
@@ -915,7 +920,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         finally:
             await runtime.close()
 
-    app = FastAPI(title='HiAgent 2.6 Workflow Mock Proxy', lifespan=lifespan)
+    app = FastAPI(
+        title='HiAgent 2.6 Workflow Mock Proxy',
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
+    )
     app.state.proxy_runtime = runtime
 
     @app.get('/healthz')
@@ -1106,7 +1117,7 @@ def main(argv: list[str] | None = None) -> None:
         format='%(asctime)s %(levelname)s %(name)s %(message)s',
     )
     app = create_app(cfg)
-    uvicorn.run(app, host=args.host, port=args.port, access_log=False)
+    uvicorn.run(app, host=args.host, port=args.port, access_log=False, server_header=False)
 
 
 if __name__ == '__main__':

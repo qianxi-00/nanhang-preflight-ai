@@ -482,7 +482,9 @@ function renderQaHistoryCard(item) {
     unsupported: ['无知识支撑', 'badge-muted'],
     failed: ['处理失败', 'badge-danger'],
   };
-  const [stLabel, stCls] = statusMap[item.status] || [item.status || '未知', 'badge-muted'];
+  const [stLabel, stCls] = Object.hasOwn(statusMap, item.status)
+    ? statusMap[item.status]
+    : [item.status || '未知', 'badge-muted'];
   return `
     <div class="history-card ${isPinned ? 'is-pinned' : ''}" data-record-id="${escapeHtml(recordId)}">
       <div class="history-card-head">

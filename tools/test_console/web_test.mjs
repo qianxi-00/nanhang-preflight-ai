@@ -1759,3 +1759,101 @@ test('initMeetingModule renders expanded SOP rule table and prototype-aligned cr
   assert.match(fakeRoot.innerHTML, /已自定义/);
   mod.destroy();
 });
+
+test('v2.1.2 security: api.mjs keeps tokens memory-only, strips localStorage tokens, and clears on logout/401', async (t) => {
+  const { clearTargetTokens, getEnvConfig, loadEnvConfig, logout, saveEnvConfig, getSopPresets } = await import('./web/api.mjs');
+  const fs = await import('node:fs');
+  const origStorage = globalThis.localStorage;
+  const origFetch = globalThis.fetch;
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  globalThis.fetch = async (url) => {
+    if (url === '/api/sop/presets') {
+      return new Response(JSON.stringify({ code: 'CONSOLE_AUTH_REQUIRED', message: 'auth required' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+  t.after(() => {
+    globalThis.localStorage = origStorage;
+    globalThis.fetch = origFetch;
+    saveEnvConfig(DEFAULT_ENV);
+    clearTargetTokens();
+  });
+
+  // 1. saveEnvConfig stores tokens in memory ONLY, never in localStorage
+  saveEnvConfig({
+    mode: 'custom',
+    targetUrl: 'https://192.168.16.69:18117',
+    sopToken: 'mem-sop-secret',
+    qaToken: 'mem-qa-secret',
+    riskToken: 'mem-risk-secret',
+    verifyTls: true,
+    asrBaseUrl: 'http://192.168.16.105:18080',
+  });
+  const mem = getEnvConfig();
+  assert.equal(mem.sopToken, 'mem-sop-secret');
+  assert.equal(mem.qaToken, 'mem-qa-secret');
+  assert.equal(mem.riskToken, 'mem-risk-secret');
+
+  const rawSaved = store.get('nanhang_console_env_v1');
+  assert.ok(rawSaved);
+  const parsedSaved = JSON.parse(rawSaved);
+  assert.equal('sopToken' in parsedSaved, false);
+  assert.equal('qaToken' in parsedSaved, false);
+  assert.equal('riskToken' in parsedSaved, false);
+  assert.equal(rawSaved.includes('mem-sop-secret'), false);
+  assert.equal(rawSaved.includes('mem-qa-secret'), false);
+  assert.equal(rawSaved.includes('mem-risk-secret'), false);
+
+  // 2. loadEnvConfig ignores any legacy tokens in localStorage
+  store.set(
+    'nanhang_console_env_v1',
+    JSON.stringify({
+      mode: 'custom',
+      targetUrl: 'https://192.168.16.69:18117',
+      sopToken: 'legacy-leaked-sop',
+      qaToken: 'legacy-leaked-qa',
+      riskToken: 'legacy-leaked-risk',
+    })
+  );
+  const loaded = loadEnvConfig();
+  assert.equal(loaded.sopToken, '');
+  assert.equal(loaded.qaToken, '');
+  assert.equal(loaded.riskToken, '');
+
+  // 3. logout() clears in-memory tokens
+  await logout();
+  assert.equal(getEnvConfig().sopToken, '');
+  assert.equal(getEnvConfig().qaToken, '');
+  assert.equal(getEnvConfig().riskToken, '');
+
+  // 4. 401 CONSOLE_AUTH_REQUIRED clears in-memory tokens
+  saveEnvConfig({
+    mode: 'custom',
+    targetUrl: 'https://192.168.16.69:18117',
+    sopToken: 'expiring-sop',
+    qaToken: 'expiring-qa',
+    riskToken: 'expiring-risk',
+    verifyTls: true,
+  });
+  await getSopPresets();
+  assert.equal(getEnvConfig().sopToken, '');
+  assert.equal(getEnvConfig().qaToken, '');
+  assert.equal(getEnvConfig().riskToken, '');
+
+  // 5. Prototype-pollution safe Object.hasOwn guards present in app.mjs and qa.mjs
+  const appSrc = fs.readFileSync(new URL('./web/app.mjs', import.meta.url), 'utf8');
+  const qaSrc = fs.readFileSync(new URL('./web/qa.mjs', import.meta.url), 'utf8');
+  assert.ok(appSrc.includes('Object.hasOwn(statusMap, item.status)'));
+  assert.ok(qaSrc.includes('Object.hasOwn(STATUS_LABELS, done.status)'));
+});

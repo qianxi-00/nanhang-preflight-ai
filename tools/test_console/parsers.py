@@ -6,7 +6,12 @@ import json
 import re
 from typing import Any
 
-_HEADER_LINE_RE = re.compile(r'^\s*={2,}.*={2,}\s*$')
+def _is_header_line(line: str) -> bool:
+    """Linear-time check for banner lines like `=== 分句（共3句）===` (avoids regex backtracking)."""
+    stripped = line.strip()
+    return len(stripped) >= 4 and stripped.startswith('==') and stripped.endswith('==')
+
+
 _TIMESTAMP_LINE_RE = re.compile(
     r'^\s*\[\s*'
     r'(?P<start>(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)'
@@ -338,7 +343,7 @@ def parse_transcript(text: str, *, start_seq: int = 1) -> dict[str, Any]:
     lines = cleaned.splitlines()
     timestamped_matches: list[tuple[int, int, str]] = []
     for line in lines:
-        if not line.strip() or _HEADER_LINE_RE.match(line):
+        if not line.strip() or _is_header_line(line):
             continue
         match = _TIMESTAMP_LINE_RE.match(line)
         if match:
@@ -372,7 +377,7 @@ def parse_transcript(text: str, *, start_seq: int = 1) -> dict[str, Any]:
     seq = start_seq
     for line in lines:
         stripped = line.strip()
-        if not stripped or _HEADER_LINE_RE.match(stripped):
+        if not stripped or _is_header_line(stripped):
             continue
         speaker_id = None
         utterance = stripped

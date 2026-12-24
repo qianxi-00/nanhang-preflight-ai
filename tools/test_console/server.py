@@ -12,13 +12,15 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import ssl
 from threading import Lock
-from time import monotonic
+from time import monotonic, time as wall_time
 from typing import Any, Callable, Literal
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
@@ -103,15 +105,37 @@ _MUTATING_METHODS = frozenset({'POST', 'PUT', 'PATCH', 'DELETE'})
 _BLOCKED_METADATA_HOSTS = frozenset({
     '169.254.169.254',
     '100.100.100.200',
+    'fd00:ec2::254',
     'metadata.google.internal',
     'metadata.goog',
     'metadata',
 })
+_BLOCKED_IP_NETWORKS = (
+    ipaddress.ip_network('0.0.0.0/8'),
+    ipaddress.ip_network('127.0.0.0/8'),
+    ipaddress.ip_network('169.254.0.0/16'),
+    ipaddress.ip_network('100.100.100.200/32'),
+    ipaddress.ip_network('224.0.0.0/4'),
+    ipaddress.ip_network('::/128'),
+    ipaddress.ip_network('::1/128'),
+    ipaddress.ip_network('fe80::/10'),
+    ipaddress.ip_network('fd00:ec2::254/128'),
+    ipaddress.ip_network('ff00::/8'),
+)
 _SESSION_TTL_SECONDS = 12 * 3600.0
 _SESSION_MAX_ENTRIES = 1000
 _LOGIN_RATE_WINDOW_SECONDS = 60.0
 _LOGIN_MAX_FAILURES = 10
 _LOGIN_MAX_BUCKETS = 4096
+_MAX_JSON_BODY_BYTES = 10 * 1024 * 1024
+_MAX_CALLBACK_BODY_BYTES = 64 * 1024
+_MAX_CALLBACK_STORE_BYTES = 8 * 1024 * 1024
+_CALLBACK_MAX_SKEW_SECONDS = 300.0
+_DEFAULT_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+    "base-uri 'none'; frame-ancestors 'none'"
+)
 _ASSET_CACHE_CONTROL = 'public, max-age=60, must-revalidate'
 _STATIC_SOP_CACHE_LOCK = Lock()
 _STATIC_SOP_CACHE: dict[str, tuple[tuple[int, int], bytes]] = {}
@@ -212,21 +236,104 @@ def normalize_origin(raw: str) -> str:
     return f'{parts.scheme}://{host}{suffix}'
 
 
+class TargetNotAllowedError(ValueError):
+    """Raised when a custom target origin or TLS downgrade violates security policy."""
+
+
+def _safe_compare(a: str, b: str) -> bool:
+    """Constant-time string comparison safe for arbitrary Unicode inputs."""
+    return hmac.compare_digest(a.encode('utf-8'), b.encode('utf-8'))
+
+
+def _validate_target_token(header_name: str, raw: str) -> str:
+    if not raw:
+        return ''
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in raw):
+        raise ValueError(f'{header_name} 包含非法字符（仅允许可见 ASCII 字符，禁止空白或控制字符）。')
+    return raw
+
+
+def _is_loopback_client(request: Request) -> bool:
+    host = (request.client.host if request.client else '').strip().lower()
+    if host.startswith('::ffff:'):
+        host = host[7:]
+    return host in ('127.0.0.1', '::1')
+
+
+def _is_numeric_ipv4_part(part: str) -> bool:
+    if not part:
+        return False
+    if part.startswith(('0x', '0X')):
+        return len(part) > 2 and all(ch in '0123456789abcdefABCDEF' for ch in part[2:])
+    return part.isdigit()
+
+
+def _is_non_canonical_numeric_ipv4(host: str) -> bool:
+    """Detect non-canonical numeric IPv4 literals (pure int, hex, octal leading-0, <4 parts)."""
+    if ':' in host:
+        return False
+    parts = host.split('.')
+    if not (1 <= len(parts) <= 4):
+        return False
+    if not all(_is_numeric_ipv4_part(part) for part in parts):
+        return False
+    if len(parts) != 4:
+        return True
+    for part in parts:
+        if part.startswith(('0x', '0X')):
+            return True
+        if len(part) > 1 and part.startswith('0'):
+            return True
+        if int(part) > 255:
+            return True
+    return False
+
+
+def _is_dangerous_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip.sixtofour is not None and _is_dangerous_ip(ip.sixtofour):
+            return True
+        elif ip.teredo is not None and (_is_dangerous_ip(ip.teredo[0]) or _is_dangerous_ip(ip.teredo[1])):
+            return True
+    if ip.is_link_local or ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+        return True
+    return any(ip in net for net in _BLOCKED_IP_NETWORKS)
+
+
 def _is_dangerous_target_host(hostname: str) -> bool:
     host = hostname.strip().rstrip('.').lower()
-    if not host:
+    if host.startswith('[') and host.endswith(']'):
+        host = host[1:-1]
+    if not host or '%' in host:
         return True
     if host in _BLOCKED_METADATA_HOSTS or host in ('localhost', 'ip6-localhost', 'ip6-loopback'):
         return True
     if host.endswith('.localhost'):
         return True
+    if _is_non_canonical_numeric_ipv4(host):
+        return True
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except OSError:
+            return False
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            raw_ip = str(sockaddr[0]).split('%', 1)[0]
+            try:
+                resolved = ipaddress.ip_address(raw_ip)
+            except ValueError:
+                continue
+            if _is_dangerous_ip(resolved):
+                return True
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return bool(ip.is_link_local or ip.is_loopback or ip.is_unspecified or ip.is_multicast)
+    return _is_dangerous_ip(ip)
 
 
 def validate_target_origin(
@@ -235,17 +342,19 @@ def validate_target_origin(
     allowed_origins: tuple[str, ...] = (),
     default_origin: str = '',
 ) -> str:
-    """Normalize and validate an X-Target-Url origin with SSRF guardrails."""
+    """Normalize and validate an X-Target-Url / X-Target-Asr-Url origin with default-deny SSRF guardrails."""
     origin = normalize_origin(raw)
-    if allowed_origins:
-        if origin not in allowed_origins and (not default_origin or origin != default_origin):
-            raise ValueError('目标地址不在控制台允许的目标白名单（CONSOLE_ALLOWED_TARGET_ORIGINS）内。')
-        return origin
     if default_origin and origin == default_origin:
         return origin
+    if not allowed_origins:
+        raise TargetNotAllowedError(
+            '默认禁止自定义目标地址；如需切换目标环境，请先配置 CONSOLE_ALLOWED_TARGET_ORIGINS 白名单。'
+        )
+    if origin not in allowed_origins:
+        raise TargetNotAllowedError('目标地址不在控制台允许的目标白名单（CONSOLE_ALLOWED_TARGET_ORIGINS）内。')
     hostname = urlsplit(origin).hostname or ''
     if _is_dangerous_target_host(hostname):
-        raise ValueError('目标地址命中安全拦截策略（禁止访问本机回环、链路本地或云元数据地址）。')
+        raise TargetNotAllowedError('目标地址命中安全拦截策略（禁止访问本机回环、链路本地、保留地址或云元数据地址）。')
     return origin
 
 
@@ -362,7 +471,7 @@ class _LoginRateLimiter:
             self._buckets.pop(key, None)
 
 
-def _is_same_origin_request(request: Request) -> bool:
+def _is_same_origin_request(request: Request, *, trust_proxy_headers: bool = False) -> bool:
     origin = (request.headers.get('origin') or '').strip()
     if not origin:
         return True
@@ -378,13 +487,17 @@ def _is_same_origin_request(request: Request) -> bool:
     if origin_scheme not in ('http', 'https') or not origin_host:
         return False
 
-    raw_host = (request.headers.get('x-forwarded-host') or request.headers.get('host') or '').split(',')[0].strip()
-    if not raw_host:
+    if trust_proxy_headers:
+        raw_host = (request.headers.get('x-forwarded-host') or request.headers.get('host') or '').split(',')[0].strip()
+        req_scheme = (
+            request.headers.get('x-forwarded-proto', '').split(',')[0].strip().lower()
+            or request.url.scheme.lower()
+        )
+    else:
+        raw_host = (request.headers.get('host') or '').split(',')[0].strip()
+        req_scheme = request.url.scheme.lower()
+    if not raw_host or req_scheme not in ('http', 'https'):
         return False
-    req_scheme = (
-        request.headers.get('x-forwarded-proto', '').split(',')[0].strip().lower()
-        or request.url.scheme.lower()
-    )
     try:
         req_parts = urlsplit(f'{req_scheme}://{raw_host}')
         req_host = (req_parts.hostname or '').lower()
@@ -394,20 +507,55 @@ def _is_same_origin_request(request: Request) -> bool:
     default_ports = {'http': 80, 'https': 443}
     norm_origin_port = origin_port if origin_port is not None else default_ports.get(origin_scheme)
     norm_req_port = req_port if req_port is not None else default_ports.get(req_scheme)
-    return origin_host == req_host and norm_origin_port == norm_req_port
+    return origin_scheme == req_scheme and origin_host == req_host and norm_origin_port == norm_req_port
 
 
-def _verify_callback_signature(secret: str, raw_body: bytes, headers: Any) -> bool:
+def _verify_callback_signature(
+    secret: str,
+    raw_body: bytes,
+    headers: Any,
+    *,
+    now: float | None = None,
+) -> bool:
     sig_header = (headers.get('x-signature') or '').strip()
-    if not sig_header:
+    ts = (headers.get('x-signature-timestamp') or '').strip()
+    if not sig_header or not ts:
+        return False
+    try:
+        ts_val = float(ts)
+    except ValueError:
+        return False
+    if not math.isfinite(ts_val):
+        return False
+    current_ts = wall_time() if now is None else float(now)
+    if abs(current_ts - ts_val) > _CALLBACK_MAX_SKEW_SECONDS:
         return False
     provided = sig_header[7:] if sig_header.lower().startswith('sha256=') else sig_header
-    ts = (headers.get('x-signature-timestamp') or '').strip()
-    candidates = [hmac.new(secret.encode('utf-8'), raw_body, hashlib.sha256).hexdigest()]
-    if ts:
-        signed_payload = ts.encode('utf-8') + b'.' + raw_body
-        candidates.append(hmac.new(secret.encode('utf-8'), signed_payload, hashlib.sha256).hexdigest())
-    return any(hmac.compare_digest(provided.lower(), expected) for expected in candidates)
+    signed_payload = ts.encode('utf-8') + b'.' + raw_body
+    expected = hmac.new(secret.encode('utf-8'), signed_payload, hashlib.sha256).hexdigest()
+    return _safe_compare(provided.lower(), expected)
+
+
+async def _read_json_body(
+    request: Request,
+    *,
+    max_bytes: int = _MAX_JSON_BODY_BYTES,
+) -> tuple[Any, JSONResponse | None]:
+    content_length = request.headers.get('content-length')
+    if content_length is not None:
+        if not re.fullmatch(r'[0-9]{1,15}', content_length.strip()):
+            return None, _problem(400, 'INVALID_CONTENT_LENGTH', '无效的 Content-Length 请求头。')
+        if int(content_length.strip()) > max_bytes:
+            return None, _problem(413, 'PAYLOAD_TOO_LARGE', f'JSON 请求体超过上限（{max_bytes} 字节）。')
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > max_bytes:
+            return None, _problem(413, 'PAYLOAD_TOO_LARGE', f'JSON 请求体超过上限（{max_bytes} 字节）。')
+        raw.extend(chunk)
+    try:
+        return json.loads(raw.decode('utf-8')), None
+    except (UnicodeDecodeError, ValueError):
+        return None, _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
 
 
 @dataclass(frozen=True)
@@ -428,6 +576,10 @@ class ConsoleConfig:
     asr_base_url: str = ''
     asr_hotword_id: str = ''
     access_password: str = ''
+    allow_anonymous: bool = False
+    allow_insecure_tls: bool = False
+    trust_proxy_headers: bool = False
+    listen_port: int = 18118
     static_sop_path: str = ''
     web_dir: str = ''
     history_dir: Path | str | None = None
@@ -496,6 +648,13 @@ class ConsoleConfig:
                         allowed_origins.append(norm)
                 except ValueError:
                     log.warning('ignoring invalid CONSOLE_ALLOWED_TARGET_ORIGINS entry')
+        raw_port = os.environ.get('CONSOLE_PORT', '18118').strip()
+        try:
+            listen_port = int(raw_port)
+            if not (1 <= listen_port <= 65535):
+                listen_port = 18118
+        except ValueError:
+            listen_port = 18118
         return cls(
             api_base_url=os.environ.get('CONSOLE_API_BASE_URL', '').strip(),
             sop_token=os.environ.get('CONSOLE_SOP_TOKEN', '').strip(),
@@ -513,6 +672,10 @@ class ConsoleConfig:
             asr_base_url=os.environ.get('CONSOLE_ASR_BASE_URL', '').strip(),
             asr_hotword_id=os.environ.get('CONSOLE_ASR_HOTWORD_ID', '').strip(),
             access_password=os.environ.get('CONSOLE_ACCESS_PASSWORD', '').strip(),
+            allow_anonymous=_parse_bool(os.environ.get('CONSOLE_ALLOW_ANONYMOUS'), default=False),
+            allow_insecure_tls=_parse_bool(os.environ.get('CONSOLE_ALLOW_INSECURE_TLS'), default=False),
+            trust_proxy_headers=_parse_bool(os.environ.get('CONSOLE_TRUST_PROXY_HEADERS'), default=False),
+            listen_port=listen_port,
             static_sop_path=os.environ.get('CONSOLE_STATIC_SOP_PATH', '').strip(),
             history_dir=history_dir,
             allowed_target_origins=tuple(allowed_origins),
@@ -533,12 +696,18 @@ class TargetContext:
 
 
 class CallbackStore:
-    """Bounded in-memory recorder for SOP and QA callbacks."""
+    """Bounded in-memory recorder for SOP and QA callbacks with total serialized byte cap."""
 
-    def __init__(self, maxlen: int = 200):
-        self._buckets: dict[str, deque[dict[str, Any]]] = {
-            'sop': deque(maxlen=maxlen),
-            'qa': deque(maxlen=maxlen),
+    def __init__(self, maxlen: int = 200, *, max_total_bytes: int = _MAX_CALLBACK_STORE_BYTES):
+        self._maxlen = max(1, int(maxlen))
+        self._max_total_bytes = max(1024, int(max_total_bytes))
+        self._lock = Lock()
+        self._seq = 0
+        self._total_bytes = 0
+        # Each item is (seq, serialized_bytes, entry) newest-left.
+        self._buckets: dict[str, deque[tuple[int, int, dict[str, Any]]]] = {
+            'sop': deque(),
+            'qa': deque(),
         }
 
     def record(self, kind: Literal['sop', 'qa'], headers: dict[str, str], payload: Any) -> dict[str, Any]:
@@ -554,15 +723,38 @@ class CallbackStore:
             'headers': safe_headers,
             'payload': payload,
         }
-        self._buckets[kind].appendleft(entry)
+        entry_bytes = len(json.dumps(entry, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+        with self._lock:
+            self._seq += 1
+            bucket = self._buckets[kind]
+            while len(bucket) >= self._maxlen:
+                _, popped_bytes, _ = bucket.pop()
+                self._total_bytes = max(0, self._total_bytes - popped_bytes)
+            bucket.appendleft((self._seq, entry_bytes, entry))
+            self._total_bytes += entry_bytes
+            while self._total_bytes > self._max_total_bytes:
+                oldest_kind: str | None = None
+                oldest_seq: int | None = None
+                for bk_name, bk in self._buckets.items():
+                    if not bk:
+                        continue
+                    tail_seq = bk[-1][0]
+                    if oldest_seq is None or tail_seq < oldest_seq:
+                        oldest_seq = tail_seq
+                        oldest_kind = bk_name
+                if oldest_kind is None:
+                    break
+                _, popped_bytes, _ = self._buckets[oldest_kind].pop()
+                self._total_bytes = max(0, self._total_bytes - popped_bytes)
         return entry
 
     def list(self, kind: str | None = None) -> list[dict[str, Any]]:
-        if kind in self._buckets:
-            return list(self._buckets[kind])
-        merged = list(self._buckets['sop']) + list(self._buckets['qa'])
-        merged.sort(key=lambda item: item['received_at'], reverse=True)
-        return merged[:200]
+        with self._lock:
+            if kind in self._buckets:
+                return [entry for _, _, entry in self._buckets[kind]]
+            merged = list(self._buckets['sop']) + list(self._buckets['qa'])
+        merged.sort(key=lambda item: (item[2]['received_at'], item[0]), reverse=True)
+        return [entry for _, _, entry in merged[:200]]
 
 
 def _problem(status_code: int, code: str, message: str) -> JSONResponse:
@@ -672,7 +864,13 @@ def create_app(
             if db_reader is not None:
                 db_reader.close()
 
-    app = FastAPI(title='航前协作 AI 测试控制台 BFF', lifespan=lifespan)
+    app = FastAPI(
+        title='航前协作 AI 测试控制台 BFF',
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
+    )
     app.state.config = cfg
     app.state.storage = storage
     app.state.history_store = history_store
@@ -693,14 +891,46 @@ def create_app(
             pass
     allowed_origins_tuple = tuple(normalized_allowed_origins)
 
-    def _is_authenticated(request: Request) -> bool:
+    def _client_ip(request: Request) -> str:
+        return (request.client.host if request.client else '') or 'unknown'
+
+    def _is_https_request(request: Request) -> bool:
+        if request.url.scheme == 'https':
+            return True
+        if cfg.trust_proxy_headers:
+            return request.headers.get('x-forwarded-proto', '').split(',')[0].strip().lower() == 'https'
+        return False
+
+    def _apply_security_headers(response: Response, path: str) -> Response:
+        if path == '/' or path.startswith('/api/'):
+            response.headers.setdefault('Cache-Control', 'no-store')
+        response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+        response.headers.setdefault('X-Frame-Options', 'DENY')
+        response.headers.setdefault('Referrer-Policy', 'no-referrer')
+        response.headers.setdefault('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
+        response.headers.setdefault('Content-Security-Policy', _DEFAULT_CSP)
+        return response
+
+    def _authenticate_request(request: Request) -> tuple[bool, JSONResponse | None]:
         if not cfg.access_password:
-            return True
+            return True, None
         header_pass = request.headers.get('x-console-passcode', '')
-        if header_pass and hmac.compare_digest(header_pass, cfg.access_password):
-            return True
+        if header_pass:
+            client_ip = _client_ip(request)
+            retry_after = login_limiter.check_blocked(client_ip)
+            if retry_after > 0:
+                return False, JSONResponse(
+                    {'code': 'RATE_LIMITED', 'message': '认证失败次数过多，请稍后再试。'},
+                    status_code=429,
+                    headers={'Retry-After': str(retry_after)},
+                )
+            if _safe_compare(header_pass, cfg.access_password):
+                login_limiter.clear(client_ip)
+                return True, None
+            login_limiter.record_failure(client_ip)
+            return False, None
         cookie_val = request.cookies.get(_COOKIE_NAME, '')
-        return sessions.is_valid(cookie_val)
+        return sessions.is_valid(cookie_val), None
 
     @app.middleware('http')
     async def auth_and_headers(request: Request, call_next):
@@ -709,18 +939,22 @@ def create_app(
             if (
                 request.method in _MUTATING_METHODS
                 and path not in _CSRF_EXEMPT_PATHS
-                and not _is_same_origin_request(request)
+                and not _is_same_origin_request(request, trust_proxy_headers=cfg.trust_proxy_headers)
             ):
-                return _problem(403, 'CSRF_REJECTED', '跨站请求被拒绝。')
+                return _apply_security_headers(_problem(403, 'CSRF_REJECTED', '跨站请求被拒绝。'), path)
             if cfg.access_password:
                 exempt = path in _AUTH_EXEMPT_PATHS or path.startswith(_AUTH_EXEMPT_PREFIXES)
-                if not exempt and not _is_authenticated(request):
-                    return _problem(401, 'CONSOLE_AUTH_REQUIRED', '请先输入控制台访问密码。')
+                if not exempt:
+                    authed, rate_limit_resp = _authenticate_request(request)
+                    if rate_limit_resp is not None:
+                        return _apply_security_headers(rate_limit_resp, path)
+                    if not authed:
+                        return _apply_security_headers(
+                            _problem(401, 'CONSOLE_AUTH_REQUIRED', '请先输入控制台访问密码。'),
+                            path,
+                        )
         response = await call_next(request)
-        if path == '/' or path.startswith('/api/'):
-            response.headers.setdefault('Cache-Control', 'no-store')
-        response.headers.setdefault('X-Content-Type-Options', 'nosniff')
-        return response
+        return _apply_security_headers(response, path)
 
     def _http_client(verify_tls: bool) -> httpx.AsyncClient:
         return app.state.client_verified if verify_tls else app.state.client_insecure
@@ -750,10 +984,15 @@ def create_app(
 
     def _resolve_target(request: Request) -> TargetContext:
         override_url = request.headers.get('x-target-url', '').strip()
-        override_sop = request.headers.get('x-target-sop-token', '').strip()
-        override_qa = request.headers.get('x-target-qa-token', '').strip()
-        override_risk = request.headers.get('x-target-risk-token', '').strip()
+        override_sop = _validate_target_token('X-Target-Sop-Token', request.headers.get('x-target-sop-token', ''))
+        override_qa = _validate_target_token('X-Target-Qa-Token', request.headers.get('x-target-qa-token', ''))
+        override_risk = _validate_target_token('X-Target-Risk-Token', request.headers.get('x-target-risk-token', ''))
         override_tls = request.headers.get('x-target-verify-tls')
+
+        if override_tls is not None and not _parse_bool(override_tls, default=True) and not cfg.allow_insecure_tls:
+            raise TargetNotAllowedError(
+                '安全策略禁止通过请求头关闭 TLS 证书校验（需服务端显式设置 CONSOLE_ALLOW_INSECURE_TLS=true）。'
+            )
 
         if override_url:
             base_url = validate_target_origin(
@@ -764,7 +1003,10 @@ def create_app(
             sop_tok = override_sop
             qa_tok = override_qa or override_sop
             risk_tok = override_risk or override_sop
-            verify_tls = _parse_bool(override_tls, default=cfg.api_verify_tls)
+            if cfg.allow_insecure_tls:
+                verify_tls = _parse_bool(override_tls, default=cfg.api_verify_tls)
+            else:
+                verify_tls = True
             return TargetContext(
                 base_url=base_url,
                 sop_token=sop_tok,
@@ -803,6 +1045,8 @@ def create_app(
     ) -> JSONResponse:
         try:
             target = _resolve_target(request)
+        except TargetNotAllowedError as exc:
+            return _problem(403, 'TARGET_NOT_ALLOWED', str(exc))
         except ValueError as exc:
             return _problem(400, 'INVALID_TARGET', str(exc))
 
@@ -869,13 +1113,16 @@ def create_app(
         if not asset_path or '\\' in asset_path or asset_path.startswith('/'):
             return _problem(404, 'ASSET_NOT_FOUND', '资源不存在。')
         parts = Path(asset_path).parts
-        if any(part in ('', '.', '..') for part in parts):
+        if any(not part or part.startswith('.') for part in parts):
             return _problem(404, 'ASSET_NOT_FOUND', '资源不存在。')
         web_root = cfg.effective_web_dir
         candidate = (web_root / asset_path).resolve()
         try:
             candidate.relative_to(web_root)
         except ValueError:
+            return _problem(404, 'ASSET_NOT_FOUND', '资源不存在。')
+        mime = _ASSET_MIME.get(candidate.suffix.lower())
+        if mime is None:
             return _problem(404, 'ASSET_NOT_FOUND', '资源不存在。')
         if not candidate.is_file():
             return _problem(404, 'ASSET_NOT_FOUND', '资源不存在。')
@@ -887,37 +1134,40 @@ def create_app(
         headers = {'ETag': etag, 'Cache-Control': _ASSET_CACHE_CONTROL}
         if _etag_matches(request.headers.get('if-none-match', ''), etag):
             return Response(status_code=304, headers=headers)
-        mime = _ASSET_MIME.get(candidate.suffix.lower(), 'application/octet-stream')
         return FileResponse(candidate, media_type=mime, headers=headers)
 
     # ── Config, Auth, Env Health, HiAgent Logs ───────────────────────────
 
     @app.get('/api/config')
-    async def api_config(request: Request) -> dict[str, Any]:
-        authed = _is_authenticated(request)
+    async def api_config(request: Request) -> Response:
+        authed, rate_limit_resp = _authenticate_request(request)
+        if rate_limit_resp is not None:
+            return rate_limit_resp
         expose_internal = authed or not cfg.access_password
-        return {
-            'auth_required': bool(cfg.access_password),
-            'authenticated': authed,
-            'qa_chunk_max_chars': cfg.qa_chunk_max_chars,
-            'default_env': {
-                'api_base_url': default_api_url if expose_internal else '',
-                'has_sop_token': bool(cfg.sop_token),
-                'has_qa_token': bool(cfg.effective_qa_token),
-                'has_risk_token': bool(cfg.effective_risk_token),
-                'has_db': db_reader is not None,
-                'has_file_host': bool(default_file_origin),
-                'file_host_origin': default_file_origin if expose_internal else '',
-                'has_hiagent_mock': bool(hiagent_url),
-                'has_asr': bool(asr_url),
-                'asr_base_url': asr_url if expose_internal else '',
+        return JSONResponse(
+            {
+                'auth_required': bool(cfg.access_password),
+                'authenticated': authed,
                 'qa_chunk_max_chars': cfg.qa_chunk_max_chars,
-            },
-        }
+                'default_env': {
+                    'api_base_url': default_api_url if expose_internal else '',
+                    'has_sop_token': bool(cfg.sop_token),
+                    'has_qa_token': bool(cfg.effective_qa_token),
+                    'has_risk_token': bool(cfg.effective_risk_token),
+                    'has_db': db_reader is not None,
+                    'has_file_host': bool(default_file_origin),
+                    'file_host_origin': default_file_origin if expose_internal else '',
+                    'has_hiagent_mock': bool(hiagent_url),
+                    'has_asr': bool(asr_url),
+                    'asr_base_url': asr_url if expose_internal else '',
+                    'qa_chunk_max_chars': cfg.qa_chunk_max_chars,
+                },
+            }
+        )
 
     @app.post('/api/auth/login')
     async def api_auth_login(request: Request) -> JSONResponse:
-        client_ip = (request.client.host if request.client else '') or 'unknown'
+        client_ip = _client_ip(request)
         retry_after = login_limiter.check_blocked(client_ip)
         if retry_after > 0:
             return JSONResponse(
@@ -925,24 +1175,23 @@ def create_app(
                 status_code=429,
                 headers={'Retry-After': str(retry_after)},
             )
-        try:
-            body = await request.json()
-        except ValueError:
-            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        body, body_err = await _read_json_body(request)
+        if body_err is not None:
+            return body_err
         passcode = body.get('passcode', '') if isinstance(body, dict) else ''
         if not isinstance(passcode, str):
             return _problem(400, 'INVALID_REQUEST', 'passcode 须为字符串。')
         if not cfg.access_password:
             return JSONResponse({'ok': True, 'auth_required': False, 'authenticated': True})
-        if not hmac.compare_digest(passcode, cfg.access_password):
+        if not _safe_compare(passcode, cfg.access_password):
             login_limiter.record_failure(client_ip)
             return _problem(401, 'INVALID_PASSCODE', '访问密码不正确。')
         login_limiter.clear(client_ip)
+        old_cookie = request.cookies.get(_COOKIE_NAME, '')
+        if old_cookie:
+            sessions.revoke(old_cookie)
         token = sessions.create()
-        is_https = (
-            request.url.scheme == 'https'
-            or request.headers.get('x-forwarded-proto', '').split(',')[0].strip().lower() == 'https'
-        )
+        is_https = _is_https_request(request)
         resp = JSONResponse({'ok': True, 'auth_required': True, 'authenticated': True})
         resp.set_cookie(
             key=_COOKIE_NAME,
@@ -960,7 +1209,13 @@ def create_app(
         cookie_val = request.cookies.get(_COOKIE_NAME, '')
         sessions.revoke(cookie_val)
         resp = JSONResponse({'ok': True, 'authenticated': not bool(cfg.access_password)})
-        resp.delete_cookie(key=_COOKIE_NAME, path='/')
+        resp.delete_cookie(
+            key=_COOKIE_NAME,
+            path='/',
+            httponly=True,
+            samesite='lax',
+            secure=_is_https_request(request),
+        )
         return resp
 
     @app.post('/api/env/health')
@@ -1163,10 +1418,9 @@ def create_app(
             except UploadError as exc:
                 return _problem(exc.status_code, exc.code, exc.message)
         else:
-            try:
-                body = await request.json()
-            except ValueError:
-                return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+            body, body_err = await _read_json_body(request)
+            if body_err is not None:
+                return body_err
             if not isinstance(body, dict) or not isinstance(body.get('text'), str):
                 return _problem(422, 'MISSING_TRANSCRIPT', 'JSON 请求体须包含字符串字段 text。')
             text_content = body['text']
@@ -1185,6 +1439,8 @@ def create_app(
     async def api_sop_asr_create_task(request: Request) -> Response:
         try:
             effective_asr_url = _resolve_asr_url(request)
+        except TargetNotAllowedError as exc:
+            return _problem(403, 'TARGET_NOT_ALLOWED', str(exc))
         except ValueError as exc:
             return _problem(400, 'INVALID_ASR_URL', str(exc))
         if not effective_asr_url:
@@ -1213,18 +1469,17 @@ def create_app(
                         return _problem(422, 'INVALID_START_SEQ', 'start_seq 须为正整数。')
                 hotword_id = parsed.fields.get('hotword_id', '').strip() or cfg.asr_hotword_id
                 display_name = sanitize_display_filename(None, parsed.file.filename, ext)
-                audio_bytes = await run_in_threadpool(parsed.file.temp_path.read_bytes)
+                with open(parsed.file.temp_path, 'rb') as audio_fh:
+                    created = await create_asr_upload_task(
+                        _http_client(True),
+                        effective_asr_url,
+                        audio_fh,
+                        display_name,
+                        hotword_id=hotword_id,
+                        content_length=parsed.file.size,
+                    )
         except UploadError as exc:
             return _problem(exc.status_code, exc.code, exc.message)
-
-        try:
-            created = await create_asr_upload_task(
-                _http_client(True),
-                effective_asr_url,
-                audio_bytes,
-                display_name,
-                hotword_id=hotword_id,
-            )
         except AsrClientError as exc:
             return _problem(exc.status_code, exc.code, exc.message)
 
@@ -1248,6 +1503,8 @@ def create_app(
             return _problem(422, 'INVALID_TASK_ID', 'task_id 须为正整数。')
         try:
             effective_asr_url = _resolve_asr_url(request)
+        except TargetNotAllowedError as exc:
+            return _problem(403, 'TARGET_NOT_ALLOWED', str(exc))
         except ValueError as exc:
             return _problem(400, 'INVALID_ASR_URL', str(exc))
         if not effective_asr_url:
@@ -1269,6 +1526,8 @@ def create_app(
             return _problem(422, 'INVALID_TASK_ID', 'task_id 须为正整数。')
         try:
             effective_asr_url = _resolve_asr_url(request)
+        except TargetNotAllowedError as exc:
+            return _problem(403, 'TARGET_NOT_ALLOWED', str(exc))
         except ValueError as exc:
             return _problem(400, 'INVALID_ASR_URL', str(exc))
         if not effective_asr_url:
@@ -1281,28 +1540,25 @@ def create_app(
 
     @app.post('/api/sop/meetings/start')
     async def api_sop_meetings_start(request: Request) -> Response:
-        try:
-            body = await request.json()
-        except ValueError:
-            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        body, body_err = await _read_json_body(request)
+        if body_err is not None:
+            return body_err
         return await _proxy_json(request, 'POST', '/api/v1/sop/meetings/start', token_kind='sop', request_body=body)
 
     @app.post('/api/sop/transcripts')
     async def api_sop_transcripts(request: Request) -> Response:
-        try:
-            body = await request.json()
-        except ValueError:
-            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        body, body_err = await _read_json_body(request)
+        if body_err is not None:
+            return body_err
         return await _proxy_json(request, 'POST', '/api/v1/sop/transcripts', token_kind='sop', request_body=body)
 
     @app.post('/api/sop/meetings/{meeting_id}/minutes/generate')
     async def api_sop_minutes_generate(meeting_id: str, request: Request) -> Response:
         if not _SAFE_PATH_ID_RE.fullmatch(meeting_id) or '..' in meeting_id:
             return _problem(422, 'INVALID_MEETING_ID', 'meeting_id 格式无效。')
-        try:
-            body = await request.json()
-        except ValueError:
-            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        body, body_err = await _read_json_body(request)
+        if body_err is not None:
+            return body_err
         encoded_id = quote(meeting_id, safe='')
         return await _proxy_json(
             request,
@@ -1751,13 +2007,29 @@ def create_app(
     # ── Callbacks Recorder ───────────────────────────────────────────────
 
     async def _receive_callback(kind: Literal['sop', 'qa'], request: Request) -> Response:
+        content_length = request.headers.get('content-length')
+        if content_length is not None:
+            if not re.fullmatch(r'[0-9]{1,15}', content_length.strip()):
+                return _problem(400, 'INVALID_CONTENT_LENGTH', '无效的 Content-Length 请求头。')
+            if int(content_length.strip()) > _MAX_CALLBACK_BODY_BYTES:
+                return _problem(413, 'CALLBACK_TOO_LARGE', '回调正文超过 64KB 上限。')
+        if not cfg.callback_secret:
+            if not _is_loopback_client(request):
+                if cfg.access_password:
+                    authed, rate_limit_resp = _authenticate_request(request)
+                    if rate_limit_resp is not None:
+                        return rate_limit_resp
+                    if not authed:
+                        return _problem(401, 'CALLBACK_AUTH_REQUIRED', '未配置回调签名密钥，拒绝未认证外部回调。')
+                else:
+                    return _problem(401, 'CALLBACK_AUTH_REQUIRED', '未配置回调签名密钥，仅允许本机回环或已认证会话提交回调。')
         raw = bytearray()
         async for chunk in request.stream():
-            if len(raw) + len(chunk) > 2_097_152:
-                return _problem(413, 'CALLBACK_TOO_LARGE', '回调正文超过 2MB 上限。')
+            if len(raw) + len(chunk) > _MAX_CALLBACK_BODY_BYTES:
+                return _problem(413, 'CALLBACK_TOO_LARGE', '回调正文超过 64KB 上限。')
             raw.extend(chunk)
         if cfg.callback_secret and not _verify_callback_signature(cfg.callback_secret, bytes(raw), request.headers):
-            return _problem(401, 'INVALID_SIGNATURE', '回调签名缺失或校验失败。')
+            return _problem(401, 'INVALID_SIGNATURE', '回调签名缺失、时间戳超窗或校验失败。')
         try:
             payload = json.loads(raw.decode('utf-8')) if raw else {}
         except (UnicodeDecodeError, ValueError):
@@ -1797,12 +2069,13 @@ def create_app(
 
     @app.post('/api/qa/ask')
     async def api_qa_ask(request: Request) -> Response:
-        try:
-            body = await request.json()
-        except ValueError:
-            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        body, body_err = await _read_json_body(request)
+        if body_err is not None:
+            return body_err
         try:
             target = _resolve_target(request)
+        except TargetNotAllowedError as exc:
+            return _problem(403, 'TARGET_NOT_ALLOWED', str(exc))
         except ValueError as exc:
             return _problem(400, 'INVALID_TARGET', str(exc))
 
@@ -1814,13 +2087,16 @@ def create_app(
             headers['Authorization'] = f'Bearer {target.qa_token}'
 
         client = _http_client(target.verify_tls)
-        outgoing = client.build_request(
-            'POST',
-            target.base_url + '/api/v1/qa/ask',
-            json=body,
-            headers=headers,
-            timeout=httpx.Timeout(120.0, connect=5.0, read=120.0),
-        )
+        try:
+            outgoing = client.build_request(
+                'POST',
+                target.base_url + '/api/v1/qa/ask',
+                json=body,
+                headers=headers,
+                timeout=httpx.Timeout(120.0, connect=5.0, read=120.0),
+            )
+        except (httpx.HTTPError, ValueError, UnicodeEncodeError) as exc:
+            return _problem(400, 'INVALID_TARGET', f'构造问答代理请求失败：{type(exc).__name__}')
         try:
             upstream = await client.send(outgoing, stream=True)
         except httpx.HTTPError as exc:
@@ -1855,32 +2131,31 @@ def create_app(
 
     @app.post('/api/qa/suggestions')
     async def api_qa_suggestions(request: Request) -> Response:
-        try:
-            body = await request.json()
-        except ValueError:
-            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        body, body_err = await _read_json_body(request)
+        if body_err is not None:
+            return body_err
         return await _proxy_json(request, 'POST', '/api/v1/qa/suggestions', token_kind='qa', request_body=body)
 
     @app.post('/api/qa/sync/faqs')
     async def api_qa_sync_faqs(request: Request) -> Response:
-        try:
-            body = await request.json()
-        except ValueError:
-            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        body, body_err = await _read_json_body(request)
+        if body_err is not None:
+            return body_err
         return await _proxy_json(request, 'POST', '/api/v1/qa/sync/faqs', token_kind='qa', request_body=body)
 
     @app.post('/api/qa/sync/documents')
     async def api_qa_sync_documents(request: Request) -> Response:
-        try:
-            body = await request.json()
-        except ValueError:
-            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        body, body_err = await _read_json_body(request)
+        if body_err is not None:
+            return body_err
         return await _proxy_json(request, 'POST', '/api/v1/qa/sync/documents', token_kind='qa', request_body=body)
 
     @app.post('/api/qa/upload')
     async def api_qa_upload(request: Request) -> Response:
         try:
             target = _resolve_target(request)
+        except TargetNotAllowedError as exc:
+            return _problem(403, 'TARGET_NOT_ALLOWED', str(exc))
         except ValueError as exc:
             return _problem(400, 'INVALID_TARGET', str(exc))
 
@@ -1921,14 +2196,7 @@ def create_app(
         except UploadError as exc:
             return _problem(exc.status_code, exc.code, exc.message)
 
-        if default_file_origin:
-            file_origin = default_file_origin
-        else:
-            try:
-                file_origin = normalize_origin(str(request.base_url).rstrip('/'))
-            except ValueError:
-                await run_in_threadpool(storage.delete_key, stored.key)
-                return _problem(400, 'INVALID_FILE_HOST', '未配置 CONSOLE_FILE_HOST_ORIGIN 且请求 Host 头无效。')
+        file_origin = default_file_origin or f'http://127.0.0.1:{cfg.listen_port}'
         file_url = f'{file_origin}/files/{stored.key}'
 
         sync_items: list[dict[str, Any]] = [
@@ -1996,17 +2264,36 @@ def create_app(
 
     @app.get('/files/{key:path}')
     async def serve_uploaded_file(key: str, request: Request) -> Response:
+        authorized = False
         if cfg.file_token:
             auth = request.headers.get('authorization', '')
             expected = f'Bearer {cfg.file_token}'
-            if not hmac.compare_digest(auth, expected):
+            if _safe_compare(auth, expected):
+                authorized = True
+
+        passcode_supplied = bool(request.headers.get('x-console-passcode', ''))
+        if not authorized and cfg.access_password:
+            authed, rate_limit_resp = _authenticate_request(request)
+            if rate_limit_resp is not None:
+                return rate_limit_resp
+            if authed:
+                authorized = True
+
+        if not authorized and not cfg.file_token and not passcode_supplied:
+            if _is_loopback_client(request):
+                authorized = True
+            elif not cfg.access_password and cfg.allow_anonymous:
+                authorized = True
+
+        if not authorized:
+            if cfg.file_token:
                 return JSONResponse(
                     {'code': 'UNAUTHORIZED', 'message': '缺少或无效的文件访问凭证。'},
                     status_code=401,
                     headers={'WWW-Authenticate': 'Bearer'},
                 )
-        elif cfg.access_password and not _is_authenticated(request):
-            return _problem(401, 'CONSOLE_AUTH_REQUIRED', '请先输入控制台访问密码。')
+            return _problem(401, 'CONSOLE_AUTH_REQUIRED', '请先输入控制台访问密码或提供有效文件访问凭证。')
+
         try:
             file_path, media_type = await run_in_threadpool(storage.resolve_key, key)
         except UploadError as exc:
@@ -2014,7 +2301,12 @@ def create_app(
         return FileResponse(
             file_path,
             media_type=media_type,
-            headers={'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff'},
+            headers={
+                'Content-Disposition': f'attachment; filename="{file_path.name}"',
+                'Content-Security-Policy': 'sandbox',
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+            },
         )
 
     # ── Read-Only QA Library Inspection ──────────────────────────────────
@@ -2046,7 +2338,7 @@ def create_app(
         version: str | None = Query(None),
         page: int = Query(1, ge=1, le=1_000_000),
         page_size: int = Query(20, ge=1, le=200),
-        q: str = Query(''),
+        q: str = Query('', max_length=256),
     ) -> Response:
         if request.headers.get('x-target-url', '').strip():
             return JSONResponse(
@@ -2111,12 +2403,13 @@ def create_app(
 
     @app.post('/api/risk/interpret')
     async def api_risk_interpret(request: Request) -> Response:
-        try:
-            body = await request.json()
-        except ValueError:
-            return _problem(400, 'INVALID_JSON', '请求体须为合法 JSON。')
+        body, body_err = await _read_json_body(request)
+        if body_err is not None:
+            return body_err
         try:
             target = _resolve_target(request)
+        except TargetNotAllowedError as exc:
+            return _problem(403, 'TARGET_NOT_ALLOWED', str(exc))
         except ValueError as exc:
             return _problem(400, 'INVALID_TARGET', str(exc))
 

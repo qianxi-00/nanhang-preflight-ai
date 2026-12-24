@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 from stat import S_ISREG
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from typing import AsyncIterator
 from urllib.parse import unquote
 from uuid import uuid4
@@ -18,6 +19,9 @@ from fastapi import Request
 from starlette.concurrency import run_in_threadpool
 
 DEFAULT_MAX_UPLOAD_BYTES = 100_000_000
+DEFAULT_MAX_MULTIPART_PARTS = 64
+DEFAULT_MAX_STORAGE_BYTES = 2 * 1024 * 1024 * 1024
+DEFAULT_MAX_STORAGE_FILES = 500
 ALLOWED_EXTENSIONS = frozenset({'.pdf', '.docx', '.doc', '.txt', '.md'})
 STORAGE_KEY_RE = re.compile(r'^[0-9a-f]{32}-[0-9a-f]{64}\.(?:pdf|docx|doc|txt|md)$')
 MEDIA_TYPES: dict[str, str] = {
@@ -149,6 +153,7 @@ async def parse_multipart_request(
     staging_dir: Path,
     max_file_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
     max_field_bytes: int = 65_536,
+    max_parts: int = DEFAULT_MAX_MULTIPART_PARTS,
     file_field_name: str | None = 'file',
 ) -> AsyncIterator[ParsedMultipart]:
     """Stream multipart/form-data from a FastAPI Request without python-multipart."""
@@ -173,6 +178,8 @@ async def parse_multipart_request(
     state = 'PREAMBLE'
     buf = bytearray()
     total_read = 0
+    part_count = 0
+    max_parts_limit = max(1, int(max_parts))
 
     current_name: str | None = None
     current_filename: str | None = None
@@ -259,10 +266,16 @@ async def parse_multipart_request(
                         break
                     if buf[:2] == b'\r\n':
                         del buf[:2]
+                        part_count += 1
+                        if part_count > max_parts_limit:
+                            raise UploadError(400, 'TOO_MANY_MULTIPART_PARTS', f'multipart 分段数量超过上限（最多 {max_parts_limit} 个）。')
                         state = 'HEADERS'
                         continue
                     if buf[:1] == b'\n':
                         del buf[:1]
+                        part_count += 1
+                        if part_count > max_parts_limit:
+                            raise UploadError(400, 'TOO_MANY_MULTIPART_PARTS', f'multipart 分段数量超过上限（最多 {max_parts_limit} 个）。')
                         state = 'HEADERS'
                         continue
                     raise UploadError(400, 'INVALID_MULTIPART', 'multipart 边界格式无效。')
@@ -336,10 +349,39 @@ async def parse_multipart_request(
 class UploadStorage:
     """Safe disk storage for uploaded QA source documents served via GET /files/{key}."""
 
-    def __init__(self, root_dir: str | Path, *, max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES):
+    def __init__(
+        self,
+        root_dir: str | Path,
+        *,
+        max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
+        max_total_bytes: int = DEFAULT_MAX_STORAGE_BYTES,
+        max_files: int = DEFAULT_MAX_STORAGE_FILES,
+    ):
         self.root = Path(root_dir).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_upload_bytes = max(1, int(max_upload_bytes))
+        self.max_total_bytes = max(1, int(max_total_bytes))
+        self.max_files = max(1, int(max_files))
+        self._quota_lock = Lock()
+
+    def _current_usage_locked(self) -> tuple[int, int]:
+        file_count = 0
+        total_bytes = 0
+        try:
+            with os.scandir(self.root) as it:
+                for entry in it:
+                    if not STORAGE_KEY_RE.fullmatch(entry.name):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if S_ISREG(st.st_mode):
+                        file_count += 1
+                        total_bytes += st.st_size
+        except OSError:
+            pass
+        return file_count, total_bytes
 
     def store_staged(self, staged: StagedUpload, *, allowed_extensions: frozenset[str] = ALLOWED_EXTENSIONS) -> StoredFile:
         ext = extract_extension(staged.filename)
@@ -356,7 +398,13 @@ class UploadStorage:
         dest = (self.root / key).resolve()
         if dest.parent != self.root:
             raise UploadError(500, 'INVALID_STORAGE_PATH', '文件存储路径越界。')
-        os.replace(staged.temp_path, dest)
+        with self._quota_lock:
+            existing_files, existing_bytes = self._current_usage_locked()
+            if existing_files >= self.max_files:
+                raise UploadError(507, 'STORAGE_QUOTA_EXCEEDED', f'临时上传文件数量已达上限（最多 {self.max_files} 个）。')
+            if existing_bytes + staged.size > self.max_total_bytes:
+                raise UploadError(507, 'STORAGE_QUOTA_EXCEEDED', f'临时上传存储容量已达上限（{self.max_total_bytes} 字节）。')
+            os.replace(staged.temp_path, dest)
         return StoredFile(
             key=key,
             path=dest,

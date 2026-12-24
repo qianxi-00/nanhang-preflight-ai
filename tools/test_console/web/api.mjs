@@ -28,9 +28,10 @@ export function loadEnvConfig() {
     return {
       mode: parsed.mode === 'custom' ? 'custom' : 'same',
       targetUrl: String(parsed.targetUrl || '').trim(),
-      sopToken: String(parsed.sopToken || ''),
-      qaToken: String(parsed.qaToken || ''),
-      riskToken: String(parsed.riskToken || ''),
+      // Tokens are kept strictly in memory and never restored from localStorage.
+      sopToken: '',
+      qaToken: '',
+      riskToken: '',
       verifyTls: parsed.verifyTls !== false,
       asrBaseUrl: String(parsed.asrBaseUrl || '').trim().replace(/\/+$/, ''),
     };
@@ -41,6 +42,16 @@ export function loadEnvConfig() {
 
 export function getEnvConfig() {
   return { ...envConfig };
+}
+
+export function clearTargetTokens() {
+  envConfig = {
+    ...envConfig,
+    sopToken: '',
+    qaToken: '',
+    riskToken: '',
+  };
+  return getEnvConfig();
 }
 
 export function saveEnvConfig(next) {
@@ -54,7 +65,13 @@ export function saveEnvConfig(next) {
     asrBaseUrl: String(next.asrBaseUrl || '').trim().replace(/\/+$/, ''),
   };
   try {
-    globalThis.localStorage?.setItem(ENV_STORAGE_KEY, JSON.stringify(envConfig));
+    const persisted = {
+      mode: envConfig.mode,
+      targetUrl: envConfig.targetUrl,
+      verifyTls: envConfig.verifyTls,
+      asrBaseUrl: envConfig.asrBaseUrl,
+    };
+    globalThis.localStorage?.setItem(ENV_STORAGE_KEY, JSON.stringify(persisted));
   } catch {
     // Ignore storage quota / privacy mode errors
   }
@@ -124,6 +141,7 @@ export function recordExternalTrace(entry) {
 }
 
 function notifyAuthRequired() {
+  clearTargetTokens();
   authListeners.forEach((fn) => fn());
 }
 
@@ -255,6 +273,7 @@ export function login(passcode) {
 }
 
 export function logout() {
+  clearTargetTokens();
   return requestJson('POST', '/api/auth/logout', { record: false });
 }
 

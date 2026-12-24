@@ -1030,7 +1030,11 @@ export function initQaModule(root, { showToast, onHistoryChanged, chunkMaxChars 
 
   function renderTurnStagesHtml(turn) {
     const done = turn.done;
-    const statusInfo = done?.status ? STATUS_LABELS[done.status] || { text: done.status, cls: 'badge-muted' } : null;
+    const statusInfo = done?.status
+      ? Object.hasOwn(STATUS_LABELS, done.status)
+        ? STATUS_LABELS[done.status]
+        : { text: done.status, cls: 'badge-muted' }
+      : null;
     const stageHtml = STAGE_META.map((st, idx) => {
       const seen = turn.stages.includes(st.key);
       const isActive = turn.streaming && turn.activeStage === st.key;

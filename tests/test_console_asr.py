@@ -795,13 +795,14 @@ def test_console_bff_asr_custom_header_override_and_ssrf_guard(tmp_path):
             )
         return httpx.Response(404)
 
-    # Start with NO server-side default ASR URL, and verify header override enables it
+    # Start with NO server-side default ASR URL, and verify allowlisted header override enables it
     cfg = ConsoleConfig(
         api_base_url='http://api.local:8080',
         sop_token='sop-tok',
         upload_dir=str(tmp_path / 'uploads'),
         history_dir=str(tmp_path / 'history'),
         asr_base_url='',
+        allowed_target_origins=('http://192.168.16.105:18080',),
     )
     app = create_app(cfg, transport=httpx.MockTransport(handler))
     with TestClient(app) as client:
@@ -833,15 +834,19 @@ def test_console_bff_asr_custom_header_override_and_ssrf_guard(tmp_path):
         assert canceled.status_code == 200
         assert any(u.startswith('http://192.168.16.105:18080/api/asr/create_task_upload') for u in seen_urls)
 
-        # SSRF guard blocks loopback & cloud metadata hosts
-        for bad_url in ('http://127.0.0.1:18080', 'http://169.254.169.254', 'ftp://192.168.16.105:18080'):
+        # SSRF guard blocks loopback & cloud metadata hosts (403 TARGET_NOT_ALLOWED) and invalid scheme (400 INVALID_ASR_URL)
+        for bad_url, expected_status, expected_code in (
+            ('http://127.0.0.1:18080', 403, 'TARGET_NOT_ALLOWED'),
+            ('http://169.254.169.254', 403, 'TARGET_NOT_ALLOWED'),
+            ('ftp://192.168.16.105:18080', 400, 'INVALID_ASR_URL'),
+        ):
             bad_res = client.post(
                 '/api/sop/asr/tasks',
                 files={'file': ('a.wav', b'RIFF', 'audio/wav')},
                 headers={'X-Target-Asr-Url': bad_url},
             )
-            assert bad_res.status_code == 400
-            assert bad_res.json()['code'] == 'INVALID_ASR_URL'
+            assert bad_res.status_code == expected_status
+            assert bad_res.json()['code'] == expected_code
 
             bad_health = client.post('/api/env/health', json={}, headers={'X-Target-Asr-Url': bad_url})
             assert bad_health.status_code == 200

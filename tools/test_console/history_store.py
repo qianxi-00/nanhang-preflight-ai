@@ -20,7 +20,10 @@ from uuid import uuid4
 log = logging.getLogger('test_console.history_store')
 
 DEFAULT_MAX_HISTORY_BYTES = 10 * 1024 * 1024
+DEFAULT_MAX_ARCHIVES = 500
+DEFAULT_MAX_SUMMARY_CACHE = 500
 RECORD_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
+_WINDOWS_RESERVED_RE = re.compile(r'^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$', re.IGNORECASE)
 _MEETING_INFO_KEYS = (
     'flight_no',
     'flight_date',
@@ -77,6 +80,8 @@ def validate_record_id(record_id: str, *, root_dir: Path | None = None) -> str:
         raise ValueError('record_id 包含非法前缀或路径字符。')
     if not RECORD_ID_RE.fullmatch(record_id):
         raise ValueError('record_id 格式无效（须以字母或数字开头，长度 1-128，仅支持字母、数字、._-）。')
+    if _WINDOWS_RESERVED_RE.fullmatch(record_id.split('.', 1)[0]):
+        raise ValueError('record_id 不能使用 Windows 保留设备名。')
     if root_dir is not None:
         resolved_root = Path(root_dir).resolve()
         candidate = (resolved_root / f'{record_id}.json').resolve()
@@ -534,9 +539,13 @@ class _BaseHistoryStore:
         summarizer,
         id_resolver,
         max_bytes: int = DEFAULT_MAX_HISTORY_BYTES,
+        max_archives: int = DEFAULT_MAX_ARCHIVES,
+        max_cache_entries: int = DEFAULT_MAX_SUMMARY_CACHE,
     ):
         self.root_dir = Path(root_dir)
         self.max_bytes = max(1, int(max_bytes))
+        self.max_archives = max(1, int(max_archives))
+        self.max_cache_entries = max(1, int(max_cache_entries))
         self._normalizer = normalizer
         self._summarizer = summarizer
         self._id_resolver = id_resolver
@@ -544,6 +553,7 @@ class _BaseHistoryStore:
         self._summary_cache: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
         self._key_locks_guard = Lock()
         self._key_locks: dict[str, _RefLock] = {}
+        self._quota_lock = Lock()
 
     @contextmanager
     def _lock_for(self, rid: str):
@@ -630,12 +640,17 @@ class _BaseHistoryStore:
                 log.warning('skipping invalid snapshot %s: %s', name, exc)
                 continue
             with self._cache_lock:
+                if name not in self._summary_cache and len(self._summary_cache) >= self.max_cache_entries:
+                    oldest_key = next(iter(self._summary_cache))
+                    del self._summary_cache[oldest_key]
                 self._summary_cache[name] = (stat_key, summary)
             summaries.append(dict(summary))
 
         with self._cache_lock:
             for stale in [k for k in self._summary_cache if k not in seen_names]:
                 del self._summary_cache[stale]
+            while len(self._summary_cache) > self.max_cache_entries:
+                del self._summary_cache[next(iter(self._summary_cache))]
         return summaries
 
     def get_snapshot(self, record_id: str) -> dict[str, Any] | None:
@@ -676,7 +691,19 @@ class _BaseHistoryStore:
             payload_bytes = json.dumps(normalized, ensure_ascii=False, indent=2).encode('utf-8')
             if len(payload_bytes) > self.max_bytes:
                 raise SnapshotTooLargeError(f'归档快照超过上限（{self.max_bytes} 字节）。')
-            _write_json_atomic(self.root_dir, target, rid, payload_bytes)
+            with self._quota_lock:
+                if not target.is_file() and self.root_dir.exists():
+                    existing_count = 0
+                    try:
+                        with os.scandir(self.root_dir.resolve()) as it:
+                            for entry in it:
+                                if entry.name.endswith('.json') and entry.is_file(follow_symlinks=False):
+                                    existing_count += 1
+                    except OSError:
+                        existing_count = 0
+                    if existing_count >= self.max_archives:
+                        raise ValueError(f'归档快照数量已达上限（最多 {self.max_archives} 条），请先清理旧归档。')
+                _write_json_atomic(self.root_dir, target, rid, payload_bytes)
             with self._cache_lock:
                 self._summary_cache.pop(target.name, None)
         return normalized
@@ -696,13 +723,22 @@ class _BaseHistoryStore:
 class HistoryStore(_BaseHistoryStore):
     """File-backed atomic JSON store for archived SOP test snapshots."""
 
-    def __init__(self, root_dir: Path, max_bytes: int = DEFAULT_MAX_HISTORY_BYTES):
+    def __init__(
+        self,
+        root_dir: Path,
+        max_bytes: int = DEFAULT_MAX_HISTORY_BYTES,
+        *,
+        max_archives: int = DEFAULT_MAX_ARCHIVES,
+        max_cache_entries: int = DEFAULT_MAX_SUMMARY_CACHE,
+    ):
         super().__init__(
             root_dir,
             normalizer=normalize_snapshot,
             summarizer=summarize_snapshot,
             id_resolver=_resolve_sop_record_id,
             max_bytes=max_bytes,
+            max_archives=max_archives,
+            max_cache_entries=max_cache_entries,
         )
 
     def normalize_snapshot(
@@ -1125,24 +1161,42 @@ def summarize_risk_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
 class QaHistoryStore(_BaseHistoryStore):
     """File-backed atomic JSON store for archived QA session benchmarks."""
 
-    def __init__(self, root_dir: Path, max_bytes: int = DEFAULT_MAX_HISTORY_BYTES):
+    def __init__(
+        self,
+        root_dir: Path,
+        max_bytes: int = DEFAULT_MAX_HISTORY_BYTES,
+        *,
+        max_archives: int = DEFAULT_MAX_ARCHIVES,
+        max_cache_entries: int = DEFAULT_MAX_SUMMARY_CACHE,
+    ):
         super().__init__(
             root_dir,
             normalizer=normalize_qa_snapshot,
             summarizer=summarize_qa_snapshot,
             id_resolver=_resolve_qa_record_id,
             max_bytes=max_bytes,
+            max_archives=max_archives,
+            max_cache_entries=max_cache_entries,
         )
 
 
 class RiskHistoryStore(_BaseHistoryStore):
     """File-backed atomic JSON store for archived AI risk interpretation benchmarks."""
 
-    def __init__(self, root_dir: Path, max_bytes: int = DEFAULT_MAX_HISTORY_BYTES):
+    def __init__(
+        self,
+        root_dir: Path,
+        max_bytes: int = DEFAULT_MAX_HISTORY_BYTES,
+        *,
+        max_archives: int = DEFAULT_MAX_ARCHIVES,
+        max_cache_entries: int = DEFAULT_MAX_SUMMARY_CACHE,
+    ):
         super().__init__(
             root_dir,
             normalizer=normalize_risk_snapshot,
             summarizer=summarize_risk_snapshot,
             id_resolver=_resolve_risk_record_id,
             max_bytes=max_bytes,
+            max_archives=max_archives,
+            max_cache_entries=max_cache_entries,
         )
